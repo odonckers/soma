@@ -1,0 +1,20 @@
+[package]
+name = "pulse"
+description = "Keyboard-first terminal TUI client for Soma (Rust + Ratatui)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[[bin]]
+name = "pulse"
+path = "src/main.rs"
+
+[dependencies]
+soma-client.workspace = true
+engram-client.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,20 @@
+[package]
+name = "oxi"
+description = "Native desktop GUI client for Soma (Rust + GPUI)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[[bin]]
+name = "oxi"
+path = "src/main.rs"
+
+[dependencies]
+soma-client.workspace = true
+engram-client.workspace = true
+
+[lints]
+workspace = true

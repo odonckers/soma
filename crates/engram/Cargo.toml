@@ -1,0 +1,19 @@
+[package]
+name = "engram"
+description = "Standalone Markdown memory, recall, priming, and workspace docs daemon for Soma"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[[bin]]
+name = "engramd"
+path = "src/main.rs"
+
+[dependencies]
+synapse.workspace = true
+
+[lints]
+workspace = true

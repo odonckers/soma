@@ -1,0 +1,15 @@
+[package]
+name = "raybot"
+description = "Raycast companion integration crate for Soma over the Synapse wire protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+synapse.workspace = true
+
+[lints]
+workspace = true
