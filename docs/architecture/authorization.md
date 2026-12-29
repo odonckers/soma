@@ -734,12 +734,17 @@ Using Worked Example B ([Section 2.5](#25-worked-example-b--family-household-sta
 
 #### Multi-Hop Intermediate Delegator Proof (Permitted Test Route)
 
-In Worked Example B, `bot:tutor` has no `downward` edge to `bot:hearth` by default, so that route is denied at routing. To prove that intermediate delegator attenuation executes **independently at the vault layer**, consider a permitted test route where `bot:tutor.policy.downward = ["bot:hearth"]` and `maya` holds `approve` on both `bot:tutor` and `bot:hearth`:
+In Worked Example B, `bot:tutor` has neither a `downward` edge nor a bot grant to `bot:hearth` by default, so that route is denied at routing/tier evaluation. To prove that intermediate delegator attenuation executes **independently at the vault layer**, add both of the following test-only overrides in **both** cases below:
 
-| Test Case (`maya -> bot:tutor -> bot:hearth`, `V = {maya}`) | `bot:tutor` Vault Grant on `parents-finance` | `EffVaultPerms(parents-finance)` | Security Property |
-| --- | --- | --- | --- |
-| Positive control | `{read, prime}` | `{read, prime}` | Route and evaluation reach `engramd` vault check |
-| Intermediate grant withheld | `∅` | `∅` | Multi-hop privilege laundering blocked at vault layer |
+- `bot:tutor.policy.downward = ["bot:hearth"]`
+- `[[grants.bot]]` with `subjects = ["bot:tutor"]`, `targets = ["bot:hearth"]`, `tier = "act"`
+
+With `maya` holding `approve` on both `bot:tutor` and `bot:hearth`, `EffectiveTier` evaluates to `min(act, approve, act, approve) = act` in both rows, guaranteeing execution reaches `engramd`:
+
+| Test Case (`maya -> bot:tutor -> bot:hearth`, `V = {maya}`) | `EffectiveTier` | `bot:tutor` Vault Grant on `parents-finance` | `EffVaultPerms(parents-finance)` | Security Property |
+| --- | --- | --- | --- | --- |
+| Positive control | `act` | `{read, prime}` | `{read, prime}` | Route and tier pass; `engramd` admits recall |
+| Intermediate grant withheld | `act` | `∅` | `∅` | Multi-hop privilege laundering blocked at vault layer |
 
 ### 3.4 Hop-Limit & Worker-Depth Invariants
 
@@ -763,7 +768,7 @@ On every `engram-client` request, `somad` transmits an Ed25519-signed `ScopeAsse
 | `workspace_id` | `Option<WorkspaceId>` | Required for `workspace_docs` access. |
 | `vault_grants` | `Map<VaultId, Set<VaultPerm>>` | `somad`-computed attenuated vault permissions. |
 | `max_classification` | enum | `public` \| `internal` \| `confidential` \| `restricted`. |
-| `policy_generation` | `u64` | Strictly monotonically increasing per-issuer epoch. Must be `>= engramd`'s durably persisted `min_policy_generation` floor for `issuer_host_id` (updated atomically on invalidation and across restarts). |
+| `policy_generation` | `u64` | Strictly monotonically increasing per-issuer epoch. Must be `>= engramd`'s durably persisted `min_policy_generation` floor for `issuer_host_id`. If `engramd` cannot establish issuer freshness after a restart or missed heartbeat beyond `max_assertion_ttl_secs`, it fails closed (`ErrorCode::Unavailable`). |
 | `issued_at` / `expires_at` | UTC timestamp | `expires_at - issued_at <= max_assertion_ttl_secs` (`<= 60s`). |
 | `approval` | `Option<ApprovalAttestation>` | Required for `HeldForPromotionApproval` writes (`payload_sha256`-bound). |
 | `ed25519_sig` | bytes | Signature over canonical assertion encoding. |
@@ -882,11 +887,14 @@ Grant edits increment `grant_revision` monotonically. `soma peer revoke` deletes
 
 Live tear-down sequence (in exact order):
 
-1. `fsync` the updated registry file and its parent directory.
+1. `fsync` the updated registry file (including the incremented `policy_generation` and a durable `pending_invalidation = true` marker) and its parent directory.
 2. Close active `PeerTls` sockets bound to that `enrollment_id`.
 3. Emit `ResyncFrame { reason: VisibilityRevoked }` on affected client streams.
 4. Cancel queued/staged unstarted peer turns prior to priming or harness launch.
-5. Push `InvalidatePolicyGeneration { issuer, min_generation }` to `engramd` to drop cached `ScopeAssertion`s immediately.
+5. Push `InvalidatePolicyGeneration { issuer, min_generation }` to `engramd` and wait for `engramd` to **durably persist (`fsync`)** the new `min_policy_generation` floor, drop cached `ScopeAssertion`s, and return an acknowledgment.
+6. Clear `pending_invalidation` with `fsync` on `somad` and **only then** acknowledge the revocation as complete.
+
+**Commit-Point & Freshness Rule:** A revocation is **not** considered complete until step 5 is durably acknowledged by `engramd`. If step 5 fails, times out, or is delayed, `somad` does not acknowledge completion, refuses to mint new `ScopeAssertion`s for affected turns, and replays `InvalidatePolicyGeneration` on startup before resuming dispatch if a restart occurs between step 1 and step 6. Independently, `engramd` fails closed (`ErrorCode::Unavailable`) when it cannot establish issuer epoch freshness (e.g., after a restart or missed issuer heartbeat beyond `max_assertion_ttl_secs`), preventing in-flight assertions from an older epoch from slipping through during delayed delivery.
 
 **Uncertain Persistence Rule:** If file write or directory `fsync` fails during revocation or policy narrowing, `somad` immediately marks the peer subsystem offline in memory, drops all peer connections, and refuses new peer handshakes until verified on reopen.
 
@@ -928,7 +936,7 @@ This specification does **not** prevent:
 | `INV-AUTH-07` | `hop_bound_and_no_worker_reset` | `somad` | Bot-to-bot edges strictly increment `hops <= effective_max_hops`, forbid handoff cycles, and preserve `hops` across sub-workers without reset. | Cycle, hop-limit, and worker-depth inheritance test |
 | `INV-AUTH-08` | `internal_bot_isolation` | `somad` | `contact = "internal"` bots remain invisible to directory/resolve queries and accept traffic solely from literal `internal_senders` UUIDs. | Contact visibility & non-sender rejection test |
 | `INV-AUTH-09` | `bilateral_peer_attenuation` | `somad` | Cross-host operations require live matching outbound + inbound grants on pinned mTLS enrollments with `vault_ceiling = {}` default. | Bilateral mismatch, expiry, and `vault_ceiling` test |
-| `INV-AUTH-10` | `atomic_revocation_fail_closed` | `somad`, `engram` | Policy/grant revocations monotonically increment durable `policy_generation: u64` / `grant_revision: u64`, persist `engramd`'s `min_policy_generation` floor across restarts, tear down active sessions and assertion caches immediately, and fail closed on uncertain `fsync`. | Live revocation tear-down, restart/delayed-invalidation, & fault-injected `fsync` test |
+| `INV-AUTH-10` | `atomic_revocation_fail_closed` | `somad`, `engram` | Revocation is not acknowledged until `engramd` durably persists `min_policy_generation >= new_gen`; `somad` replays `pending_invalidation` across restarts; `engramd` fails closed when issuer freshness is unknown; uncertain `fsync` forces offline fail-closed state. | Live revocation tear-down, delayed invalidation delivery, restart between step 1 and step 5, & fault-injected `fsync` test |
 
 ### 6.4 Ready-to-Encode `.ael/system.k` Specification
 
