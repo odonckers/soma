@@ -193,21 +193,97 @@ impl FrameDecoder {
 
     /// Appends raw transport bytes into the decoder buffer.
     ///
-    /// Validates the 4-byte length prefix of the next frame **before** copying
-    /// payload bytes into the buffer.
+    /// Walks every frame header reachable across `self.buf` + `bytes` and
+    /// validates its length **before** copying that frame's payload into the buffer.
     pub fn push(&mut self, bytes: &[u8]) -> Result<(), FrameError> {
-        if self.buf.len() < 4 && self.buf.len().saturating_add(bytes.len()) >= 4 {
-            let mut header = [0u8; 4];
-            let existing = self.buf.len();
-            header[..existing].copy_from_slice(&self.buf);
-            header[existing..4].copy_from_slice(&bytes[..4 - existing]);
-            let len_u32 = u32::from_be_bytes(header);
-            let len = usize::try_from(len_u32).map_err(|_| FrameError::FrameTooLarge {
-                len: usize::MAX,
-                max_len: self.max_len,
+        let mut cursor = 0usize;
+        // First, determine where the currently incomplete frame ends (if a frame is in progress).
+        let mut buf_pos = 0usize;
+        while self.buf.len().saturating_sub(buf_pos) >= 4 {
+            let hdr = [
+                self.buf[buf_pos],
+                self.buf[buf_pos + 1],
+                self.buf[buf_pos + 2],
+                self.buf[buf_pos + 3],
+            ];
+            let len = usize::try_from(u32::from_be_bytes(hdr)).map_err(|_| {
+                FrameError::FrameTooLarge {
+                    len: usize::MAX,
+                    max_len: self.max_len,
+                }
             })?;
             let _ = validate_len(len, self.max_len)?;
+            let total = 4usize.checked_add(len).ok_or(FrameError::FrameTooLarge {
+                len,
+                max_len: self.max_len,
+            })?;
+            let remaining_in_buf = self.buf.len() - buf_pos;
+            if remaining_in_buf >= total {
+                buf_pos += total;
+            } else {
+                let need = total - remaining_in_buf;
+                let take = need.min(bytes.len() - cursor);
+                cursor += take;
+                if take < need {
+                    self.buf.extend_from_slice(bytes);
+                    return Ok(());
+                }
+                buf_pos = self.buf.len();
+                break;
+            }
         }
+
+        // If a partial header (< 4 bytes) sits at the tail of self.buf, complete & validate it first.
+        let partial = self.buf.len().saturating_sub(buf_pos);
+        if partial > 0 && partial < 4 {
+            if partial + (bytes.len() - cursor) < 4 {
+                self.buf.extend_from_slice(bytes);
+                return Ok(());
+            }
+            let need_hdr = 4 - partial;
+            let mut hdr = [0u8; 4];
+            hdr[..partial].copy_from_slice(&self.buf[buf_pos..]);
+            hdr[partial..4].copy_from_slice(&bytes[cursor..cursor + need_hdr]);
+            let len = usize::try_from(u32::from_be_bytes(hdr)).map_err(|_| {
+                FrameError::FrameTooLarge {
+                    len: usize::MAX,
+                    max_len: self.max_len,
+                }
+            })?;
+            let _ = validate_len(len, self.max_len)?;
+            let take_body = len.min(bytes.len() - (cursor + need_hdr));
+            cursor += need_hdr + take_body;
+            if take_body < len {
+                self.buf.extend_from_slice(bytes);
+                return Ok(());
+            }
+        }
+
+        // Walk all remaining frames starting inside `bytes`, validating each header before accepting it.
+        while bytes.len() - cursor >= 4 {
+            let hdr = [
+                bytes[cursor],
+                bytes[cursor + 1],
+                bytes[cursor + 2],
+                bytes[cursor + 3],
+            ];
+            let len = usize::try_from(u32::from_be_bytes(hdr)).map_err(|_| {
+                FrameError::FrameTooLarge {
+                    len: usize::MAX,
+                    max_len: self.max_len,
+                }
+            })?;
+            let _ = validate_len(len, self.max_len)?;
+            let total = 4usize.checked_add(len).ok_or(FrameError::FrameTooLarge {
+                len,
+                max_len: self.max_len,
+            })?;
+            if bytes.len() - cursor < total {
+                break;
+            }
+            cursor += total;
+        }
+
         self.buf.extend_from_slice(bytes);
         Ok(())
     }

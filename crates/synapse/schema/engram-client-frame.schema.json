@@ -1580,7 +1580,8 @@
       "description": "UTF-8 '/'-separated relative document path (1..=512 chars); rejects leading/trailing '/', empty segments, '.', '..', '\\', and NUL.",
       "type": "string",
       "maxLength": 512,
-      "minLength": 1
+      "minLength": 1,
+      "pattern": "^(?:[^./\\\\\\u0000]|\\.[^./\\\\\\u0000]|\\.\\.[^/\\\\\\u0000])[^/\\\\\\u0000]*(?:/(?:[^./\\\\\\u0000]|\\.[^./\\\\\\u0000]|\\.\\.[^/\\\\\\u0000])[^/\\\\\\u0000]*)*$"
     },
     "RequestEnvelope": {
       "description": "Generic RPC request envelope.",

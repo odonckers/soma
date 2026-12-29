@@ -574,7 +574,7 @@
           "$ref": "#/$defs/SomadEvent"
         },
         "previous": {
-          "description": "Previous visible sequence number for sparse continuity checking.",
+          "description": "Previous visible sequence number for sparse continuity checking (`null` at log head).",
           "anyOf": [
             {
               "$ref": "#/$defs/Sequence"
@@ -582,7 +582,8 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "default": null
         },
         "sequence": {
           "description": "Monotonic event sequence number.",
@@ -1340,7 +1341,8 @@
       "description": "UTF-8 '/'-separated relative document path (1..=512 chars); rejects leading/trailing '/', empty segments, '.', '..', '\\', and NUL.",
       "type": "string",
       "maxLength": 512,
-      "minLength": 1
+      "minLength": 1,
+      "pattern": "^(?:[^./\\\\\\u0000]|\\.[^./\\\\\\u0000]|\\.\\.[^/\\\\\\u0000])[^/\\\\\\u0000]*(?:/(?:[^./\\\\\\u0000]|\\.[^./\\\\\\u0000]|\\.\\.[^/\\\\\\u0000])[^/\\\\\\u0000]*)*$"
     },
     "ReplyAction": {
       "description": "One-click reply action attached to an issue comment.",

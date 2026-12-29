@@ -1044,3 +1044,170 @@ fn adversarial_validation_and_priming_packer_regressions() {
     assert_eq!(layer.items.len(), 0);
     assert_eq!(left_out, 1);
 }
+
+#[test]
+fn coalesced_push_rejects_oversized_second_frame_before_copy() {
+    let ping = SomadServerFrame::Ping(PingFrame { nonce: 9 });
+    let mut wire = encode_frame(&ping, 64).unwrap();
+    let boundary = wire.len();
+    wire.extend_from_slice(&65_u32.to_be_bytes());
+    wire.resize(boundary + 4 + 65, b' ');
+    for split in [0, 5, boundary - 1] {
+        let mut decoder = FrameDecoder::new(64);
+        decoder.push(&wire[..split]).unwrap();
+        assert!(decoder.try_next::<SomadServerFrame>().unwrap().is_none());
+        let before = decoder.buffered_len();
+        assert!(matches!(
+            decoder.push(&wire[split..]),
+            Err(FrameError::FrameTooLarge { .. })
+        ));
+        assert_eq!(decoder.buffered_len(), before);
+    }
+}
+
+#[test]
+fn full_top_level_round_trip_and_previous_null_wire_matrix() {
+    let ws = WorkspaceId::new_v4();
+    let sub_id = SubscriptionId(5);
+    let somad_client_frames = vec![
+        SomadClientFrame::Subscribe(synapse::somad::SomadSubscribeRequest {
+            id: RequestId(10),
+            target: synapse::somad::SomadSubscriptionTarget::Workspace { workspace_id: ws },
+            after: None,
+            initial_credits: 4,
+        }),
+        SomadClientFrame::Unsubscribe {
+            id: RequestId(11),
+            subscription_id: sub_id,
+        },
+        SomadClientFrame::GrantCredits {
+            subscription_id: sub_id,
+            credits: 8,
+        },
+    ];
+    for frame in somad_client_frames {
+        let bytes = encode_frame(&frame, MAX_FRAME_BYTES).unwrap();
+        assert_eq!(
+            decode_frame::<SomadClientFrame>(&bytes, MAX_FRAME_BYTES)
+                .unwrap()
+                .0,
+            frame
+        );
+    }
+
+    let engram_client_frames = vec![
+        EngramClientFrame::Subscribe(synapse::engram::EngramSubscribeRequest {
+            id: RequestId(12),
+            target: synapse::engram::EngramSubscriptionTarget::Docs {
+                scope: synapse::engram::DocScopeQuery::AllAccessible {
+                    workspace_id: Some(ws),
+                },
+            },
+            after: None,
+        }),
+        EngramClientFrame::Unsubscribe {
+            id: RequestId(13),
+            subscription_id: sub_id,
+        },
+        EngramClientFrame::Request(RequestEnvelope {
+            id: RequestId(14),
+            body: EngramRequest::Prime(PrimeRequest {
+                channel_id: None,
+                event: PrimeEvent {
+                    kind: PrimeEventKind::Message,
+                    text: "ping".to_owned(),
+                    subject_ids: Vec::new(),
+                },
+                budget: PrimeBudget::default(),
+                standing_hash: None,
+            }),
+        }),
+    ];
+    for frame in engram_client_frames {
+        let bytes = encode_frame(&frame, MAX_FRAME_BYTES).unwrap();
+        assert_eq!(
+            decode_frame::<EngramClientFrame>(&bytes, MAX_FRAME_BYTES)
+                .unwrap()
+                .0,
+            frame
+        );
+    }
+
+    let somad_head = SomadServerFrame::Event(EventEnvelope {
+        subscription_id: sub_id,
+        previous: None,
+        sequence: Sequence(1),
+        body: synapse::somad::SomadEvent::PersonMentioned {
+            person_id: PersonId::new_v4(),
+            issue_id: IssueId::new_v4(),
+            sequence: Sequence(1),
+        },
+    });
+    let somad_val = serde_json::to_value(&somad_head).unwrap();
+    assert!(somad_val.as_object().unwrap().contains_key("previous"));
+    assert!(somad_val["previous"].is_null());
+    let sb = encode_frame(&somad_head, MAX_FRAME_BYTES).unwrap();
+    assert_eq!(
+        decode_frame::<SomadServerFrame>(&sb, MAX_FRAME_BYTES)
+            .unwrap()
+            .0,
+        somad_head
+    );
+}
+
+#[test]
+fn engram_head_event_and_prime_response_round_trip() {
+    let ws = WorkspaceId::new_v4();
+    let sub_id = SubscriptionId(5);
+    let engram_head = EngramServerFrame::Event(EventEnvelope {
+        subscription_id: sub_id,
+        previous: None,
+        sequence: Sequence(1),
+        body: synapse::engram::EngramEvent::FolderDeleted {
+            folder_id: synapse::ids::FolderId::new_v4(),
+            workspace_id: ws,
+        },
+    });
+    let engram_val = serde_json::to_value(&engram_head).unwrap();
+    assert!(engram_val.as_object().unwrap().contains_key("previous"));
+    assert!(engram_val["previous"].is_null());
+    let eb = encode_frame(&engram_head, MAX_FRAME_BYTES).unwrap();
+    assert_eq!(
+        decode_frame::<EngramServerFrame>(&eb, MAX_FRAME_BYTES)
+            .unwrap()
+            .0,
+        engram_head
+    );
+
+    let prime_srv = EngramServerFrame::Response(ResponseEnvelope {
+        id: RequestId(14),
+        body: EngramResponse::Prime(PrimeAnswer {
+            standing: synapse::engram::priming::StandingLayer {
+                hash: standing_hash(""),
+                unchanged: false,
+                text: Some(String::new()),
+                items: Some(Vec::new()),
+            },
+            cued: synapse::engram::priming::RenderedLayer {
+                text: String::new(),
+                items: Vec::new(),
+            },
+            recent: synapse::engram::priming::RenderedLayer {
+                text: String::new(),
+                items: Vec::new(),
+            },
+            left_out: synapse::engram::priming::LeftOutCounts::default(),
+            token_estimate: synapse::engram::priming::TOKEN_ESTIMATE_RULE.to_owned(),
+            decision_id: DecisionId::new_v4(),
+            context_hash: context_hash("", "", ""),
+            policy_version: "soma.v1".to_owned(),
+        }),
+    });
+    let pb = encode_frame(&prime_srv, MAX_FRAME_BYTES).unwrap();
+    assert_eq!(
+        decode_frame::<EngramServerFrame>(&pb, MAX_FRAME_BYTES)
+            .unwrap()
+            .0,
+        prime_srv
+    );
+}

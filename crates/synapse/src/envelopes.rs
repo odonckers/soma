@@ -41,8 +41,8 @@ pub struct SnapshotEnvelope<T> {
 pub struct EventEnvelope<T> {
     /// Target subscription identifier.
     pub subscription_id: SubscriptionId,
-    /// Previous visible sequence number for sparse continuity checking.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Previous visible sequence number for sparse continuity checking (`null` at log head).
+    #[serde(default)]
     pub previous: Option<Sequence>,
     /// Monotonic event sequence number.
     pub sequence: Sequence,
