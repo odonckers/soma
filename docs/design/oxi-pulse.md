@@ -181,7 +181,7 @@ At undersized dimensions preserve drafts and disable decisions until the full re
 
 Evaluate viewport checks **in order** against both minimum width **and** minimum height so every `(cols, rows)` pair has an unambiguous layout (including mixed dimensions such as `119×36` and `80×23`):
 
-1. **Wide (3-pane)** — `cols >= 120` **and** `rows >= 36`: `22` col Sidebar + `1` divider + `54` col Collection + `1` divider + `42` col Inspector (`22 + 1 + 54 + 1 + 42 = 120`). Bottom row reserved for contextual key bar.
+1. **Wide (3-pane)** — `cols >= 120` **and** `rows >= 36`: `22` col Sidebar + `1` divider + `54` col Collection + `1` divider + `42` col Inspector (`22 + 1 + 54 + 1 + 42 = 120`). Give columns beyond 120 to Collection. Bottom row reserved for contextual key bar.
 2. **Standard (1-pane stack)** — `cols >= 80` **and** `rows >= 24`: single primary pane (`full width`) with explicit navigation switcher (`g` / `:`) and stacked detail push/pop navigation. Covers e.g. `119×36` and `80×24`. Header keeps host + workspace + view identifiable.
 3. **Compact** — `cols >= 60` **and** `rows >= 16`: prioritizes current item title, scrollable body/list content, and a compact contextual key bar. Covers e.g. `80×23` and `60×16`. Secondary metadata hides into detail view.
 4. **Minimum / Undersized** — `cols < 60` **or** `rows < 16`: render a clean non-panicking frame showing the current view title, object ID, one actionable line of content or a concise resize hint (e.g. `Resize >= 60x16 for full view`), and `:` / `q` key hints. Never panic, overflow, or corrupt the alternate screen.
@@ -301,11 +301,15 @@ Acknowledge only through the last displayed event. A later update keeps the grou
 
 ### 6.4 Board and List
 
-Show ID, title, status, assignee, priority and due date in that order. Move trailing fields into detail as space contracts. Use 280 pt minimum lanes with 12 pt gaps in Oxi and 28-cell lanes with one-cell gaps in Pulse. Left and right retain the nearest row or focus an empty lane heading. A dropped card and Move use the same review showing destination, assignee and side effects. On revision conflict show the server state and require a new choice. Offer Reveal if a confirmed move takes the issue out of the current filter.
+Show ID, title, status, assignee, priority and due date in that order. Move trailing fields into detail as space contracts. In Oxi use 280 pt minimum lanes with 12 pt gaps.
+
+In Pulse measure the usable Collection width `W` after allocating other panes, dividers and any reserved gutters. Each lane needs at least 28 cells including its markers and padding. Separate adjacent lanes by one cell. Below 57 cells show only the selected lane with neighbor counts. At 57 cells two lanes fit (`28 + 1 + 28`). Show up to `floor((W + 1) / 29)` lanes in workflow order, keeping the selected lane visible. Shorten or omit neighbor names to keep counts visible.
+
+In both clients, Left and Right retain the nearest row or focus an empty lane heading. A dropped card and Move use the same review showing destination, assignee and side effects. On revision conflict show the server state and require a new choice. Offer Reveal if a confirmed move takes the issue out of the current filter.
 
 | Property | Oxi (GPUI) | Pulse (Ratatui) |
 |---|---|---|
-| Layout | List: virtualized rows (`32 pt` min height). Board: workflow-ordered lanes matching project config. Drag-and-drop AND equivalent `m` Move picker | List: table rows with ID, title, status, assignee. Board: adjacent lanes (wide) or single lane with neighbor counts (`← todo (2) \| [in_progress (1)] \| adversarial_review (0) →`) when narrow |
+| Layout | List: virtualized rows (`32 pt` min height). Board: workflow-ordered lanes matching project config. Drag-and-drop AND equivalent `m` Move picker | List: table rows with ID, title, status, assignee. Board: adjacent lanes when `W ≥ 57`. Below 57 cells show one lane with neighbor counts, for example `← (2) \| [in_progress (1)] \| (0) →` |
 | Entry | Project view or `v` toggle between List and Board | Same |
 | Primary action | `Return` opens Issue detail; drag or `m` moves selected issue to a target workflow status | `Return` opens Issue detail; `m` opens Move picker |
 | Workflow & safety | Always render lanes in **project-defined workflow order** (never hard-coded alphabetical). Warn inline before a move/assignment triggers an agent run | Same order and explicit confirmation warning before a run-starting move |
@@ -525,6 +529,7 @@ for Oxi (GPUI) and Pulse (Ratatui).
    - *Assert:* Focus and scroll return to the exact same grouped Inbox row; no unrelated row was marked read.
 2. **List → Board switch:** Open project `soma`, apply a filter, select a staged child issue, and press `v`.
    - *Assert:* Lanes follow project-defined workflow order; active filter and selected child ID remain selected across the switch.
+   - **Pulse at `120×36`** — Switch List → Board with the inspector open. Verify the same selected child and active filter, one lane with neighbor counts in the 54-cell Collection, and both dividers fixed at columns 23 and 78 (one-based). The sidebar and inspector remain 22 and 42 cells wide. With two or more workflow statuses and no reserved gutters, resize to `122×36` then `123×36`. Expect one lane at 56 cells and two at 57.
 3. **Move selected child:** Press `m` (or drag in Oxi) on the selected child toward a status that triggers a run.
    - *Assert:* A run-start warning appears before committing; cancelling with `Esc` causes zero unintended dispatches.
 4. **Live run log & scroll-back:** Start or inspect a live run log at the tail (`[FOLLOW]`). Scroll up by ≥ 3 lines while new events arrive.
