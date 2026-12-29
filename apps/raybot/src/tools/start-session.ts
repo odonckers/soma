@@ -17,19 +17,35 @@ type ConfirmedProject = {
   projectRoot: string;
 };
 
-const confirmedProjects = new Map<string, ConfirmedProject>();
+const confirmedByInput = new WeakMap<Input, ConfirmedProject>();
+const confirmedByKey = new Map<string, ConfirmedProject | "ambiguous">();
 
 function confirmationKey(input: Input): string {
   return JSON.stringify([input.project, input.message, input.title ?? ""]);
 }
 
+function recordConfirmation(input: Input, target: ConfirmedProject): void {
+  const key = confirmationKey(input);
+  confirmedByInput.set(input, target);
+  const existing = confirmedByKey.get(key);
+  if (!existing) {
+    confirmedByKey.set(key, target);
+  } else if (
+    existing !== "ambiguous" &&
+    (existing.projectId !== target.projectId || existing.projectRoot !== target.projectRoot)
+  ) {
+    confirmedByKey.set(key, "ambiguous");
+  }
+}
+
 export const confirmation: Tool.Confirmation<Input> = async (input) => {
   const project = findProject(await withBotd(socketPath(), readShell), input.project);
   if (!project) {
-    confirmedProjects.delete(confirmationKey(input));
+    confirmedByInput.delete(input);
+    confirmedByKey.delete(confirmationKey(input));
     return undefined;
   }
-  confirmedProjects.set(confirmationKey(input), {
+  recordConfirmation(input, {
     projectId: project.id,
     projectRoot: project.root,
   });
@@ -45,26 +61,24 @@ export const confirmation: Tool.Confirmation<Input> = async (input) => {
 /** Starts a session in a project and waits for its first reply. */
 export default async function tool(input: Input) {
   const key = confirmationKey(input);
-  const confirmed = confirmedProjects.get(key);
-  confirmedProjects.delete(key);
+  const byObject = confirmedByInput.get(input);
+  confirmedByInput.delete(input);
+  const byKey = confirmedByKey.get(key);
+  confirmedByKey.delete(key);
+  const confirmed = byObject ?? (byKey !== "ambiguous" ? byKey : undefined);
+  if (!confirmed) {
+    return byKey === "ambiguous"
+      ? "Multiple overlapping confirmations match this request. Confirm the project again before starting."
+      : "No confirmed project matches this request. Confirm the request again before starting.";
+  }
   return withBotd(socketPath(), async (conn) => {
     const shell = await readShell(conn);
-    let projectId: string;
-    if (confirmed) {
-      const project = shell.projects.find((p) => p.id === confirmed.projectId);
-      if (!project || project.root !== confirmed.projectRoot) {
-        return "The confirmed project changed before starting the session. Confirm the request again.";
-      }
-      projectId = project.id;
-    } else {
-      const project = findProject(shell, input.project);
-      if (!project) {
-        return `No one botd project has the folder, title or folder name "${input.project}". Its projects are: ${shell.projects.map((p) => `${p.title} (${p.root})`).join(", ") || "none"}.`;
-      }
-      projectId = project.id;
+    const project = shell.projects.find((p) => p.id === confirmed.projectId);
+    if (!project || project.root !== confirmed.projectRoot) {
+      return "The confirmed project changed before starting the session. Confirm the request again.";
     }
     const title = input.title?.trim() || input.message.trim().split("\n")[0].slice(0, 60);
-    const { thread, turn } = await startSession(conn, { project: projectId, title, text: input.message });
+    const { thread, turn } = await startSession(conn, { project: project.id, title, text: input.message });
     const result = await waitForTurn(conn, thread, turn, replyTimeoutMs());
     return { session: thread, title, state: result.state, reply: result.reply };
   });

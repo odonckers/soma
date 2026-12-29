@@ -95,3 +95,49 @@ test("readShell and waitForTurn reject promptly when the server closes after sub
     rmdirSync(dir);
   }
 });
+
+test("readShell rejects without unhandledRejection when the server closes before subscribe ack", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "raybot-preack-"));
+  const socketPath = join(dir, "fixture.sock");
+  const server = createServer((socket) => {
+    const reader = new FrameReader();
+    socket.on("data", (chunk: Buffer) => {
+      for (const frame of reader.push(chunk) as Array<{ type?: string; body?: { method?: string } }>) {
+        if (frame.type === "hello") {
+          socket.write(
+            encodeFrame({
+              type: "hello",
+              protocol: 1,
+              role: "operator",
+              heartbeat_ms: 1000,
+              server: "fixture",
+              log_id: "00000000-0000-4000-8000-000000000000",
+            } as never),
+          );
+        } else if (frame.body?.method === "subscribe") {
+          socket.end();
+        }
+      }
+    });
+  });
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  server.listen(socketPath);
+  await once(server, "listening");
+  try {
+    const conn = await connect(socketPath);
+    await assert.rejects(
+      () => readShell(conn),
+      (error: unknown) => error instanceof BotdError && error.code === "closed",
+    );
+    await conn.closed;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.deepEqual(unhandled, []);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+    server.close();
+    await once(server, "close");
+    rmdirSync(dir);
+  }
+});

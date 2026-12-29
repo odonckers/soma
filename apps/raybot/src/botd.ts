@@ -48,15 +48,22 @@ async function snapshotOf<T>(
   let found: (value: T) => void = () => {};
   let lost: (error: Error) => void = () => {};
   const snapshot = new Promise<T>((resolve, reject) => ((found = resolve), (lost = reject)));
+  snapshot.catch(() => {});
   let cancelled = false;
   void conn.closed.then((error) => {
     if (!cancelled) lost(error);
   });
-  const subscription = await conn.subscribe(target, (frame) => {
-    if (frame.type === "resync") return lost(new BotdError("resync", "botd dropped the stream. Try again."));
-    const value = read(frame);
-    if (value !== undefined) found(value);
-  });
+  let subscription: number;
+  try {
+    subscription = await conn.subscribe(target, (frame) => {
+      if (frame.type === "resync") return lost(new BotdError("resync", "botd dropped the stream. Try again."));
+      const value = read(frame);
+      if (value !== undefined) found(value);
+    });
+  } catch (error) {
+    cancelled = true;
+    throw error;
+  }
   try {
     return await snapshot;
   } finally {
