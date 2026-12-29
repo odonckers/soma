@@ -1,0 +1,20 @@
+[package]
+name = "somad"
+description = "Core multi-agent daemon and orchestrator for Soma"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lib]
+name = "somad"
+path = "src/lib.rs"
+
+[[bin]]
+name = "somad"
+path = "src/main.rs"
+
+[lints]
+workspace = true

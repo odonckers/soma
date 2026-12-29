@@ -1,0 +1,9 @@
+/target
+.DS_Store
+.env
+.env.local
+*.log
+.blood/
+node_modules/
+dist/
+raycast-env.d.ts
