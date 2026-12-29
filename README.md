@@ -29,6 +29,7 @@ By default, **Soma Node** (`soma`) embeds and manages **Engram** (`engram`) for 
 
 ## Design Specifications
 
+- [Synapse Open Wire Protocol Specification](docs/protocol/synapse.md) — versioned wire protocol, framing, replay, visibility, and dual-scope document/memory contracts for `somad` and `engramd`.
 - [Oxi & Pulse Design and Interaction Specification](docs/design/oxi-pulse.md) — canonical Phase 3 visual, layout, keyboard, and verification contract for Oxi (GPUI) and Pulse (Ratatui).
 
 ## Quickstart

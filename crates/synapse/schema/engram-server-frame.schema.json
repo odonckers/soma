@@ -1,0 +1,2324 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "EngramServerFrame",
+  "description": "Top-level frame sent by `engramd` to a connected client.",
+  "oneOf": [
+    {
+      "description": "Handshake reply.",
+      "type": "object",
+      "properties": {
+        "frame": {
+          "type": "string",
+          "const": "hello"
+        }
+      },
+      "$ref": "#/$defs/ServerHello",
+      "required": [
+        "frame"
+      ]
+    },
+    {
+      "description": "Typed RPC response.",
+      "type": "object",
+      "properties": {
+        "frame": {
+          "type": "string",
+          "const": "response"
+        }
+      },
+      "$ref": "#/$defs/ResponseEnvelope",
+      "required": [
+        "frame"
+      ]
+    },
+    {
+      "description": "Subscription established acknowledgment.",
+      "type": "object",
+      "properties": {
+        "ack": {
+          "$ref": "#/$defs/SubscribedAck"
+        },
+        "frame": {
+          "type": "string",
+          "const": "subscribed"
+        },
+        "id": {
+          "$ref": "#/$defs/RequestId"
+        }
+      },
+      "required": [
+        "frame",
+        "id",
+        "ack"
+      ]
+    },
+    {
+      "description": "Subscription closed acknowledgment.",
+      "type": "object",
+      "properties": {
+        "ack": {
+          "$ref": "#/$defs/UnsubscribedAck"
+        },
+        "frame": {
+          "type": "string",
+          "const": "unsubscribed"
+        },
+        "id": {
+          "$ref": "#/$defs/RequestId"
+        }
+      },
+      "required": [
+        "frame",
+        "id",
+        "ack"
+      ]
+    },
+    {
+      "description": "Authoritative subscription snapshot.",
+      "type": "object",
+      "properties": {
+        "frame": {
+          "type": "string",
+          "const": "snapshot"
+        }
+      },
+      "$ref": "#/$defs/SnapshotEnvelope",
+      "required": [
+        "frame"
+      ]
+    },
+    {
+      "description": "Durable sparse event-log entry.",
+      "type": "object",
+      "properties": {
+        "frame": {
+          "type": "string",
+          "const": "event"
+        }
+      },
+      "$ref": "#/$defs/EventEnvelope",
+      "required": [
+        "frame"
+      ]
+    },
+    {
+      "description": "Server-mandated resync signal.",
+      "type": "object",
+      "properties": {
+        "frame": {
+          "type": "string",
+          "const": "resync"
+        }
+      },
+      "$ref": "#/$defs/ResyncFrame",
+      "required": [
+        "frame"
+      ]
+    },
+    {
+      "description": "Connection-fatal (`id: None`) or request-scoped (`id: Some`) error frame.",
+      "type": "object",
+      "properties": {
+        "frame": {
+          "type": "string",
+          "const": "error"
+        }
+      },
+      "$ref": "#/$defs/ErrorFrame",
+      "required": [
+        "frame"
+      ]
+    },
+    {
+      "description": "Keepalive ping.",
+      "type": "object",
+      "properties": {
+        "frame": {
+          "type": "string",
+          "const": "ping"
+        }
+      },
+      "$ref": "#/$defs/PingFrame",
+      "required": [
+        "frame"
+      ]
+    },
+    {
+      "description": "Keepalive pong.",
+      "type": "object",
+      "properties": {
+        "frame": {
+          "type": "string",
+          "const": "pong"
+        }
+      },
+      "$ref": "#/$defs/PongFrame",
+      "required": [
+        "frame"
+      ]
+    }
+  ],
+  "$defs": {
+    "BotId": {
+      "description": "Identifies a bot/agent principal.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "Capability": {
+      "anyOf": [
+        {
+          "type": "string",
+          "enum": [
+            "somad_core",
+            "workflows",
+            "staged_issues",
+            "issue_properties",
+            "inbox_grouping",
+            "approvals_idempotent",
+            "cursor_replay",
+            "turn_streaming_credit",
+            "squads",
+            "autopilots",
+            "peer_handoffs",
+            "device_pairing",
+            "activity_query",
+            "engram_doc_gateway",
+            "engram_mounted_docs",
+            "engram_workspace_docs",
+            "engram_memories",
+            "engram_recall",
+            "engram_priming",
+            "engram_import_export",
+            "engram_supersede",
+            "engram_spaced_use",
+            "engram_triggers",
+            "engram_dream",
+            "engram_working_self",
+            "engram_active_clock",
+            "engram_cursor_replay"
+          ]
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "CertFingerprint": {
+      "description": "SHA-256 TLS certificate fingerprint encoded as 64 lowercase hex characters.",
+      "type": "string"
+    },
+    "ConnectionRole": {
+      "anyOf": [
+        {
+          "type": "string",
+          "enum": [
+            "operator",
+            "observer",
+            "agent",
+            "guest",
+            "peer"
+          ]
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "DaemonName": {
+      "description": "Validated daemon name (`1..=64` chars, `[a-z0-9-]`).",
+      "type": "string"
+    },
+    "DecisionId": {
+      "description": "Identifies a priming decision record in `engramd`'s audit log.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "DocComment": {
+      "description": "Inline review comment attached to a document.",
+      "type": "object",
+      "properties": {
+        "anchor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "body": {
+          "type": "string"
+        },
+        "comment_id": {
+          "$ref": "#/$defs/ItemId"
+        },
+        "created_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "doc_id": {
+          "$ref": "#/$defs/DocId"
+        },
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "parent_comment_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ItemId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "resolved": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "comment_id",
+        "doc_id",
+        "origin",
+        "body",
+        "resolved",
+        "created_at"
+      ]
+    },
+    "DocFolder": {
+      "description": "Folder node in a workspace-scoped document hierarchy (cycle-free).",
+      "type": "object",
+      "properties": {
+        "folder_id": {
+          "$ref": "#/$defs/FolderId"
+        },
+        "name": {
+          "type": "string"
+        },
+        "parent_folder_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FolderId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "revision": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "visibility": {
+          "$ref": "#/$defs/WorkspaceDocVisibility"
+        },
+        "workspace_id": {
+          "$ref": "#/$defs/WorkspaceId"
+        }
+      },
+      "required": [
+        "folder_id",
+        "workspace_id",
+        "name",
+        "visibility",
+        "revision"
+      ]
+    },
+    "DocId": {
+      "description": "Identifies a Markdown document in `engramd`.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "DocRecord": {
+      "description": "Full Markdown document record.",
+      "type": "object",
+      "properties": {
+        "content_sha256": {
+          "type": "string"
+        },
+        "doc_id": {
+          "$ref": "#/$defs/DocId"
+        },
+        "front_matter": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "markdown_body": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "scope": {
+          "$ref": "#/$defs/DocumentScope"
+        },
+        "title": {
+          "type": "string"
+        },
+        "updated_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "updated_by": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "doc_id",
+        "scope",
+        "title",
+        "markdown_body",
+        "revision",
+        "content_sha256",
+        "updated_at",
+        "updated_by"
+      ]
+    },
+    "DocRevisionEntry": {
+      "description": "Historical revision entry for a document.",
+      "type": "object",
+      "properties": {
+        "content_sha256": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "summary": {
+          "type": "string"
+        },
+        "updated_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "updated_by": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "revision",
+        "content_sha256",
+        "updated_at",
+        "updated_by",
+        "summary"
+      ]
+    },
+    "DocSearchHit": {
+      "description": "Document search hit with matched snippet.",
+      "type": "object",
+      "properties": {
+        "score_micro": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "snippet": {
+          "type": "string"
+        },
+        "summary": {
+          "$ref": "#/$defs/DocSummary"
+        }
+      },
+      "required": [
+        "summary",
+        "snippet",
+        "score_micro"
+      ]
+    },
+    "DocSummary": {
+      "description": "Lightweight document metadata record.",
+      "type": "object",
+      "properties": {
+        "content_sha256": {
+          "type": "string"
+        },
+        "doc_id": {
+          "$ref": "#/$defs/DocId"
+        },
+        "revision": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "scope": {
+          "$ref": "#/$defs/DocumentScope"
+        },
+        "title": {
+          "type": "string"
+        },
+        "updated_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "updated_by": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "doc_id",
+        "scope",
+        "title",
+        "revision",
+        "content_sha256",
+        "updated_at",
+        "updated_by"
+      ]
+    },
+    "DocumentScope": {
+      "description": "Dual-scope document address in `engramd`.",
+      "oneOf": [
+        {
+          "description": "Always-accessible mounted directory configured on `engramd`.\nAccessible across **all** workspaces at all times (subject to mount grant & `read_only`).",
+          "type": "object",
+          "properties": {
+            "mount_id": {
+              "$ref": "#/$defs/MountId"
+            },
+            "relative_path": {
+              "$ref": "#/$defs/RelativeDocPath"
+            },
+            "scope": {
+              "type": "string",
+              "const": "mounted"
+            }
+          },
+          "required": [
+            "scope",
+            "mount_id",
+            "relative_path"
+          ]
+        },
+        {
+          "description": "Multica-style workspace-scoped document with optional folder hierarchy and visibility isolation.",
+          "type": "object",
+          "properties": {
+            "folder_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/FolderId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "scope": {
+              "type": "string",
+              "const": "workspace"
+            },
+            "visibility": {
+              "$ref": "#/$defs/WorkspaceDocVisibility"
+            },
+            "workspace_id": {
+              "$ref": "#/$defs/WorkspaceId"
+            }
+          },
+          "required": [
+            "scope",
+            "workspace_id",
+            "visibility"
+          ]
+        }
+      ]
+    },
+    "EngramEvent": {
+      "description": "Durable sparse event payloads emitted by `engramd` subscriptions.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "type": "string",
+              "const": "doc_updated"
+            },
+            "summary": {
+              "$ref": "#/$defs/DocSummary"
+            }
+          },
+          "required": [
+            "event",
+            "summary"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "doc_id": {
+              "$ref": "#/$defs/DocId"
+            },
+            "event": {
+              "type": "string",
+              "const": "doc_deleted"
+            },
+            "scope": {
+              "$ref": "#/$defs/DocumentScope"
+            }
+          },
+          "required": [
+            "event",
+            "doc_id",
+            "scope"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "type": "string",
+              "const": "folder_updated"
+            },
+            "folder": {
+              "$ref": "#/$defs/DocFolder"
+            }
+          },
+          "required": [
+            "event",
+            "folder"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "type": "string",
+              "const": "folder_deleted"
+            },
+            "folder_id": {
+              "$ref": "#/$defs/FolderId"
+            },
+            "workspace_id": {
+              "$ref": "#/$defs/WorkspaceId"
+            }
+          },
+          "required": [
+            "event",
+            "folder_id",
+            "workspace_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "comment": {
+              "$ref": "#/$defs/DocComment"
+            },
+            "event": {
+              "type": "string",
+              "const": "doc_comment_added"
+            }
+          },
+          "required": [
+            "event",
+            "comment"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "type": "string",
+              "const": "memory_updated"
+            },
+            "memory": {
+              "$ref": "#/$defs/MemoryRecord"
+            }
+          },
+          "required": [
+            "event",
+            "memory"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "type": "string",
+              "const": "memory_forgotten"
+            },
+            "id": {
+              "$ref": "#/$defs/MemoryId"
+            },
+            "mind": {
+              "$ref": "#/$defs/MindScope"
+            }
+          },
+          "required": [
+            "event",
+            "id",
+            "mind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "type": "string",
+              "const": "mount_changed"
+            },
+            "mount": {
+              "$ref": "#/$defs/MountDescriptor"
+            }
+          },
+          "required": [
+            "event",
+            "mount"
+          ]
+        }
+      ]
+    },
+    "EngramResponse": {
+      "description": "Typed RPC responses returned by `engramd`.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "mounts": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/MountDescriptor"
+              }
+            },
+            "result": {
+              "type": "string",
+              "const": "mounts"
+            }
+          },
+          "required": [
+            "result",
+            "mounts"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "docs": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/DocSummary"
+              }
+            },
+            "result": {
+              "type": "string",
+              "const": "doc_summaries"
+            }
+          },
+          "required": [
+            "result",
+            "docs"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "doc": {
+              "$ref": "#/$defs/DocRecord"
+            },
+            "result": {
+              "type": "string",
+              "const": "doc"
+            }
+          },
+          "required": [
+            "result",
+            "doc"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "hits": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/DocSearchHit"
+              }
+            },
+            "result": {
+              "type": "string",
+              "const": "doc_search_hits"
+            }
+          },
+          "required": [
+            "result",
+            "hits"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "entries": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/DocRevisionEntry"
+              }
+            },
+            "result": {
+              "type": "string",
+              "const": "doc_history"
+            }
+          },
+          "required": [
+            "result",
+            "entries"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "folders": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/DocFolder"
+              }
+            },
+            "result": {
+              "type": "string",
+              "const": "folders"
+            }
+          },
+          "required": [
+            "result",
+            "folders"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "folder": {
+              "$ref": "#/$defs/DocFolder"
+            },
+            "result": {
+              "type": "string",
+              "const": "folder"
+            }
+          },
+          "required": [
+            "result",
+            "folder"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "folder_id": {
+              "$ref": "#/$defs/FolderId"
+            },
+            "result": {
+              "type": "string",
+              "const": "folder_deleted"
+            }
+          },
+          "required": [
+            "result",
+            "folder_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "comments": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/DocComment"
+              }
+            },
+            "result": {
+              "type": "string",
+              "const": "doc_comments"
+            }
+          },
+          "required": [
+            "result",
+            "comments"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "comment": {
+              "$ref": "#/$defs/DocComment"
+            },
+            "result": {
+              "type": "string",
+              "const": "doc_comment"
+            }
+          },
+          "required": [
+            "result",
+            "comment"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "memory": {
+              "$ref": "#/$defs/MemoryRecord"
+            },
+            "result": {
+              "type": "string",
+              "const": "memory"
+            }
+          },
+          "required": [
+            "result",
+            "memory"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "memories": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/MemoryRecord"
+              }
+            },
+            "result": {
+              "type": "string",
+              "const": "memories"
+            }
+          },
+          "required": [
+            "result",
+            "memories"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "hits": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/MemoryRecallHit"
+              }
+            },
+            "result": {
+              "type": "string",
+              "const": "recall_hits"
+            }
+          },
+          "required": [
+            "result",
+            "hits"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/MemoryId"
+            },
+            "result": {
+              "type": "string",
+              "const": "forgotten"
+            }
+          },
+          "required": [
+            "result",
+            "id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "count": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "result": {
+              "type": "string",
+              "const": "spaced_use_recorded"
+            }
+          },
+          "required": [
+            "result",
+            "count"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "result": {
+              "type": "string",
+              "const": "prime"
+            }
+          },
+          "$ref": "#/$defs/PrimeAnswer",
+          "required": [
+            "result"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "bundle": {
+              "type": "string"
+            },
+            "record_count": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "result": {
+              "type": "string",
+              "const": "markdown_bundle"
+            }
+          },
+          "required": [
+            "result",
+            "bundle",
+            "record_count"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "result": {
+              "type": "string",
+              "const": "triggers"
+            },
+            "triggers": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/TriggerRecord"
+              }
+            }
+          },
+          "required": [
+            "result",
+            "triggers"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "completed_at": {
+              "$ref": "#/$defs/Timestamp"
+            },
+            "mind": {
+              "$ref": "#/$defs/MindScope"
+            },
+            "result": {
+              "type": "string",
+              "const": "dream_scheduled"
+            }
+          },
+          "required": [
+            "result",
+            "mind",
+            "completed_at"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "result": {
+              "type": "string",
+              "const": "working_self"
+            },
+            "working_self": {
+              "$ref": "#/$defs/WorkingSelfRecord"
+            }
+          },
+          "required": [
+            "result",
+            "working_self"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "active_day": {
+              "type": "string"
+            },
+            "mind": {
+              "$ref": "#/$defs/MindScope"
+            },
+            "result": {
+              "type": "string",
+              "const": "active_clock"
+            }
+          },
+          "required": [
+            "result",
+            "mind",
+            "active_day"
+          ]
+        }
+      ]
+    },
+    "EngramSnapshot": {
+      "description": "Authoritative snapshot payloads emitted by `engramd` subscriptions.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "docs": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/DocSummary"
+              }
+            },
+            "folders": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/DocFolder"
+              }
+            },
+            "kind": {
+              "type": "string",
+              "const": "docs"
+            },
+            "mounts": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/MountDescriptor"
+              }
+            }
+          },
+          "required": [
+            "kind",
+            "mounts",
+            "folders",
+            "docs"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "memories"
+            },
+            "memories": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/MemoryRecord"
+              }
+            },
+            "mind": {
+              "$ref": "#/$defs/MindScope"
+            }
+          },
+          "required": [
+            "kind",
+            "mind",
+            "memories"
+          ]
+        }
+      ]
+    },
+    "ErrorCode": {
+      "anyOf": [
+        {
+          "type": "string",
+          "enum": [
+            "hello_required",
+            "version_mismatch",
+            "wrong_service",
+            "unauthenticated",
+            "invalid_pairing_code",
+            "frame_too_large",
+            "unknown_method",
+            "unsupported_capability",
+            "forbidden",
+            "not_found",
+            "revision_conflict",
+            "command_id_taken",
+            "reserved_command_id",
+            "approval_expired",
+            "scope_mismatch",
+            "mount_read_only",
+            "engram_unavailable",
+            "unavailable",
+            "timed_out",
+            "malformed",
+            "internal"
+          ]
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "ErrorFrame": {
+      "description": "Wire error frame returned by `somad` or `engramd`.\n\nWhen `id` is `None`, the error is fatal to the connection and the server\ncloses the stream after writing it. When `id` is `Some(req_id)`, only that\nrequest failed and the connection remains open.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "description": "Machine-readable error code.",
+          "$ref": "#/$defs/ErrorCode"
+        },
+        "id": {
+          "description": "Request identifier correlated with the failure, or `None` for connection-level errors.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RequestId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "message": {
+          "description": "Human-readable error detail.",
+          "type": "string"
+        },
+        "retryable": {
+          "description": "Whether retrying the operation later may succeed.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "code",
+        "message",
+        "retryable"
+      ]
+    },
+    "EventEnvelope": {
+      "description": "Generic sparse event-log envelope.",
+      "type": "object",
+      "properties": {
+        "body": {
+          "description": "Domain-specific event payload.",
+          "$ref": "#/$defs/EngramEvent"
+        },
+        "previous": {
+          "description": "Previous visible sequence number for sparse continuity checking (`null` at log head).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Sequence"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "sequence": {
+          "description": "Monotonic event sequence number.",
+          "$ref": "#/$defs/Sequence"
+        },
+        "subscription_id": {
+          "description": "Target subscription identifier.",
+          "$ref": "#/$defs/SubscriptionId"
+        }
+      },
+      "required": [
+        "subscription_id",
+        "sequence",
+        "body"
+      ]
+    },
+    "FolderId": {
+      "description": "Identifies a folder inside a workspace document tree.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "FrameLimits": {
+      "description": "Negotiated framing and keepalive limits returned in `ServerHello`.",
+      "type": "object",
+      "properties": {
+        "heartbeat_ms": {
+          "description": "Recommended heartbeat interval in milliseconds.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "max_frame_bytes": {
+          "description": "Maximum post-auth frame payload bytes.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "max_frame_bytes",
+        "heartbeat_ms"
+      ]
+    },
+    "HostId": {
+      "description": "Identifies a federated host running `somad` or `engramd`.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "ItemId": {
+      "description": "Identifies an item within a turn or timeline.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "LeftOutCounts": {
+      "description": "Counts of memories that passed read checks (M1) but did not fit the layer budget.",
+      "type": "object",
+      "properties": {
+        "cued": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "recent": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "standing": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "standing",
+        "cued",
+        "recent"
+      ]
+    },
+    "LogId": {
+      "description": "Identifies a server's durable event log incarnation.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "MemoryId": {
+      "description": "Identifies a durable memory record in `engramd`.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "MemoryKind": {
+      "description": "Seven durable memory kinds owned by `engramd`.",
+      "type": "string",
+      "enum": [
+        "fact",
+        "episode",
+        "intent",
+        "skill",
+        "trait",
+        "narrative",
+        "belief"
+      ]
+    },
+    "MemoryRecallHit": {
+      "description": "Recall search hit returned by BM25 + cue retrieval.",
+      "type": "object",
+      "properties": {
+        "matched_cues": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "memory": {
+          "$ref": "#/$defs/MemoryRecord"
+        },
+        "score_micro": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "memory",
+        "score_micro",
+        "matched_cues"
+      ]
+    },
+    "MemoryRecord": {
+      "description": "Durable Markdown memory record.",
+      "type": "object",
+      "properties": {
+        "content": {
+          "type": "string"
+        },
+        "id": {
+          "$ref": "#/$defs/MemoryId"
+        },
+        "kind": {
+          "$ref": "#/$defs/MemoryKind"
+        },
+        "mind": {
+          "$ref": "#/$defs/MindScope"
+        },
+        "pinned": {
+          "type": "boolean"
+        },
+        "recorded_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "revision": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "source_trust": {
+          "type": "string"
+        },
+        "source_type": {
+          "type": "string"
+        },
+        "superseded_by": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MemoryId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "use_count": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "valid_to": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "written_by": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "mind",
+        "content",
+        "source_type",
+        "source_trust",
+        "written_by",
+        "pinned",
+        "use_count",
+        "recorded_at",
+        "revision"
+      ]
+    },
+    "MindScope": {
+      "description": "Mind scope in `engramd` (matching legacy Priming mind isolation).",
+      "oneOf": [
+        {
+          "description": "A human owner's private mind.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "person"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "A single agent's mind (slug or UUID string).",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "agent"
+            }
+          },
+          "required": [
+            "kind",
+            "id"
+          ]
+        },
+        {
+          "description": "A shared project mind.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "project"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "name"
+          ]
+        },
+        {
+          "description": "A shared organization mind.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "organization"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "name"
+          ]
+        }
+      ]
+    },
+    "MountDescriptor": {
+      "description": "Descriptor for an always-accessible mounted Markdown directory on `engramd`.",
+      "type": "object",
+      "properties": {
+        "display_name": {
+          "type": "string"
+        },
+        "indexed": {
+          "type": "boolean"
+        },
+        "mount_id": {
+          "$ref": "#/$defs/MountId"
+        },
+        "read_only": {
+          "type": "boolean"
+        },
+        "root_fingerprint": {
+          "type": "string"
+        },
+        "slug": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "mount_id",
+        "slug",
+        "display_name",
+        "read_only",
+        "indexed",
+        "root_fingerprint"
+      ]
+    },
+    "MountId": {
+      "description": "Identifies a configured always-accessible document mount on `engramd`.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "Origin": {
+      "description": "Authoritative provenance attached to routed messages and handoffs.\n\nEnforces the 16-entry loop-closing invariant:\n- `author` never appears in `on_behalf_of`.\n- `via` (daemon) never appears in `on_behalf_of`.\n- Re-entering an earlier hop closes the cycle back to that hop.\n- Length never exceeds [`MAX_ORIGIN_HOPS`], preserving element `0` and latest entries.",
+      "type": "object",
+      "properties": {
+        "author": {
+          "description": "Immediate author slug or identifier.",
+          "type": "string"
+        },
+        "on_behalf_of": {
+          "description": "Bounded, loop-closed delegation chain.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "principal": {
+          "description": "Authenticated principal backing the author.",
+          "$ref": "#/$defs/Principal"
+        },
+        "via": {
+          "description": "Daemon that forwarded or stamped this origin.",
+          "$ref": "#/$defs/DaemonName"
+        }
+      },
+      "required": [
+        "author",
+        "principal",
+        "via"
+      ]
+    },
+    "PairedDevice": {
+      "description": "Pairing confirmation returned when `ClientAuth::Pair` succeeds.",
+      "type": "object",
+      "properties": {
+        "bearer_token": {
+          "description": "Issued bearer token for future reconnects.",
+          "type": "string"
+        },
+        "device_id": {
+          "description": "Assigned device identifier.",
+          "type": "string"
+        },
+        "server_proof": {
+          "description": "Server mutual proof bound to the TLS DER certificate SHA-256.",
+          "type": "string"
+        },
+        "tls_fingerprint": {
+          "description": "Server certificate fingerprint pinned by the client.",
+          "$ref": "#/$defs/CertFingerprint"
+        }
+      },
+      "required": [
+        "device_id",
+        "bearer_token",
+        "server_proof",
+        "tls_fingerprint"
+      ]
+    },
+    "PersonId": {
+      "description": "Identifies a human person principal.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "PingFrame": {
+      "description": "Client or server keepalive ping.",
+      "type": "object",
+      "properties": {
+        "nonce": {
+          "description": "Opaque nonce echoed back in `PongFrame`.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "nonce"
+      ]
+    },
+    "PongFrame": {
+      "description": "Keepalive pong matching a prior `PingFrame`.",
+      "type": "object",
+      "properties": {
+        "nonce": {
+          "description": "Echoed nonce.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "nonce"
+      ]
+    },
+    "PrimeAnswer": {
+      "description": "Priming response returned by `engramd`.",
+      "type": "object",
+      "properties": {
+        "context_hash": {
+          "type": "string"
+        },
+        "cued": {
+          "$ref": "#/$defs/RenderedLayer"
+        },
+        "decision_id": {
+          "$ref": "#/$defs/DecisionId"
+        },
+        "left_out": {
+          "$ref": "#/$defs/LeftOutCounts"
+        },
+        "policy_version": {
+          "type": "string"
+        },
+        "recent": {
+          "$ref": "#/$defs/RenderedLayer"
+        },
+        "standing": {
+          "$ref": "#/$defs/StandingLayer"
+        },
+        "token_estimate": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "standing",
+        "cued",
+        "recent",
+        "left_out",
+        "token_estimate",
+        "decision_id",
+        "context_hash",
+        "policy_version"
+      ]
+    },
+    "PrimeItem": {
+      "description": "Single memory item returned inside a `PrimeAnswer` layer.",
+      "type": "object",
+      "properties": {
+        "change": {
+          "description": "Optional supersession note shown inside `<change>...</change>`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "content": {
+          "description": "Unescaped memory text presented to the model.",
+          "type": "string"
+        },
+        "id": {
+          "description": "Memory UUID.",
+          "$ref": "#/$defs/MemoryId"
+        },
+        "kind": {
+          "description": "Memory kind (for example, `fact`, `episode`, `intent`, `trait`).",
+          "type": "string"
+        },
+        "overdue": {
+          "description": "True only for an `intent` whose `valid_to` has passed.",
+          "type": "boolean"
+        },
+        "ref": {
+          "description": "Unique lowercase hex prefix (>= 8 chars) cited by the model.",
+          "type": "string"
+        },
+        "source": {
+          "description": "Provenance metadata.",
+          "$ref": "#/$defs/PrimeItemSource"
+        },
+        "tokens": {
+          "description": "UTF-16 code unit token estimate of the rendered `<memory>` block.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "valid_to": {
+          "description": "Optional expiration / due date (`intent`).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "why": {
+          "description": "Selection rationale (`matches_event`, `open_promise`, `pinned`, etc.).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "ref",
+        "kind",
+        "content",
+        "why",
+        "source",
+        "overdue",
+        "tokens"
+      ]
+    },
+    "PrimeItemSource": {
+      "description": "Provenance metadata for a primed memory item.",
+      "type": "object",
+      "properties": {
+        "author": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MindScope"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "recorded_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "source_trust": {
+          "type": "string"
+        },
+        "source_type": {
+          "type": "string"
+        },
+        "written_by": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "source_type",
+        "source_trust",
+        "recorded_at",
+        "written_by"
+      ]
+    },
+    "Principal": {
+      "description": "Authenticated caller identity.",
+      "type": "object",
+      "properties": {
+        "display_name": {
+          "description": "Optional human-readable display name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "subject": {
+          "description": "Subject identity.",
+          "$ref": "#/$defs/PrincipalSubject"
+        }
+      },
+      "required": [
+        "subject"
+      ]
+    },
+    "PrincipalSubject": {
+      "description": "Kind of authenticated principal on the wire.",
+      "oneOf": [
+        {
+          "description": "Human operator or member.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/PersonId"
+            },
+            "kind": {
+              "type": "string",
+              "const": "person"
+            }
+          },
+          "required": [
+            "kind",
+            "id"
+          ]
+        },
+        {
+          "description": "Agent/bot identity.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/BotId"
+            },
+            "kind": {
+              "type": "string",
+              "const": "bot"
+            }
+          },
+          "required": [
+            "kind",
+            "id"
+          ]
+        },
+        {
+          "description": "Federated daemon service identity.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "daemon"
+            },
+            "name": {
+              "$ref": "#/$defs/DaemonName"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ]
+        },
+        {
+          "description": "Unprivileged guest viewer.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "guest"
+            }
+          },
+          "required": [
+            "kind",
+            "id"
+          ]
+        }
+      ]
+    },
+    "RelativeDocPath": {
+      "description": "UTF-8 '/'-separated relative document path (1..=512 chars); rejects leading/trailing '/', empty segments, '.', '..', '\\', and NUL.",
+      "type": "string",
+      "maxLength": 512,
+      "minLength": 1,
+      "pattern": "^(?:[^./\\\\\\u0000]|\\.[^./\\\\\\u0000]|\\.\\.[^/\\\\\\u0000])[^/\\\\\\u0000]*(?:/(?:[^./\\\\\\u0000]|\\.[^./\\\\\\u0000]|\\.\\.[^/\\\\\\u0000])[^/\\\\\\u0000]*)*$"
+    },
+    "RenderedLayer": {
+      "description": "Cued or recent layer response.",
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PrimeItem"
+          }
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "text",
+        "items"
+      ]
+    },
+    "RequestId": {
+      "description": "Correlates a request with its response or error frame.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "ResponseEnvelope": {
+      "description": "Generic RPC response envelope.",
+      "type": "object",
+      "properties": {
+        "body": {
+          "description": "Domain-specific response payload.",
+          "$ref": "#/$defs/EngramResponse"
+        },
+        "id": {
+          "description": "Matching request identifier.",
+          "$ref": "#/$defs/RequestId"
+        }
+      },
+      "required": [
+        "id",
+        "body"
+      ]
+    },
+    "ResyncFrame": {
+      "description": "Server signal requiring a subscription to discard cached state and resync.",
+      "type": "object",
+      "properties": {
+        "high_water": {
+          "description": "Current authoritative high-water sequence, if known.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Sequence"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reason": {
+          "description": "Reason resynchronization is required.",
+          "$ref": "#/$defs/ResyncReason"
+        },
+        "subscription_id": {
+          "description": "Target subscription identifier.",
+          "$ref": "#/$defs/SubscriptionId"
+        }
+      },
+      "required": [
+        "subscription_id",
+        "reason"
+      ]
+    },
+    "ResyncReason": {
+      "description": "Reason a server forces a client subscription to resynchronize from a fresh snapshot.",
+      "oneOf": [
+        {
+          "description": "Requested cursor fell behind the retained replay window.",
+          "type": "string",
+          "const": "behind"
+        },
+        {
+          "description": "Replay backlog exceeded the server's inline catch-up budget.",
+          "type": "string",
+          "const": "too_large"
+        },
+        {
+          "description": "Caller visibility changed and prior cached state must be discarded.",
+          "type": "string",
+          "const": "visibility_revoked"
+        },
+        {
+          "description": "Server event log rotated to a new `LogId`.",
+          "type": "string",
+          "const": "log_rotated"
+        }
+      ]
+    },
+    "Sequence": {
+      "description": "Monotonic 64-bit event sequence number (full `u64` wire fidelity).",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "ServerHello": {
+      "description": "Server handshake reply confirming service, identity, capabilities, and limits.",
+      "type": "object",
+      "properties": {
+        "capabilities": {
+          "description": "Negotiated capability intersection.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Capability"
+          },
+          "uniqueItems": true
+        },
+        "high_water": {
+          "description": "Highest committed event sequence at handshake time, if any.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Sequence"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "limits": {
+          "description": "Active framing limits.",
+          "$ref": "#/$defs/FrameLimits"
+        },
+        "log_id": {
+          "description": "Current durable event log incarnation identifier.",
+          "$ref": "#/$defs/LogId"
+        },
+        "paired": {
+          "description": "Populated only when completing a `ClientAuth::Pair` handshake.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PairedDevice"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "protocol_version": {
+          "description": "Semantic protocol version string.",
+          "type": "string"
+        },
+        "role": {
+          "description": "Granted connection role.",
+          "$ref": "#/$defs/ConnectionRole"
+        },
+        "server": {
+          "description": "Server identity.",
+          "$ref": "#/$defs/ServerIdentity"
+        },
+        "service": {
+          "description": "Service profile (`somad` or `engramd`).",
+          "$ref": "#/$defs/ServiceKind"
+        },
+        "visibility": {
+          "description": "Summary of granted visibility scope.",
+          "$ref": "#/$defs/VisibilityGrantSummary"
+        },
+        "wire_version": {
+          "description": "Wire major version.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "wire_version",
+        "protocol_version",
+        "service",
+        "server",
+        "log_id",
+        "role",
+        "visibility",
+        "capabilities",
+        "limits"
+      ]
+    },
+    "ServerIdentity": {
+      "description": "Authoritative server identity returned in `ServerHello`.",
+      "type": "object",
+      "properties": {
+        "host_id": {
+          "description": "Stable host identifier.",
+          "$ref": "#/$defs/HostId"
+        },
+        "instance_id": {
+          "description": "Ephemeral process incarnation identifier.",
+          "type": "string"
+        },
+        "server_name": {
+          "description": "Configured daemon name.",
+          "$ref": "#/$defs/DaemonName"
+        }
+      },
+      "required": [
+        "host_id",
+        "server_name",
+        "instance_id"
+      ]
+    },
+    "ServiceKind": {
+      "description": "Disjoint service profiles transported over Synapse Wire v1.",
+      "oneOf": [
+        {
+          "description": "Core live orchestration daemon (`somad`).",
+          "type": "string",
+          "const": "somad"
+        },
+        {
+          "description": "Standalone Markdown memory, priming, and dual-scope document service (`engramd`).",
+          "type": "string",
+          "const": "engramd"
+        }
+      ]
+    },
+    "SnapshotEnvelope": {
+      "description": "Generic subscription snapshot envelope.",
+      "type": "object",
+      "properties": {
+        "at_sequence": {
+          "description": "Authoritative sequence number this snapshot reflects (`None` for an empty log).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Sequence"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "body": {
+          "description": "Domain-specific snapshot payload.",
+          "$ref": "#/$defs/EngramSnapshot"
+        },
+        "subscription_id": {
+          "description": "Target subscription identifier.",
+          "$ref": "#/$defs/SubscriptionId"
+        }
+      },
+      "required": [
+        "subscription_id",
+        "body"
+      ]
+    },
+    "StandingLayer": {
+      "description": "Standing layer response (supports hash-based omission when unchanged).",
+      "type": "object",
+      "properties": {
+        "hash": {
+          "type": "string"
+        },
+        "items": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/PrimeItem"
+          }
+        },
+        "text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "unchanged": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "hash",
+        "unchanged"
+      ]
+    },
+    "SubscribedAck": {
+      "description": "Acknowledgment that a subscription was established.",
+      "type": "object",
+      "properties": {
+        "resumed": {
+          "description": "`true` if the server resumed from the client's cursor; `false` if sending a snapshot.",
+          "type": "boolean"
+        },
+        "subscription_id": {
+          "description": "Assigned subscription identifier.",
+          "$ref": "#/$defs/SubscriptionId"
+        }
+      },
+      "required": [
+        "subscription_id",
+        "resumed"
+      ]
+    },
+    "SubscriptionId": {
+      "description": "Identifies a live subscription stream on a connection.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "Timestamp": {
+      "description": "RFC 3339 UTC timestamp string (for example, `2026-12-29T20:00:00Z`).",
+      "type": "string"
+    },
+    "TriggerRecord": {
+      "description": "Trigger rule stored by `engramd`.",
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string"
+        },
+        "cue_pattern": {
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "mind": {
+          "$ref": "#/$defs/MindScope"
+        },
+        "trigger_id": {
+          "$ref": "#/$defs/ItemId"
+        }
+      },
+      "required": [
+        "trigger_id",
+        "mind",
+        "cue_pattern",
+        "action",
+        "enabled"
+      ]
+    },
+    "UnsubscribedAck": {
+      "description": "Acknowledgment that a subscription was closed.",
+      "type": "object",
+      "properties": {
+        "subscription_id": {
+          "description": "Closed subscription identifier.",
+          "$ref": "#/$defs/SubscriptionId"
+        }
+      },
+      "required": [
+        "subscription_id"
+      ]
+    },
+    "VisibilityGrantSummary": {
+      "description": "Summary of visibility grants issued for this connection.",
+      "type": "object",
+      "properties": {
+        "allowed_minds": {
+          "description": "Allowed `engramd` minds (empty when connected to `somad`).",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/MindScope"
+          },
+          "uniqueItems": true
+        },
+        "mounted_docs": {
+          "description": "Whether this connection may access mounted documents across workspaces.",
+          "type": "boolean",
+          "default": false
+        },
+        "principal_id": {
+          "description": "Human-readable principal identifier bound to this connection.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "principal_id"
+      ]
+    },
+    "WorkingSelfRecord": {
+      "description": "Working-self snapshot maintained by `engramd`.",
+      "type": "object",
+      "properties": {
+        "active_day": {
+          "type": "string"
+        },
+        "mind": {
+          "$ref": "#/$defs/MindScope"
+        },
+        "revision": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "summary": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "mind",
+        "summary",
+        "active_day",
+        "revision"
+      ]
+    },
+    "WorkspaceDocVisibility": {
+      "description": "Visibility policy for a workspace-scoped Markdown document in `engramd`.",
+      "oneOf": [
+        {
+          "description": "Visible to all authorized members of the owning workspace.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "workspace"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "Restricted to an explicit set of principal identifiers.",
+          "type": "object",
+          "properties": {
+            "allowed_principals": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true
+            },
+            "kind": {
+              "type": "string",
+              "const": "restricted"
+            }
+          },
+          "required": [
+            "kind",
+            "allowed_principals"
+          ]
+        },
+        {
+          "description": "Private to a single owner principal identifier.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "private"
+            },
+            "owner": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "owner"
+          ]
+        }
+      ]
+    },
+    "WorkspaceId": {
+      "description": "Identifies a workspace.",
+      "type": "string",
+      "format": "uuid"
+    }
+  }
+}
