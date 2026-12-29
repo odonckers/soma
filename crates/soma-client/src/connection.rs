@@ -439,7 +439,7 @@ impl ConnectionInner {
                         .saved_subs
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .get(&active.local_key)
+                        .remove(&active.local_key)
                 {
                     *sub.current_sub_id
                         .lock()
@@ -541,6 +541,55 @@ impl ConnectionInner {
         let Some(pending) = pending else {
             return;
         };
+        let is_abandoned = match pending.tx {
+            Some(tx) => tx.send(Ok((ack.subscription_id, ack.resumed))).is_err(),
+            None => false,
+        };
+        if is_abandoned {
+            self.saved_subs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&pending.local_key);
+            self.early_frames
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&ack.subscription_id);
+            let _ = self.send_frame(SomadClientFrame::Unsubscribe {
+                id: self.next_request_id(),
+                subscription_id: ack.subscription_id,
+            });
+            return;
+        }
+        let has_saved = {
+            let mut saved = self
+                .saved_subs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(sub) = saved.get_mut(&pending.local_key) {
+                sub.resync_in_flight = false;
+                *sub.current_sub_id
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ack.subscription_id);
+                sub.projection
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .on_subscribed(ack.resumed);
+                true
+            } else {
+                false
+            }
+        };
+        if !has_saved {
+            self.early_frames
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&ack.subscription_id);
+            let _ = self.send_frame(SomadClientFrame::Unsubscribe {
+                id: self.next_request_id(),
+                subscription_id: ack.subscription_id,
+            });
+            return;
+        }
         self.active_subs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -550,21 +599,6 @@ impl ConnectionInner {
                     local_key: pending.local_key,
                 },
             );
-        if let Some(sub) = self
-            .saved_subs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_mut(&pending.local_key)
-        {
-            sub.resync_in_flight = false;
-            *sub.current_sub_id
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ack.subscription_id);
-            sub.projection
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .on_subscribed(ack.resumed);
-        }
         let early = self
             .early_frames
             .lock()
@@ -585,9 +619,6 @@ impl ConnectionInner {
                     EarlySubFrame::TurnDelta(delta) => self.on_turn_delta(delta),
                 }
             }
-        }
-        if let Some(tx) = pending.tx {
-            let _ = tx.send(Ok((ack.subscription_id, ack.resumed)));
         }
     }
 
@@ -826,28 +857,7 @@ impl ConnectionInner {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get_mut(&key)
         {
-            sub.cursor = None;
-            sub.projection
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .reset();
-            let req_id = self.next_request_id();
-            self.pending_subscribes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(
-                    req_id,
-                    PendingSubscribe {
-                        local_key: key,
-                        tx: None,
-                    },
-                );
-            resub = Some(SomadSubscribeRequest {
-                id: req_id,
-                target: sub.target.clone(),
-                after: None,
-                initial_credits: sub.initial_credits,
-            });
+            resub = self.start_gap_resync(key, sub);
         }
         if let Some(req) = resub {
             let _ = self.send_frame(SomadClientFrame::Subscribe(req));
@@ -1123,24 +1133,13 @@ impl HostConnection {
     }
 
     /// Unsubscribes a server-assigned subscription ID.
+    ///
+    /// Saved state and shared handle IDs are removed only after the server
+    /// acknowledges `Unsubscribed`, so rejected calls can be retried cleanly.
     pub async fn unsubscribe(
         &self,
         subscription_id: SubscriptionId,
     ) -> Result<UnsubscribedAck, ClientError> {
-        let local_key = self
-            .inner
-            .active_subs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&subscription_id)
-            .map(|a| a.local_key);
-        if let Some(key) = local_key {
-            self.inner
-                .saved_subs
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&key);
-        }
         let req_id = self.inner.next_request_id();
         let (tx, rx) = oneshot::channel();
         self.inner
@@ -1174,18 +1173,17 @@ impl HostConnection {
     }
 
     async fn unsubscribe_local(&self, local_key: u64) -> Result<UnsubscribedAck, ClientError> {
-        let removed = self
+        let sub_id = self
             .inner
             .saved_subs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&local_key)
-            .ok_or(ClientError::Disconnected)?;
-        let sub_id = removed
-            .current_sub_id
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
+            .get(&local_key)
+            .and_then(|s| {
+                *s.current_sub_id
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            })
             .ok_or(ClientError::Disconnected)?;
         self.unsubscribe(sub_id).await
     }
