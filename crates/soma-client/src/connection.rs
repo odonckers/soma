@@ -255,6 +255,7 @@ pub(crate) struct ConnectionInner {
     next_req_id: AtomicU64,
     next_local_sub_key: AtomicU64,
     next_ping_nonce: AtomicU64,
+    conn_epoch: AtomicU64,
     closed: AtomicBool,
     shutdown: Notify,
 }
@@ -297,6 +298,7 @@ impl ConnectionInner {
     }
 
     fn fail_pending(&self, err_kind: fn() -> ClientError) {
+        self.conn_epoch.fetch_add(1, Ordering::AcqRel);
         let rpcs = std::mem::take(&mut *self.pending_rpcs.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         for (_, tx) in rpcs {
             let _ = tx.send(Err(err_kind()));
@@ -1005,6 +1007,7 @@ impl HostConnection {
             next_req_id: AtomicU64::new(1),
             next_local_sub_key: AtomicU64::new(1),
             next_ping_nonce: AtomicU64::new(1),
+            conn_epoch: AtomicU64::new(1),
             closed: AtomicBool::new(false),
             shutdown: Notify::new(),
         });
@@ -1116,6 +1119,7 @@ impl HostConnection {
     ) -> Result<SubscriptionHandle, ClientError> {
         let local_key = self.inner.next_local_sub_key();
         let req_id = self.inner.next_request_id();
+        let expected_epoch = self.inner.conn_epoch.load(Ordering::Acquire);
         // Always start from an authoritative snapshot when no baseline projection is supplied.
         let _ = after;
         let projection = Arc::new(Mutex::new(SubscriptionProjection::with_cursor(None)));
@@ -1182,23 +1186,18 @@ impl HostConnection {
             Err(_) => return Err(ClientError::Timeout),
         };
 
-        let still_active = self
-            .inner
-            .saved_subs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_mut(&local_key)
-            .is_some_and(|sub| {
-                let active = *sub
-                    .current_sub_id
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    == Some(sub_id);
-                if active {
+        let same_epoch = self.inner.conn_epoch.load(Ordering::Acquire) == expected_epoch;
+        let still_active = same_epoch
+            && self
+                .inner
+                .saved_subs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_mut(&local_key)
+                .is_some_and(|sub| {
                     sub.claimed = true;
-                }
-                active
-            });
+                    true
+                });
         if !still_active {
             return Err(ClientError::Disconnected);
         }
