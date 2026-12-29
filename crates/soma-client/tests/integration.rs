@@ -1279,7 +1279,6 @@ async fn live_projections_turn_deltas_credits_and_dense_gaps() {
 async fn reconnect_cursor_resume_and_log_rotation_reset() {
     // 1. Same log_id -> resumes with after: Some(2) and updates bot presence to Busy.
     let state = MockState::new("soma-resume");
-    state.drop_first_connection.store(true, Ordering::SeqCst);
     let sock = spawn_unix_server(state.clone());
 
     let ep = HostEndpoint::new("resume", TransportConfig::Unix { path: sock.clone() })
@@ -1294,6 +1293,11 @@ async fn reconnect_cursor_resume_and_log_rotation_reset() {
         .subscribe(SomadSubscriptionTarget::Directory, None, 0)
         .await
         .unwrap();
+    // Trigger server-side drop after `sub` is established and claimed.
+    state.drop_first_connection.store(true, Ordering::SeqCst);
+    let _ = conn
+        .subscribe(SomadSubscriptionTarget::Directory, None, 0)
+        .await;
 
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(state.connections.load(Ordering::SeqCst) >= 2);
@@ -1460,11 +1464,9 @@ async fn reconnect_drains_resubscriptions_beyond_outbox_capacity() {
     }
     let mut events = conn.subscribe_events();
     state.drop_first_connection.store(true, Ordering::SeqCst);
-    handles.push(
-        conn.subscribe(SomadSubscriptionTarget::Directory, None, 0)
-            .await
-            .unwrap(),
-    );
+    let _ = conn
+        .subscribe(SomadSubscriptionTarget::Directory, None, 0)
+        .await;
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while tokio::time::Instant::now() < deadline {

@@ -201,7 +201,7 @@ impl Drop for SubscribeGuard {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&id);
-            let _ = self.inner.send_frame(SomadClientFrame::Unsubscribe {
+            self.inner.send_internal_frame(SomadClientFrame::Unsubscribe {
                 id: self.inner.next_request_id(),
                 subscription_id: id,
             });
@@ -243,6 +243,8 @@ pub(crate) struct ConnectionInner {
     state_tx: watch::Sender<ConnectionState>,
     events_tx: broadcast::Sender<ConnectionEvent>,
     outbox: Mutex<Option<mpsc::Sender<SomadClientFrame>>>,
+    internal_outbox: Mutex<VecDeque<SomadClientFrame>>,
+    internal_notify: Notify,
     pending_rpcs: Mutex<HashMap<RequestId, oneshot::Sender<Result<SomadResponse, ClientError>>>>,
     pending_subscribes: Mutex<HashMap<RequestId, PendingSubscribe>>,
     pending_unsubscribes: Mutex<HashMap<RequestId, oneshot::Sender<Result<UnsubscribedAck, ClientError>>>>,
@@ -283,6 +285,17 @@ impl ConnectionInner {
         sender.try_send(frame).map_err(|_| ClientError::Disconnected)
     }
 
+    fn send_internal_frame(&self, frame: SomadClientFrame) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        self.internal_outbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back(frame);
+        self.internal_notify.notify_one();
+    }
+
     fn fail_pending(&self, err_kind: fn() -> ClientError) {
         let rpcs = std::mem::take(&mut *self.pending_rpcs.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         for (_, tx) in rpcs {
@@ -313,6 +326,10 @@ impl ConnectionInner {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
         self.early_frames
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.internal_outbox
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
@@ -554,7 +571,7 @@ impl ConnectionInner {
                 }
             }
             SomadServerFrame::Ping(ping) => {
-                let _ = self.send_frame(SomadClientFrame::Pong(PongFrame { nonce: ping.nonce }));
+                self.send_internal_frame(SomadClientFrame::Pong(PongFrame { nonce: ping.nonce }));
             }
             SomadServerFrame::Pong(_) => {}
         }
@@ -617,7 +634,7 @@ impl ConnectionInner {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         }
-        let _ = self.send_frame(SomadClientFrame::Unsubscribe {
+        self.send_internal_frame(SomadClientFrame::Unsubscribe {
             id: self.next_request_id(),
             subscription_id: sub_id,
         });
@@ -775,7 +792,7 @@ impl ConnectionInner {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&old_id);
-            let _ = self.send_frame(SomadClientFrame::Unsubscribe {
+            self.send_internal_frame(SomadClientFrame::Unsubscribe {
                 id: self.next_request_id(),
                 subscription_id: old_id,
             });
@@ -866,7 +883,7 @@ impl ConnectionInner {
             return;
         }
         if let Some(resub) = need_resync {
-            let _ = self.send_frame(SomadClientFrame::Subscribe(resub));
+            self.send_internal_frame(SomadClientFrame::Subscribe(resub));
             return;
         }
         let _ = self.events_tx.send(ConnectionEvent::Event {
@@ -935,7 +952,7 @@ impl ConnectionInner {
             resub = self.start_gap_resync(key, sub);
         }
         if let Some(req) = resub {
-            let _ = self.send_frame(SomadClientFrame::Subscribe(req));
+            self.send_internal_frame(SomadClientFrame::Subscribe(req));
         }
         let _ = self.events_tx.send(ConnectionEvent::Resync {
             subscription_id: sub_id,
@@ -976,6 +993,8 @@ impl HostConnection {
             state_tx,
             events_tx,
             outbox: Mutex::new(Some(out_tx)),
+            internal_outbox: Mutex::new(VecDeque::new()),
+            internal_notify: Notify::new(),
             pending_rpcs: Mutex::new(HashMap::new()),
             pending_subscribes: Mutex::new(HashMap::new()),
             pending_unsubscribes: Mutex::new(HashMap::new()),
@@ -1163,14 +1182,25 @@ impl HostConnection {
             Err(_) => return Err(ClientError::Timeout),
         };
 
-        if let Some(sub) = self
+        let still_active = self
             .inner
             .saved_subs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_mut(&local_key)
-        {
-            sub.claimed = true;
+            .is_some_and(|sub| {
+                let active = *sub
+                    .current_sub_id
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    == Some(sub_id);
+                if active {
+                    sub.claimed = true;
+                }
+                active
+            });
+        if !still_active {
+            return Err(ClientError::Disconnected);
         }
         guard.armed = false;
 
@@ -1400,6 +1430,15 @@ async fn drive_stream(
     let mut write_pos: usize = 0;
 
     loop {
+        {
+            let mut internal = inner
+                .internal_outbox
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while let Some(frame) = internal.pop_front() {
+                pending_resubscribes.push_back(frame);
+            }
+        }
         if write_pos == write_buf.len() {
             if let Some(frame) = pending_resubscribes.pop_front() {
                 match writer.encode(&frame) {
@@ -1421,6 +1460,7 @@ async fn drive_stream(
             () = inner.shutdown.notified() => {
                 return ClientError::Closed;
             }
+            () = inner.internal_notify.notified() => {}
             write_res = writer.inner_mut().write(&write_buf[write_pos..]), if has_write => {
                 match write_res {
                     Ok(0) => return ClientError::Disconnected,
