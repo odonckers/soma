@@ -1,12 +1,12 @@
 //! Single-host managed Synapse connection with handshake, heartbeat, reconnect, and cursor resume.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use synapse::envelopes::{PingFrame, PongFrame, RequestEnvelope, SubscribedAck, UnsubscribedAck};
-use synapse::error::ErrorCode;
+use synapse::error::{ErrorCode, ErrorFrame};
 use synapse::framing::{MAX_FRAME_BYTES, MAX_HELLO_BYTES};
 use synapse::handshake::{
     ClientAuth, ClientHello, PairedDevice, ServerHello, ServiceKind, WIRE_MAJOR,
@@ -71,6 +71,11 @@ pub enum ConnectionEvent {
         reason: ResyncReason,
         high_water: Option<Sequence>,
     },
+    /// A subscription or automatic resubscription was rejected by the server.
+    SubscriptionError {
+        subscription_id: Option<SubscriptionId>,
+        error: ErrorFrame,
+    },
 }
 
 /// Handle to an active live subscription backed by an auto-updated [`SubscriptionProjection`].
@@ -78,16 +83,23 @@ pub enum ConnectionEvent {
 pub struct SubscriptionHandle {
     conn: HostConnection,
     local_key: u64,
-    subscription_id: Arc<Mutex<SubscriptionId>>,
+    initial_sub_id: SubscriptionId,
+    current_sub_id: Arc<Mutex<Option<SubscriptionId>>>,
     resumed: bool,
     projection: Arc<Mutex<SubscriptionProjection>>,
 }
 
 impl SubscriptionHandle {
-    /// Current server-assigned subscription ID (may update across reconnects).
+    /// Current server-assigned subscription ID, or the initial ID if currently disconnected.
     pub fn subscription_id(&self) -> SubscriptionId {
+        self.current_subscription_id()
+            .unwrap_or(self.initial_sub_id)
+    }
+
+    /// Current active server-assigned subscription ID (`None` while disconnected/invalidated).
+    pub fn current_subscription_id(&self) -> Option<SubscriptionId> {
         *self
-            .subscription_id
+            .current_sub_id
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -114,9 +126,12 @@ impl SubscriptionHandle {
             .last_applied()
     }
 
-    /// Grants ephemeral `TurnDelta` credits to this subscription.
+    /// Grants ephemeral `TurnDelta` credits to the currently active subscription ID.
     pub fn grant_credits(&self, credits: u32) -> Result<(), ClientError> {
-        self.conn.grant_credits(self.subscription_id(), credits)
+        let sub_id = self
+            .current_subscription_id()
+            .ok_or(ClientError::Disconnected)?;
+        self.conn.grant_credits(sub_id, credits)
     }
 
     /// Closes this subscription on the server and removes it from reconnect tracking.
@@ -127,7 +142,7 @@ impl SubscriptionHandle {
 
 struct PendingSubscribe {
     local_key: u64,
-    tx: oneshot::Sender<Result<(SubscriptionId, bool), ClientError>>,
+    tx: Option<oneshot::Sender<Result<(SubscriptionId, bool), ClientError>>>,
 }
 
 struct SavedSubscription {
@@ -224,7 +239,9 @@ impl ConnectionInner {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
         for (_, pending) in subs {
-            let _ = pending.tx.send(Err(err_kind()));
+            if let Some(tx) = pending.tx {
+                let _ = tx.send(Err(err_kind()));
+            }
         }
         let unsubs = std::mem::take(
             &mut *self
@@ -243,6 +260,16 @@ impl ConnectionInner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
+        for sub in self
+            .saved_subs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+        {
+            *sub.current_sub_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
     }
 
     fn cursor_from_hello(
@@ -261,43 +288,65 @@ impl ConnectionInner {
         }
     }
 
+    fn bindings_differ(
+        prev: &(ServerHello, Option<CertFingerprint>),
+        new_hello: &ServerHello,
+        new_tls_fp: Option<&CertFingerprint>,
+    ) -> bool {
+        let (prev_hello, prev_fp) = prev;
+        prev_hello.service != new_hello.service
+            || prev_hello.server.host_id != new_hello.server.host_id
+            || prev_hello.log_id != new_hello.log_id
+            || prev_hello.role != new_hello.role
+            || prev_hello.visibility.principal_id != new_hello.visibility.principal_id
+            || prev_fp.as_ref() != new_tls_fp
+    }
+
     fn handle_hello_on_connect(
         &self,
         new_hello: &ServerHello,
         new_tls_fp: Option<&CertFingerprint>,
     ) -> Vec<SomadSubscribeRequest> {
         let mut reset_event = None;
-        let prev_host = self
+        let prev = self
             .last_hello
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .map(|(h, _)| h.server.host_id);
+            .clone();
 
-        let mut saved = self.saved_subs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut must_discard_all = false;
-        for sub in saved.values() {
-            if let Some(cursor) = &sub.cursor
-                && validate_client_resume(cursor, new_hello, new_tls_fp)
-                    == ClientResumeDecision::DiscardAllAndSnapshot
-            {
-                must_discard_all = true;
-                break;
+        let mut saved = self
+            .saved_subs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut must_discard_all = prev
+            .as_ref()
+            .is_some_and(|p| Self::bindings_differ(p, new_hello, new_tls_fp));
+        if !must_discard_all {
+            for sub in saved.values() {
+                if let Some(cursor) = &sub.cursor
+                    && validate_client_resume(cursor, new_hello, new_tls_fp)
+                        == ClientResumeDecision::DiscardAllAndSnapshot
+                {
+                    must_discard_all = true;
+                    break;
+                }
             }
         }
 
         if must_discard_all {
             for sub in saved.values_mut() {
                 sub.cursor = None;
-                *sub.current_sub_id.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                *sub.current_sub_id
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                 sub.projection
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .reset();
             }
-            if let Some(previous_host_id) = prev_host {
+            if let Some((prev_hello, _)) = &prev {
                 reset_event = Some(ConnectionEvent::StateReset {
-                    previous_host_id,
+                    previous_host_id: prev_hello.server.host_id,
                     new_host_id: new_hello.server.host_id,
                 });
             }
@@ -321,11 +370,16 @@ impl ConnectionInner {
                 None => None,
             };
             let req_id = self.next_request_id();
-            let (tx, _rx) = oneshot::channel();
             self.pending_subscribes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(req_id, PendingSubscribe { local_key, tx });
+                .insert(
+                    req_id,
+                    PendingSubscribe {
+                        local_key,
+                        tx: None,
+                    },
+                );
             resubscribes.push(SomadSubscribeRequest {
                 id: req_id,
                 target: sub.target.clone(),
@@ -335,7 +389,10 @@ impl ConnectionInner {
         }
         drop(saved);
 
-        *self.last_hello.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+        *self
+            .last_hello
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some((new_hello.clone(), new_tls_fp.cloned()));
 
         if let Some(evt) = reset_event {
@@ -416,7 +473,7 @@ impl ConnectionInner {
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .remove(&req_id)
                     {
-                        let _ = pending.tx.send(Err(ClientError::Server(err_frame)));
+                        self.on_subscribe_error(pending, err_frame);
                     } else if let Some(tx) = self
                         .pending_unsubscribes
                         .lock()
@@ -435,6 +492,35 @@ impl ConnectionInner {
             SomadServerFrame::Pong(_) => {}
         }
         Ok(())
+    }
+
+    fn on_subscribe_error(&self, pending: PendingSubscribe, err_frame: ErrorFrame) {
+        if let Some(tx) = pending.tx {
+            let _ = tx.send(Err(ClientError::Server(err_frame)));
+            return;
+        }
+        let prev_sub_id = self
+            .saved_subs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(&pending.local_key)
+            .and_then(|sub| {
+                sub.cursor = None;
+                let prev = sub
+                    .current_sub_id
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                sub.projection
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .reset();
+                prev
+            });
+        let _ = self.events_tx.send(ConnectionEvent::SubscriptionError {
+            subscription_id: prev_sub_id,
+            error: err_frame,
+        });
     }
 
     fn on_subscribed(&self, req_id: RequestId, ack: SubscribedAck) {
@@ -488,7 +574,9 @@ impl ConnectionInner {
                 }
             }
         }
-        let _ = pending.tx.send(Ok((ack.subscription_id, ack.resumed)));
+        if let Some(tx) = pending.tx {
+            let _ = tx.send(Ok((ack.subscription_id, ack.resumed)));
+        }
     }
 
     fn on_snapshot(
@@ -596,11 +684,16 @@ impl ConnectionInner {
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .reset();
                         let req_id = self.next_request_id();
-                        let (tx, _rx) = oneshot::channel();
                         self.pending_subscribes
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .insert(req_id, PendingSubscribe { local_key: key, tx });
+                            .insert(
+                                req_id,
+                                PendingSubscribe {
+                                    local_key: key,
+                                    tx: None,
+                                },
+                            );
                         need_resync = Some(SomadSubscribeRequest {
                             id: req_id,
                             target: sub.target.clone(),
@@ -701,11 +794,16 @@ impl ConnectionInner {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .reset();
             let req_id = self.next_request_id();
-            let (tx, _rx) = oneshot::channel();
             self.pending_subscribes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(req_id, PendingSubscribe { local_key: key, tx });
+                .insert(
+                    req_id,
+                    PendingSubscribe {
+                        local_key: key,
+                        tx: None,
+                    },
+                );
             resub = Some(SomadSubscribeRequest {
                 id: req_id,
                 target: sub.target.clone(),
@@ -904,7 +1002,13 @@ impl HostConnection {
             .pending_subscribes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(req_id, PendingSubscribe { local_key, tx });
+            .insert(
+                req_id,
+                PendingSubscribe {
+                    local_key,
+                    tx: Some(tx),
+                },
+            );
 
         let frame = SomadClientFrame::Subscribe(SomadSubscribeRequest {
             id: req_id,
@@ -963,7 +1067,8 @@ impl HostConnection {
         Ok(SubscriptionHandle {
             conn: self.clone(),
             local_key,
-            subscription_id: Arc::new(Mutex::new(sub_id)),
+            initial_sub_id: sub_id,
+            current_sub_id,
             resumed,
             projection,
         })
@@ -1048,7 +1153,7 @@ impl HostConnection {
     pub fn close(&self) {
         self.inner.closed.store(true, Ordering::Release);
         self.inner.shutdown.notify_waiters();
-        let _ = self.inner.state_tx.send(ConnectionState::Closed);
+        self.inner.state_tx.send_replace(ConnectionState::Closed);
         let _ = self.inner.events_tx.send(ConnectionEvent::Closed);
     }
 }
@@ -1062,33 +1167,34 @@ async fn run_connection_loop(
         if inner.closed.load(Ordering::Acquire) {
             inner.fail_pending(|| ClientError::Closed);
             *inner.outbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-            let _ = inner.state_tx.send(ConnectionState::Closed);
+            inner.state_tx.send_replace(ConnectionState::Closed);
             let _ = inner.events_tx.send(ConnectionEvent::Closed);
             return;
         }
 
-        let (outcome, out_rx) = if let Some(ready) = initial.take() {
-            ready
+        let (outcome, out_rx, pending_resubscribes) = if let Some((ready, rx)) = initial.take() {
+            (ready, rx, VecDeque::new())
         } else {
             match connect_and_handshake(&inner.endpoint).await {
                 Ok(ready) => {
-                    let resubscribes = inner.handle_hello_on_connect(
-                        &ready.hello,
-                        ready.peer_tls_fingerprint.as_ref(),
-                    );
-                    let _ = inner
+                    let resubscribes = inner
+                        .handle_hello_on_connect(&ready.hello, ready.peer_tls_fingerprint.as_ref())
+                        .into_iter()
+                        .map(SomadClientFrame::Subscribe)
+                        .collect();
+                    inner
                         .state_tx
-                        .send(ConnectionState::Connected(Box::new(ready.hello.clone())));
+                        .send_replace(ConnectionState::Connected(Box::new(ready.hello.clone())));
                     let _ = inner
                         .events_tx
                         .send(ConnectionEvent::Connected(ready.hello.clone()));
                     attempt = 0;
                     let (out_tx, out_rx) = mpsc::channel(inner.endpoint.outbox_capacity.max(16));
-                    *inner.outbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(out_tx.clone());
-                    for req in resubscribes {
-                        let _ = out_tx.try_send(SomadClientFrame::Subscribe(req));
-                    }
-                    (ready, out_rx)
+                    *inner
+                        .outbox
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(out_tx);
+                    (ready, out_rx, resubscribes)
                 }
                 Err(err) => {
                     handle_disconnect(&inner, err, &mut attempt).await;
@@ -1099,7 +1205,7 @@ async fn run_connection_loop(
                         && attempt > max
                     {
                         inner.closed.store(true, Ordering::Release);
-                        let _ = inner.state_tx.send(ConnectionState::Closed);
+                        inner.state_tx.send_replace(ConnectionState::Closed);
                         let _ = inner.events_tx.send(ConnectionEvent::Closed);
                         return;
                     }
@@ -1108,7 +1214,7 @@ async fn run_connection_loop(
             }
         };
 
-        let err = Box::pin(drive_stream(&inner, outcome, out_rx)).await;
+        let err = Box::pin(drive_stream(&inner, outcome, out_rx, pending_resubscribes)).await;
         handle_disconnect(&inner, err, &mut attempt).await;
         if inner.closed.load(Ordering::Acquire) {
             return;
@@ -1117,7 +1223,7 @@ async fn run_connection_loop(
             && attempt > max
         {
             inner.closed.store(true, Ordering::Release);
-            let _ = inner.state_tx.send(ConnectionState::Closed);
+            inner.state_tx.send_replace(ConnectionState::Closed);
             let _ = inner.events_tx.send(ConnectionEvent::Closed);
             return;
         }
@@ -1137,7 +1243,7 @@ async fn handle_disconnect(inner: &ConnectionInner, err: ClientError, attempt: &
         return;
     }
     let last_error = err.to_string();
-    let _ = inner.state_tx.send(ConnectionState::Reconnecting {
+    inner.state_tx.send_replace(ConnectionState::Reconnecting {
         attempt: *attempt,
         last_error: last_error.clone(),
     });
@@ -1156,6 +1262,7 @@ async fn drive_stream(
     inner: &ConnectionInner,
     ready: HandshakeOutcome,
     mut out_rx: mpsc::Receiver<SomadClientFrame>,
+    mut pending_resubscribes: VecDeque<SomadClientFrame>,
 ) -> ClientError {
     let mut reader = ready.reader;
     let mut writer = ready.writer;
@@ -1170,6 +1277,12 @@ async fn drive_stream(
     let mut last_activity = Instant::now();
 
     loop {
+        if let Some(frame) = pending_resubscribes.pop_front() {
+            if let Err(err) = writer.send(&frame).await {
+                return err;
+            }
+            continue;
+        }
         tokio::select! {
             () = inner.shutdown.notified() => {
                 return ClientError::Closed;

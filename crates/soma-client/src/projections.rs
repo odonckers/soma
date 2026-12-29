@@ -507,12 +507,19 @@ impl SubscriptionProjection {
     }
 
     /// Applies a sparse durable event, suppressing duplicates and flagging gaps.
+    ///
+    /// Returns [`ProjectionStep::GapResyncNeeded`] if no baseline snapshot or
+    /// projection state exists yet, preventing the cursor from advancing past
+    /// an event that cannot be projected.
     pub fn on_event(
         &mut self,
         previous: Option<Sequence>,
         sequence: Sequence,
         event: &SomadEvent,
     ) -> ProjectionStep {
+        if matches!(self.state, ProjectionState::Empty) {
+            return ProjectionStep::GapResyncNeeded;
+        }
         match self.stream.on_event(previous, sequence) {
             StreamStep::Apply => {
                 self.state.apply_event(sequence, event);

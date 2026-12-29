@@ -1403,3 +1403,85 @@ async fn multi_host_manager_aggregates_hosts_and_bots() {
     let _ = std::fs::remove_file(sock1);
     let _ = std::fs::remove_file(sock2);
 }
+
+#[tokio::test]
+async fn initial_cursor_without_baseline_resyncs_to_snapshot() {
+    let state = MockState::new("reg-cursor");
+    let sock = spawn_unix_server(state);
+    let conn = HostConnection::connect(HostEndpoint::new(
+        "cursor",
+        TransportConfig::Unix { path: sock.clone() },
+    ))
+    .await
+    .unwrap();
+    let sub = conn
+        .subscribe(SomadSubscriptionTarget::Directory, Some(Sequence(2)), 0)
+        .await
+        .unwrap();
+    let _ = conn.list_hosts().await.unwrap();
+    assert!(matches!(sub.state(), ProjectionState::Directory(_)));
+    conn.close();
+    let _ = std::fs::remove_file(sock);
+}
+
+#[tokio::test]
+async fn late_state_watcher_sees_closed() {
+    let state = MockState::new("reg-watch");
+    let sock = spawn_unix_server(state);
+    let conn = HostConnection::connect(HostEndpoint::new(
+        "watch",
+        TransportConfig::Unix { path: sock.clone() },
+    ))
+    .await
+    .unwrap();
+    conn.close();
+    tokio::task::yield_now().await;
+    let current = conn.watch_state().borrow().clone();
+    assert!(matches!(current, soma_client::ConnectionState::Closed));
+    let _ = std::fs::remove_file(sock);
+}
+
+#[tokio::test]
+async fn reconnect_drains_resubscriptions_beyond_outbox_capacity() {
+    let state = MockState::new("reg-cap");
+    let sock = spawn_unix_server(state.clone());
+    let mut ep = HostEndpoint::new("cap", TransportConfig::Unix { path: sock.clone() });
+    ep.reconnect.initial_backoff = Duration::from_millis(15);
+    ep.outbox_capacity = 16;
+    let conn = HostConnection::connect(ep).await.unwrap();
+
+    let mut handles = Vec::new();
+    for _ in 0..17 {
+        handles.push(
+            conn.subscribe(SomadSubscriptionTarget::Directory, None, 0)
+                .await
+                .unwrap(),
+        );
+    }
+    let mut events = conn.subscribe_events();
+    state.drop_first_connection.store(true, Ordering::SeqCst);
+    handles.push(
+        conn.subscribe(SomadSubscriptionTarget::Directory, None, 0)
+            .await
+            .unwrap(),
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(ConnectionEvent::Connected(_))) =
+            tokio::time::timeout(Duration::from_millis(50), events.recv()).await
+        {
+            break;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _ = conn.list_hosts().await.unwrap();
+    let advanced = handles
+        .iter()
+        .filter(|h| h.last_applied() == Some(Sequence(3)))
+        .count();
+    assert_eq!(advanced, handles.len());
+    conn.close();
+    let _ = std::fs::remove_file(sock);
+}
+
