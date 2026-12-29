@@ -37,3 +37,29 @@ jobs:
 
       - name: Test
         run: cargo test --workspace
+
+  ael:
+    name: AEL Architecture Checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install AEL
+        run: npm install -g @0xff-ai/ael@0.2.0
+
+      - name: Check architecture boundaries
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            git fetch --no-tags origin "$GITHUB_BASE_REF"
+            TARGET="$(git merge-base "origin/$GITHUB_BASE_REF" HEAD)" || exit 1
+            ael check --yes --strict --base "$TARGET" || exit 1
+            ael diff --base "$TARGET" HEAD >> "$GITHUB_STEP_SUMMARY"
+          else
+            ael check --yes --strict --base HEAD
+          fi

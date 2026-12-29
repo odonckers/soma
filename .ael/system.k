@@ -1,0 +1,469 @@
+import ael
+import ael.impl
+import ael.ref
+
+# ==============================================================================
+# Components
+# ==============================================================================
+
+# Grouping parents (no `owns`; children inherit `forbids`)
+
+clients = ael.Component("clients") {
+    title = "Client Applications"
+    statement = "User-facing desktop, terminal, and launcher clients that communicate over Synapse."
+    forbids = [
+        ael.Forbid(ref.component("somad")) {
+            per = [ref.decision("client_sdk_boundary")]
+            reason = "Clients must talk to somad via soma-client or Synapse, never somad internals."
+        }
+        ael.Forbid(ref.component("engram")) {
+            per = [ref.decision("client_sdk_boundary")]
+            reason = "Clients must never depend on engram internals."
+        }
+        ael.Forbid(ref.component("engram_client")) {
+            per = [ref.decision("client_sdk_boundary")]
+            reason = "Clients depend only on soma-client / Synapse; direct engram-client access requires a spec change."
+        }
+        ael.Forbid(ref.component("heme")) {
+            per = [ref.decision("external_harness_boundary")]
+            reason = "Clients must not depend on agent loop harness implementations."
+        }
+    ]
+}
+
+sdks = ael.Component("sdks") {
+    title = "Client SDKs"
+    statement = "Typed Rust SDK crates wrapping the Synapse wire protocol for each daemon."
+    forbids = [
+        ael.Forbid(ref.component("somad")) {
+            per = [ref.decision("synapse_wire_ownership")]
+            reason = "SDK crates speak Synapse over the wire and must not depend on daemon internals."
+        }
+        ael.Forbid(ref.component("engram")) {
+            per = [ref.decision("synapse_wire_ownership")]
+            reason = "SDK crates speak Synapse over the wire and must not depend on daemon internals."
+        }
+        ael.Forbid(ref.component("heme")) {
+            per = [ref.decision("external_harness_boundary")]
+            reason = "SDK crates must not depend on agent harness crates."
+        }
+        ael.Forbid(ref.component("clients")) {
+            per = [ref.decision("client_sdk_boundary")]
+            reason = "SDK crates are lower-level than clients and must not import UI apps."
+        }
+    ]
+}
+
+# Leaf wire protocol
+
+synapse = ael.Component("synapse") {
+    title = "Synapse Wire Protocol"
+    statement = "Open wire protocol types and contracts shared by somad, engram, SDKs, and clients."
+    runtime = "in_process_rust_crate"
+    implements = [ref.interface("synapse_somad"), ref.interface("synapse_engram")]
+    forbids = [
+        ael.Forbid(ref.component("somad")) {
+            per = [ref.decision("synapse_wire_ownership")]
+            reason = "synapse is a leaf contract crate and must not depend on somad."
+        }
+        ael.Forbid(ref.component("engram")) {
+            per = [ref.decision("synapse_wire_ownership")]
+            reason = "synapse is a leaf contract crate and must not depend on engram."
+        }
+        ael.Forbid(ref.component("sdks")) {
+            per = [ref.decision("synapse_wire_ownership")]
+            reason = "synapse defines wire contracts without depending on SDK crates."
+        }
+        ael.Forbid(ref.component("heme")) {
+            per = [ref.decision("external_harness_boundary")]
+            reason = "synapse must not depend on any agent harness implementation."
+        }
+        ael.Forbid(ref.component("clients")) {
+            per = [ref.decision("client_sdk_boundary")]
+            reason = "synapse must not depend on client applications."
+        }
+    ]
+    preserves = [ref.invariant("unsafe_code_forbidden")]
+}
+
+# Client SDKs
+
+soma_client = ael.Component("soma_client") {
+    parent = ref.component("sdks")
+    title = "Soma Client SDK"
+    statement = "Rust SDK client for somad over the Synapse wire protocol."
+    runtime = "in_process_rust_crate"
+    uses = [
+        ael.Use(ref.component("synapse")) {
+            purpose = "Reuse canonical Synapse wire types and protocol version."
+            via = [ref.interface("synapse_somad")]
+        }
+    ]
+    consumes = [ref.interface("synapse_somad")]
+    forbids = [
+        ael.Forbid(ref.component("engram_client")) {
+            per = [ref.decision("synapse_wire_ownership")]
+            reason = "Keep somad and engram client SDKs decoupled."
+        }
+    ]
+    preserves = [ref.invariant("unsafe_code_forbidden")]
+}
+
+engram_client = ael.Component("engram_client") {
+    parent = ref.component("sdks")
+    title = "Engram Client SDK"
+    statement = "Rust SDK client for engramd over the Synapse wire protocol."
+    runtime = "in_process_rust_crate"
+    uses = [
+        ael.Use(ref.component("synapse")) {
+            purpose = "Reuse canonical Synapse wire types and protocol version."
+            via = [ref.interface("synapse_engram")]
+        }
+    ]
+    consumes = [ref.interface("synapse_engram")]
+    forbids = [
+        ael.Forbid(ref.component("soma_client")) {
+            per = [ref.decision("synapse_wire_ownership")]
+            reason = "Keep engram and somad client SDKs decoupled."
+        }
+    ]
+    preserves = [ref.invariant("unsafe_code_forbidden")]
+}
+
+# Core daemons
+
+somad = ael.Component("somad") {
+    title = "Soma Core Daemon"
+    statement = "Core multi-agent orchestration daemon owning live sessions, issues, runs, approvals, and authorization topology."
+    runtime = "rust_daemon"
+    uses = [
+        ael.Use(ref.component("synapse")) {
+            purpose = "Serve the somad side of the Synapse wire protocol."
+            via = [ref.interface("synapse_somad")]
+        }
+        ael.Use(ref.component("engram_client")) {
+            purpose = "Query and write durable memory, recall, priming, and workspace docs via engram-client over Synapse."
+        }
+    ]
+    implements = [ref.interface("synapse_somad")]
+    consumes = [ref.interface("synapse_engram"), ref.interface("external_harness")]
+    forbids = [
+        ael.Forbid(ref.component("engram")) {
+            per = [ref.decision("somad_engram_isolation")]
+            reason = "somad talks to engram strictly via engram-client, never by importing engram internals."
+        }
+        ael.Forbid(ref.component("heme")) {
+            per = [ref.decision("external_harness_boundary")]
+            reason = "heme plugs into somad strictly through the external harness trait/protocol, never as a direct dependency."
+        }
+        ael.Forbid(ref.component("clients")) {
+            per = [ref.decision("client_sdk_boundary")]
+            reason = "The daemon must not depend on client applications."
+        }
+    ]
+    preserves = [ref.invariant("unsafe_code_forbidden")]
+}
+
+engram = ael.Component("engram") {
+    title = "Engram Memory Service"
+    statement = "Standalone Markdown memory, recall, priming, and workspace docs daemon (engramd)."
+    runtime = "rust_daemon"
+    uses = [
+        ael.Use(ref.component("synapse")) {
+            purpose = "Serve the engram side of the Synapse wire protocol."
+            via = [ref.interface("synapse_engram")]
+        }
+    ]
+    implements = [ref.interface("synapse_engram")]
+    forbids = [
+        ael.Forbid(ref.component("somad")) {
+            per = [ref.decision("somad_engram_isolation")]
+            reason = "engram is a standalone service and must never depend on somad."
+        }
+        ael.Forbid(ref.component("soma_client")) {
+            per = [ref.decision("somad_engram_isolation")]
+            reason = "engram must not depend on somad's client SDK."
+        }
+        ael.Forbid(ref.component("heme")) {
+            per = [ref.decision("external_harness_boundary")]
+            reason = "engram must not depend on agent loop harnesses."
+        }
+        ael.Forbid(ref.component("clients")) {
+            per = [ref.decision("client_sdk_boundary")]
+            reason = "engram must not depend on client applications."
+        }
+    ]
+    preserves = [ref.invariant("unsafe_code_forbidden")]
+}
+
+# Harness
+
+heme = ael.Component("heme") {
+    title = "Heme Agent Harness"
+    statement = "Deferred standalone supervised agent loop harness conforming to the external harness contract."
+    runtime = "in_process_rust_crate"
+    implements = [ref.interface("external_harness")]
+    forbids = [
+        ael.Forbid(ref.component("somad")) {
+            per = [ref.decision("external_harness_boundary")]
+            reason = "heme plugs into somad strictly via the external harness trait/protocol, never importing somad internals."
+        }
+        ael.Forbid(ref.component("engram")) {
+            per = [ref.decision("external_harness_boundary")]
+            reason = "heme must not depend directly on engram internals."
+        }
+        ael.Forbid(ref.component("sdks")) {
+            per = [ref.decision("external_harness_boundary")]
+            reason = "heme is a harness adapter and must not depend on client SDKs."
+        }
+        ael.Forbid(ref.component("clients")) {
+            per = [ref.decision("external_harness_boundary")]
+            reason = "heme must not depend on client applications."
+        }
+    ]
+    preserves = [ref.invariant("unsafe_code_forbidden")]
+}
+
+# Client applications
+
+oxi = ael.Component("oxi") {
+    parent = ref.component("clients")
+    title = "Oxi Desktop Client"
+    statement = "Native GPUI desktop client for Soma communicating via soma-client / Synapse."
+    runtime = "rust_gui_app"
+    uses = [
+        ael.Use(ref.component("soma_client")) {
+            purpose = "Communicate with somad using the typed Rust client SDK."
+        }
+        ael.Use(ref.component("synapse")) {
+            purpose = "Reference canonical Synapse wire types where needed."
+            via = [ref.interface("synapse_somad")]
+        }
+    ]
+    consumes = [ref.interface("synapse_somad")]
+    preserves = [ref.invariant("unsafe_code_forbidden")]
+}
+
+pulse = ael.Component("pulse") {
+    parent = ref.component("clients")
+    title = "Pulse Terminal Client"
+    statement = "Keyboard-first Ratatui terminal client for Soma communicating via soma-client / Synapse."
+    runtime = "rust_tui_app"
+    uses = [
+        ael.Use(ref.component("soma_client")) {
+            purpose = "Communicate with somad using the typed Rust client SDK."
+        }
+        ael.Use(ref.component("synapse")) {
+            purpose = "Reference canonical Synapse wire types where needed."
+            via = [ref.interface("synapse_somad")]
+        }
+    ]
+    consumes = [ref.interface("synapse_somad")]
+    preserves = [ref.invariant("unsafe_code_forbidden")]
+}
+
+raybot = ael.Component("raybot") {
+    parent = ref.component("clients")
+    title = "Raybot Raycast Extension"
+    statement = "TypeScript Raycast extension speaking the daemon wire protocol over a local Unix socket (outside the Cargo workspace)."
+    runtime = "raycast_extension"
+    consumes = [ref.interface("synapse_somad")]
+    description = "Currently targets the legacy botd wire schema under apps/raybot/protocol/; Synapse migration is tracked separately."
+}
+
+# ==============================================================================
+# Interfaces
+# ==============================================================================
+
+synapse_somad = ael.Interface("synapse_somad") {
+    title = "Synapse Orchestration Protocol (somad)"
+    statement = "Wire contract for live orchestration served by somad: inbox, projects, boards/workflows, issues, sub-issues, runs, chat/sessions, approvals, and federated host handoffs."
+    mechanism = "wire"
+    compatibility = "synapse 0.1.x"
+    delivery = "Unix socket and authenticated TCP/TLS"
+    preserves = [ref.invariant("synapse_domain_split")]
+}
+
+synapse_engram = ael.Interface("synapse_engram") {
+    title = "Synapse Memory Protocol (engram)"
+    statement = "Wire contract for durable state served by engramd: Markdown memory store, recall, priming, and workspace docs."
+    mechanism = "wire"
+    compatibility = "synapse 0.1.x"
+    delivery = "Unix socket and authenticated TCP/TLS"
+    preserves = [ref.invariant("synapse_domain_split")]
+}
+
+external_harness = ael.Interface("external_harness") {
+    title = "External Harness Contract"
+    statement = "Uniform trait/protocol seam connecting external agent harnesses (and deferred heme) into somad without exposing daemon internals."
+    mechanism = "plugin"
+    compatibility = "unstable (pre-1.0)"
+}
+
+# ==============================================================================
+# Invariants
+# ==============================================================================
+
+unsafe_code_forbidden = ael.Invariant("unsafe_code_forbidden") {
+    title = "No unsafe Rust code"
+    statement = "All Rust workspace crates forbid unsafe code via `[workspace.lints.rust] unsafe_code = \"forbid\"`."
+    category = "safety"
+    scope = [
+        ref.component("synapse"),
+        ref.component("somad"),
+        ref.component("engram"),
+        ref.component("soma_client"),
+        ref.component("engram_client"),
+        ref.component("heme"),
+        ref.component("oxi"),
+        ref.component("pulse"),
+    ]
+}
+
+synapse_domain_split = ael.Invariant("synapse_domain_split") {
+    title = "Clean somad vs. engram wire ownership"
+    statement = "Live orchestration operations belong exclusively to somad (synapse_somad); durable Markdown memory, recall, priming, and workspace docs belong exclusively to engramd (synapse_engram)."
+    category = "consistency"
+    scope = [
+        ref.interface("synapse_somad"),
+        ref.interface("synapse_engram"),
+        ref.component("somad"),
+        ref.component("engram"),
+    ]
+}
+
+# ==============================================================================
+# Decisions
+# ==============================================================================
+
+synapse_wire_ownership = ael.Decision("synapse_wire_ownership") {
+    title = "Split Synapse wire ownership between somad and engram"
+    statement = "Expose all client-facing capabilities over Synapse, cleanly partitioned between somad (live orchestration) and engramd (durable memory, recall, priming, docs)."
+    rationale = "Keeps live orchestration and durable Markdown knowledge independently replaceable and lets third-party clients or servers target either contract cleanly."
+    rejected_alternatives = {
+        monolithic_daemon = "Couples durable Markdown memory indexing and priming lifecycle directly to live orchestration restarts and locks."
+    }
+    governs = [
+        ref.component("synapse"),
+        ref.component("somad"),
+        ref.component("engram"),
+        ref.component("soma_client"),
+        ref.component("engram_client"),
+        ref.interface("synapse_somad"),
+        ref.interface("synapse_engram"),
+    ]
+}
+
+client_sdk_boundary = ael.Decision("client_sdk_boundary") {
+    title = "Clients depend only on soma-client and Synapse"
+    statement = "apps/oxi, apps/pulse, and apps/raybot consume soma-client and/or Synapse wire contracts and never depend on somad, engram, or harness internals."
+    rationale = "Prevents UI crates from coupling to daemon internals and keeps replacement clients viable over the published open wire protocol."
+    rejected_alternatives = {
+        in_process_daemon_link = "Lets GUI/TUI apps reach into somad state directly, breaking remote multi-host federation and client replaceability."
+    }
+    governs = [
+        ref.component("clients"),
+        ref.component("oxi"),
+        ref.component("pulse"),
+        ref.component("raybot"),
+        ref.component("soma_client"),
+        ref.component("synapse"),
+    ]
+}
+
+somad_engram_isolation = ael.Decision("somad_engram_isolation") {
+    title = "somad talks to engram only via engram-client"
+    statement = "somad communicates with engramd exclusively through the engram-client Rust SDK over Synapse."
+    rationale = "Preserves engramd as a standalone service and prevents cross-daemon storage or locking leaks between orchestration and memory."
+    rejected_alternatives = {
+        direct_engram_crate_dep = "Allows somad to bypass Synapse contracts and couple directly to engram's on-disk Markdown store layout."
+    }
+    governs = [
+        ref.component("somad"),
+        ref.component("engram"),
+        ref.component("engram_client"),
+        ref.interface("synapse_engram"),
+    ]
+}
+
+external_harness_boundary = ael.Decision("external_harness_boundary") {
+    title = "External harnesses first behind a uniform contract"
+    statement = "Wrap external harnesses behind the external_harness trait/protocol first; keep heme isolated until it plugs into somad through that same contract."
+    rationale = "Avoids coupling somad to a single custom agent loop before the uniform harness contract is proven against external harnesses."
+    rejected_alternatives = {
+        hardwire_heme_into_somad = "Locks somad's scheduler to heme internals and delays supporting Antigravity, Codex, Claude Code, OpenCode, and Mistral Vibe."
+    }
+    governs = [
+        ref.component("heme"),
+        ref.component("somad"),
+        ref.interface("external_harness"),
+    ]
+}
+
+# ==============================================================================
+# Bindings (ownership, code anchors, and verifiers)
+# ==============================================================================
+
+impl.Bind(ref.component("synapse")) {
+    owns = [impl.glob("crates/synapse/src/**", purpose = "Synapse wire protocol crate sources")]
+    code = [impl.symbol("PROTOCOL_VERSION", purpose = "Canonical Synapse protocol version constant")]
+    verified_by = [impl.symbol("protocol_version_is_non_empty")]
+}
+
+impl.Bind(ref.component("somad")) {
+    owns = [impl.glob("crates/somad/src/**", purpose = "somad daemon library and binary sources")]
+    code = [impl.symbol("SERVICE_NAME", purpose = "Canonical somad service identifier")]
+    verified_by = [impl.symbol("service_name_matches_crate", file = "crates/somad/src/lib.rs")]
+}
+
+impl.Bind(ref.component("engram")) {
+    owns = [impl.glob("crates/engram/src/**", purpose = "engramd daemon library and binary sources")]
+    code = [impl.symbol("SERVICE_NAME", purpose = "Canonical engramd service identifier")]
+    verified_by = [impl.symbol("service_name_matches_binary", file = "crates/engram/src/lib.rs")]
+}
+
+impl.Bind(ref.component("soma_client")) {
+    owns = [impl.glob("crates/soma-client/src/**", purpose = "soma-client SDK sources")]
+    code = [impl.symbol("CLIENT_NAME", purpose = "Canonical soma-client identifier")]
+    verified_by = [impl.symbol("client_name_matches_crate", file = "crates/soma-client/src/lib.rs")]
+}
+
+impl.Bind(ref.component("engram_client")) {
+    owns = [impl.glob("crates/engram-client/src/**", purpose = "engram-client SDK sources")]
+    code = [impl.symbol("CLIENT_NAME", purpose = "Canonical engram-client identifier")]
+    verified_by = [impl.symbol("client_name_matches_crate", file = "crates/engram-client/src/lib.rs")]
+}
+
+impl.Bind(ref.component("heme")) {
+    owns = [impl.glob("crates/heme/src/**", purpose = "heme harness crate sources")]
+    code = [impl.symbol("HARNESS_NAME", purpose = "Canonical heme harness identifier")]
+    verified_by = [impl.symbol("harness_name_matches_crate")]
+}
+
+impl.Bind(ref.component("oxi")) {
+    owns = [impl.glob("apps/oxi/src/**", purpose = "Oxi GPUI desktop client sources")]
+    code = [impl.symbol("APP_NAME", purpose = "Canonical oxi binary identifier")]
+    verified_by = [impl.symbol("app_name_matches_package", file = "apps/oxi/src/main.rs")]
+}
+
+impl.Bind(ref.component("pulse")) {
+    owns = [impl.glob("apps/pulse/src/**", purpose = "Pulse Ratatui terminal client sources")]
+    code = [impl.symbol("APP_NAME", purpose = "Canonical pulse binary identifier")]
+    verified_by = [impl.symbol("app_name_matches_package", file = "apps/pulse/src/main.rs")]
+}
+
+impl.Bind(ref.component("raybot")) {
+    owns = [
+        impl.glob("apps/raybot/src/**", purpose = "Raybot Raycast extension sources and protocol client"),
+        impl.glob("apps/raybot/scripts/**", purpose = "Protocol schema codegen script"),
+    ]
+    code = [impl.symbol("Connection", purpose = "Raybot daemon Unix socket wire connection")]
+    verified_by = [
+        impl.file("apps/raybot/test/botd.test.ts"),
+        impl.file("apps/raybot/test/protocol.test.ts"),
+    ]
+}
+
+impl.Bind(ref.invariant("unsafe_code_forbidden")) {
+    verified_by = [impl.file("Cargo.toml", purpose = "Workspace lints forbid unsafe_code across all Rust members")]
+}

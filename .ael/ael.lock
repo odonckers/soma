@@ -1,0 +1,147 @@
+{
+  "entities": {
+    "invariant.unsafe_code_forbidden": {
+      "verifier_files": {
+        "Cargo.toml": {
+          "content_hash": "54df83970fd5dd716011b4d9665a4b2d9115ec6a6c529d3e033a13b2d4dc197f"
+        }
+      }
+    },
+    "component.engram": {
+      "signatures": {
+        "crates::engram::src::lib::SERVICE_NAME": {
+          "file": "crates/engram/src/lib.rs",
+          "signature_hash": "b12cad86e4712d2d8c1d0220c9ee6a671d597197f255e3646a5d991add5550b9"
+        }
+      },
+      "verifier_symbols": {
+        "crates::engram::src::lib::tests::service_name_matches_binary": {
+          "file": "crates/engram/src/lib.rs",
+          "signature_hash": "290f3ad697baea05c244e3ba54bebeca7e62333c8bfd24f83d56337ec44854be",
+          "body_hash": "2e5f9ecdfe1e5b0f079c5ff30dab1b503b2f3ed64308d5fb4996b6708c80fd5b"
+        }
+      }
+    },
+    "component.engram_client": {
+      "signatures": {
+        "crates::engram-client::src::lib::CLIENT_NAME": {
+          "file": "crates/engram-client/src/lib.rs",
+          "signature_hash": "a62db73e3de255bf51f3c20d063de2c792c8a8c0a7e9c7a035c6bcc2446076de"
+        }
+      },
+      "verifier_symbols": {
+        "crates::engram-client::src::lib::tests::client_name_matches_crate": {
+          "file": "crates/engram-client/src/lib.rs",
+          "signature_hash": "8f89fc90636624b65d97740a79b66da530ee9dcf73d737cf4bd87b0cb005c7d5",
+          "body_hash": "3bf9b729161a0faa8d3fee97bd7df38712b66b6723b70583b520b9c3b25311b7"
+        }
+      }
+    },
+    "component.heme": {
+      "signatures": {
+        "crates::heme::src::lib::HARNESS_NAME": {
+          "file": "crates/heme/src/lib.rs",
+          "signature_hash": "981be52548644a9d0521c06742a439c031902e38a974dcf242255345e94065bc"
+        }
+      },
+      "verifier_symbols": {
+        "crates::heme::src::lib::tests::harness_name_matches_crate": {
+          "file": "crates/heme/src/lib.rs",
+          "signature_hash": "1da204b23fdc56d1368efbbfe23d2c3a9cc364be348437be467190b9803654a3",
+          "body_hash": "f69ef2b852a31791be7adfc551a120ecdf1a11fdd55c0f7f768ab04c2a4df501"
+        }
+      }
+    },
+    "component.oxi": {
+      "signatures": {
+        "apps::oxi::src::main::APP_NAME": {
+          "file": "apps/oxi/src/main.rs",
+          "signature_hash": "76eeae8b6a334c19b9b4ce46bb2efa0a8efb3e46ad4c06d51125da2ffd934c90"
+        }
+      },
+      "verifier_symbols": {
+        "apps::oxi::src::main::tests::app_name_matches_package": {
+          "file": "apps/oxi/src/main.rs",
+          "signature_hash": "6ef811ffd772ef3e0210d33619c509edd482949160e99ae31f2636d664c0cf2e",
+          "body_hash": "1014c57d6ea33f3985ef860ae9eae154c19108f1ffef587ae9d0957b175a7c0b"
+        }
+      }
+    },
+    "component.pulse": {
+      "signatures": {
+        "apps::pulse::src::main::APP_NAME": {
+          "file": "apps/pulse/src/main.rs",
+          "signature_hash": "4787d9644c051a580adc0123cddd195487611b8e2cc41075eab5ac3217ec381e"
+        }
+      },
+      "verifier_symbols": {
+        "apps::pulse::src::main::tests::app_name_matches_package": {
+          "file": "apps/pulse/src/main.rs",
+          "signature_hash": "6ef811ffd772ef3e0210d33619c509edd482949160e99ae31f2636d664c0cf2e",
+          "body_hash": "9ddb03966751472c0da1745dcf306d0770f6cb5d4ca15c75358b4e5fdf09240e"
+        }
+      }
+    },
+    "component.raybot": {
+      "signatures": {
+        "apps::raybot::src::protocol::connection::Connection": {
+          "file": "apps/raybot/src/protocol/connection.ts",
+          "signature_hash": "875c526db517db834db29e0940bf015cb15eb48da3b38ea14fffe4d27d1fe1b2"
+        }
+      },
+      "verifier_files": {
+        "apps/raybot/test/botd.test.ts": {
+          "content_hash": "892ef695f7eeb357ab59e204f17e6d9bf1e895974c676a99822a8c79ab0ee0bf"
+        },
+        "apps/raybot/test/protocol.test.ts": {
+          "content_hash": "b7ba75c79cd5282f802bc22a64ec654b999102153e47517c547cfb57abe812a0"
+        }
+      }
+    },
+    "component.soma_client": {
+      "signatures": {
+        "crates::soma-client::src::lib::CLIENT_NAME": {
+          "file": "crates/soma-client/src/lib.rs",
+          "signature_hash": "3e5456638c556e1b0aba623cdd7612c09b5dfb5ba64afa40b2c558a52be69b8f"
+        }
+      },
+      "verifier_symbols": {
+        "crates::soma-client::src::lib::tests::client_name_matches_crate": {
+          "file": "crates/soma-client/src/lib.rs",
+          "signature_hash": "8f89fc90636624b65d97740a79b66da530ee9dcf73d737cf4bd87b0cb005c7d5",
+          "body_hash": "ffed6fe25901ae671187971a468b1b5482f5010df8ecd91c601edaaa37d86736"
+        }
+      }
+    },
+    "component.somad": {
+      "signatures": {
+        "crates::somad::src::lib::SERVICE_NAME": {
+          "file": "crates/somad/src/lib.rs",
+          "signature_hash": "47f8ff0a3203035aba71bf0e66d6fc27f57c922297350ea460a94b5fe2767004"
+        }
+      },
+      "verifier_symbols": {
+        "crates::somad::src::lib::tests::service_name_matches_crate": {
+          "file": "crates/somad/src/lib.rs",
+          "signature_hash": "78aa7175930d3c6f83d77a7c390e58ecabde1e8d28a41cbd9d0f969d2e540116",
+          "body_hash": "996bcfd03b455a5b0ea404bea8ea7d7109c9c617a23c0ffddc8bee9cccf1caca"
+        }
+      }
+    },
+    "component.synapse": {
+      "signatures": {
+        "crates::synapse::src::lib::PROTOCOL_VERSION": {
+          "file": "crates/synapse/src/lib.rs",
+          "signature_hash": "b425574fdc226697f0a80a2ec315b58b02135639a79c53a91b50fb4cc8b72ce1"
+        }
+      },
+      "verifier_symbols": {
+        "crates::synapse::src::lib::tests::protocol_version_is_non_empty": {
+          "file": "crates/synapse/src/lib.rs",
+          "signature_hash": "facd60f03aa7bc3dfbd054a5d4835d4344141b569a60d545841bac3f41e98267",
+          "body_hash": "7f6662b7ed921119ad3f45716234a25ad642ccb3df26a8b09bd0107b94d26b4f"
+        }
+      }
+    }
+  }
+}
