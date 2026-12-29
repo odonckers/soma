@@ -271,6 +271,13 @@ raybot = ael.Component("raybot") {
     description = "Currently targets the legacy botd wire schema under apps/raybot/protocol/; Synapse migration is tracked separately."
 }
 
+ci_tooling = ael.Component("ci_tooling") {
+    title = "CI Architecture Boundary Checks"
+    statement = "Cargo metadata dependency-graph checker enforcing workspace boundaries that AST import checks alone miss (such as direct Cargo.toml path dependencies and fully-qualified references)."
+    runtime = "python_cli"
+    preserves = [ref.invariant("synapse_domain_split")]
+}
+
 # ==============================================================================
 # Interfaces
 # ==============================================================================
@@ -466,4 +473,10 @@ impl.Bind(ref.component("raybot")) {
 
 impl.Bind(ref.invariant("unsafe_code_forbidden")) {
     verified_by = [impl.file("Cargo.toml", purpose = "Workspace lints forbid unsafe_code across all Rust members")]
+}
+
+impl.Bind(ref.component("ci_tooling")) {
+    owns = [impl.glob("scripts/**", purpose = "CI boundary enforcement scripts")]
+    code = [impl.symbol("check_metadata", file = "scripts/check_boundaries.py", purpose = "Cargo workspace dependency allowlist enforcement")]
+    verified_by = [impl.file("scripts/test_check_boundaries.py", purpose = "Regression tests for allowed SDK edges, forbidden/aliased deps, build deps, and fail-closed unknown crates")]
 }

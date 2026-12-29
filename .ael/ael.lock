@@ -7,6 +7,19 @@
         }
       }
     },
+    "component.ci_tooling": {
+      "signatures": {
+        "scripts::check_boundaries::check_metadata": {
+          "file": "scripts/check_boundaries.py",
+          "signature_hash": "907b003cfe2c221f229417edfcd1eb3698beda4f303354097552f0ecdbcf1306"
+        }
+      },
+      "verifier_files": {
+        "scripts/test_check_boundaries.py": {
+          "content_hash": "95fcfc25a73043177cd93acd1635b8a702bc63c63c7677ab6e82f873a5aac262"
+        }
+      }
+    },
     "component.engram": {
       "signatures": {
         "crates::engram::src::lib::SERVICE_NAME": {

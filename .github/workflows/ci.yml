@@ -38,6 +38,11 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+      - name: Check Cargo dependency boundaries
+        run: |
+          python3 -m unittest discover -s scripts -p 'test_*.py' -v
+          python3 scripts/check_boundaries.py
+
   ael:
     name: AEL Architecture Checks
     runs-on: ubuntu-latest
@@ -59,7 +64,11 @@ jobs:
             git fetch --no-tags origin "$GITHUB_BASE_REF"
             TARGET="$(git merge-base "origin/$GITHUB_BASE_REF" HEAD)" || exit 1
             ael check --yes --strict --base "$TARGET" || exit 1
-            ael diff --base "$TARGET" HEAD >> "$GITHUB_STEP_SUMMARY"
+            if git cat-file -e "$TARGET:.ael/kcl.mod" 2>/dev/null; then
+              ael diff --base "$TARGET" HEAD --fail-on-breaking | tee -a "$GITHUB_STEP_SUMMARY"
+            else
+              ael diff --base "$TARGET" HEAD >> "$GITHUB_STEP_SUMMARY"
+            fi
           else
             ael check --yes --strict --base HEAD
           fi
