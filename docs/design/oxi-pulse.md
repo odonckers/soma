@@ -66,7 +66,9 @@ Both clients speak **Synapse** (`synapse`) to **somad** (`somad`, live orchestra
 
 ### 3.1 Window Chrome and Surfaces
 
-- **Native window controls:** Keep macOS traffic lights inset in the leading end of the unified `48 pt` toolbar. Support standard titlebar dragging, window edge resizing, double-click zoom, and native full screen.
+Keep the platform control inset clear. Only empty toolbar space drags the window. Collapse secondary commands into More before shortening the breadcrumb. Compose a GPUI window root with separate focus handles and action contexts for navigation, collection, detail and overlay. Keep selection and scroll anchors outside virtualized rows. Update the affected view by scoped ID without rebuilding the window on each stream event.
+
+- **Native window controls:** Keep macOS traffic lights inset in the leading end of the unified `48 pt` toolbar. Support standard titlebar dragging, window edge resizing, the system titlebar double-click preference, and native full screen.
 - **Unified toolbar height:** `48 pt` across the main window. Contains sidebar toggle, current workspace/project breadcrumb, view switcher, search trigger (`⌘K`), and host connection indicator.
 - **Vibrancy policy:** Limited exclusively to the Sidebar navigation layer. Use an opaque `panel` fill (`#F5F6F8` light / `#24272E` dark) whenever **Reduce Transparency** is enabled, the window is inactive on platforms where vibrancy degrades contrast, or vibrancy is unavailable.
 - **Depth and borders:** Flat content surfaces with `1 px` (logical `1 pt` or hairline) dividers. Drop shadows appear **only** on floating layers (popovers, command palette, approval/confirmation sheets, context menus).
@@ -84,6 +86,8 @@ All sizes are logical points (`pt`) as `size / line-height`. Rows and containers
 
 ### 3.3 Spacing, Sizing, and Radii
 
+Use 16 pt pane gutters, 8 pt between a 16 pt icon and text, 48 pt two-line rows and 12 pt card padding. Keep a 1 pt split reservation even when painting a single physical pixel at 2×. Use a 4 pt downward offset, 12 pt blur and 16% black shadow on floating surfaces. At 200% text size grow rows and re-evaluate pane fit before clipping controls.
+
 | Token | Value | Usage |
 |---|---|---|
 | Spacing grid | `4 / 8 / 12 / 16 / 24 / 32 pt` | All padding, gaps, and margins snap to this scale |
@@ -95,7 +99,7 @@ All sizes are logical points (`pt`) as `size / line-height`. Rows and containers
 
 ### 3.4 Color Tokens (sRGB, Light / Dark Parity)
 
-All foreground/background pairs below were verified with WCAG 2.1 relative luminance calculations. Opaque fallbacks must be used for contrast verification; actual composited vibrancy layers must also be tested at **≥ 4.5:1** for normal text and **≥ 3.0:1** for UI controls and focus rings.
+Verify the opaque pairs below using sRGB relative luminance. Test actual composited vibrancy layers at **≥ 4.5:1** for normal text and **≥ 3.0:1** for UI controls and focus rings.
 
 | Token | Light | Dark | Notes |
 |---|---|---|---|
@@ -108,7 +112,7 @@ All foreground/background pairs below were verified with WCAG 2.1 relative lumin
 | `selection_inactive` | `#E8EBEF` | `#313640` | Selected row/card when its pane or window does not hold focus |
 | `text` | `#191B20` | `#F5F6F8` | Primary readable text |
 | `secondary` | `#525B68` | `#BAC2CD` | Metadata, timestamps, secondary labels |
-| `disabled` | `#8A93A1` | `#6C7482` | Disabled labels/icons (always paired with non-interactive state) |
+| `disabled` | `#525B68` | `#BAC2CD` | Unavailable action with lock, readable reason and no hover response |
 | `border` | `#D1D6DE` | `#3A404B` | Hairline dividers and passive containers |
 | `border_strong` | `#6E7785` | `#8A93A2` | Input outlines, checkboxes, active control borders |
 | `accent` | `#0056BC` | `#84BEFF` | Primary links, active indicators, checked controls |
@@ -121,24 +125,19 @@ All foreground/background pairs below were verified with WCAG 2.1 relative lumin
 | `danger` / `danger_bg` | `#B3261E` / `#FBEAEA` | `#FF8980` / `#3F1E1E` | Denied/failed states, destructive confirmations, expired approvals |
 | `info` / `info_bg` | `#0056BC` / `#E0ECFF` | `#84BEFF` / `#253E61` | Running indicators, reconnect notices, informational badges |
 
-**Verified Contrast Ratios (sRGB opaque pairs):**
-- `text` on `canvas` / `panel` / `hover` / `pressed` / `selection` / `selection_inactive`:
-  - Light: `17.23` / `15.93` / `14.80` / `13.50` / `14.45` / `14.41` (all **≥ 4.5:1**)
-  - Dark: `15.93` / `13.83` / `11.70` / `10.07` / `10.01` / `11.21` (all **≥ 4.5:1**)
-- `secondary` on `canvas` / `panel` / `selection` / `selection_inactive`:
-  - Light: `6.87` / `6.36` / `5.76` / `5.75` (all **≥ 4.5:1**)
-  - Dark: `9.59` / `8.32` / `6.02` / `6.75` (all **≥ 4.5:1**)
-- `accent` on `canvas` / `panel` / `selection`:
-  - Light: `6.87` / `6.35` / `5.76`; Dark: `8.85` / `7.68` / `5.56` (all **≥ 4.5:1**)
-- `accent_text` on `accent` / `accent_hover` / `accent_pressed`:
-  - Light: `6.87` / `8.96` / `11.31`; Dark: `9.12` / `10.80` / `7.66` (all **≥ 4.5:1**)
-- `focus_ring` on `canvas` / `panel` / `selection`:
-  - Light: `6.87` / `6.35` / `5.76`; Dark: `8.85` / `7.68` / `5.56` (all **≥ 3.0:1**)
-- `border_strong` on `canvas` / `panel`:
-  - Light: `4.53` / `4.19`; Dark: `5.56` / `4.82` (all **≥ 3.0:1**)
-- Semantic foreground on own surface (`success`, `warning`, `danger`, `info`):
-  - Light: `5.80` / `5.87` / `5.62` / `5.76`; Dark: `7.13` / `7.63` / `6.46` / `5.56` (all **≥ 4.5:1**)
-- `disabled` on `canvas` (informational, WCAG 1.4.3 exempt for inactive UI): Light `3.10:1`, Dark `3.66:1`.
+**Minimum opaque contrast** across each listed set, rounded to two decimals. Compare unrounded values to the threshold. Decorative dividers carry no essential state.
+
+| Foreground | Backgrounds | Light | Dark | Minimum |
+|---|---|---|---|---|
+| text | canvas, panel, elevated, hover, pressed, selection, selection_inactive | 13.50 | 10.01 | 4.5:1 |
+| secondary, disabled | Same seven surfaces | 5.39 | 6.02 | 4.5:1 |
+| accent | Same seven surfaces | 5.38 | 5.56 | 4.5:1 |
+| accent_text | accent, accent_hover, accent_pressed | 6.87 | 7.66 | 4.5:1 |
+| focus_ring, border_strong | Same seven surfaces | 3.55 | 3.49 | 3:1 |
+| success | success_bg | 5.80 | 7.13 | 4.5:1 |
+| warning | warning_bg | 5.87 | 7.63 | 4.5:1 |
+| danger | danger_bg | 5.62 | 6.46 | 4.5:1 |
+| info | info_bg | 5.76 | 5.56 | 4.5:1 |
 
 ### 3.5 Selection vs. Focus Ring
 
@@ -178,9 +177,11 @@ All Pulse dimensions are in terminal **columns × rows** (character cells).
 
 ### 4.1 Breakpoints
 
+At undersized dimensions preserve drafts and disable decisions until the full review is accessible. Clip hints before identifiers and render nothing into zero-sized regions. Restore the cursor, alternate screen and input mode on exit or error.
+
 Evaluate viewport checks **in order** against both minimum width **and** minimum height so every `(cols, rows)` pair has an unambiguous layout (including mixed dimensions such as `119×36` and `80×23`):
 
-1. **Wide (3-pane)** — `cols >= 120` **and** `rows >= 36`: `22` col Sidebar + `1` divider + `54` col Collection + `1` divider + `42` col Inspector (`22 + 1 + 54 + 1 + 42 = 120`). Bottom row reserved for contextual key bar.
+1. **Wide (3-pane)** — `cols >= 120` **and** `rows >= 36`: `22` col Sidebar + `1` divider + `54` col Collection + `1` divider + `42` col Inspector (`22 + 1 + 54 + 1 + 42 = 120`). Give columns beyond 120 to Collection. Bottom row reserved for contextual key bar.
 2. **Standard (1-pane stack)** — `cols >= 80` **and** `rows >= 24`: single primary pane (`full width`) with explicit navigation switcher (`g` / `:`) and stacked detail push/pop navigation. Covers e.g. `119×36` and `80×24`. Header keeps host + workspace + view identifiable.
 3. **Compact** — `cols >= 60` **and** `rows >= 16`: prioritizes current item title, scrollable body/list content, and a compact contextual key bar. Covers e.g. `80×23` and `60×16`. Secondary metadata hides into detail view.
 4. **Minimum / Undersized** — `cols < 60` **or** `rows < 16`: render a clean non-panicking frame showing the current view title, object ID, one actionable line of content or a concise resize hint (e.g. `Resize >= 60x16 for full view`), and `:` / `q` key hints. Never panic, overflow, or corrupt the alternate screen.
@@ -224,9 +225,15 @@ A lower layer never intercepts a key handled by a higher layer.
 
 ### 5.2 Shared Action Table
 
+Rank authorized jumps by exact scoped ID, title prefix, then recency. Show host, workspace and type before activation. Opening a search result never dispatches work. On dismissal restore the invoking control by ID. If removed, focus the next visible sibling, previous sibling or pane heading in that order and announce the change.
+
 | Action | Oxi (GPUI) | Pulse (Ratatui) | Scope | Notes |
 |---|---|---|---|---|
 | Command / Quick Find | `⌘K` | `:` | Global | Jumps to hosts, workspaces, projects, issues, sessions, actions |
+| Navigation | Sidebar toggle | `g` | Browse | Focus navigation, then `a` opens Approvals in Pulse |
+| Compose | `e` | `e` | Thread or session | Restore the draft for this exact target |
+| Resume follow | `f` | `f` | Log viewer | Jump to latest and clear the new-event count |
+| Quit | `⌘Q` | `q` | Workspace | Protect pending drafts, suppress bare q in editors |
 | Navigate items | `↑` / `↓` (`←` / `→` for lanes) | `↑` / `↓` or `j` / `k` (`←`/`→`/`h`/`l` lanes) | Browse | Moves focus cursor without stealing drafts |
 | Open / Activate | `Return` | `Return` | Browse | Opens selected row, expands group, or activates focused button |
 | Traverse focus regions | `Tab` / `Shift-Tab` | `Tab` / `Shift-Tab` | Pane / Modal | Moves between sidebar, collection, inspector, and controls |
@@ -272,6 +279,8 @@ Every surface below obeys these **shared state rules** unless overridden inline:
 
 ### 6.2 Inbox
 
+Acknowledge only through the last displayed event. A later update keeps the group unread. While navigating, defer reordering behind Show updates. Unsubscribe changes future delivery independently of read state.
+
 | Property | Oxi (GPUI) | Pulse (Ratatui) |
 |---|---|---|
 | Layout | Notifications grouped by issue ID with change preview summary, latest timestamp, unread dot, and explicit Mark Read / Mark Unread actions | Grouped issue rows (`OOS-4 (3 updates)`); expand inline to inspect individual changes |
@@ -292,9 +301,15 @@ Every surface below obeys these **shared state rules** unless overridden inline:
 
 ### 6.4 Board and List
 
+Show ID, title, status, assignee, priority and due date in that order. Move trailing fields into detail as space contracts. In Oxi use 280 pt minimum lanes with 12 pt gaps.
+
+In Pulse measure the usable Collection width `W` after allocating other panes, dividers and any reserved gutters. Each lane needs at least 28 cells including its markers and padding. Separate adjacent lanes by one cell. Below 57 cells show only the selected lane with neighbor counts. At 57 cells two lanes fit (`28 + 1 + 28`). Show up to `floor((W + 1) / 29)` lanes in workflow order, keeping the selected lane visible. Shorten or omit neighbor names to keep counts visible.
+
+In both clients, Left and Right retain the nearest row or focus an empty lane heading. A dropped card and Move use the same review showing destination, assignee and side effects. On revision conflict show the server state and require a new choice. Offer Reveal if a confirmed move takes the issue out of the current filter.
+
 | Property | Oxi (GPUI) | Pulse (Ratatui) |
 |---|---|---|
-| Layout | List: virtualized rows (`32 pt` min height). Board: workflow-ordered lanes matching project config. Drag-and-drop AND equivalent `m` Move picker | List: table rows with ID, title, status, assignee. Board: adjacent lanes (wide) or single lane with neighbor counts (`← todo (2) \| [in_progress (1)] \| adversarial_review (0) →`) when narrow |
+| Layout | List: virtualized rows (`32 pt` min height). Board: workflow-ordered lanes matching project config. Drag-and-drop AND equivalent `m` Move picker | List: table rows with ID, title, status, assignee. Board: adjacent lanes when `W ≥ 57`. Below 57 cells show one lane with neighbor counts, for example `← (2) \| [in_progress (1)] \| (0) →` |
 | Entry | Project view or `v` toggle between List and Board | Same |
 | Primary action | `Return` opens Issue detail; drag or `m` moves selected issue to a target workflow status | `Return` opens Issue detail; `m` opens Move picker |
 | Workflow & safety | Always render lanes in **project-defined workflow order** (never hard-coded alphabetical). Warn inline before a move/assignment triggers an agent run | Same order and explicit confirmation warning before a run-starting move |
@@ -302,6 +317,8 @@ Every surface below obeys these **shared state rules** unless overridden inline:
 | Loading / Empty / Denied / Offline | Shared rules; empty lane displays valid drop/move target message | Shared rules |
 
 ### 6.5 Issue and Runs
+
+Create opens a sheet or full editor with project, optional parent and stage, title, description, status and assignee. Require a title unless the server offers derivation. Show priority, labels and dates under properties. Default to unassigned unless an explicit project default is shown. Distinguish Save from Create and start. Preview assignment and any dispatching mentions, including destination host. A cross-host handoff shows both source and destination and links the resulting issue on receipt.
 
 | Property | Oxi (GPUI) | Pulse (Ratatui) |
 |---|---|---|
@@ -312,6 +329,8 @@ Every surface below obeys these **shared state rules** unless overridden inline:
 | Loading / Empty / Denied / Offline | Shared rules; missing `engram` doc links render an unavailable badge without failing `somad` metadata | Shared rules |
 
 ### 6.6 Chat and Sessions
+
+Key drafts by account, host, workspace, session and thread. Keep the recipient and reply parent above the composer. Distinguish sending, delivered, failed and unknown receipt. Offer retry only after confirming failure. Never copy text into another target or expose revoked content.
 
 | Property | Oxi (GPUI) | Pulse (Ratatui) |
 |---|---|---|
@@ -367,7 +386,7 @@ Clients never reach directly into daemon storage or infer permissions locally.
 - **Bounded history & batched redraws:** Cap in-memory retained log lines per run (e.g., evict oldest lines into a "load earlier" boundary) and coalesce incoming bursts into frame-aligned redraw batches so rapid output never starves input handling.
 - **No per-event animation:** Individual log lines render immediately (`0 ms`).
 - **Gap and duplicate reconciliation:** Track monotonically ordered event IDs / sequence numbers per run. On reconnect:
-  1. Deduplicate any replayed event IDs already present in the buffer.
+  1. Deduplicate replay by run and cursor, including events evicted from the visible buffer. Keep a detached reading viewport stable across eviction. Render output as inert text, including terminal control sequences.
   2. Detect missing sequence ranges and render an explicit inline gap indicator (`— N events unavailable —`) until backfilled.
 - **Run vs. issue independence:** A run reaching `succeeded` or `failed` updates the run status badge only. It does **not** automatically alter issue status unless `somad` emits an authoritative issue-status update.
 
@@ -375,7 +394,7 @@ Clients never reach directly into daemon storage or infer permissions locally.
 
 1. **Zero focus theft:** An approval arriving while the user is typing in Compose, searching, or moving an issue triggers a non-intrusive badge/indicator only.
 2. **Neutral landing:** Opening the review sheet/page focuses a neutral control, never `Approve`.
-3. **Deliberate confirmation:** Accepting or denying requires explicit activation of the labeled action (and confirmation if high-impact/destructive).
+3. **Deliberate confirmation:** Choosing Approve or Deny opens a summary with Back focused. Require separate navigation to Confirm and a fresh activation. Ignore repeat keys and double-click carryover. Revalidate host, acting identity, scope, revision and expiry on submission.
 4. **Single-flight submission:** Disable both `Approve` and `Deny` immediately upon submit until `somad` responds.
 5. **Reconcile before retry:** On timeout, disconnect, `409 Conflict`, or expiry, refresh the authoritative approval record from `somad` before re-enabling any action.
 6. **Safe dismissal:** **Before submission**, `Esc` defers without recording a decision. **After submission**, `Esc` only hides the review UI while keeping the request's pending locked state across dismissal and reopening until reconciled with the authoritative `somad` result (approved, denied, expired, or still pending).
@@ -488,7 +507,7 @@ Sections:
 Divider and bar lines are exact **60** display columns. Focus (`>`) sits at col 0 and selection (`*`) at col 1 (`>*Thread (2)`).
 
 ```text
-OOS-4 [in_progress] | Kit                 [COMPACT | Online]
+local/oos  OOS-4 [in_progress]  Kit       [COMPACT | Online]
 ------------------------------------------------------------
 Apple-grade native design & interaction spec
 for Oxi (GPUI) and Pulse (Ratatui).
@@ -510,6 +529,7 @@ for Oxi (GPUI) and Pulse (Ratatui).
    - *Assert:* Focus and scroll return to the exact same grouped Inbox row; no unrelated row was marked read.
 2. **List → Board switch:** Open project `soma`, apply a filter, select a staged child issue, and press `v`.
    - *Assert:* Lanes follow project-defined workflow order; active filter and selected child ID remain selected across the switch.
+   - **Pulse at `120×36`** — Switch List → Board with the inspector open. Verify the same selected child and active filter, one lane with neighbor counts in the 54-cell Collection, and both dividers fixed at columns 23 and 78 (one-based). The sidebar and inspector remain 22 and 42 cells wide. With two or more workflow statuses and no reserved gutters, resize to `122×36` then `123×36`. Expect one lane at 56 cells and two at 57.
 3. **Move selected child:** Press `m` (or drag in Oxi) on the selected child toward a status that triggers a run.
    - *Assert:* A run-start warning appears before committing; cancelling with `Esc` causes zero unintended dispatches.
 4. **Live run log & scroll-back:** Start or inspect a live run log at the tail (`[FOLLOW]`). Scroll up by ≥ 3 lines while new events arrive.
@@ -537,3 +557,17 @@ Because this checkout is spec-only (no native client code exists yet), every Pha
   - Live resize test confirming no panics, no broken UTF-8/grapheme splits, and preserved IDs.
   - Captures in **`NO_COLOR=1`** and **ASCII** fallback modes.
   - Keyboard transcript proving the walkthrough assertions above.
+
+### 10.3 Boundary and interruption tests
+
+Use a disposable workspace with two authorized hosts containing the same issue key, a staged child, an empty workflow lane and one transition that starts a run. Record the fixture, client build, display scale or terminal, and event receipts with each capture. Exercise the changed surface on both clients when shared behavior changes.
+
+| Test | Stimulus | Pass condition |
+|---|---|---|
+| Desktop fit | At default text size resize through 1014, 1013, 653 and 652 pt, then back. Repeat at 200% text with VoiceOver. | At default size show three, two, two and one docked panes respectively. Preserve the same issue and focus. At large text reflow before clipping. VoiceOver reads host, title, state and actions in order. |
+| Terminal fit | Resize 140×20 → 100×40 → 120×36 → 50×12 while editing a draft containing `東京`, a combining accent and a family emoji. | Compact → Standard → Wide → Undersized. Return to 80×24 with identical draft bytes, intact glyphs and zero sends. |
+| Scope isolation | Open the matching key on the second host while the first has an unsent reply. Revoke access to the first. | No draft or selection crosses hosts. A revoked view exposes no cached details. |
+| Stream pressure | Feed 100 events per second for 60 seconds while scrolling back and invoking search 20 times. Repeat with a test history cap of 500 events to force eviction. | Preserve the reading anchor or show an explicit history boundary. Record peak buffered events and input-to-paint time. At least 19 of 20 search invocations paint within 100 ms on the recorded machine. |
+| Decision race | Change scope or expire a request after review opens. Hold Return through the change, then disconnect during a fresh decision. | Stale confirmation records zero decisions. A held key never activates Confirm. Reconnect shows the authoritative outcome before any retry. |
+
+The stream fixture models a sustained burst and deliberately crosses the test cap twelve times in volume. The 100 ms budget matches one control feedback interval. Measure first visible feedback independently of network completion.
