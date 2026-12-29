@@ -19,14 +19,14 @@ Purpose: give Owen and Juno a concrete visual inventory and proposed end structu
 
 | Surface | Carry Over As-Is | Adapt for Soma | Defer / Cut |
 | --- | --- | --- | --- |
-| **App Shell & Navigation** | Workspace switcher, pinned items, `⌘K` quick jump, `C` create issue, `G <key>` chords | Dual-pane rail → unified `232 pt` adaptive sidebar (Soma Desktop) + `22`-col/switcher (Soma TUI); add **Node/Host** indicator & **Approvals** surface | Electron tray/auto-updater chrome, browser tabs (`+`), floating bottom-bar web overlay |
+| **App Shell & Navigation** | Workspace switcher, pinned items, `⌘K` quick jump, `C` create issue, `G <key>` chords | Dual-pane rail → unified `232 pt` adaptive sidebar (Soma Desktop) + `22`-col/switcher (Soma TUI); add **Node/Host** indicator & **Approvals** surface; rebind right-sidebar toggle (conflicts with `⌘/` Help in `oxi-pulse.md`) | Electron tray/auto-updater chrome, browser tabs (`+`), floating bottom-bar web overlay |
 | **Inbox** | Issue-grouped rows, `Inbox / Snoozed / Archived` tabs, `J/K` nav, `H` snooze, `E` archive, `D` done+archive, `U` unread, `Z` undo | Explicit read toggle (never auto-mark on keyboard focus per `oxi-pulse.md`); group **Approvals** badges separately without focus theft | `2,000`-row cloud cap, legacy background quick-create recovery notices |
 | **Projects & Overview** | Split Chat/Issues+Overview layout, private Lead Agent chat vs. shared Overview/Issues/Activity/Resources, progress formula, check-ins | Resources expand to **Vaults** & **Circles**; `somad` owns orchestration, `engramd` owns Overview/doc refs | Cloud plan-gated private projects (Soma uses Circles & deny-by-default TOML policy) |
-| **Issues & Sub-Issues** | Unified create dialog, 4 status categories, project workflows & handoff previews, staged sub-issues, `All/Comments/Activity` fold, Deliverables vN, Wakeups | Project-defined lane order; cross-host handoff preview showing source/dest Node; **no silent status flip** on run completion | LLM auto-title fallback (defer unless configured on local host), custom property limit of `20` |
-| **Chat / Sessions** | 1:1 private sessions, project context link, Steer vs. Queue during active runs, persistent wakeups, `$skill` injection, inline `html`/`mermaid` blocks | Persistent per-`(account, host, workspace, session, thread)` drafts; explicit `COMPOSE` mode in Soma TUI (`Return`=newline, `Ctrl-G`=send); no floating window in v1 | External SaaS chat bridges (Slack, Lark, DingTalk, WeChat, Telegram), mobile FAB |
-| **Agents, Squads, Skills & Autopilots** | Agent identity vs. runtime separation, Squad leader + `direct` handoff mode, `SKILL.md` bundles + Context Receipt, Autopilot schedule/webhook + Issue Wakeups tab | Availability comes from **Soma Node** heartbeats; effective scope enforces **On-Behalf-Of (`actor ∩ delegator`)**; Heme deferred as a future harness | Cloud agent marketplace cards (`Coming soon`), SaaS monthly autopilot quotas |
+| **Issues & Sub-Issues** | Unified create dialog, 4 status categories, project workflows & handoff previews, staged sub-issues, `All/Comments/Activity` fold, threaded replies + resolve/unresolve, Deliverables vN, Wakeups | Project-defined lane order; cross-host handoff preview showing source/dest Node; **no silent status flip** on run completion | LLM auto-title fallback (defer unless configured on local host), custom property limit of `20` |
+| **Chat / Sessions** | 1:1 private sessions, project context link, Steer vs. Queue during active runs, persistent wakeups, `$skill` injection, inline `html`/`mermaid` blocks *(no chat slash commands in Multica)* | Persistent per-`(account, host, workspace, session, thread)` drafts; explicit `COMPOSE` mode in Soma TUI (`Return`=newline, `Ctrl-G`=send); no floating window in v1 | External SaaS chat bridges (Slack, Lark, DingTalk, WeChat, Telegram), mobile FAB |
+| **Agents, Squads, Skills & Autopilots** | Agent identity vs. runtime separation, Squad leader + `direct` handoff mode, `SKILL.md` bundles + Context Receipt, Autopilot schedule/webhook + Run history + Issue Wakeups tab | Availability comes from **Soma Node** heartbeats; effective scope enforces **On-Behalf-Of (`actor ∩ delegator`)**; Heme deferred as a future harness | Cloud agent marketplace cards (`Coming soon`), Qoder cloud connect, SaaS monthly autopilot quotas |
 | **Docs / Knowledge Base** | `Workspace` vs. `Only me` split, folders, manual/local sort, inline selection comments, `Create issue` from checklist/selection, version history & restore | Backed by **Engram (`engramd`)** as first-class **Vaults** — adding **always-accessible mounted directories** alongside workspace-scoped docs | Separate optional Collab WebSocket server in v1 (defer live multi-cursor co-editing) |
-| **Settings, Runtimes & Environments** | Split `My Account` vs. `Workspace` settings, machine-grouped runtimes, concurrency caps, online/lost/offline grace states | Replace single-server **Daemon/Runtimes** with **Soma Nodes**, **Circles** (groups), **Vaults**, and **federated peer capability grants** | Billing, Plans, Cloud subscriptions, Cloud PATs, Account suspension/deletion SaaS flows |
+| **Settings, Runtimes & Environments** | Split `My Account` vs. `Workspace` settings, machine-grouped runtimes, concurrency caps, online/lost/offline grace states, issue sidebar **Environments** (detected + declared services) | Replace single-server **Daemon/Runtimes** with **Soma Nodes**, **Circles** (groups), **Vaults**, **federated peer capability grants**, and `somad`-supervised `.soma/environments.toml` services | Billing, Plans, Cloud subscriptions, Cloud PATs, Account suspension/deletion SaaS flows |
 
 ---
 
@@ -40,12 +40,13 @@ Purpose: give Owen and Juno a concrete visual inventory and proposed end structu
 - **Unified top toolbar** (Desktop): macOS traffic lights, back/forward history (`⌘[` / `⌘]`), tab bar (`+`), view title, filter bar, and right-side utility icons (live working agents pill `+3 6`, quick actions).
 - **Global bottom status bar** (wide Desktop/Web): hosts **Ask Multica** floating chat button, active chat chips with running spinners/unread dots, and recent chat history.
 - **Command palette (`⌘K`)**: Grouped instant search across Pages, Views, Commands, Members, Workspaces, Projects, Issues (`MUL-123` exact match), Docs (workspace + private), Settings, Cancelled items, and a trailing **Hand to agent** row that opens a prefilled Create Issue draft.
-- **Keyboard chords**: `G` then `I` (Inbox), `M` (My Issues), `T` (Issues), `P` (Projects), `C` (Chat), `A` (Agents); `⌘B` left sidebar, `⌘/` right sidebar, `⇧W` reading width.
+- **Keyboard chords**: `G` then `I` (Inbox), `M` (My Issues), `T` (Issues), `P` (Projects), `C` (Chat), `A` (Agents); `⌘B` left sidebar, `⌘/` right sidebar *(conflicts with `oxi-pulse.md` §5.2, which reserves `⌘/` for global Help/Keymap — see Adaptation below)*, `⇧W` reading width.
 
 ### Classification
-- **Carry Over As-Is:** Workspace switcher, `⌘K` grouped quick-find/command palette, `C` quick create, `?` keymap overlay, `G <key>` navigation chords, `⌘B` / `⌘/` sidebar toggles, live running-agents counter pill.
+- **Carry Over As-Is:** Workspace switcher, `⌘K` grouped quick-find/command palette, `C` quick create, `?` keymap overlay, `G <key>` navigation chords, `⌘B` sidebar toggle, live running-agents counter pill.
 - **Adapt for Soma:**
   - Collapse Multica's **two-column** left navigation (app rail + secondary sidebar) into a **single unified `232 pt` adaptive sidebar** in Soma Desktop (matching macOS HIG and `oxi-pulse.md`) with a `22`-col sidebar / `g` switcher in Soma TUI. This keeps 3-pane docked layouts fitting at `1014 pt` instead of pushing horizontal space into double chrome.
+  - **Shortcut conflict (`⌘/`):** Multica uses `⌘/` to toggle the right sidebar, whereas `oxi-pulse.md` §5.2 binds `⌘/` to global **Help / Keymap** in Soma Desktop. Keep `⌘/` for Help (per `oxi-pulse.md`) and propose a non-conflicting binding (e.g., `⌥⌘B` or `⌘\`) for the right inspector/sidebar — flagged for Owen and Juno below.
   - Add **Host / Node connection indicator** (`soma@local` / federated peers) and a first-class **Approvals** destination with non-intrusive pending badge.
   - Keep `⌘K` ranked by exact scoped ID → title prefix → recency, showing host + workspace + type before activation. Opening a search result never dispatches work.
 - **Defer / Cut:** Multi-tab browser bar inside the desktop window, bottom-bar floating chat overlay (`Ask Multica`), Electron tray/updater chrome.
@@ -89,12 +90,12 @@ Purpose: give Owen and Juno a concrete visual inventory and proposed end structu
   - Left pane: **Private Lead Agent chat** with *Check-in* clock (`30m` / `1h` / `4h` / `Daily` with quiet hours; auto-pauses after 5 days idle), running-issues strip (`1 issue running`), and *Organize context*.
   - Right pane: Shared **Issues** list and **Overview** (description injected into every run, status, priority, dates, progress bar, resources, and newest-first **Activity** feed).
 - **View switcher:** Toggle between **Chat** and full-page **Issue board / list / table / swimlanes / Gantt**.
-- **Progress formula:** `done / (total − closed)` rounded down (100% strictly means every in-scope issue is done). Project status stays independent from issue statuses.
+- **Progress formula:** `done / (total − closed)` rounded down (100% strictly means every in-scope issue is done). When `total − closed == 0` (a new project, or one with only `cancelled` issues), Multica **omits progress** rather than dividing by zero (`0 / 0`). Project status stays independent from issue statuses.
 - **Resources:** GitHub repos (clone + optional ref) and local directories on specific machines (direct or isolated git worktree).
 - **All Projects view:** Table or Board grouped by status, priority, lead, or folder.
 
 ### Classification
-- **Carry Over As-Is:** Clear separation between private Lead Agent chat and shared Overview/Issues/Activity/Resources, exact progress formula, independent project vs. issue status, scheduled *Check-in* clock (off by default), and `Chat ↔ Board/List` top switcher.
+- **Carry Over As-Is:** Clear separation between private Lead Agent chat and shared Overview/Issues/Activity/Resources, exact progress formula (omitting progress when in-scope count `total − closed == 0` to avoid `0 / 0`), independent project vs. issue status, scheduled *Check-in* clock (off by default), and `Chat ↔ Board/List` top switcher.
 - **Adapt for Soma:**
   - Project **Resources** expand beyond GitHub repos and raw local dirs to include **Engram Vaults** (always-accessible mounted dirs + workspace-scoped doc sets) and **Circle access policies**.
   - **Soma TUI** defaults directly to the Project picker + Issues List/Board (with Lead Agent chat one key away in `Chat`), since two-pane chat+board needs `≥ 120` columns.
@@ -118,15 +119,15 @@ Purpose: give Owen and Juno a concrete visual inventory and proposed end structu
 - **Status categories:** Four lifecycle categories — `unstarted` (`backlog`, `todo`), `started` (`in_progress`, `in_review`, `blocked`), `done` (`done`), `closed` (`cancelled`). Custom statuses inherit one category and an *Auto-start agents* toggle.
 - **Project Workflows:** Ordered status columns where entering a step can hand off to a specific agent, squad, member, or **Project lead**, with optional step instructions, *When done →*, and *If rejected →* routes. Moving an issue shows who takes over and offers to stop the previous agent's active run.
 - **Staged Sub-Issues:** Parent breadcrumb + **View issue tree** modal + numbered **stages** (`1, 2, 3...`). Later stages wait for all earlier stages to close (`done`/`cancelled`). System wakeup notifies the parent's assignee *after all delivered* or *after all closed*.
-- **Unified Activity Timeline:** Consecutive quiet runs and activity entries fold into expandable summary rows; `All / Comments / Activity` filter toggles focus. Failed, cancelled, active, and output-bearing runs stay unfolded.
-- **Deliverables:** Files uploaded in comments (not description inputs) are grouped in the right sidebar with automatic versioning (`v2`) when re-uploaded with the same name and MIME type. Inline Markdown/PDF preview shares the right sidebar (`⌘/`).
+- **Unified Activity Timeline & Thread Resolution:** Replies nest under their top-level thread, with a right-edge thread outline tick bar for jumping straight to a discussion (even when folded). Consecutive quiet runs and activity entries fold into expandable summary rows; `All / Comments / Activity` filter toggles focus. Failed, cancelled, active, and output-bearing runs stay unfolded. Threads support **Resolve / Unresolve** (via UI and `issue comment resolve|unresolve`), folding resolved discussions while keeping them searchable and jumpable.
+- **Deliverables:** Files uploaded in comments (not description inputs) are grouped in the right sidebar with automatic versioning (`v2`) when re-uploaded with the same name and MIME type. Inline Markdown/PDF preview shares the right sidebar (toggled via `⌘/` in Multica; see the `⌘/` conflict note in §1).
 - **Live Execution Log:** Timing bar comparing **Model** vs. **Tools** time, step count, search & filter, tool call rows, **Context receipt** (showing which skills were written to disk before launch), and `Restrict tool details` privacy toggle.
 - **Quick Actions:** Reusable one-click prompts in the sidebar (or `/` in composer) scoped to *Just me* or *Team*.
 - **Issue Wakeups:** Rule attached to an issue (`At a time`, `Check regularly`, `Someone replies`, `Field changes`, `Run ends`, `Sub-issues finish`, `PR CI/merge/conflict`, `Another issue's status`, plus custom events) with *Trigger once* / *Repeat* caps, deadline timeout, and silent check-ins. Bound to workflow step so stale runs get `409 workflow_step_moved`.
 - **Views:** List, Board, Table, Gantt, Swimlane; filterable and saveable as private (`Only me`) or shared (`Workspace members`) **Saved Views** with dynamic calendar date filters (`Today`, `Last 3 days`, `Last 7 days`).
 
 ### Classification
-- **Carry Over As-Is:** Four lifecycle categories, project-defined workflows with handoff previews, staged sub-issues, unified timeline with folded quiet rows and `All/Comments/Activity` filter, versioned Deliverables, Wakeup rules + step binding (`409 workflow_step_moved`), Quick Actions, and Saved Views with dynamic date filters.
+- **Carry Over As-Is:** Four lifecycle categories, project-defined workflows with handoff previews, staged sub-issues, unified timeline with folded quiet rows and `All/Comments/Activity` filter, **threaded replies with Resolve/Unresolve folding** (and thread outline ticks), versioned Deliverables, Wakeup rules + step binding (`409 workflow_step_moved`), Quick Actions, and Saved Views with dynamic date filters.
 - **Adapt for Soma:**
   - **List ↔ Board parity (`v`):** Both views always obey **project-defined workflow order**, preserve active filters and selected issue ID, and render **run-start warnings** before committing any move/assignment that dispatches an agent.
   - **Run vs. issue independence:** A run finishing (`succeeded` / `failed`) updates only the run badge unless `somad` emits an authoritative issue status transition (`oxi-pulse.md` §8.1).
@@ -144,7 +145,7 @@ Purpose: give Owen and Juno a concrete visual inventory and proposed end structu
 ### What Multica Does
 - **Private 1:1 sessions** off the issue board, optionally linked to a **Project context** (`+ → Project context` or `⌘K → Link to project...`).
 - **Conversation starters** (up to 3) fill the composer without auto-sending; **suggested follow-ups** below replies send on click (`Shift+click` inserts into composer).
-- **Skill invocation:** Typing `$` in chat or comments attaches a workspace skill for that single turn.
+- **Skill invocation & slash commands:** Typing `$` in chat or comments attaches a workspace skill for that single turn. **Slash commands do not exist in Multica Chat** (`apps/docs/content/docs/chat.mdx` documents only `$skill`, `+ → Project context`, and `⌘K → Link to project...`; `/` quick-action insertion and `/note` exist only in issue comments).
 - **Steer vs. Queue during active runs:** Keep typing while the agent works — **Steer** injects guidance into the active run at a safe boundary; **Queue** holds ordered messages (with *Move up/down*, *Send now*, *Edit*, *Remove*, *Clear all*) for the next turn.
 - **Structured live blocks:** Inline rendered `html` and `mermaid` previews with placeholder while streaming and `Show all / Show less` toggles.
 - **Progress folding:** Latest 6 tool steps expand live and auto-fold once the final answer begins.
@@ -159,7 +160,7 @@ Purpose: give Owen and Juno a concrete visual inventory and proposed end structu
   - **Unknown-outcome write handling:** Distinguish *sending*, *delivered*, *failed* (safe to retry), and *unknown receipt* (lost ack — reconcile before resending).
   - **Soma TUI terminal ergonomics:** Dedicated `COMPOSE` mode (`Return` inserts newline, `Ctrl-G` sends, `Esc` exits compose before leaving session).
   - **No floating window in v1:** Chat lives as a first-class primary destination in Sidebar (`Chat`) and inside Project split view (Soma Desktop wide).
-- **Defer / Cut:** Floating desktop chat overlay (`⌘J`), mobile round FAB, external chat SaaS bridges (Slack, Lark, DingTalk, WeChat, Telegram).
+- **Defer / Cut:** Chat slash commands (none exist in Multica today; keep `$skill` and `⌘K` / `:` instead of inventing a separate chat `/` grammar in v1), floating desktop chat overlay (`⌘J`), mobile round FAB, external chat SaaS bridges (Slack, Lark, DingTalk, WeChat, Telegram).
 
 ---
 
@@ -180,10 +181,10 @@ Purpose: give Owen and Juno a concrete visual inventory and proposed end structu
   - **Members hand off directly**: members `@`-mention the next member directly, bouncing back to the leader on 3 ping-pong rounds, 20 handoffs/24h, failure, or missing target.
   - Portable **`.squad` ZIP export/import** (`SQUAD.md` + `agents/*.md` + `skills/`), stripping secrets and runtime bindings.
 - **Skills:** Reusable `SKILL.md` + supporting files (`references/`, `templates/`, `scripts/`, up to 8 MiB). Created manually, from local folder/archive, from URL (GitHub/ClawHub/Skills.sh with in-place *Update from source*), or copied from a runtime. **Context receipt** verifies delivery before launch.
-- **Autopilots:** Recurring work triggered by **cron schedule** (with timezone + next-run preview) or **webhook** (with event/payload condition filters and `Idempotency-Key` dedup). Two modes: *Create issue* or *Run only*. A second tab (**Issue wakeups**) lists every active wakeup in the workspace.
+- **Autopilots:** Recurring work triggered by **cron schedule** (with timezone + next-run preview) or **webhook** (with event/payload condition filters and `Idempotency-Key` dedup). Two modes: *Create issue* or *Run only*. A **Run history** section on each autopilot (visible in screenshot 13 and `multica autopilot runs`) lists trigger source, timestamp, status, linked issue/run, and failure/skip reason; webhook deliveries also store replayable delivery records. A second tab (**Issue wakeups**) lists every active wakeup in the workspace.
 
 ### Classification
-- **Carry Over As-Is:** Agent config vs. runtime vs. run separation, dual Availability + Workload badges, Squad leader + `direct` handoff mode with loop guards, `.squad` portable export/import, `SKILL.md` package format + Context receipt, Autopilot Runbook + schedule/webhook triggers + *Issue wakeups* tab.
+- **Carry Over As-Is:** Agent config vs. runtime vs. run separation, dual Availability + Workload badges, Squad leader + `direct` handoff mode with loop guards, `.squad` portable export/import, `SKILL.md` package format + Context receipt, Autopilot Runbook + schedule/webhook triggers + **Run history** (with trigger source, linked issue/run, skip/failure reason, and delivery replay) + *Issue wakeups* tab.
 - **Adapt for Soma:**
   - **Effective-scope enforcement:** Every agent run and delegation chain enforces On-Behalf-Of (`actor ∩ delegator`) inside `somad` and `engramd`.
   - **Host & capability visibility:** Roster rows display the hosting **Soma Node** and declared capabilities; unreachable nodes mark availability `Unknown (offline)` (`oxi-pulse.md` §6.7).
@@ -227,18 +228,22 @@ Purpose: give Owen and Juno a concrete visual inventory and proposed end structu
 - **Two-section Settings sidebar:**
   - *My Account:* Profile, Preferences, Shortcuts, Issue, Chat, Notifications, API Tokens, Daemon, Updates.
   - *Workspace:* General (name, description, context, slug, issue prefix, danger zone), Repositories, GitHub, Integrations, Labs, Members, Labels, Properties (plus Workflows, Quick Actions, Billing on full nav).
-- **Runtimes list:** Separates local **Machines** (your computer + detected CLIs + online/recently lost/offline status + concurrency caps + remote restart/update) from **Cloud services** (placeholder *Coming soon* cards).
+- **Runtimes list:** Separates local **Machines** (your computer + detected CLIs + online/recently lost/offline status + concurrency caps + remote restart/update) from **Cloud services** — in screenshot 14, **Qoder Cloud Agents** shows **Connect / Not connected** (live connection action), while **Cursor Cloud Agents** and **Claude Managed Agents** show **Coming soon** placeholders.
+- **Connected Issue Environments** (visible in screenshot 05, documented in `environments.mdx` and `multica env`): Issue-sidebar panel listing live services started by an issue's runs, grouped by machine:
+  - *Detected:* daemon auto-discovers TCP ports/apps inside a run's working directory (open, copy URL, stop; stopped when run ends).
+  - *Declared:* repositories declare `[environments.<name>]` in `.multica/environments.toml`; daemon supervises the process with URL, live logs, TTL/expiry, and start/stop/restart controls across turns.
 - **Heartbeat & grace rules:** 15s WebSocket heartbeat; 0–5 min `Recently lost`, then `Offline`; 3-hour reconnect grace before queued/active runs fail with `runtime_offline`.
 - **Quota bar:** Bottom-nav **Runtime quota** popover showing remaining % across plan windows (5h / weekly / monthly) for supported CLIs.
 - **Local MCP merging:** Daemon merges managed agent MCP servers with user-level config files on the machine without uploading local credentials.
 
 ### Classification
-- **Carry Over As-Is:** `My Account` vs. `Workspace` settings split, shortcut remapping UI, notification leaving-inbox rules, machine-grouped runtime health table, concurrency caps, `Recently lost` vs. `Offline` grace indicators, local-only MCP merging (never uploading local secrets).
+- **Carry Over As-Is:** `My Account` vs. `Workspace` settings split, shortcut remapping UI, notification leaving-inbox rules, machine-grouped runtime health table, concurrency caps, `Recently lost` vs. `Offline` grace indicators, local-only MCP merging (never uploading local secrets), and the **issue-sidebar Environments** pattern (URL, logs, TTL/expiry, start/stop/restart for declared services).
 - **Adapt for Soma:**
   - Replace single-server **Daemon / Runtimes** with **Soma Nodes** (`soma up` / `soma serve`): each node hosts `somad` + embedded or remote `engramd`, declares harness adapters, and shows live transport (`Unix socket` / `authenticated TCP+TLS`).
+  - Rename `.multica/environments.toml` to `.soma/environments.toml` supervised by `somad` on the owning Soma Node (deferring automatic TCP port-scanning until after declared services ship).
   - Add first-class settings pages for **Circles** (who belongs to which groups), **Vaults** (mounted directories + workspace doc roots + TOML policy preview), and **Federation / Peer Grants** (scoped cross-node capabilities, deny-by-default).
   - Show **On-Behalf-Of (`actor ∩ delegator`)** audit view for Vault/memory access.
-- **Defer / Cut:** Cloud **Billing / Subscriptions / Plans**, Cloud placeholder runtime cards (`Qoder`, `Cursor Cloud Agents`, `Claude Managed Agents`), Cloud account deletion/suspension flows, SaaS Labs toggles.
+- **Defer / Cut:** Cloud **Billing / Subscriptions / Plans**, Cloud runtime integrations (**Qoder Cloud Agents** live connect, plus **Cursor Cloud Agents** and **Claude Managed Agents** `Coming soon` placeholders), Cloud account deletion/suspension flows, SaaS Labs toggles.
 
 ---
 
@@ -274,13 +279,13 @@ Settings                      → Account (Profile, Shortcuts, Notifications)
 | Destination | Soma Desktop (`≥ 1014 pt`, 3-pane) | Soma Desktop (`653–1013 pt`, 2-pane) | Soma TUI (`120×36`, 3-pane) | Soma TUI (`80×24` / `60×16`) |
 | --- | --- | --- | --- | --- |
 | **Inbox** | Sidebar · Grouped list · Issue + triage bar | Sidebar · In-place Issue w/ back | Sidebar · Grouped list · Inspector | 1-pane stack (`g` / `Esc`) |
-| **Approvals** | Sidebar · Queue · Review sheet (`10 pt` radius) | Sidebar · Review view (neutral focus) | Sidebar · Queue · Review pane | Full-page review view |
+| **Approvals** | Sidebar · Queue · Review sheet (`10 pt` radius) | Sidebar · Review view (neutral focus) | Full-page review view (neutral focus per `oxi-pulse.md` §6.8) | Full-page review view |
 | **Projects** | Sidebar · Chat/Issues split OR Board/List · Overview | Sidebar · In-place switcher (`Chat \| Issues`) | Sidebar · List/Board (`W≥57` → 2 lanes) · Inspector | Picker → List/Board → Detail |
 | **Issue Detail** | Docked Inspector (`360 pt`) or full view | In-place detail w/ `< Back` | Right Inspector (`42 col`) + full-pane Log | Stacked sections + Log view |
 | **Chat** | Sidebar · Session list · Transcript (+ thread pane) | Sidebar · Transcript w/ back | Sidebar · Session list · Transcript + `COMPOSE` | Picker → Transcript + `COMPOSE` |
 | **Docs / Vaults** | Sidebar (Mounts + Workspace) · Markdown · Outline/Comments | Sidebar · Markdown w/ toggleable drawer | Sidebar · Tree · Rendered Markdown | Tree → Markdown viewer |
 | **Agents & Squads** | Sidebar · Roster/Skills · Detail & capability inspector | Sidebar · Detail w/ back | Sidebar · Roster · Target inspector | Searchable list → Detail |
-| **Autopilot** | Sidebar · Rules/Wakeups tabs · Runbook/Trigger editor | Sidebar · Rule detail w/ back | Sidebar · Rules list · Trigger inspector | List → Rule detail |
+| **Autopilot** | Sidebar · Rules/Wakeups tabs · Runbook/Trigger editor & Run history | Sidebar · Rule detail & Run history w/ back | Sidebar · Rules list · Trigger inspector & Run history | List → Rule detail / Run history |
 | **Settings** | Sidebar (Account / Workspace / Infra) · Form canvas | Same (collapses sidebar `< 653 pt`) | Section picker · Read/edit key-value | Section list → View |
 
 ### Open Questions for Owen & Juno (Before Handing to Clara)
@@ -289,3 +294,4 @@ Settings                      → Account (Profile, Shortcuts, Notifications)
 2. **Project default tab:** Keep Multica's new **Chat-first** split view as the default when opening a project in Soma Desktop, or default to **Board / List** with Lead Agent Chat toggled in a side pane?
 3. **Single-pane vs. dual-rail sidebar in Soma Desktop:** Confirm collapsing Multica's far-left icon rail + secondary panel into one unified `232 pt` macOS-style sidebar (keeps `oxi-pulse.md`'s `1014 pt` 3-pane breakpoint intact).
 4. **Missing reference screenshots:** Would you like to drop in authenticated screenshots of **Workspace Docs** and the open **`⌘K` command palette** before Clara begins Phase 3 visual polish?
+5. **Right-sidebar toggle shortcut (`⌘/` conflict):** `oxi-pulse.md` §5.2 assigns `⌘/` to global **Help / Keymap** in Soma Desktop, while Multica uses `⌘/` to toggle the right sidebar. Confirm keeping `⌘/` for Help and assigning a separate shortcut (e.g., `⌥⌘B` or `⌘\`) for the right inspector/sidebar.
