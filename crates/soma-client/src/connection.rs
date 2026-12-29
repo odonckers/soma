@@ -18,7 +18,7 @@ use synapse::somad::{
     SomadClientFrame, SomadEvent, SomadRequest, SomadResponse, SomadServerFrame,
     SomadSnapshot, SomadSubscribeRequest, SomadSubscriptionTarget, TurnDeltaFrame,
 };
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tokio::time::sleep;
@@ -151,6 +151,7 @@ struct SavedSubscription {
     cursor: Option<CursorBinding>,
     current_sub_id: Arc<Mutex<Option<SubscriptionId>>>,
     projection: Arc<Mutex<SubscriptionProjection>>,
+    resync_in_flight: bool,
 }
 
 struct ActiveSubscription {
@@ -434,8 +435,15 @@ impl ConnectionInner {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&ack.subscription_id)
+                    && let Some(sub) = self
+                        .saved_subs
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get(&active.local_key)
                 {
-                    let _ = active.local_key;
+                    *sub.current_sub_id
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                 }
                 if let Some(tx) = self
                     .pending_unsubscribes
@@ -505,6 +513,7 @@ impl ConnectionInner {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_mut(&pending.local_key)
             .and_then(|sub| {
+                sub.resync_in_flight = false;
                 sub.cursor = None;
                 let prev = sub
                     .current_sub_id
@@ -545,9 +554,12 @@ impl ConnectionInner {
             .saved_subs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&pending.local_key)
+            .get_mut(&pending.local_key)
         {
-            *sub.current_sub_id.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ack.subscription_id);
+            sub.resync_in_flight = false;
+            *sub.current_sub_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ack.subscription_id);
             sub.projection
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -638,6 +650,50 @@ impl ConnectionInner {
         });
     }
 
+    fn start_gap_resync(&self, key: u64, sub: &mut SavedSubscription) -> Option<SomadSubscribeRequest> {
+        if sub.resync_in_flight {
+            return None;
+        }
+        sub.resync_in_flight = true;
+        sub.cursor = None;
+        let old_sub_id = sub
+            .current_sub_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        sub.projection
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reset();
+        if let Some(old_id) = old_sub_id {
+            self.active_subs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&old_id);
+            let _ = self.send_frame(SomadClientFrame::Unsubscribe {
+                id: self.next_request_id(),
+                subscription_id: old_id,
+            });
+        }
+        let req_id = self.next_request_id();
+        self.pending_subscribes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                req_id,
+                PendingSubscribe {
+                    local_key: key,
+                    tx: None,
+                },
+            );
+        Some(SomadSubscribeRequest {
+            id: req_id,
+            target: sub.target.clone(),
+            after: None,
+            initial_credits: sub.initial_credits,
+        })
+    }
+
     fn on_event(
         &self,
         sub_id: SubscriptionId,
@@ -678,28 +734,10 @@ impl ConnectionInner {
                     }
                     ProjectionStep::Duplicate => return,
                     ProjectionStep::GapResyncNeeded => {
-                        sub.cursor = None;
-                        sub.projection
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .reset();
-                        let req_id = self.next_request_id();
-                        self.pending_subscribes
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .insert(
-                                req_id,
-                                PendingSubscribe {
-                                    local_key: key,
-                                    tx: None,
-                                },
-                            );
-                        need_resync = Some(SomadSubscribeRequest {
-                            id: req_id,
-                            target: sub.target.clone(),
-                            after: None,
-                            initial_credits: sub.initial_credits,
-                        });
+                        match self.start_gap_resync(key, sub) {
+                            Some(req) => need_resync = Some(req),
+                            None => return,
+                        }
                     }
                 }
             }
@@ -962,6 +1000,10 @@ impl HostConnection {
     }
 
     /// Opens a live event-sourced subscription backed by an auto-updating projection.
+    ///
+    /// Because a fresh subscription has no baseline projection yet, `after` is
+    /// sent as `None` on the wire when a snapshot is required so quiet streams
+    /// still establish an authoritative baseline state.
     pub async fn subscribe(
         &self,
         target: SomadSubscriptionTarget,
@@ -970,17 +1012,10 @@ impl HostConnection {
     ) -> Result<SubscriptionHandle, ClientError> {
         let local_key = self.inner.next_local_sub_key();
         let req_id = self.inner.next_request_id();
-        let projection = Arc::new(Mutex::new(SubscriptionProjection::with_cursor(after)));
+        // Always start from an authoritative snapshot when no baseline projection is supplied.
+        let _ = after;
+        let projection = Arc::new(Mutex::new(SubscriptionProjection::with_cursor(None)));
         let current_sub_id = Arc::new(Mutex::new(None));
-
-        let cursor = after.and_then(|seq| {
-            self.inner
-                .last_hello
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_ref()
-                .map(|(h, fp)| ConnectionInner::cursor_from_hello(h, fp.as_ref(), seq))
-        });
 
         self.inner
             .saved_subs
@@ -991,9 +1026,10 @@ impl HostConnection {
                 SavedSubscription {
                     target: target.clone(),
                     initial_credits,
-                    cursor,
+                    cursor: None,
                     current_sub_id: Arc::clone(&current_sub_id),
                     projection: Arc::clone(&projection),
+                    resync_in_flight: false,
                 },
             );
 
@@ -1013,7 +1049,7 @@ impl HostConnection {
         let frame = SomadClientFrame::Subscribe(SomadSubscribeRequest {
             id: req_id,
             target,
-            after,
+            after: None,
             initial_credits,
         });
         if let Err(err) = self.inner.send_frame(frame) {
@@ -1138,13 +1174,18 @@ impl HostConnection {
     }
 
     async fn unsubscribe_local(&self, local_key: u64) -> Result<UnsubscribedAck, ClientError> {
-        let sub_id = self
+        let removed = self
             .inner
             .saved_subs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&local_key)
-            .and_then(|s| *s.current_sub_id.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+            .ok_or(ClientError::Disconnected)?;
+        let sub_id = removed
+            .current_sub_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
             .ok_or(ClientError::Disconnected)?;
         self.unsubscribe(sub_id).await
     }
@@ -1175,7 +1216,24 @@ async fn run_connection_loop(
         let (outcome, out_rx, pending_resubscribes) = if let Some((ready, rx)) = initial.take() {
             (ready, rx, VecDeque::new())
         } else {
-            match connect_and_handshake(&inner.endpoint).await {
+            let connect_res = tokio::select! {
+                () = inner.shutdown.notified() => {
+                    inner.fail_pending(|| ClientError::Closed);
+                    *inner.outbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                    inner.state_tx.send_replace(ConnectionState::Closed);
+                    let _ = inner.events_tx.send(ConnectionEvent::Closed);
+                    return;
+                }
+                res = connect_and_handshake(&inner.endpoint) => res,
+            };
+            if inner.closed.load(Ordering::Acquire) {
+                inner.fail_pending(|| ClientError::Closed);
+                *inner.outbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                inner.state_tx.send_replace(ConnectionState::Closed);
+                let _ = inner.events_tx.send(ConnectionEvent::Closed);
+                return;
+            }
+            match connect_res {
                 Ok(ready) => {
                     let resubscribes = inner
                         .handle_hello_on_connect(&ready.hello, ready.peer_tls_fingerprint.as_ref())
@@ -1276,23 +1334,50 @@ async fn drive_stream(
     let _ = ping_timer.tick().await;
     let mut last_activity = Instant::now();
 
+    let mut write_buf: Vec<u8> = Vec::new();
+    let mut write_pos: usize = 0;
+
     loop {
-        if let Some(frame) = pending_resubscribes.pop_front() {
-            if let Err(err) = writer.send(&frame).await {
-                return err;
+        if write_pos == write_buf.len() {
+            if let Some(frame) = pending_resubscribes.pop_front() {
+                match writer.encode(&frame) {
+                    Ok(bytes) => {
+                        write_buf = bytes;
+                        write_pos = 0;
+                    }
+                    Err(err) => return err,
+                }
+            } else {
+                write_buf.clear();
+                write_pos = 0;
             }
-            continue;
         }
+
+        let has_write = write_pos < write_buf.len();
+
         tokio::select! {
             () = inner.shutdown.notified() => {
                 return ClientError::Closed;
             }
+            write_res = writer.inner_mut().write(&write_buf[write_pos..]), if has_write => {
+                match write_res {
+                    Ok(0) => return ClientError::Disconnected,
+                    Ok(n) => {
+                        write_pos += n;
+                        if write_pos == write_buf.len()
+                            && pending_resubscribes.is_empty()
+                            && let Err(err) = writer.inner_mut().flush().await
+                        {
+                            return ClientError::Transport(err);
+                        }
+                    }
+                    Err(err) => return ClientError::Transport(err),
+                }
+            }
             maybe_out = out_rx.recv() => {
                 match maybe_out {
                     Some(frame) => {
-                        if let Err(err) = writer.send(&frame).await {
-                            return err;
-                        }
+                        pending_resubscribes.push_back(frame);
                     }
                     None => return ClientError::Closed,
                 }
@@ -1315,9 +1400,7 @@ async fn drive_stream(
                 let ping = SomadClientFrame::Ping(PingFrame {
                     nonce: inner.next_ping_nonce(),
                 });
-                if let Err(err) = writer.send(&ping).await {
-                    return err;
-                }
+                pending_resubscribes.push_back(ping);
             }
         }
     }

@@ -28,10 +28,20 @@ impl<W: AsyncWrite + Unpin> FrameWriter<W> {
 
     /// Encodes and writes a single Synapse frame, then flushes the underlying stream.
     pub async fn send<T: Serialize>(&mut self, value: &T) -> Result<(), ClientError> {
-        let bytes = encode_frame(value, self.max_len)?;
+        let bytes = self.encode(value)?;
         self.inner.write_all(&bytes).await?;
         self.inner.flush().await?;
         Ok(())
+    }
+
+    /// Encodes a single Synapse frame according to the active `max_len`.
+    pub fn encode<T: Serialize>(&self, value: &T) -> Result<Vec<u8>, ClientError> {
+        Ok(encode_frame(value, self.max_len)?)
+    }
+
+    /// Mutable reference to the underlying async writer for cancel-safe partial writes.
+    pub fn inner_mut(&mut self) -> &mut W {
+        &mut self.inner
     }
 }
 
