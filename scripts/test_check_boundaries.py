@@ -34,8 +34,8 @@ class CheckBoundariesTest(unittest.TestCase):
                 "engram-client": [{"name": "synapse"}],
                 "somad": [{"name": "engram-client"}, {"name": "synapse"}],
                 "engram": [{"name": "synapse"}],
-                "oxi": [{"name": "soma-client"}, {"name": "synapse"}],
-                "pulse": [{"name": "soma-client"}, {"name": "synapse"}],
+                "soma-desktop": [{"name": "soma-client"}, {"name": "synapse"}],
+                "soma-tui": [{"name": "soma-client"}, {"name": "synapse"}],
             }
         )
         self.assertEqual(check_metadata(metadata), [])
@@ -43,14 +43,14 @@ class CheckBoundariesTest(unittest.TestCase):
     def test_client_cannot_depend_on_somad_even_when_aliased(self) -> None:
         metadata = make_metadata(
             {
-                "oxi": [{"name": "somad", "rename": "daemon_internal"}],
-                "pulse": [{"name": "somad"}],
+                "soma-desktop": [{"name": "somad", "rename": "daemon_internal"}],
+                "soma-tui": [{"name": "somad"}],
             }
         )
         violations = check_metadata(metadata)
         self.assertEqual(len(violations), 2)
-        self.assertIn("oxi -> somad (aliased as daemon_internal)", violations[0])
-        self.assertIn("pulse -> somad", violations[1])
+        self.assertIn("soma-desktop -> somad (aliased as daemon_internal)", violations[0])
+        self.assertIn("soma-tui -> somad", violations[1])
 
     def test_somad_cannot_depend_on_engram_or_heme(self) -> None:
         metadata = make_metadata(
@@ -79,13 +79,13 @@ class CheckBoundariesTest(unittest.TestCase):
         self.assertIn("new-crate: missing from ALLOWED_DEPS", violations[0])
 
     def test_dev_dependency_on_forbidden_workspace_crate_fails(self) -> None:
-        metadata = make_metadata({"oxi": [{"name": "somad", "kind": "dev"}]})
+        metadata = make_metadata({"soma-desktop": [{"name": "somad", "kind": "dev"}]})
         violations = check_metadata(metadata)
         self.assertEqual(len(violations), 1)
-        self.assertIn("oxi -> somad (dev dep)", violations[0])
+        self.assertIn("soma-desktop -> somad (dev dep)", violations[0])
 
     def test_external_crates_are_exempt(self) -> None:
-        metadata = make_metadata({"oxi": [{"name": "serde"}]})
+        metadata = make_metadata({"soma-desktop": [{"name": "serde"}]})
         self.assertEqual(check_metadata(metadata), [])
 
 

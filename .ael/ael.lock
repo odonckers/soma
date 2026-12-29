@@ -3,7 +3,7 @@
     "invariant.unsafe_code_forbidden": {
       "verifier_files": {
         "Cargo.toml": {
-          "content_hash": "54df83970fd5dd716011b4d9665a4b2d9115ec6a6c529d3e033a13b2d4dc197f"
+          "content_hash": "2a5ecc022ecf831cd0ea44aaccc598bbc7db8fb7cd3f20a9627e93d43b9e1326"
         }
       }
     },
@@ -16,7 +16,7 @@
       },
       "verifier_files": {
         "scripts/test_check_boundaries.py": {
-          "content_hash": "1300a16e47d86b9d35e28d9e4c631a07c191047412652d359a93e388b5e39693"
+          "content_hash": "93f47fe10fb3b4083be49eb96e275710761ede91234dd30d71f49b7aa8437869"
         }
       }
     },
@@ -24,14 +24,14 @@
       "signatures": {
         "crates::engram::src::lib::SERVICE_NAME": {
           "file": "crates/engram/src/lib.rs",
-          "signature_hash": "b12cad86e4712d2d8c1d0220c9ee6a671d597197f255e3646a5d991add5550b9"
+          "signature_hash": "5feb30fe23089618dbb967ef3bcbb59138f40e697ec5bbe228670a75f2535cd5"
         }
       },
       "verifier_symbols": {
         "crates::engram::src::lib::tests::service_name_matches_binary": {
           "file": "crates/engram/src/lib.rs",
           "signature_hash": "290f3ad697baea05c244e3ba54bebeca7e62333c8bfd24f83d56337ec44854be",
-          "body_hash": "2e5f9ecdfe1e5b0f079c5ff30dab1b503b2f3ed64308d5fb4996b6708c80fd5b"
+          "body_hash": "eeba8a7ebdb83dfcba7c48417d264f09cae88f03a7238e207a27c81d11ff37f0"
         }
       }
     },
@@ -62,36 +62,6 @@
           "file": "crates/heme/src/lib.rs",
           "signature_hash": "1da204b23fdc56d1368efbbfe23d2c3a9cc364be348437be467190b9803654a3",
           "body_hash": "f69ef2b852a31791be7adfc551a120ecdf1a11fdd55c0f7f768ab04c2a4df501"
-        }
-      }
-    },
-    "component.oxi": {
-      "signatures": {
-        "apps::oxi::src::main::APP_NAME": {
-          "file": "apps/oxi/src/main.rs",
-          "signature_hash": "76eeae8b6a334c19b9b4ce46bb2efa0a8efb3e46ad4c06d51125da2ffd934c90"
-        }
-      },
-      "verifier_symbols": {
-        "apps::oxi::src::main::tests::app_name_matches_package": {
-          "file": "apps/oxi/src/main.rs",
-          "signature_hash": "6ef811ffd772ef3e0210d33619c509edd482949160e99ae31f2636d664c0cf2e",
-          "body_hash": "1014c57d6ea33f3985ef860ae9eae154c19108f1ffef587ae9d0957b175a7c0b"
-        }
-      }
-    },
-    "component.pulse": {
-      "signatures": {
-        "apps::pulse::src::main::APP_NAME": {
-          "file": "apps/pulse/src/main.rs",
-          "signature_hash": "4787d9644c051a580adc0123cddd195487611b8e2cc41075eab5ac3217ec381e"
-        }
-      },
-      "verifier_symbols": {
-        "apps::pulse::src::main::tests::app_name_matches_package": {
-          "file": "apps/pulse/src/main.rs",
-          "signature_hash": "6ef811ffd772ef3e0210d33619c509edd482949160e99ae31f2636d664c0cf2e",
-          "body_hash": "9ddb03966751472c0da1745dcf306d0770f6cb5d4ca15c75358b4e5fdf09240e"
         }
       }
     },
@@ -126,26 +96,65 @@
         }
       }
     },
+    "component.soma_desktop": {
+      "signatures": {
+        "apps::desktop::src::main::APP_NAME": {
+          "file": "apps/desktop/src/main.rs",
+          "signature_hash": "d3b896eddf74157f89cf3263a19bf447c751cf538c52ce5be0e11c3dfc968475"
+        }
+      },
+      "verifier_symbols": {
+        "apps::desktop::src::main::tests::app_name_matches_package": {
+          "file": "apps/desktop/src/main.rs",
+          "signature_hash": "6ef811ffd772ef3e0210d33619c509edd482949160e99ae31f2636d664c0cf2e",
+          "body_hash": "6d30782a57d0de9822d1226936292b90628e8f1e95cbd2ae152a6bc4b6550545"
+        }
+      }
+    },
+    "component.soma_tui": {
+      "signatures": {
+        "apps::tui::src::main::APP_NAME": {
+          "file": "apps/tui/src/main.rs",
+          "signature_hash": "d565903f9e8fd6de65f441ffa6ec8498ef3d168857813c4bc2ced76858d674b1"
+        }
+      },
+      "verifier_symbols": {
+        "apps::tui::src::main::tests::app_name_matches_package": {
+          "file": "apps/tui/src/main.rs",
+          "signature_hash": "6ef811ffd772ef3e0210d33619c509edd482949160e99ae31f2636d664c0cf2e",
+          "body_hash": "c2f46bfc4bc6a2a3eb1c1ee9ede7bc72a95d5502b9407a40db6b569142171109"
+        }
+      }
+    },
     "component.somad": {
       "signatures": {
         "crates::somad::src::lib::SERVICE_NAME": {
           "file": "crates/somad/src/lib.rs",
-          "signature_hash": "47f8ff0a3203035aba71bf0e66d6fc27f57c922297350ea460a94b5fe2767004"
+          "signature_hash": "0992d4dc022a6cc235fe29120b6cd133ac593b768e327b156b35356ab4e6734f"
         }
       },
       "verifier_symbols": {
-        "crates::somad::src::lib::tests::service_name_matches_crate": {
+        "crates::somad::src::lib::tests::service_name_matches_binary": {
           "file": "crates/somad/src/lib.rs",
-          "signature_hash": "78aa7175930d3c6f83d77a7c390e58ecabde1e8d28a41cbd9d0f969d2e540116",
-          "body_hash": "996bcfd03b455a5b0ea404bea8ea7d7109c9c617a23c0ffddc8bee9cccf1caca"
+          "signature_hash": "290f3ad697baea05c244e3ba54bebeca7e62333c8bfd24f83d56337ec44854be",
+          "body_hash": "d312635d08090a8d15ef2cf40b175491a84eea4a910c7024c61704f42af67e6c"
         }
       }
     },
     "component.synapse": {
       "signatures": {
+        "crates::synapse::src::handshake::WIRE_MAJOR": {
+          "file": "crates/synapse/src/handshake.rs",
+          "signature_hash": "5a0379acbbde14af76b84c36eb1ad24efff12d282bee27d54592e62d0528e7f5"
+        },
         "crates::synapse::src::lib::PROTOCOL_VERSION": {
           "file": "crates/synapse/src/lib.rs",
           "signature_hash": "b425574fdc226697f0a80a2ec315b58b02135639a79c53a91b50fb4cc8b72ce1"
+        }
+      },
+      "verifier_files": {
+        "crates/synapse/tests/conformance.rs": {
+          "content_hash": "f483e742b6db6f6498af13431794957c29fa8a09a7de1aa63753dca0003d619d"
         }
       },
       "verifier_symbols": {

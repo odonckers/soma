@@ -133,12 +133,12 @@ engram_client = ael.Component("engram_client") {
 # Core daemons
 
 somad = ael.Component("somad") {
-    title = "Soma Core Daemon"
-    statement = "Core multi-agent orchestration daemon owning live sessions, issues, runs, approvals, and authorization topology."
+    title = "Soma Node (somad / soma)"
+    statement = "Always-on orchestration host (binary: `soma`, internal crate: `crates/somad`) owning live sessions, issues, runs, approvals, Circles, and federation. Embeds/manages `engram` by default or connects via `engram-client`."
     runtime = "rust_daemon"
     uses = [
         ael.Use(ref.component("synapse")) {
-            purpose = "Serve the somad side of the Synapse wire protocol."
+            purpose = "Serve the somad side of the Synapse v0.1 wire protocol."
             via = [ref.interface("synapse_somad")]
         }
         ael.Use(ref.component("engram_client")) {
@@ -165,12 +165,12 @@ somad = ael.Component("somad") {
 }
 
 engram = ael.Component("engram") {
-    title = "Engram Memory Service"
-    statement = "Standalone Markdown memory, recall, priming, and workspace docs daemon (engramd)."
+    title = "Engram Memory Service (engram)"
+    statement = "Markdown memory, recall, priming, and dual-scope Documents service (binary: `engram`, crate: `crates/engram`). Embedded/managed by `soma` by default or run standalone."
     runtime = "rust_daemon"
     uses = [
         ael.Use(ref.component("synapse")) {
-            purpose = "Serve the engram side of the Synapse wire protocol."
+            purpose = "Serve the engram side of the Synapse v0.1 wire protocol."
             via = [ref.interface("synapse_engram")]
         }
     ]
@@ -226,10 +226,11 @@ heme = ael.Component("heme") {
 
 # Client applications
 
-oxi = ael.Component("oxi") {
+soma_desktop = ael.Component("soma_desktop") {
     parent = ref.component("clients")
-    title = "Oxi Desktop Client"
-    statement = "Native GPUI desktop client for Soma communicating via soma-client / Synapse."
+    aliases = ["oxi"]
+    title = "Soma Desktop Client"
+    statement = "Native GPUI desktop client for Soma (`apps/desktop`, binary: `soma-desktop`) communicating via soma-client / Synapse."
     runtime = "rust_gui_app"
     uses = [
         ael.Use(ref.component("soma_client")) {
@@ -244,10 +245,11 @@ oxi = ael.Component("oxi") {
     preserves = [ref.invariant("unsafe_code_forbidden")]
 }
 
-pulse = ael.Component("pulse") {
+soma_tui = ael.Component("soma_tui") {
     parent = ref.component("clients")
-    title = "Pulse Terminal Client"
-    statement = "Keyboard-first Ratatui terminal client for Soma communicating via soma-client / Synapse."
+    aliases = ["pulse"]
+    title = "Soma TUI Client"
+    statement = "Keyboard-first Ratatui terminal client for Soma (`apps/tui`, binary: `soma-tui`) communicating via soma-client / Synapse."
     runtime = "rust_tui_app"
     uses = [
         ael.Use(ref.component("soma_client")) {
@@ -344,8 +346,8 @@ unsafe_code_forbidden = ael.Invariant("unsafe_code_forbidden") {
         ref.component("soma_client"),
         ref.component("engram_client"),
         ref.component("heme"),
-        ref.component("oxi"),
-        ref.component("pulse"),
+        ref.component("soma_desktop"),
+        ref.component("soma_tui"),
     ]
 }
 
@@ -397,15 +399,15 @@ synapse_wire_ownership = ael.Decision("synapse_wire_ownership") {
 
 client_sdk_boundary = ael.Decision("client_sdk_boundary") {
     title = "Clients depend only on soma-client and Synapse"
-    statement = "apps/oxi, apps/pulse, and apps/raybot consume soma-client and/or Synapse wire contracts and never depend on somad, engram, or harness internals."
+    statement = "apps/desktop (soma-desktop), apps/tui (soma-tui), and apps/raybot consume soma-client and/or Synapse wire contracts and never depend on somad, engram, or harness internals."
     rationale = "Prevents UI crates from coupling to daemon internals and keeps replacement clients viable over the published open wire protocol."
     rejected_alternatives = {
         in_process_daemon_link = "Lets GUI/TUI apps reach into somad state directly, breaking remote multi-host federation and client replaceability."
     }
     governs = [
         ref.component("clients"),
-        ref.component("oxi"),
-        ref.component("pulse"),
+        ref.component("soma_desktop"),
+        ref.component("soma_tui"),
         ref.component("raybot"),
         ref.component("soma_client"),
         ref.component("synapse"),
@@ -446,20 +448,26 @@ external_harness_boundary = ael.Decision("external_harness_boundary") {
 # ==============================================================================
 
 impl.Bind(ref.component("synapse")) {
-    owns = [impl.glob("crates/synapse/src/**", purpose = "Synapse wire protocol crate sources")]
-    code = [impl.symbol("PROTOCOL_VERSION", purpose = "Canonical Synapse protocol version constant")]
-    verified_by = [impl.symbol("protocol_version_is_non_empty")]
+    owns = [impl.glob("crates/synapse/src/**", purpose = "Synapse v0.1 wire protocol crate sources")]
+    code = [
+        impl.symbol("PROTOCOL_VERSION", purpose = "Canonical Synapse protocol version constant"),
+        impl.symbol("WIRE_MAJOR", file = "crates/synapse/src/handshake.rs", purpose = "Synapse wire protocol major version"),
+    ]
+    verified_by = [
+        impl.symbol("protocol_version_is_non_empty"),
+        impl.file("crates/synapse/tests/conformance.rs", purpose = "Synapse v0.1 framing, replay, visibility, and schema conformance suite"),
+    ]
 }
 
 impl.Bind(ref.component("somad")) {
-    owns = [impl.glob("crates/somad/src/**", purpose = "somad daemon library and binary sources")]
-    code = [impl.symbol("SERVICE_NAME", purpose = "Canonical somad service identifier")]
-    verified_by = [impl.symbol("service_name_matches_crate", file = "crates/somad/src/lib.rs")]
+    owns = [impl.glob("crates/somad/src/**", purpose = "somad library and soma binary sources")]
+    code = [impl.symbol("SERVICE_NAME", purpose = "Canonical soma service identifier")]
+    verified_by = [impl.symbol("service_name_matches_binary", file = "crates/somad/src/lib.rs")]
 }
 
 impl.Bind(ref.component("engram")) {
-    owns = [impl.glob("crates/engram/src/**", purpose = "engramd daemon library and binary sources")]
-    code = [impl.symbol("SERVICE_NAME", purpose = "Canonical engramd service identifier")]
+    owns = [impl.glob("crates/engram/src/**", purpose = "engram library and binary sources")]
+    code = [impl.symbol("SERVICE_NAME", purpose = "Canonical engram service identifier")]
     verified_by = [impl.symbol("service_name_matches_binary", file = "crates/engram/src/lib.rs")]
 }
 
@@ -481,16 +489,16 @@ impl.Bind(ref.component("heme")) {
     verified_by = [impl.symbol("harness_name_matches_crate")]
 }
 
-impl.Bind(ref.component("oxi")) {
-    owns = [impl.glob("apps/oxi/src/**", purpose = "Oxi GPUI desktop client sources")]
-    code = [impl.symbol("APP_NAME", purpose = "Canonical oxi binary identifier")]
-    verified_by = [impl.symbol("app_name_matches_package", file = "apps/oxi/src/main.rs")]
+impl.Bind(ref.component("soma_desktop")) {
+    owns = [impl.glob("apps/desktop/src/**", purpose = "Soma Desktop GPUI client sources")]
+    code = [impl.symbol("APP_NAME", file = "apps/desktop/src/main.rs", purpose = "Canonical soma-desktop binary identifier")]
+    verified_by = [impl.symbol("app_name_matches_package", file = "apps/desktop/src/main.rs")]
 }
 
-impl.Bind(ref.component("pulse")) {
-    owns = [impl.glob("apps/pulse/src/**", purpose = "Pulse Ratatui terminal client sources")]
-    code = [impl.symbol("APP_NAME", purpose = "Canonical pulse binary identifier")]
-    verified_by = [impl.symbol("app_name_matches_package", file = "apps/pulse/src/main.rs")]
+impl.Bind(ref.component("soma_tui")) {
+    owns = [impl.glob("apps/tui/src/**", purpose = "Soma TUI Ratatui client sources")]
+    code = [impl.symbol("APP_NAME", file = "apps/tui/src/main.rs", purpose = "Canonical soma-tui binary identifier")]
+    verified_by = [impl.symbol("app_name_matches_package", file = "apps/tui/src/main.rs")]
 }
 
 impl.Bind(ref.component("raybot")) {

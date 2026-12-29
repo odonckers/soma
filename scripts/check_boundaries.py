@@ -18,8 +18,8 @@ ALLOWED_DEPS: dict[str, frozenset[str]] = {
     "somad": frozenset({"synapse", "engram-client"}),
     "engram": frozenset({"synapse"}),
     "heme": frozenset(),
-    "oxi": frozenset({"soma-client", "synapse"}),
-    "pulse": frozenset({"soma-client", "synapse"}),
+    "soma-desktop": frozenset({"soma-client", "synapse"}),
+    "soma-tui": frozenset({"soma-client", "synapse"}),
 }
 
 
