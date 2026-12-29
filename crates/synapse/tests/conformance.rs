@@ -81,7 +81,7 @@ fn sample_client_hello(service: ServiceKind) -> ClientHello {
         protocol_version: synapse::PROTOCOL_VERSION.to_owned(),
         service,
         client: ClientInfo {
-            name: "oxi".to_owned(),
+            name: "soma-desktop".to_owned(),
             version: "0.1.0".to_owned(),
         },
         requested_capabilities: BTreeSet::from([

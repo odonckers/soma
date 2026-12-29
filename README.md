@@ -16,8 +16,8 @@ By default, **Soma Node** (`soma`) embeds and manages **Engram** (`engram`) for 
 | `soma-client` | `crates/soma-client` | lib | Rust SDK client for `soma` (Soma Node) |
 | `engram-client` | `crates/engram-client` | lib | Rust SDK client for `engram` (Engram) |
 | `heme` | `crates/heme` | lib | Deferred standalone supervised agent loop harness |
-| `oxi` | `apps/oxi` | bin (`oxi`) | Native GPUI desktop client |
-| `pulse` | `apps/pulse` | bin (`pulse`) | Keyboard-first Ratatui terminal client |
+| `soma-desktop` | `apps/desktop` | bin (`soma-desktop`) | Native GPUI desktop client |
+| `soma-tui` | `apps/tui` | bin (`soma-tui`) | Keyboard-first Ratatui terminal client |
 
 ### Non-Cargo Directories
 
@@ -35,7 +35,7 @@ By default, **Soma Node** (`soma`) embeds and manages **Engram** (`engram`) for 
 ## Design Specifications
 
 - [Synapse Open Wire Protocol Specification](docs/protocol/synapse.md) — versioned wire protocol, framing, replay, visibility, and dual-scope document/memory contracts for `somad` and `engramd`.
-- [Oxi & Pulse Design and Interaction Specification](docs/design/oxi-pulse.md) — canonical Phase 3 visual, layout, keyboard, and verification contract for Oxi (GPUI) and Pulse (Ratatui).
+- [Soma Desktop & Soma TUI Design and Interaction Specification](docs/design/soma-clients.md) — canonical Phase 3 visual, layout, keyboard, and verification contract for Soma Desktop (GPUI) and Soma TUI (Ratatui).
 
 ## Quickstart
 

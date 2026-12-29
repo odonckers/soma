@@ -1,5 +1,5 @@
 [package]
-name = "pulse"
+name = "soma-tui"
 description = "Keyboard-first Ratatui terminal client for Soma"
 version.workspace = true
 edition.workspace = true
@@ -9,7 +9,7 @@ repository.workspace = true
 homepage.workspace = true
 
 [[bin]]
-name = "pulse"
+name = "soma-tui"
 path = "src/main.rs"
 
 [lints]

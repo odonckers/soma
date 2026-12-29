@@ -1,4 +1,4 @@
-const APP_NAME: &str = "pulse";
+const APP_NAME: &str = "soma-desktop";
 
 fn main() {
     println!("{APP_NAME} {}", env!("CARGO_PKG_VERSION"));
@@ -10,6 +10,6 @@ mod tests {
 
     #[test]
     fn app_name_matches_package() {
-        assert_eq!(APP_NAME, "pulse");
+        assert_eq!(APP_NAME, "soma-desktop");
     }
 }
