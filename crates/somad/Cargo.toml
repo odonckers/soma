@@ -1,6 +1,6 @@
 [package]
 name = "somad"
-description = "Core multi-agent daemon and orchestrator for Soma"
+description = "Soma Node orchestration host for agents, workspaces, Circles, and federation (internal crate: somad)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,7 +13,7 @@ name = "somad"
 path = "src/lib.rs"
 
 [[bin]]
-name = "somad"
+name = "soma"
 path = "src/main.rs"
 
 [lints]

@@ -1,0 +1,1582 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SomadClientFrame",
+  "description": "Top-level frame sent by a client connected to `somad`.",
+  "oneOf": [
+    {
+      "description": "Initial handshake frame (must be sent first).",
+      "type": "object",
+      "properties": {
+        "frame": {
+          "type": "string",
+          "const": "hello"
+        }
+      },
+      "$ref": "#/$defs/ClientHello",
+      "required": [
+        "frame"
+      ]
+    },
+    {
+      "description": "Typed RPC request.",
+      "type": "object",
+      "properties": {
+        "frame": {
+          "type": "string",
+          "const": "request"
+        }
+      },
+      "$ref": "#/$defs/RequestEnvelope",
+      "required": [
+        "frame"
+      ]
+    },
+    {
+      "description": "Establish a live event-sourced subscription.",
+      "type": "object",
+      "properties": {
+        "frame": {
+          "type": "string",
+          "const": "subscribe"
+        }
+      },
+      "$ref": "#/$defs/SomadSubscribeRequest",
+      "required": [
+        "frame"
+      ]
+    },
+    {
+      "description": "Close an active subscription.",
+      "type": "object",
+      "properties": {
+        "frame": {
+          "type": "string",
+          "const": "unsubscribe"
+        },
+        "id": {
+          "$ref": "#/$defs/RequestId"
+        },
+        "subscription_id": {
+          "$ref": "#/$defs/SubscriptionId"
+        }
+      },
+      "required": [
+        "frame",
+        "id",
+        "subscription_id"
+      ]
+    },
+    {
+      "description": "Grant ephemeral `TurnDelta` credits to an active subscription.",
+      "type": "object",
+      "properties": {
+        "credits": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "frame": {
+          "type": "string",
+          "const": "grant_credits"
+        },
+        "subscription_id": {
+          "$ref": "#/$defs/SubscriptionId"
+        }
+      },
+      "required": [
+        "frame",
+        "subscription_id",
+        "credits"
+      ]
+    },
+    {
+      "description": "Keepalive ping.",
+      "type": "object",
+      "properties": {
+        "frame": {
+          "type": "string",
+          "const": "ping"
+        }
+      },
+      "$ref": "#/$defs/PingFrame",
+      "required": [
+        "frame"
+      ]
+    },
+    {
+      "description": "Keepalive pong.",
+      "type": "object",
+      "properties": {
+        "frame": {
+          "type": "string",
+          "const": "pong"
+        }
+      },
+      "$ref": "#/$defs/PongFrame",
+      "required": [
+        "frame"
+      ]
+    }
+  ],
+  "$defs": {
+    "AgentSlug": {
+      "description": "Validated agent slug (`1..=64` chars, `[a-z0-9-]`, excluding reserved names).",
+      "type": "string"
+    },
+    "ApprovalDecision": {
+      "description": "Explicit approval decision submitted with `CommandId` idempotency.",
+      "type": "string",
+      "enum": [
+        "approve",
+        "deny"
+      ]
+    },
+    "ApprovalId": {
+      "description": "Identifies a single-flight approval request.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "BotId": {
+      "description": "Identifies a bot/agent principal.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "Capability": {
+      "anyOf": [
+        {
+          "type": "string",
+          "enum": [
+            "somad_core",
+            "workflows",
+            "staged_issues",
+            "issue_properties",
+            "inbox_grouping",
+            "approvals_idempotent",
+            "cursor_replay",
+            "turn_streaming_credit",
+            "squads",
+            "autopilots",
+            "peer_handoffs",
+            "device_pairing",
+            "activity_query",
+            "engram_doc_gateway",
+            "engram_mounted_docs",
+            "engram_workspace_docs",
+            "engram_memories",
+            "engram_recall",
+            "engram_priming",
+            "engram_import_export",
+            "engram_supersede",
+            "engram_spaced_use",
+            "engram_triggers",
+            "engram_dream",
+            "engram_working_self",
+            "engram_active_clock",
+            "engram_cursor_replay"
+          ]
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "ClientAuth": {
+      "description": "Authentication material presented in `ClientHello`.",
+      "oneOf": [
+        {
+          "description": "Operator or paired-device bearer token.",
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "bearer"
+            },
+            "token": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "token"
+          ]
+        },
+        {
+          "description": "Scoped agent bearer token bound to a single agent slug.",
+          "type": "object",
+          "properties": {
+            "agent": {
+              "$ref": "#/$defs/AgentSlug"
+            },
+            "method": {
+              "type": "string",
+              "const": "scoped_bearer"
+            },
+            "token": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "agent",
+            "token"
+          ]
+        },
+        {
+          "description": "First-time TLS pairing proof bound to the server DER certificate SHA-256.",
+          "type": "object",
+          "properties": {
+            "device_name": {
+              "type": "string"
+            },
+            "method": {
+              "type": "string",
+              "const": "pair"
+            },
+            "proof": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "proof",
+            "device_name"
+          ]
+        }
+      ]
+    },
+    "ClientHello": {
+      "description": "First frame sent by a client on a fresh connection.",
+      "type": "object",
+      "properties": {
+        "auth": {
+          "description": "Optional auth credential (may be omitted on `0600` local owner Unix sockets).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ClientAuth"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "client": {
+          "description": "Client metadata.",
+          "$ref": "#/$defs/ClientInfo"
+        },
+        "protocol_version": {
+          "description": "Semantic protocol version string.",
+          "type": "string"
+        },
+        "requested_capabilities": {
+          "description": "Capabilities requested by the client.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Capability"
+          },
+          "uniqueItems": true
+        },
+        "service": {
+          "description": "Target service profile (`somad` or `engramd`).",
+          "$ref": "#/$defs/ServiceKind"
+        },
+        "wire_version": {
+          "description": "Wire major version (must equal [`WIRE_MAJOR`]).",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "wire_version",
+        "protocol_version",
+        "service",
+        "client"
+      ]
+    },
+    "ClientInfo": {
+      "description": "Client implementation metadata carried in `ClientHello`.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Client product name (for example, `soma-desktop` or `soma-tui`).",
+          "type": "string"
+        },
+        "version": {
+          "description": "Client version string.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "version"
+      ]
+    },
+    "CommandId": {
+      "description": "Idempotency key for mutating commands.\n\nClients generate `UUIDv4` or `UUIDv7` values; `UUIDv5` is reserved for server-side\ndeterministic command derivation and is rejected on wire deserialization.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "DocId": {
+      "description": "Identifies a Markdown document in `engramd`.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "EngramDocGatewayRequest": {
+      "description": "Stateless gateway request forwarded by `somad` to `engramd` for document references.\n\n`somad` stores zero documents; when `engramd` is offline, `somad` returns\n`ErrorCode::EngramUnavailable` so issue/chat surfaces remain usable.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "type": "string",
+              "const": "list_mounts"
+            }
+          },
+          "required": [
+            "op"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "doc_id": {
+              "$ref": "#/$defs/DocId"
+            },
+            "op": {
+              "type": "string",
+              "const": "get_doc"
+            },
+            "workspace_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WorkspaceId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "op",
+            "doc_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "folder_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/FolderId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "mount_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/MountId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "op": {
+              "type": "string",
+              "const": "list_docs"
+            },
+            "prefix": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RelativeDocPath"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "workspace_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WorkspaceId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "op"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "limit": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "op": {
+              "type": "string",
+              "const": "search_docs"
+            },
+            "query": {
+              "type": "string"
+            },
+            "workspace_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WorkspaceId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "op",
+            "query",
+            "limit"
+          ]
+        }
+      ]
+    },
+    "FolderId": {
+      "description": "Identifies a folder inside a workspace document tree.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "HandoffDirection": {
+      "description": "Directional authorization class for cross-bot and cross-server handoffs.",
+      "type": "string",
+      "enum": [
+        "upward",
+        "lateral",
+        "downward",
+        "cross_server"
+      ]
+    },
+    "InboxMutation": {
+      "description": "Inbox mutations supported by `somad`.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "issue_id": {
+              "$ref": "#/$defs/IssueId"
+            },
+            "op": {
+              "type": "string",
+              "const": "mark_read"
+            },
+            "through_sequence": {
+              "$ref": "#/$defs/Sequence"
+            }
+          },
+          "required": [
+            "op",
+            "issue_id",
+            "through_sequence"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "issue_id": {
+              "$ref": "#/$defs/IssueId"
+            },
+            "op": {
+              "type": "string",
+              "const": "mark_unread"
+            }
+          },
+          "required": [
+            "op",
+            "issue_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "issue_id": {
+              "$ref": "#/$defs/IssueId"
+            },
+            "op": {
+              "type": "string",
+              "const": "archive"
+            }
+          },
+          "required": [
+            "op",
+            "issue_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "issue_id": {
+              "$ref": "#/$defs/IssueId"
+            },
+            "op": {
+              "type": "string",
+              "const": "snooze"
+            },
+            "until": {
+              "$ref": "#/$defs/Timestamp"
+            }
+          },
+          "required": [
+            "op",
+            "issue_id",
+            "until"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "issue_id": {
+              "$ref": "#/$defs/IssueId"
+            },
+            "op": {
+              "type": "string",
+              "const": "set_subscribed"
+            },
+            "subscribed": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "op",
+            "issue_id",
+            "subscribed"
+          ]
+        }
+      ]
+    },
+    "IssueId": {
+      "description": "Identifies an issue or sub-issue.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "IssuePriority": {
+      "description": "Issue priority level.",
+      "type": "string",
+      "enum": [
+        "urgent",
+        "high",
+        "medium",
+        "low",
+        "none"
+      ]
+    },
+    "ItemId": {
+      "description": "Identifies an item within a turn or timeline.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "MountId": {
+      "description": "Identifies a configured always-accessible document mount on `engramd`.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "PingFrame": {
+      "description": "Client or server keepalive ping.",
+      "type": "object",
+      "properties": {
+        "nonce": {
+          "description": "Opaque nonce echoed back in `PongFrame`.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "nonce"
+      ]
+    },
+    "PongFrame": {
+      "description": "Keepalive pong matching a prior `PingFrame`.",
+      "type": "object",
+      "properties": {
+        "nonce": {
+          "description": "Echoed nonce.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "nonce"
+      ]
+    },
+    "ProjectId": {
+      "description": "Identifies a project inside a workspace.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "QualifiedAddress": {
+      "description": "Fully qualified federated address in `name@daemon` form.",
+      "type": "string"
+    },
+    "RelativeDocPath": {
+      "description": "UTF-8 '/'-separated relative document path (1..=512 chars); rejects leading/trailing '/', empty segments, '.', '..', '\\', and NUL.",
+      "type": "string",
+      "maxLength": 512,
+      "minLength": 1,
+      "pattern": "^(?:[^./\\\\\\u0000]|\\.[^./\\\\\\u0000]|\\.\\.[^/\\\\\\u0000])[^/\\\\\\u0000]*(?:/(?:[^./\\\\\\u0000]|\\.[^./\\\\\\u0000]|\\.\\.[^/\\\\\\u0000])[^/\\\\\\u0000]*)*$"
+    },
+    "ReplyAction": {
+      "description": "One-click reply action attached to an issue comment.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "const": "set_status"
+            },
+            "status": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "status"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "const": "assign"
+            },
+            "assignee": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "action"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "const": "set_priority"
+            },
+            "priority": {
+              "$ref": "#/$defs/IssuePriority"
+            }
+          },
+          "required": [
+            "action",
+            "priority"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "const": "resolve_thread"
+            }
+          },
+          "required": [
+            "action"
+          ]
+        }
+      ]
+    },
+    "RequestEnvelope": {
+      "description": "Generic RPC request envelope.",
+      "type": "object",
+      "properties": {
+        "body": {
+          "description": "Domain-specific request payload.",
+          "$ref": "#/$defs/SomadRequest"
+        },
+        "id": {
+          "description": "Unique request identifier correlated in the response or error frame.",
+          "$ref": "#/$defs/RequestId"
+        }
+      },
+      "required": [
+        "id",
+        "body"
+      ]
+    },
+    "RequestId": {
+      "description": "Correlates a request with its response or error frame.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "RunId": {
+      "description": "Identifies a single agent execution run.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "Sequence": {
+      "description": "Monotonic 64-bit event sequence number (full `u64` wire fidelity).",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "ServiceKind": {
+      "description": "Disjoint service profiles transported over Synapse Wire v1.",
+      "oneOf": [
+        {
+          "description": "Core live orchestration daemon (`somad`).",
+          "type": "string",
+          "const": "somad"
+        },
+        {
+          "description": "Standalone Markdown memory, priming, and dual-scope document service (`engramd`).",
+          "type": "string",
+          "const": "engramd"
+        }
+      ]
+    },
+    "SomadRequest": {
+      "description": "Typed RPC requests accepted by `somad`.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "list_hosts"
+            }
+          },
+          "required": [
+            "method"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "list_bots"
+            }
+          },
+          "required": [
+            "method"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "resolve_bot"
+            },
+            "query": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "query"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "list_workspaces"
+            }
+          },
+          "required": [
+            "method"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "list_projects"
+            },
+            "workspace_id": {
+              "$ref": "#/$defs/WorkspaceId"
+            }
+          },
+          "required": [
+            "method",
+            "workspace_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "get_workflow"
+            },
+            "project_id": {
+              "$ref": "#/$defs/ProjectId"
+            }
+          },
+          "required": [
+            "method",
+            "project_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "issue_id": {
+              "$ref": "#/$defs/IssueId"
+            },
+            "method": {
+              "type": "string",
+              "const": "preview_transition"
+            },
+            "to_status": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "issue_id",
+            "to_status"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "issue_id": {
+              "$ref": "#/$defs/IssueId"
+            },
+            "method": {
+              "type": "string",
+              "const": "get_issue"
+            }
+          },
+          "required": [
+            "method",
+            "issue_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "description": {
+              "type": "string"
+            },
+            "method": {
+              "type": "string",
+              "const": "create_issue"
+            },
+            "parent_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/IssueId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "priority": {
+              "$ref": "#/$defs/IssuePriority"
+            },
+            "project_id": {
+              "$ref": "#/$defs/ProjectId"
+            },
+            "stage": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "project_id",
+            "title",
+            "description",
+            "priority"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "base_revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "issue_id": {
+              "$ref": "#/$defs/IssueId"
+            },
+            "method": {
+              "type": "string",
+              "const": "transition_issue"
+            },
+            "to_status": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "issue_id",
+            "base_revision",
+            "to_status"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "actions": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/ReplyAction"
+              }
+            },
+            "body": {
+              "type": "string"
+            },
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "issue_id": {
+              "$ref": "#/$defs/IssueId"
+            },
+            "method": {
+              "type": "string",
+              "const": "add_comment"
+            },
+            "parent_comment_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ItemId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "issue_id",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "bot_id": {
+              "$ref": "#/$defs/BotId"
+            },
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "issue_id": {
+              "$ref": "#/$defs/IssueId"
+            },
+            "method": {
+              "type": "string",
+              "const": "start_run"
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "issue_id",
+            "bot_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "method": {
+              "type": "string",
+              "const": "cancel_run"
+            },
+            "run_id": {
+              "$ref": "#/$defs/RunId"
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "run_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "direction": {
+              "$ref": "#/$defs/HandoffDirection"
+            },
+            "issue_id": {
+              "$ref": "#/$defs/IssueId"
+            },
+            "method": {
+              "type": "string",
+              "const": "create_peer_handoff"
+            },
+            "to": {
+              "$ref": "#/$defs/QualifiedAddress"
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "direction",
+            "to",
+            "issue_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "accept": {
+              "type": "boolean"
+            },
+            "challenge_id": {
+              "type": "string"
+            },
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "handoff_id": {
+              "$ref": "#/$defs/ItemId"
+            },
+            "method": {
+              "type": "string",
+              "const": "review_peer_handoff"
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "handoff_id",
+            "challenge_id",
+            "accept"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "method": {
+              "type": "string",
+              "const": "apply_inbox_mutation"
+            },
+            "mutation": {
+              "$ref": "#/$defs/InboxMutation"
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "mutation"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "approval_id": {
+              "$ref": "#/$defs/ApprovalId"
+            },
+            "method": {
+              "type": "string",
+              "const": "get_approval"
+            }
+          },
+          "required": [
+            "method",
+            "approval_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "approval_id": {
+              "$ref": "#/$defs/ApprovalId"
+            },
+            "base_revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "decision": {
+              "$ref": "#/$defs/ApprovalDecision"
+            },
+            "method": {
+              "type": "string",
+              "const": "decide_approval"
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "approval_id",
+            "base_revision",
+            "decision"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "method": {
+              "type": "string",
+              "const": "send_chat_message"
+            },
+            "text": {
+              "type": "string"
+            },
+            "thread_id": {
+              "$ref": "#/$defs/ThreadId"
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "thread_id",
+            "text"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "limit": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "method": {
+              "type": "string",
+              "const": "list_sessions"
+            },
+            "workspace_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WorkspaceId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "limit"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "before": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Sequence"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "limit": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "method": {
+              "type": "string",
+              "const": "get_thread_history"
+            },
+            "thread_id": {
+              "$ref": "#/$defs/ThreadId"
+            }
+          },
+          "required": [
+            "method",
+            "thread_id",
+            "limit"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "list_squads"
+            },
+            "workspace_id": {
+              "$ref": "#/$defs/WorkspaceId"
+            }
+          },
+          "required": [
+            "method",
+            "workspace_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "list_autopilots"
+            },
+            "workspace_id": {
+              "$ref": "#/$defs/WorkspaceId"
+            }
+          },
+          "required": [
+            "method",
+            "workspace_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "label": {
+              "type": "string"
+            },
+            "method": {
+              "type": "string",
+              "const": "create_pairing_code"
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "label"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "after": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Sequence"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "include_full": {
+              "type": "boolean"
+            },
+            "limit": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "method": {
+              "type": "string",
+              "const": "query_activity"
+            }
+          },
+          "required": [
+            "method",
+            "limit",
+            "include_full"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "method": {
+              "type": "string",
+              "const": "prune_activity"
+            },
+            "through_sequence": {
+              "$ref": "#/$defs/Sequence"
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "through_sequence"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "engram_doc_gateway"
+            }
+          },
+          "$ref": "#/$defs/EngramDocGatewayRequest",
+          "required": [
+            "method"
+          ]
+        }
+      ]
+    },
+    "SomadSubscribeRequest": {
+      "description": "Client request to open a `somad` subscription.",
+      "type": "object",
+      "properties": {
+        "after": {
+          "description": "Optional last durably applied sequence cursor for delta resume.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Sequence"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "description": "Correlation request ID.",
+          "$ref": "#/$defs/RequestId"
+        },
+        "initial_credits": {
+          "description": "Initial ephemeral `TurnDelta` credit allowance (for `Thread` streams).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 0,
+          "minimum": 0
+        },
+        "target": {
+          "description": "Target stream.",
+          "$ref": "#/$defs/SomadSubscriptionTarget"
+        }
+      },
+      "required": [
+        "id",
+        "target"
+      ]
+    },
+    "SomadSubscriptionTarget": {
+      "description": "Targets that clients can subscribe to on `somad`.",
+      "oneOf": [
+        {
+          "description": "Directory of hosts, bots, presence, and capabilities.",
+          "type": "object",
+          "properties": {
+            "target": {
+              "type": "string",
+              "const": "directory"
+            }
+          },
+          "required": [
+            "target"
+          ]
+        },
+        {
+          "description": "Workspace-scoped projects, workflows, and saved views.",
+          "type": "object",
+          "properties": {
+            "target": {
+              "type": "string",
+              "const": "workspace"
+            },
+            "workspace_id": {
+              "$ref": "#/$defs/WorkspaceId"
+            }
+          },
+          "required": [
+            "target",
+            "workspace_id"
+          ]
+        },
+        {
+          "description": "Live board/issue updates for a project.",
+          "type": "object",
+          "properties": {
+            "project_id": {
+              "$ref": "#/$defs/ProjectId"
+            },
+            "target": {
+              "type": "string",
+              "const": "project"
+            }
+          },
+          "required": [
+            "target",
+            "project_id"
+          ]
+        },
+        {
+          "description": "Single issue detail, comments, properties, and run status.",
+          "type": "object",
+          "properties": {
+            "issue_id": {
+              "$ref": "#/$defs/IssueId"
+            },
+            "target": {
+              "type": "string",
+              "const": "issue"
+            }
+          },
+          "required": [
+            "target",
+            "issue_id"
+          ]
+        },
+        {
+          "description": "Dense sequenced log stream for a single run (`run_seq: 1..`).",
+          "type": "object",
+          "properties": {
+            "run_id": {
+              "$ref": "#/$defs/RunId"
+            },
+            "target": {
+              "type": "string",
+              "const": "run_log"
+            }
+          },
+          "required": [
+            "target",
+            "run_id"
+          ]
+        },
+        {
+          "description": "Issue-grouped inbox for the authenticated principal.",
+          "type": "object",
+          "properties": {
+            "target": {
+              "type": "string",
+              "const": "inbox"
+            }
+          },
+          "required": [
+            "target"
+          ]
+        },
+        {
+          "description": "Single-flight pending approval queue.",
+          "type": "object",
+          "properties": {
+            "target": {
+              "type": "string",
+              "const": "approvals"
+            }
+          },
+          "required": [
+            "target"
+          ]
+        },
+        {
+          "description": "Chat/session/thread timeline and credit-gated `TurnDelta` stream.",
+          "type": "object",
+          "properties": {
+            "target": {
+              "type": "string",
+              "const": "thread"
+            },
+            "thread_id": {
+              "$ref": "#/$defs/ThreadId"
+            }
+          },
+          "required": [
+            "target",
+            "thread_id"
+          ]
+        },
+        {
+          "description": "Squads and autopilots within a workspace.",
+          "type": "object",
+          "properties": {
+            "target": {
+              "type": "string",
+              "const": "automation"
+            },
+            "workspace_id": {
+              "$ref": "#/$defs/WorkspaceId"
+            }
+          },
+          "required": [
+            "target",
+            "workspace_id"
+          ]
+        },
+        {
+          "description": "Federated peer handoffs.",
+          "type": "object",
+          "properties": {
+            "target": {
+              "type": "string",
+              "const": "peer_handoffs"
+            }
+          },
+          "required": [
+            "target"
+          ]
+        }
+      ]
+    },
+    "SubscriptionId": {
+      "description": "Identifies a live subscription stream on a connection.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "ThreadId": {
+      "description": "Identifies a conversation thread.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "Timestamp": {
+      "description": "RFC 3339 UTC timestamp string (for example, `2026-12-29T20:00:00Z`).",
+      "type": "string"
+    },
+    "WorkspaceId": {
+      "description": "Identifies a workspace.",
+      "type": "string",
+      "format": "uuid"
+    }
+  }
+}

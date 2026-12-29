@@ -1,6 +1,6 @@
 [package]
 name = "engram"
-description = "Standalone Markdown memory, recall, priming, and workspace docs service for Soma"
+description = "Engram Markdown memory, recall, priming, and workspace docs service for Soma (embedded or standalone)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,7 +13,7 @@ name = "engram"
 path = "src/lib.rs"
 
 [[bin]]
-name = "engramd"
+name = "engram"
 path = "src/main.rs"
 
 [lints]

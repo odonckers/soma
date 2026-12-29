@@ -1,6 +1,8 @@
 # Soma
 
-Soma is an open-source, self-hostable multi-agent operating system built in Rust. It consolidates the core orchestration daemon (`somad`), standalone Markdown memory service (`engramd`), open wire protocol (`synapse`), client SDKs, and native clients into a single Cargo workspace.
+Soma is an open-source, self-hostable multi-agent operating system built in Rust. It consolidates **Soma Node** (`soma`, internal crate `crates/somad`), **Engram** (`engram`, internal crate `crates/engram`), the open wire protocol (`synapse`), client SDKs, and native clients into a single Cargo workspace.
+
+By default, **Soma Node** (`soma`) embeds and manages **Engram** (`engram`) for one-command personal or family setup (planned CLI: `soma up` / `soma serve`). Engram can also be run as a standalone server (planned CLI: `engram serve`) and reached via `engram-client`.
 
 ## Workspace Layout
 
@@ -9,25 +11,31 @@ Soma is an open-source, self-hostable multi-agent operating system built in Rust
 | Crate / App | Path | Kind | Purpose |
 | --- | --- | --- | --- |
 | `synapse` | `crates/synapse` | lib | Open wire protocol types and contracts |
-| `somad` | `crates/somad` | lib / bin (`somad`) | Core multi-agent daemon and orchestrator |
-| `engram` | `crates/engram` | lib / bin (`engramd`) | Standalone Markdown memory, recall, priming, and workspace docs service |
-| `soma-client` | `crates/soma-client` | lib | Rust SDK client for `somad` |
-| `engram-client` | `crates/engram-client` | lib | Rust SDK client for `engramd` |
+| `somad` | `crates/somad` | lib / bin (`soma`) | Soma Node orchestration host (embeds/manages `engram` by default) |
+| `engram` | `crates/engram` | lib / bin (`engram`) | Engram Markdown memory, recall, priming, and workspace docs service (embedded or standalone) |
+| `soma-client` | `crates/soma-client` | lib | Rust SDK client for `soma` (Soma Node) |
+| `engram-client` | `crates/engram-client` | lib | Rust SDK client for `engram` (Engram) |
 | `heme` | `crates/heme` | lib | Deferred standalone supervised agent loop harness |
-| `oxi` | `apps/oxi` | bin (`oxi`) | Native GPUI desktop client |
-| `pulse` | `apps/pulse` | bin (`pulse`) | Keyboard-first Ratatui terminal client |
+| `soma-desktop` | `apps/desktop` | bin (`soma-desktop`) | Native GPUI desktop client |
+| `soma-tui` | `apps/tui` | bin (`soma-tui`) | Keyboard-first Ratatui terminal client |
 
 ### Non-Cargo Directories
 
 | Path | Purpose |
 | --- | --- |
 | `apps/raybot` | TypeScript Raycast extension (outside Cargo workspace members) |
+| `docs/architecture` | System architecture, security, and authorization specifications |
 | `docs/design` | Design and interaction specifications |
 | `docs/legacy` | Reference specs, wire schemas, and architecture docs audited from the 8 legacy repositories |
 
+## Architecture Specifications
+
+- [Circles, Vaults & Federated Authorization Specification](docs/architecture/authorization.md) — unified Principal/Circle/Vault model, TOML schemas (Personal, Family, Organization), On-Behalf-Of (`actor ∩ delegator`) scope evaluation, write-back tainting, cross-stack peer grants, and `.ael/` security invariants.
+
 ## Design Specifications
 
-- [Oxi & Pulse Design and Interaction Specification](docs/design/oxi-pulse.md) — canonical Phase 3 visual, layout, keyboard, and verification contract for Oxi (GPUI) and Pulse (Ratatui).
+- [Synapse Open Wire Protocol Specification](docs/protocol/synapse.md) — versioned wire protocol, framing, replay, visibility, and dual-scope document/memory contracts for `somad` and `engramd`.
+- [Soma Desktop & Soma TUI Design and Interaction Specification](docs/design/soma-clients.md) — canonical Phase 3 visual, layout, keyboard, and verification contract for Soma Desktop (GPUI) and Soma TUI (Ratatui).
 
 ## Quickstart
 
@@ -38,6 +46,8 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo check --workspace
 cargo test --workspace
+cargo run -p somad --bin soma
+cargo run -p engram --bin engram
 ```
 
 ## Contributing & Governance

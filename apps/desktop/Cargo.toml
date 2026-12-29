@@ -1,5 +1,5 @@
 [package]
-name = "oxi"
+name = "soma-desktop"
 description = "Native GPUI desktop client for Soma"
 version.workspace = true
 edition.workspace = true
@@ -9,7 +9,7 @@ repository.workspace = true
 homepage.workspace = true
 
 [[bin]]
-name = "oxi"
+name = "soma-desktop"
 path = "src/main.rs"
 
 [lints]

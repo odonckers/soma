@@ -1,11 +1,11 @@
-# Oxi & Pulse Design and Interaction Specification
+# Soma Desktop & Soma TUI Design and Interaction Specification
 
-Canonical Phase 3 design and interaction contract for **Oxi** (`oxi`, Rust + GPUI desktop client) and **Pulse** (`pulse`, Rust + Ratatui terminal client) in **soma**.
+Canonical Phase 3 design and interaction contract for **Soma Desktop** (`soma-desktop`, Rust + GPUI desktop client / macOS `Soma.app`) and **Soma TUI** (`soma-tui`, Rust + Ratatui terminal client) in **soma**.
 
 Both clients speak **Synapse** (`synapse`) to **somad** (`somad`, live orchestration, runs, issues, approvals, sessions) and **engram** (`engram` / `engramd`, durable Markdown memory, recall, priming, and workspace documents).
 
 > [!IMPORTANT]
-> **Legacy Highlands/dither styling is retired in both clients.** Neither Oxi nor Pulse ships Highlands textures, dithered gradients, decorative scanlines, or retro borders. Visual hierarchy comes from surface contrast, typography, hairline dividers, spacing, and crisp focus indicators.
+> **Legacy Highlands/dither styling is retired in both clients.** Neither Soma Desktop nor Soma TUI ships Highlands textures, dithered gradients, decorative scanlines, or retro borders. Visual hierarchy comes from surface contrast, typography, hairline dividers, spacing, and crisp focus indicators.
 
 ---
 
@@ -13,8 +13,8 @@ Both clients speak **Synapse** (`synapse`) to **somad** (`somad`, live orchestra
 
 1. [Scope and Non-Goals](#1-scope-and-non-goals)
 2. [Design References and Decisions](#2-design-references-and-decisions)
-3. [Oxi Design Tokens (GPUI, Logical Points)](#3-oxi-design-tokens-gpui-logical-points)
-4. [Pulse Layout and Terminal Rules (Ratatui, Cells)](#4-pulse-layout-and-terminal-rules-ratatui-cells)
+3. [Soma Desktop Design Tokens (GPUI, Logical Points)](#3-soma-desktop-design-tokens-gpui-logical-points)
+4. [Soma TUI Layout and Terminal Rules (Ratatui, Cells)](#4-soma-tui-layout-and-terminal-rules-ratatui-cells)
 5. [Shared Keyboard, Focus, and Accessibility Rules](#5-shared-keyboard-focus-and-accessibility-rules)
 6. [Surface Contracts](#6-surface-contracts)
    - [6.1 Sidebar](#61-sidebar)
@@ -35,7 +35,7 @@ Both clients speak **Synapse** (`synapse`) to **somad** (`somad`, live orchestra
 ## 1. Scope and Non-Goals
 
 **In scope:**
-- Concrete visual tokens, layout breakpoints, focus/selection rules, motion rules, and terminal fallbacks for Oxi and Pulse.
+- Concrete visual tokens, layout breakpoints, focus/selection rules, motion rules, and terminal fallbacks for Soma Desktop and Soma TUI.
 - Stable, citable contracts for all eight core Multica-parity surfaces.
 - Shared keyboard action table, event-streaming semantics, reconnect reconciliation, and approval safety invariants.
 - Worked layouts for the same issue (`OOS-4`) across desktop and terminal viewports.
@@ -54,7 +54,7 @@ Both clients speak **Synapse** (`synapse`) to **somad** (`somad`, live orchestra
 |---|---|---|
 | [Apple macOS HIG — Sidebars](https://developer.apple.com/design/human-interface-guidelines/sidebars) | Adaptive navigation hierarchy with native window chrome | Keep macOS traffic lights, window drag/resize/full-screen, and a unified `48 pt` toolbar. Restrict vibrancy to the navigation sidebar with opaque fallback when Reduce Transparency is enabled or the platform lacks vibrancy. |
 | [Arc — Spaces and pins](https://resources.arc.net/hc/en-us/articles/44412972248471-Arc-Sunset-Key-Dates-and-What-to-Expect) | Workspace-local favorites separated from ephemeral lists | Pin projects per `(host, workspace)` at the top of the Sidebar. Keep pinned items visually distinct from live Inbox and active session lists. |
-| [Things — Quick Find](https://culturedcode.com/things/support/articles/2803584/) | Direct keyboard jumps from anywhere | `⌘K` (Oxi) and `:` (Pulse) open a unified command and jump palette covering hosts, workspaces, projects, issues by ID/title, sessions, squads, and actions. |
+| [Things — Quick Find](https://culturedcode.com/things/support/articles/2803584/) | Direct keyboard jumps from anywhere | `⌘K` (Soma Desktop) and `:` (Soma TUI) open a unified command and jump palette covering hosts, workspaces, projects, issues by ID/title, sessions, squads, and actions. |
 | [Zed — Key Bindings and Contexts](https://zed.dev/docs/key-bindings) | Focus-scoped actions and predictable precedence | Single-key browse shortcuts (`c`, `m`, `v`) fire only in browse contexts. Precedence is strictly: **Modal > Editor > Pane > Workspace**. |
 | [Linear — Board Layout](https://linear.app/docs/board-layout) | Consistent selection and workflow order across List and Board | Both views read the same project-defined workflow order and share the same active filter set and selected object ID when toggling views (`v`). |
 | [Multica — Issues](https://multica.ai/docs/issues) | Clear parent/staged-child relationships and assignment semantics | Render parent breadcrumb and ordered child stages (`stage N`). Warn before an assignment or status transition starts an agent run. |
@@ -62,7 +62,7 @@ Both clients speak **Synapse** (`synapse`) to **somad** (`somad`, live orchestra
 
 ---
 
-## 3. Oxi Design Tokens (GPUI, Logical Points)
+## 3. Soma Desktop Design Tokens (GPUI, Logical Points)
 
 ### 3.1 Window Chrome and Surfaces
 
@@ -171,9 +171,9 @@ Persist and restore **focus target**, **scroll offset**, and **selected IDs** ke
 
 ---
 
-## 4. Pulse Layout and Terminal Rules (Ratatui, Cells)
+## 4. Soma TUI Layout and Terminal Rules (Ratatui, Cells)
 
-All Pulse dimensions are in terminal **columns × rows** (character cells).
+All Soma TUI dimensions are in terminal **columns × rows** (character cells).
 
 ### 4.1 Breakpoints
 
@@ -195,7 +195,7 @@ Evaluate viewport checks **in order** against both minimum width **and** minimum
 
 ### 4.3 Focus vs. Selection Markers
 
-Terminal cells cannot rely on a `2 pt` offset ring, so Pulse distinguishes focus and selection with **two separate markers** that work even in monochrome:
+Terminal cells cannot rely on a `2 pt` offset ring, so Soma TUI distinguishes focus and selection with **two separate markers** that work even in monochrome:
 
 | State | Unicode Mode | ASCII Mode | Styling (when color enabled) |
 |---|---|---|---|
@@ -227,10 +227,10 @@ A lower layer never intercepts a key handled by a higher layer.
 
 Rank authorized jumps by exact scoped ID, title prefix, then recency. Show host, workspace and type before activation. Opening a search result never dispatches work. On dismissal restore the invoking control by ID. If removed, focus the next visible sibling, previous sibling or pane heading in that order and announce the change.
 
-| Action | Oxi (GPUI) | Pulse (Ratatui) | Scope | Notes |
+| Action | Soma Desktop (GPUI) | Soma TUI (Ratatui) | Scope | Notes |
 |---|---|---|---|---|
 | Command / Quick Find | `⌘K` | `:` | Global | Jumps to hosts, workspaces, projects, issues, sessions, actions |
-| Navigation | Sidebar toggle | `g` | Browse | Focus navigation, then `a` opens Approvals in Pulse |
+| Navigation | Sidebar toggle | `g` | Browse | Focus navigation, then `a` opens Approvals in Soma TUI |
 | Compose | `e` | `e` | Thread or session | Restore the draft for this exact target |
 | Resume follow | `f` | `f` | Log viewer | Jump to latest and clear the new-event count |
 | Quit | `⌘Q` | `q` | Workspace | Protect pending drafts, suppress bare q in editors |
@@ -248,13 +248,13 @@ Rank authorized jumps by exact scoped ID, title prefix, then recency. Show host,
 ### 5.3 Composition, IME, and Paste Protection
 
 - During active IME pre-edit composition, **never** trigger single-key shortcuts (`c`, `m`, `v`, `j`, `k`, `q`, `Esc` dismissal of parent dialog) or submit forms on `Return`.
-- Bracketed paste (Pulse) and clipboard paste (Oxi) insert raw text into the editor without executing embedded newlines as `Send` or embedded characters as browse shortcuts.
+- Bracketed paste (Soma TUI) and clipboard paste (Soma Desktop) insert raw text into the editor without executing embedded newlines as `Send` or embedded characters as browse shortcuts.
 - On network failure, timeout, or denied write, preserve the full draft text locally and surface an inline error distinguishing a **rejected write** (safe to edit and resend) from an **unknown outcome** (timeout / lost acknowledgement; reconcile before resending if the server lacks idempotent writes).
 
 ### 5.4 Accessibility Requirements
 
-- **Oxi:** Every interactive control exposes an accessible name, role, state (selected, expanded, checked, disabled, busy), and logical reading order matching visual layout (Toolbar → Sidebar → Collection → Inspector → Modal). Every pointer action (drag-and-drop, hover preview, click badge) has a full keyboard equivalent.
-- **Pulse:** Always render a compact contextual key bar on the bottom row showing the active mode's primary bindings (`? help`), plus explicit mode badges (`BROWSE`, `COMPOSE`, `FILTER`, `REVIEW`).
+- **Soma Desktop:** Every interactive control exposes an accessible name, role, state (selected, expanded, checked, disabled, busy), and logical reading order matching visual layout (Toolbar → Sidebar → Collection → Inspector → Modal). Every pointer action (drag-and-drop, hover preview, click badge) has a full keyboard equivalent.
+- **Soma TUI:** Always render a compact contextual key bar on the bottom row showing the active mode's primary bindings (`? help`), plus explicit mode badges (`BROWSE`, `COMPOSE`, `FILTER`, `REVIEW`).
 
 ---
 
@@ -269,7 +269,7 @@ Every surface below obeys these **shared state rules** unless overridden inline:
 
 ### 6.1 Sidebar
 
-| Property | Oxi (GPUI) | Pulse (Ratatui) |
+| Property | Soma Desktop (GPUI) | Soma TUI (Ratatui) |
 |---|---|---|
 | Layout | `232 pt` adaptive sidebar with vibrancy (opaque fallback), workspace switcher, pinned projects, Inbox unread count, Chat/Sessions, Squads/Agents | `22`-col wide pane or switcher view with host + workspace header always visible |
 | Entry | Always docked (`≥ 653 pt`) or opened via toolbar drawer button (`< 653 pt`) | `Tab` to sidebar (wide) or `g` / `:` navigation switcher (narrow) |
@@ -281,7 +281,7 @@ Every surface below obeys these **shared state rules** unless overridden inline:
 
 Acknowledge only through the last displayed event. A later update keeps the group unread. While navigating, defer reordering behind Show updates. Unsubscribe changes future delivery independently of read state.
 
-| Property | Oxi (GPUI) | Pulse (Ratatui) |
+| Property | Soma Desktop (GPUI) | Soma TUI (Ratatui) |
 |---|---|---|
 | Layout | Notifications grouped by issue ID with change preview summary, latest timestamp, unread dot, and explicit Mark Read / Mark Unread actions | Grouped issue rows (`OOS-4 (3 updates)`); expand inline to inspect individual changes |
 | Entry | Sidebar → `Inbox` or `⌘K` jump | Navigation → `Inbox` or `:inbox` |
@@ -291,7 +291,7 @@ Acknowledge only through the last displayed event. A later update keeps the grou
 
 ### 6.3 Projects
 
-| Property | Oxi (GPUI) | Pulse (Ratatui) |
+| Property | Soma Desktop (GPUI) | Soma TUI (Ratatui) |
 |---|---|---|
 | Layout | Project header (name, host, description link), saved filter chips, project-defined workflow summary, List/Board view switch | Project picker list with active filter summary line and explicit `Clear filters` action |
 | Entry | Sidebar pinned project or `⌘K` | Navigation picker or `:project <name>` |
@@ -301,13 +301,13 @@ Acknowledge only through the last displayed event. A later update keeps the grou
 
 ### 6.4 Board and List
 
-Show ID, title, status, assignee, priority and due date in that order. Move trailing fields into detail as space contracts. In Oxi use 280 pt minimum lanes with 12 pt gaps.
+Show ID, title, status, assignee, priority and due date in that order. Move trailing fields into detail as space contracts. In Soma Desktop use 280 pt minimum lanes with 12 pt gaps.
 
-In Pulse measure the usable Collection width `W` after allocating other panes, dividers and any reserved gutters. Each lane needs at least 28 cells including its markers and padding. Separate adjacent lanes by one cell. Below 57 cells show only the selected lane with neighbor counts. At 57 cells two lanes fit (`28 + 1 + 28`). Show up to `floor((W + 1) / 29)` lanes in workflow order, keeping the selected lane visible. Shorten or omit neighbor names to keep counts visible.
+In Soma TUI measure the usable Collection width `W` after allocating other panes, dividers and any reserved gutters. Each lane needs at least 28 cells including its markers and padding. Separate adjacent lanes by one cell. Below 57 cells show only the selected lane with neighbor counts. At 57 cells two lanes fit (`28 + 1 + 28`). Show up to `floor((W + 1) / 29)` lanes in workflow order, keeping the selected lane visible. Shorten or omit neighbor names to keep counts visible.
 
 In both clients, Left and Right retain the nearest row or focus an empty lane heading. A dropped card and Move use the same review showing destination, assignee and side effects. On revision conflict show the server state and require a new choice. Offer Reveal if a confirmed move takes the issue out of the current filter.
 
-| Property | Oxi (GPUI) | Pulse (Ratatui) |
+| Property | Soma Desktop (GPUI) | Soma TUI (Ratatui) |
 |---|---|---|
 | Layout | List: virtualized rows (`32 pt` min height). Board: workflow-ordered lanes matching project config. Drag-and-drop AND equivalent `m` Move picker | List: table rows with ID, title, status, assignee. Board: adjacent lanes when `W ≥ 57`. Below 57 cells show one lane with neighbor counts, for example `← (2) \| [in_progress (1)] \| (0) →` |
 | Entry | Project view or `v` toggle between List and Board | Same |
@@ -320,7 +320,7 @@ In both clients, Left and Right retain the nearest row or focus an empty lane he
 
 Create opens a sheet or full editor with project, optional parent and stage, title, description, status and assignee. Require a title unless the server offers derivation. Show priority, labels and dates under properties. Default to unassigned unless an explicit project default is shown. Distinguish Save from Create and start. Preview assignment and any dispatching mentions, including destination host. A cross-host handoff shows both source and destination and links the resulting issue on receipt.
 
-| Property | Oxi (GPUI) | Pulse (Ratatui) |
+| Property | Soma Desktop (GPUI) | Soma TUI (Ratatui) |
 |---|---|---|
 | Layout | Editable title/description/status/assignee, parent breadcrumb, ordered staged children (`stage N`), threaded activity comments, and collapsible live run log (`mono 12/18 pt`) | Stacked detail sections (header/metadata, description, parent & children, threads) with drill-down into threads and full-pane live log with explicit `[FOLLOW]` / `[PAUSED +N]` indicator |
 | Entry | `Return` from Inbox, List, Board, or `⌘K` | `Return` from Inbox, List, Board, or `:OOS-4` |
@@ -332,7 +332,7 @@ Create opens a sheet or full editor with project, optional parent and stage, tit
 
 Key drafts by account, host, workspace, session and thread. Keep the recipient and reply parent above the composer. Distinguish sending, delivered, failed and unknown receipt. Offer retry only after confirming failure. Never copy text into another target or expose revoked content.
 
-| Property | Oxi (GPUI) | Pulse (Ratatui) |
+| Property | Soma Desktop (GPUI) | Soma TUI (Ratatui) |
 |---|---|---|
 | Layout | Session list, live transcript, thread side pane, and multi-line compose box with **persistent draft per target session/thread** | Session picker, scrollable transcript, and explicit `COMPOSE` mode (`Return` = newline, `Ctrl-G` = send) |
 | Entry | Sidebar → `Chat` or `⌘K` | Navigation → `Chat` or `:chat` |
@@ -342,7 +342,7 @@ Key drafts by account, host, workspace, session and thread. Keep the recipient a
 
 ### 6.7 Squads and Agents
 
-| Property | Oxi (GPUI) | Pulse (Ratatui) |
+| Property | Soma Desktop (GPUI) | Soma TUI (Ratatui) |
 |---|---|---|
 | Layout | Roster rows showing name, squad, availability state, host, declared capabilities, and assignment preview before dispatching work | Searchable roster list; inspect full target details (host, availability, capabilities) before confirming dispatch |
 | Entry | Sidebar → `Squads` or assignee picker | Navigation → `Squads` or `:squads` |
@@ -352,7 +352,7 @@ Key drafts by account, host, workspace, session and thread. Keep the recipient a
 
 ### 6.8 Approvals
 
-| Property | Oxi (GPUI) | Pulse (Ratatui) |
+| Property | Soma Desktop (GPUI) | Soma TUI (Ratatui) |
 |---|---|---|
 | Layout | Review sheet (floating `10 pt` radius) displaying requester, host, requested action, scope, consequences, expiry countdown, and explicit Approve / Deny / Defer controls | Full-page review view displaying the exact same fields and explicit decision controls |
 | Entry | User clicks pending approval indicator, opens from Inbox/Sidebar, or jumps via `⌘K` — **never auto-steals focus mid-typing** | User opens from queue/navigation (`:approvals`) — **never steals focus mid-typing** |
@@ -403,9 +403,9 @@ Clients never reach directly into daemon storage or infer permissions locally.
 
 ## 9. Worked Layouts (`OOS-4`)
 
-The same issue (`OOS-4: Deep dive: Apple-grade native design & interaction spec for Oxi (GPUI) and Pulse (Ratatui)`) is shown across all five target viewports below.
+The same issue (`OOS-4: Deep dive: Apple-grade native design & interaction spec for Soma Desktop (GPUI) and Soma TUI (Ratatui)`) is shown across all five target viewports below.
 
-### 9.1 Oxi — `1440 × 900 pt` (3-pane docked)
+### 9.1 Soma Desktop — `1440 × 900 pt` (3-pane docked)
 
 ```text
 +------------------------------------------------------------------------------------------------------+
@@ -421,7 +421,7 @@ The same issue (`OOS-4: Deep dive: Apple-grade native design & interaction spec 
 |  * Approvals  (1) |   | v [adversarial_review] (0)                |   |------------------------------|
 |                   |   |   (drop or press m to move)               |   | Description                  |
 | Pinned Projects   |   |                                           |   | Canonical Phase 3 design     |
-|  # soma           |   | v [in_review] (0)                         |   | contract for Oxi & Pulse.    |
+|  # soma           |   | v [in_review] (0)                         |   | contract for Soma clients.   |
 |                   |   |                                           |   |------------------------------|
 |                   |   |                                           |   | Run Log [FOLLOW] (collapse)  |
 |                   |   |                                           |   | 15:34 checkout odonckers/soma|
@@ -431,7 +431,7 @@ Math: 232 (sidebar) + 1 (divider) + 846 (collection) + 1 (divider) + 360 (inspec
       48 (toolbar) + 852 (content) = 900 pt tall.
 ```
 
-### 9.2 Oxi — `800 × 600 pt` (2-pane in-place detail)
+### 9.2 Soma Desktop — `800 × 600 pt` (2-pane in-place detail)
 
 Because `800 < 1014 pt` (`232 + 1 + 420 + 1 + 360`), the docked Inspector collapses and `OOS-4` opens **in place** inside the `567 pt` primary pane with a Back control returning focus/scroll to the list row.
 
@@ -445,7 +445,7 @@ Because `800 < 1014 pt` (`232 + 1 + 420 + 1 + 360`), the docked Inspector collap
 | Workspace: soma |   | Status: in_progress   Assignee: Kit            |
 |  * Inbox    (2) |   |------------------------------------------------|
 |  * Chat     (1) |   | Canonical Phase 3 contract at                  |
-|  * Squads       |   | docs/design/oxi-pulse.md                       |
+|  * Squads       |   | docs/design/soma-clients.md                    |
 |  * Approvals(1) |   |------------------------------------------------|
 |                 |   | Activity Thread (2)  |  Run Log [FOLLOW]       |
 | Pinned          |   | 15:34 Clara: PASS for triage                   |
@@ -457,7 +457,7 @@ Math: 232 (sidebar) + 1 (divider) + 567 (in-place detail) = 800 pt wide.
 
 *(Below `653 pt` wide, the `232 pt` sidebar collapses into an overlay drawer.)*
 
-### 9.3 Pulse — `120 × 36` cells (3-pane wide)
+### 9.3 Soma TUI — `120 × 36` cells (3-pane wide)
 
 Header, divider, and key bar lines are exact **120** display columns (`header` and `divider` split into exact `[22, 54, 42]`, `22 + 1 + 54 + 1 + 42 = 120`). Body rows split into **`[22, 54, ≤42]`** (trailing blank inspector cells are omitted to avoid trailing whitespace). Focus (`>`) sits at col 0 and selection (`*`) at col 1 inside the collection pane (`>*OOS-4`).
 
@@ -480,7 +480,7 @@ Pinned                | in_review (0)                                        | K
 
 *(Middle panes expand vertically to fill all 36 rows; row 1 is the header and row 36 is the contextual key bar.)*
 
-### 9.4 Pulse — `80 × 24` cells (1-pane stack)
+### 9.4 Soma TUI — `80 × 24` cells (1-pane stack)
 
 Divider and bar lines are exact **80** display columns. Focus (`>`) sits at col 0 and selection (`*`) at col 1 (`>*Thread (2)`).
 
@@ -492,7 +492,7 @@ ID:       OOS-4     Parent: none     Children: 0     Host: local
 Status: in_progress (todo > in_progress > adversarial_review > in_review > done)
 
 Summary:
-  Canonical Phase 3 contract for Oxi (GPUI) and Pulse (Ratatui).
+  Canonical Phase 3 contract for Soma Desktop (GPUI) and Soma TUI (Ratatui).
 
 Sections:
 >*Thread (2)           - Latest: Clara (PASS for triage)
@@ -502,7 +502,7 @@ Sections:
 :cmd  Esc:back  Enter:open  m:move  g:nav  ?:help               [80x24 | Online]
 ```
 
-### 9.5 Pulse — `60 × 16` cells (compact)
+### 9.5 Soma TUI — `60 × 16` cells (compact)
 
 Divider and bar lines are exact **60** display columns. Focus (`>`) sits at col 0 and selection (`*`) at col 1 (`>*Thread (2)`).
 
@@ -510,7 +510,7 @@ Divider and bar lines are exact **60** display columns. Focus (`>`) sits at col 
 local/oos  OOS-4 [in_progress]  Kit       [COMPACT | Online]
 ------------------------------------------------------------
 Apple-grade native design & interaction spec
-for Oxi (GPUI) and Pulse (Ratatui).
+for Soma Desktop (GPUI) and Soma TUI (Ratatui).
 
 >*Thread (2)        Latest: Clara triage PASS
   Run Log [FOLLOW]  15:35 contrast PASS
@@ -523,21 +523,21 @@ for Oxi (GPUI) and Pulse (Ratatui).
 
 ## 10. Phase 3 Walkthrough and Verification Matrix
 
-### 10.1 Repeatable Walkthrough (Run on Both Oxi and Pulse)
+### 10.1 Repeatable Walkthrough (Run on Both Soma Desktop and Soma TUI)
 
 1. **Grouped notification:** Open `Inbox`, confirm multiple updates for one issue are grouped into one row with an unread marker. Toggle read/unread explicitly, open the issue, then press `Esc`/Back.
    - *Assert:* Focus and scroll return to the exact same grouped Inbox row; no unrelated row was marked read.
 2. **List → Board switch:** Open project `soma`, apply a filter, select a staged child issue, and press `v`.
    - *Assert:* Lanes follow project-defined workflow order; active filter and selected child ID remain selected across the switch.
-   - **Pulse at `120×36`** — Switch List → Board with the inspector open. Verify the same selected child and active filter, one lane with neighbor counts in the 54-cell Collection, and both dividers fixed at columns 23 and 78 (one-based). The sidebar and inspector remain 22 and 42 cells wide. With two or more workflow statuses and no reserved gutters, resize to `122×36` then `123×36`. Expect one lane at 56 cells and two at 57.
-3. **Move selected child:** Press `m` (or drag in Oxi) on the selected child toward a status that triggers a run.
+   - **Soma TUI at `120×36`** — Switch List → Board with the inspector open. Verify the same selected child and active filter, one lane with neighbor counts in the 54-cell Collection, and both dividers fixed at columns 23 and 78 (one-based). The sidebar and inspector remain 22 and 42 cells wide. With two or more workflow statuses and no reserved gutters, resize to `122×36` then `123×36`. Expect one lane at 56 cells and two at 57.
+3. **Move selected child:** Press `m` (or drag in Soma Desktop) on the selected child toward a status that triggers a run.
    - *Assert:* A run-start warning appears before committing; cancelling with `Esc` causes zero unintended dispatches.
 4. **Live run log & scroll-back:** Start or inspect a live run log at the tail (`[FOLLOW]`). Scroll up by ≥ 3 lines while new events arrive.
    - *Assert:* Viewport anchor stays frozen; new-event counter increments; individual log lines do not animate; explicit resume returns to tail and clears the counter.
 5. **Reconnect with duplicate events:** Drop and restore the daemon stream while replaying 2 already-seen event IDs and omitting 1 sequence number.
    - *Assert:* Duplicate events are deduplicated (zero duplicate rows); the missing range displays an inline gap indicator; run completion does not silently change issue status.
 6. **Draft preservation & lost-ack send:** Open `Chat`, type a multi-line reply (`Return` inserts newline), fail the send or switch to another session and switch back. Then simulate a send whose server write succeeds while its acknowledgement is lost.
-   - *Assert:* Draft text is preserved intact across target switches and rejected writes; `⌘Return` (Oxi) or `Ctrl-G` (Pulse) is required to send; the lost-acknowledgement scenario yields **exactly one** delivered message (via operation-ID retry or reconciliation/unknown-delivery notice).
+   - *Assert:* Draft text is preserved intact across target switches and rejected writes; `⌘Return` (Soma Desktop) or `Ctrl-G` (Soma TUI) is required to send; the lost-acknowledgement scenario yields **exactly one** delivered message (via operation-ID retry or reconciliation/unknown-delivery notice).
 7. **Squad inspection:** Open `Squads`, search and inspect an agent/squad's host, availability, and capabilities without dispatching.
    - *Assert:* Preview clearly identifies the target and causes zero unintended dispatches.
 8. **Approval flow (expired, valid, and delayed acknowledgement):** While typing in Chat, have an approval arrive. Open it explicitly: first inspect an expired approval, then open a valid approval, dismiss once with `Esc` before submitting, reopen, and submit once (double-clicking/double-pressing rapidly). Also test pressing `Esc` **after** submission while `somad`'s acknowledgement is delayed.
@@ -547,12 +547,12 @@ for Oxi (GPUI) and Pulse (Ratatui).
 
 Because this checkout is spec-only (no native client code exists yet), every Phase 3 implementation PR must attach real runtime proof:
 
-- **Oxi (macOS GPUI window):**
+- **Soma Desktop (macOS GPUI window):**
   - Captures at **1× and 2×** scale in both **light and dark** modes.
   - Captures with **Reduce Transparency** and **Reduce Motion** enabled.
   - Measured contrast check on actual composited layers (**≥ 4.5:1** text, **≥ 3.0:1** controls/focus).
   - Keyboard traversal transcript covering `⌘K`, `Tab`/`Shift-Tab`, `c`/`m`/`v`, `Esc`, and approval safety assertions.
-- **Pulse (real PTY running Ratatui):**
+- **Soma TUI (real PTY running Ratatui):**
   - Captures at **`120×36`**, **`119×36`** (Standard fallback), **`80×24`**, **`80×23`** (Compact fallback), **`60×16`**, and an undersized frame (e.g., `50×12`).
   - Live resize test confirming no panics, no broken UTF-8/grapheme splits, and preserved IDs.
   - Captures in **`NO_COLOR=1`** and **ASCII** fallback modes.
