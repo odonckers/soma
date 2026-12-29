@@ -1,0 +1,319 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PrimeAnswer",
+  "description": "Priming response returned by `engramd`.",
+  "type": "object",
+  "properties": {
+    "context_hash": {
+      "type": "string"
+    },
+    "cued": {
+      "$ref": "#/$defs/RenderedLayer"
+    },
+    "decision_id": {
+      "$ref": "#/$defs/DecisionId"
+    },
+    "left_out": {
+      "$ref": "#/$defs/LeftOutCounts"
+    },
+    "policy_version": {
+      "type": "string"
+    },
+    "recent": {
+      "$ref": "#/$defs/RenderedLayer"
+    },
+    "standing": {
+      "$ref": "#/$defs/StandingLayer"
+    },
+    "token_estimate": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "standing",
+    "cued",
+    "recent",
+    "left_out",
+    "token_estimate",
+    "decision_id",
+    "context_hash",
+    "policy_version"
+  ],
+  "$defs": {
+    "DecisionId": {
+      "description": "Identifies a priming decision record in `engramd`'s audit log.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "LeftOutCounts": {
+      "description": "Counts of memories that passed read checks (M1) but did not fit the layer budget.",
+      "type": "object",
+      "properties": {
+        "cued": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "recent": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "standing": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "standing",
+        "cued",
+        "recent"
+      ]
+    },
+    "MemoryId": {
+      "description": "Identifies a durable memory record in `engramd`.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "MindScope": {
+      "description": "Mind scope in `engramd` (matching legacy Priming mind isolation).",
+      "oneOf": [
+        {
+          "description": "A human owner's private mind.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "person"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "A single agent's mind (slug or UUID string).",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "agent"
+            }
+          },
+          "required": [
+            "kind",
+            "id"
+          ]
+        },
+        {
+          "description": "A shared project mind.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "project"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "name"
+          ]
+        },
+        {
+          "description": "A shared organization mind.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "organization"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "name"
+          ]
+        }
+      ]
+    },
+    "PrimeItem": {
+      "description": "Single memory item returned inside a `PrimeAnswer` layer.",
+      "type": "object",
+      "properties": {
+        "change": {
+          "description": "Optional supersession note shown inside `<change>...</change>`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "content": {
+          "description": "Unescaped memory text presented to the model.",
+          "type": "string"
+        },
+        "id": {
+          "description": "Memory UUID.",
+          "$ref": "#/$defs/MemoryId"
+        },
+        "kind": {
+          "description": "Memory kind (for example, `fact`, `episode`, `intent`, `trait`).",
+          "type": "string"
+        },
+        "overdue": {
+          "description": "True only for an `intent` whose `valid_to` has passed.",
+          "type": "boolean"
+        },
+        "ref": {
+          "description": "Unique lowercase hex prefix (>= 8 chars) cited by the model.",
+          "type": "string"
+        },
+        "source": {
+          "description": "Provenance metadata.",
+          "$ref": "#/$defs/PrimeItemSource"
+        },
+        "tokens": {
+          "description": "UTF-16 code unit token estimate of the rendered `<memory>` block.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "valid_to": {
+          "description": "Optional expiration / due date (`intent`).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "why": {
+          "description": "Selection rationale (`matches_event`, `open_promise`, `pinned`, etc.).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "ref",
+        "kind",
+        "content",
+        "why",
+        "source",
+        "overdue",
+        "tokens"
+      ]
+    },
+    "PrimeItemSource": {
+      "description": "Provenance metadata for a primed memory item.",
+      "type": "object",
+      "properties": {
+        "author": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MindScope"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "recorded_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "source_trust": {
+          "type": "string"
+        },
+        "source_type": {
+          "type": "string"
+        },
+        "written_by": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "source_type",
+        "source_trust",
+        "recorded_at",
+        "written_by"
+      ]
+    },
+    "RenderedLayer": {
+      "description": "Cued or recent layer response.",
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PrimeItem"
+          }
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "text",
+        "items"
+      ]
+    },
+    "StandingLayer": {
+      "description": "Standing layer response (supports hash-based omission when unchanged).",
+      "type": "object",
+      "properties": {
+        "hash": {
+          "type": "string"
+        },
+        "items": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/PrimeItem"
+          }
+        },
+        "text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "unchanged": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "hash",
+        "unchanged"
+      ]
+    },
+    "Timestamp": {
+      "description": "RFC 3339 UTC timestamp string (for example, `2026-12-29T20:00:00Z`).",
+      "type": "string"
+    }
+  }
+}

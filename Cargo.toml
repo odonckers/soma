@@ -7,8 +7,8 @@ members = [
     "crates/soma-client",
     "crates/engram-client",
     "crates/heme",
-    "apps/oxi",
-    "apps/pulse",
+    "apps/desktop",
+    "apps/tui",
 ]
 
 [workspace.package]
