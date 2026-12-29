@@ -455,7 +455,7 @@ Math: 232 (sidebar) + 1 (divider) + 567 (in-place detail) = 800 pt wide.
 
 ### 9.3 Pulse — `120 × 36` cells (3-pane wide)
 
-Header, divider and key bar span **120** display columns. Body lines omit trailing spaces in the final pane. After right-padding to 120 cells, splitting each pane row on `|` or `+` produces exact column widths **`[22, 54, 42]`** (`22 + 1 + 54 + 1 + 42 = 120`). Focus (`>`) sits at col 0 and selection (`*`) at col 1 inside the collection pane (`>*OOS-4`).
+Header, divider, and key bar lines are exact **120** display columns (`header` and `divider` split into exact `[22, 54, 42]`, `22 + 1 + 54 + 1 + 42 = 120`). Body rows split into **`[22, 54, ≤42]`** (trailing blank inspector cells are omitted to avoid trailing whitespace). Focus (`>`) sits at col 0 and selection (`*`) at col 1 inside the collection pane (`>*OOS-4`).
 
 ```text
 soma@local / oos      | Projects > soma  [List]  v:board  m:move             | OOS-4  [in_progress]  Kit        [BROWSE]
