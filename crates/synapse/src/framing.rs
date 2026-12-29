@@ -191,6 +191,56 @@ impl FrameDecoder {
         self.buf.len()
     }
 
+    /// Buffers bytes up to the end of the **single** next frame and returns the
+    /// unread trailing slice.
+    ///
+    /// Validates the frame header before copying its payload. Use this during
+    /// the pre-auth handshake phase so a coalesced post-auth frame larger than
+    /// [`MAX_HELLO_BYTES`] stays unread until the caller consumes `hello` and
+    /// switches limits via [`Self::set_max_len`].
+    pub fn push_one<'a>(&mut self, bytes: &'a [u8]) -> Result<&'a [u8], FrameError> {
+        if self.buf.len() >= 4 {
+            let hdr = [self.buf[0], self.buf[1], self.buf[2], self.buf[3]];
+            let len = usize::try_from(u32::from_be_bytes(hdr)).map_err(|_| {
+                FrameError::FrameTooLarge {
+                    len: usize::MAX,
+                    max_len: self.max_len,
+                }
+            })?;
+            let _ = validate_len(len, self.max_len)?;
+            let total = 4usize.checked_add(len).ok_or(FrameError::FrameTooLarge {
+                len,
+                max_len: self.max_len,
+            })?;
+            if self.buf.len() >= total {
+                return Ok(bytes);
+            }
+            let need = total - self.buf.len();
+            let take = need.min(bytes.len());
+            self.buf.extend_from_slice(&bytes[..take]);
+            return Ok(&bytes[take..]);
+        }
+
+        let need_hdr = 4 - self.buf.len();
+        if bytes.len() < need_hdr {
+            self.buf.extend_from_slice(bytes);
+            return Ok(&bytes[bytes.len()..]);
+        }
+        let mut hdr = [0u8; 4];
+        let existing = self.buf.len();
+        hdr[..existing].copy_from_slice(&self.buf);
+        hdr[existing..4].copy_from_slice(&bytes[..need_hdr]);
+        let len =
+            usize::try_from(u32::from_be_bytes(hdr)).map_err(|_| FrameError::FrameTooLarge {
+                len: usize::MAX,
+                max_len: self.max_len,
+            })?;
+        let _ = validate_len(len, self.max_len)?;
+        let take_body = len.min(bytes.len() - need_hdr);
+        self.buf.extend_from_slice(&bytes[..need_hdr + take_body]);
+        Ok(&bytes[need_hdr + take_body..])
+    }
+
     /// Appends raw transport bytes into the decoder buffer.
     ///
     /// Walks every frame header reachable across `self.buf` + `bytes` and

@@ -44,7 +44,7 @@ Every frame is a 4-byte unsigned big-endian payload length followed by that exac
 
 - **Pre-auth limit (`MAX_HELLO_BYTES`)**: `4,096` bytes (4 KiB).
 - **Post-auth limit (`MAX_FRAME_BYTES`)**: `16,777,216` bytes (16 MiB).
-- **Pre-allocation validation**: Receivers MUST reject `len == 0` and `len > max_len` **before** allocating or copying payload memory (`FrameDecoder::push` returns `FrameError` on an invalid header prefix).
+- **Pre-allocation validation**: Receivers MUST reject `len == 0` and `len > max_len` **before** allocating or copying payload memory (`FrameDecoder::push` validates every reachable frame header in the chunk before copying; during the pre-auth phase, callers use `FrameDecoder::push_one` to consume `hello` without validating trailing post-auth bytes against `MAX_HELLO_BYTES`, switch limits via `set_max_len`, and then feed the returned remainder into `push`).
 - **Unknown frame isolation**: After validating frame length and receiving the full payload, decoders MUST drain the offending frame even if JSON decoding encounters an unknown variant so subsequent valid frames on the connection remain readable.
 - **Integer fidelity**: `RequestId`, `SubscriptionId`, and `Sequence` are serialized as JSON integers carrying full `u64` range.
 

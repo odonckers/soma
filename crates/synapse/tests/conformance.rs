@@ -1211,3 +1211,184 @@ fn engram_head_event_and_prime_response_round_trip() {
         prime_srv
     );
 }
+
+#[test]
+fn handshake_chunking_with_push_one() {
+    let server = SomadServerFrame::Hello(sample_server_hello(ServiceKind::Somad));
+    let start = encode_frame(&server, MAX_HELLO_BYTES).unwrap();
+    let mut body = br#"{"frame":"ping","nonce":9}"#.to_vec();
+    body.resize(MAX_HELLO_BYTES + 1, b' ');
+    let mut next = u32::try_from(body.len()).unwrap().to_be_bytes().to_vec();
+    next.extend(body);
+    let wire = [start.as_slice(), next.as_slice()].concat();
+
+    for split in [start.len(), start.len() + 3, start.len() + 4, wire.len()] {
+        let mut dec = FrameDecoder::new(MAX_HELLO_BYTES);
+        let rest = dec.push_one(&wire[..split]).unwrap();
+        assert!(matches!(
+            dec.try_next::<SomadServerFrame>().unwrap(),
+            Some(SomadServerFrame::Hello(_))
+        ));
+        dec.set_max_len(MAX_FRAME_BYTES);
+        dec.push(rest).unwrap();
+        dec.push(&wire[split..]).unwrap();
+        assert!(matches!(
+            dec.try_next::<SomadServerFrame>().unwrap(),
+            Some(SomadServerFrame::Ping(PingFrame { nonce: 9 }))
+        ));
+    }
+}
+
+#[test]
+fn cursor_binding_invalidation_matrix() {
+    let mut hello = sample_server_hello(ServiceKind::Somad);
+    let fp = CertFingerprint::parse(&"a".repeat(64)).unwrap();
+    let base = CursorBinding {
+        service: hello.service,
+        host_id: hello.server.host_id,
+        log_id: hello.log_id,
+        tls_fingerprint: Some(fp.clone()),
+        role: hello.role.clone(),
+        principal: hello.visibility.principal_id.clone(),
+        sequence: Sequence(42),
+    };
+    assert_eq!(
+        validate_client_resume(&base, &hello, Some(&fp)),
+        ClientResumeDecision::Resume
+    );
+    for other in [
+        CursorBinding {
+            service: ServiceKind::Engramd,
+            ..base.clone()
+        },
+        CursorBinding {
+            host_id: HostId::new_v4(),
+            ..base.clone()
+        },
+        CursorBinding {
+            principal: "person:other".to_owned(),
+            ..base.clone()
+        },
+        CursorBinding {
+            role: ConnectionRole::Observer,
+            ..base.clone()
+        },
+        CursorBinding {
+            tls_fingerprint: Some(CertFingerprint::parse(&"b".repeat(64)).unwrap()),
+            ..base.clone()
+        },
+    ] {
+        assert_eq!(
+            validate_client_resume(&other, &hello, Some(&fp)),
+            ClientResumeDecision::DiscardAllAndSnapshot
+        );
+    }
+    assert_eq!(
+        validate_client_resume(&base, &hello, None),
+        ClientResumeDecision::DiscardAllAndSnapshot
+    );
+    hello.high_water = None;
+    assert_eq!(
+        validate_client_resume(&base, &hello, Some(&fp)),
+        ClientResumeDecision::SnapshotOnly
+    );
+}
+
+#[test]
+fn remaining_top_level_frame_variants_round_trip() {
+    macro_rules! check {
+        ($ty:ty, $val:expr) => {{
+            let original: $ty = $val;
+            let json = serde_json::to_string(&original).unwrap();
+            assert_eq!(serde_json::from_str::<$ty>(&json).unwrap(), original);
+            let wire = encode_frame(&original, MAX_FRAME_BYTES).unwrap();
+            let (decoded, used) = decode_frame::<$ty>(&wire, MAX_FRAME_BYTES).unwrap();
+            assert_eq!(used, wire.len());
+            assert_eq!(decoded, original);
+        }};
+    }
+    check!(
+        SomadClientFrame,
+        SomadClientFrame::Hello(sample_client_hello(ServiceKind::Somad))
+    );
+    check!(
+        SomadServerFrame,
+        SomadServerFrame::Hello(sample_server_hello(ServiceKind::Somad))
+    );
+    check!(
+        EngramClientFrame,
+        EngramClientFrame::Hello(sample_client_hello(ServiceKind::Engramd))
+    );
+    check!(
+        EngramServerFrame,
+        EngramServerFrame::Hello(sample_server_hello(ServiceKind::Engramd))
+    );
+    check!(
+        SomadServerFrame,
+        SomadServerFrame::Subscribed {
+            id: RequestId(1),
+            ack: SubscribedAck {
+                subscription_id: SubscriptionId(3),
+                resumed: false,
+            },
+        }
+    );
+    check!(
+        SomadServerFrame,
+        SomadServerFrame::Pong(PongFrame { nonce: 9 })
+    );
+    check!(
+        EngramClientFrame,
+        EngramClientFrame::Ping(PingFrame { nonce: 9 })
+    );
+    check!(
+        EngramClientFrame,
+        EngramClientFrame::Pong(PongFrame { nonce: 9 })
+    );
+    check!(
+        EngramServerFrame,
+        EngramServerFrame::Ping(PingFrame { nonce: 9 })
+    );
+    check!(
+        EngramServerFrame,
+        EngramServerFrame::Pong(PongFrame { nonce: 9 })
+    );
+    check!(
+        EngramServerFrame,
+        EngramServerFrame::Unsubscribed {
+            id: RequestId(2),
+            ack: UnsubscribedAck {
+                subscription_id: SubscriptionId(3),
+            },
+        }
+    );
+    check!(
+        EngramServerFrame,
+        EngramServerFrame::Snapshot(SnapshotEnvelope {
+            subscription_id: SubscriptionId(3),
+            at_sequence: None,
+            body: synapse::engram::EngramSnapshot::Docs {
+                mounts: Vec::new(),
+                folders: Vec::new(),
+                docs: Vec::new(),
+            },
+        })
+    );
+    check!(
+        EngramServerFrame,
+        EngramServerFrame::Resync(ResyncFrame {
+            subscription_id: SubscriptionId(3),
+            reason: ResyncReason::Behind,
+            high_water: Some(Sequence(8)),
+        })
+    );
+    check!(
+        EngramServerFrame,
+        EngramServerFrame::Error(ErrorFrame::request(
+            RequestId(1),
+            ErrorCode::NotFound,
+            "missing",
+            false,
+        ))
+    );
+}
