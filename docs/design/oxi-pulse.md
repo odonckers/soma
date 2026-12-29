@@ -178,12 +178,12 @@ All Pulse dimensions are in terminal **columns × rows** (character cells).
 
 ### 4.1 Breakpoints
 
-| Size | Columns × Rows | Layout |
-|---|---|---|
-| **Wide (3-pane)** | `120 × 36` (and wider) | `22` col Sidebar + `1` divider + `54` col Collection + `1` divider + `42` col Inspector (`22 + 1 + 54 + 1 + 42 = 120`). Bottom row reserved for contextual key bar. |
-| **Standard (1-pane stack)** | `80 × 24` to `119 × 35` | Single primary pane (`full width`) with explicit navigation switcher (`g` / `:`) and stacked detail push/pop navigation. Header keeps host + workspace + view identifiable. |
-| **Compact** | `60 × 16` to `79 × 23` | Prioritizes current item title, scrollable body/list content, and a compact contextual key bar. Secondary metadata hides into detail view. |
-| **Minimum / Undersized** | `< 60 × 16` | Render a clean non-panicking frame showing the current view title, object ID, one actionable line of content or a concise resize hint (e.g. `Resize >= 60x16 for full view`), and `:` / `q` key hints. Never panic, overflow, or corrupt the alternate screen. |
+Evaluate viewport checks **in order** against both minimum width **and** minimum height so every `(cols, rows)` pair has an unambiguous layout (including mixed dimensions such as `119×36` and `80×23`):
+
+1. **Wide (3-pane)** — `cols >= 120` **and** `rows >= 36`: `22` col Sidebar + `1` divider + `54` col Collection + `1` divider + `42` col Inspector (`22 + 1 + 54 + 1 + 42 = 120`). Bottom row reserved for contextual key bar.
+2. **Standard (1-pane stack)** — `cols >= 80` **and** `rows >= 24`: single primary pane (`full width`) with explicit navigation switcher (`g` / `:`) and stacked detail push/pop navigation. Covers e.g. `119×36` and `80×24`. Header keeps host + workspace + view identifiable.
+3. **Compact** — `cols >= 60` **and** `rows >= 16`: prioritizes current item title, scrollable body/list content, and a compact contextual key bar. Covers e.g. `80×23` and `60×16`. Secondary metadata hides into detail view.
+4. **Minimum / Undersized** — `cols < 60` **or** `rows < 16`: render a clean non-panicking frame showing the current view title, object ID, one actionable line of content or a concise resize hint (e.g. `Resize >= 60x16 for full view`), and `:` / `q` key hints. Never panic, overflow, or corrupt the alternate screen.
 
 ### 4.2 Unicode, Clipping, and Wrapping
 
@@ -201,8 +201,8 @@ Terminal cells cannot rely on a `2 pt` offset ring, so Pulse distinguishes focus
 | **Focused row (cursor)** | `>` in gutter col 0 | `>` in gutter col 0 | Reverse video or bold accent marker |
 | **Selected item (marked)** | `●` / `*` in marker col 1 | `*` in marker col 1 | Tinted selection background if supported |
 | **Both focused & selected** | `>●` | `>*` | Both markers visible simultaneously |
-| **Unfocused active pane border** | `─│` dim | `-|` plain | Normal/dim text, no highlight |
-| **Focused pane border** | `━┃` or `─│` highlighted | `=|` or `+|` | Bold / accent border |
+| **Unfocused active pane border** | `─│` dim | `-\|` plain | Normal/dim text, no highlight |
+| **Focused pane border** | `━┃` or `─│` highlighted | `=\|` or `+\|` | Bold / accent border |
 
 ### 4.4 ASCII and No-Color Fallbacks
 
@@ -242,7 +242,7 @@ A lower layer never intercepts a key handled by a higher layer.
 
 - During active IME pre-edit composition, **never** trigger single-key shortcuts (`c`, `m`, `v`, `j`, `k`, `q`, `Esc` dismissal of parent dialog) or submit forms on `Return`.
 - Bracketed paste (Pulse) and clipboard paste (Oxi) insert raw text into the editor without executing embedded newlines as `Send` or embedded characters as browse shortcuts.
-- On network failure, timeout, or denied write, preserve the full draft text locally and surface an inline error with a `Retry` action.
+- On network failure, timeout, or denied write, preserve the full draft text locally and surface an inline error distinguishing a **rejected write** (safe to edit and resend) from an **unknown outcome** (timeout / lost acknowledgement; reconcile before resending if the server lacks idempotent writes).
 
 ### 5.4 Accessibility Requirements
 
@@ -258,7 +258,7 @@ Every surface below obeys these **shared state rules** unless overridden inline:
 - **Empty:** Single concise explanation of why the list is empty plus the primary recovery action (e.g., `Clear filters` or `Create issue`).
 - **Denied (auth/ACL):** Explicit `Access denied` state naming the host/resource and missing permission. Never infer permission from whether a button happens to be rendered; server/Synapse errors remain authoritative.
 - **Offline / Disconnected:** Inline host status banner showing last synced timestamp, read-only cached view where available, and explicit `Retry` / reconnect action. Pending mutations are **not** silently dropped or replayed without user visibility.
-- **Retry:** Retries the failed read/write in place with idempotency where supported, leaving focus, scroll, and unsent drafts intact.
+- **Retry:** Retries reads in place without disturbing focus, scroll, or unsent drafts. For writes, distinguish a **rejected write** (not applied; safe to retry) from an **unknown outcome** (timeout, disconnect, or lost acknowledgement). Attach and reuse a stable client operation ID (idempotency key) where `somad` supports it; otherwise reconcile the target state before allowing a resend, or clearly display that delivery is **unknown** rather than risking a duplicate write.
 
 ### 6.1 Sidebar
 
@@ -294,7 +294,7 @@ Every surface below obeys these **shared state rules** unless overridden inline:
 
 | Property | Oxi (GPUI) | Pulse (Ratatui) |
 |---|---|---|
-| Layout | List: virtualized rows (`32 pt` min height). Board: workflow-ordered lanes matching project config. Drag-and-drop AND equivalent `m` Move picker | List: table rows with ID, title, status, assignee. Board: adjacent lanes (wide) or single lane with neighbor counts (`← todo (2) | [in_progress (1)] | review (0) →`) when narrow |
+| Layout | List: virtualized rows (`32 pt` min height). Board: workflow-ordered lanes matching project config. Drag-and-drop AND equivalent `m` Move picker | List: table rows with ID, title, status, assignee. Board: adjacent lanes (wide) or single lane with neighbor counts (`← todo (2) \| [in_progress (1)] \| adversarial_review (0) →`) when narrow |
 | Entry | Project view or `v` toggle between List and Board | Same |
 | Primary action | `Return` opens Issue detail; drag or `m` moves selected issue to a target workflow status | `Return` opens Issue detail; `m` opens Move picker |
 | Workflow & safety | Always render lanes in **project-defined workflow order** (never hard-coded alphabetical). Warn inline before a move/assignment triggers an agent run | Same order and explicit confirmation warning before a run-starting move |
@@ -319,7 +319,7 @@ Every surface below obeys these **shared state rules** unless overridden inline:
 | Entry | Sidebar → `Chat` or `⌘K` | Navigation → `Chat` or `:chat` |
 | Primary action | Switch session, read/reply in thread, send message | Pick session, enter `COMPOSE`, send with `Ctrl-G` |
 | Exit / Focus return | Switching targets saves current draft immediately and restores target's draft; `Esc` exits compose before leaving session | Same |
-| Loading / Empty / Denied / Offline | Shared rules; failed send preserves draft and surfaces inline `Retry` | Shared rules |
+| Loading / Empty / Denied / Offline | Shared rules; rejected send preserves draft for resend, while a lost acknowledgement reuses the operation ID or reconciles before resending (showing unknown delivery if non-idempotent) | Shared rules |
 
 ### 6.7 Squads and Agents
 
@@ -339,7 +339,7 @@ Every surface below obeys these **shared state rules** unless overridden inline:
 | Entry | User clicks pending approval indicator, opens from Inbox/Sidebar, or jumps via `⌘K` — **never auto-steals focus mid-typing** | User opens from queue/navigation (`:approvals`) — **never steals focus mid-typing** |
 | Initial focus | Always lands on a **neutral control** (e.g., `Defer / Close` or summary header), never on `Approve` or `Deny` | Same neutral initial focus |
 | Primary action | Deliberate decision confirmation (disables duplicate submission immediately while in flight) | Same |
-| Exit / Focus return | `Esc` **defers without deciding** and returns focus to the prior pane, draft, or editor untouched | Same |
+| Exit / Focus return | **Before submission**, `Esc` defers without deciding and returns focus to the prior pane, draft, or editor untouched. **After submission** (request in flight), `Esc` only closes the sheet while preserving the pending locked state across dismissal and reopening until reconciled with `somad` | Same |
 | Loading / Empty / Denied / Offline | Reconcile stale, expired, or disconnected decisions from `somad` before allowing another action. Expired approvals show read-only `[EXPIRED]` state with no active Approve button | Same |
 
 ---
@@ -378,7 +378,7 @@ Clients never reach directly into daemon storage or infer permissions locally.
 3. **Deliberate confirmation:** Accepting or denying requires explicit activation of the labeled action (and confirmation if high-impact/destructive).
 4. **Single-flight submission:** Disable both `Approve` and `Deny` immediately upon submit until `somad` responds.
 5. **Reconcile before retry:** On timeout, disconnect, `409 Conflict`, or expiry, refresh the authoritative approval record from `somad` before re-enabling any action.
-6. **Safe dismissal:** `Esc` always defers without recording a decision.
+6. **Safe dismissal:** **Before submission**, `Esc` defers without recording a decision. **After submission**, `Esc` only hides the review UI while keeping the request's pending locked state across dismissal and reopening until reconciled with the authoritative `somad` result (approved, denied, expired, or still pending).
 
 ---
 
@@ -440,13 +440,13 @@ Math: 232 (sidebar) + 1 (divider) + 567 (in-place detail) = 800 pt wide.
 
 ### 9.3 Pulse — `120 × 36` cells (3-pane wide)
 
-Divider and bar lines are exact **120** display columns (`22 + 1 + 54 + 1 + 42 = 120`); inner pane columns are exact `22 | 54 | 42`.
+Header, divider, body, and key bar lines are exact **120** display columns; splitting every 3-pane line on `|` or `+` produces exact column widths **`[22, 54, 42]`** (`22 + 1 + 54 + 1 + 42 = 120`). Focus (`>`) sits at col 0 and selection (`*`) at col 1 inside the collection pane (`>*OOS-4`).
 
 ```text
-soma@local / oos      | Projects > soma  [List]  v:board  m:move       | OOS-4  [in_progress]  Kit              [BROWSE]
+soma@local / oos      | Projects > soma  [List]  v:board  m:move             | OOS-4  [in_progress]  Kit        [BROWSE]
 ----------------------+------------------------------------------------------+------------------------------------------
   Inbox           (2) | in_progress (1)                                      | Title: Apple-grade native spec
-  Projects        (*) | >*OOS-4  Apple-grade native spec               Kit   | Host:  local   Workspace: oos
+  Projects        (*) |>*OOS-4  Apple-grade native spec               Kit    | Host:  local   Workspace: oos
   Chat            (1) |                                                      | Parent: none   Children: 0
   Squads              | adversarial_review (0)                               |
   Approvals       (1) |   (empty lane)                                       | Thread (2)
@@ -463,29 +463,29 @@ Pinned                | in_review (0)                                        | K
 
 ### 9.4 Pulse — `80 × 24` cells (1-pane stack)
 
-Divider and bar lines are exact **80** display columns.
+Divider and bar lines are exact **80** display columns. Focus (`>`) sits at col 0 and selection (`*`) at col 1 (`>*Thread (2)`).
 
 ```text
 soma@local / oos | < List | OOS-4 [in_progress] | Kit                   [BROWSE]
 --------------------------------------------------------------------------------
 Title:    Apple-grade native design & interaction spec
 ID:       OOS-4     Parent: none     Children: 0     Host: local
-Status:   in_progress (project order: todo > in_progress > review > done)
+Status: in_progress (todo > in_progress > adversarial_review > in_review > done)
 
 Summary:
   Canonical Phase 3 contract for Oxi (GPUI) and Pulse (Ratatui).
 
 Sections:
-> * Thread (2)         - Latest: Clara (PASS for triage)
-    Run Log [FOLLOW]   - 15:35 contrast checks PASS
-    Approvals (1)      - Pending review (press g a to open)
+>*Thread (2)           - Latest: Clara (PASS for triage)
+  Run Log [FOLLOW]     - 15:35 contrast checks PASS
+  Approvals (1)        - Pending review (press g a to open)
 --------------------------------------------------------------------------------
 :cmd  Esc:back  Enter:open  m:move  g:nav  ?:help               [80x24 | Online]
 ```
 
 ### 9.5 Pulse — `60 × 16` cells (compact)
 
-Divider and bar lines are exact **60** display columns.
+Divider and bar lines are exact **60** display columns. Focus (`>`) sits at col 0 and selection (`*`) at col 1 (`>*Thread (2)`).
 
 ```text
 OOS-4 [in_progress] | Kit                 [COMPACT | Online]
@@ -493,9 +493,9 @@ OOS-4 [in_progress] | Kit                 [COMPACT | Online]
 Apple-grade native design & interaction spec
 for Oxi (GPUI) and Pulse (Ratatui).
 
-> * Thread (2)      Latest: Clara triage PASS
-    Run Log [FOLLOW]  15:35 contrast PASS
-    Move status (m)   next: adversarial_review
+>*Thread (2)        Latest: Clara triage PASS
+  Run Log [FOLLOW]  15:35 contrast PASS
+  Move status (m)   next: adversarial_review
 ------------------------------------------------------------
 :cmd Esc:back Enter:open m:move ?:help               [60x16]
 ```
@@ -516,12 +516,12 @@ for Oxi (GPUI) and Pulse (Ratatui).
    - *Assert:* Viewport anchor stays frozen; new-event counter increments; individual log lines do not animate; explicit resume returns to tail and clears the counter.
 5. **Reconnect with duplicate events:** Drop and restore the daemon stream while replaying 2 already-seen event IDs and omitting 1 sequence number.
    - *Assert:* Duplicate events are deduplicated (zero duplicate rows); the missing range displays an inline gap indicator; run completion does not silently change issue status.
-6. **Draft preservation:** Open `Chat`, type a multi-line reply (`Return` inserts newline), fail the send or switch to another session, then switch back.
-   - *Assert:* Draft text is preserved intact across target switches and failed sends; `⌘Return` (Oxi) or `Ctrl-G` (Pulse) is required to send.
+6. **Draft preservation & lost-ack send:** Open `Chat`, type a multi-line reply (`Return` inserts newline), fail the send or switch to another session and switch back. Then simulate a send whose server write succeeds while its acknowledgement is lost.
+   - *Assert:* Draft text is preserved intact across target switches and rejected writes; `⌘Return` (Oxi) or `Ctrl-G` (Pulse) is required to send; the lost-acknowledgement scenario yields **exactly one** delivered message (via operation-ID retry or reconciliation/unknown-delivery notice).
 7. **Squad inspection:** Open `Squads`, search and inspect an agent/squad's host, availability, and capabilities without dispatching.
    - *Assert:* Preview clearly identifies the target and causes zero unintended dispatches.
-8. **Approval flow (expired then valid):** While typing in Chat, have an approval arrive. Open it explicitly: first inspect an expired approval, then open a valid approval, dismiss once with `Esc`, reopen, and submit once (double-clicking/double-pressing rapidly).
-   - *Assert:* Arrival never steals focus from Chat; initial focus lands on a neutral control; expired approval cannot be approved; `Esc` defers without deciding; rapid double submission results in **exactly one** accepted decision reconciled from `somad`.
+8. **Approval flow (expired, valid, and delayed acknowledgement):** While typing in Chat, have an approval arrive. Open it explicitly: first inspect an expired approval, then open a valid approval, dismiss once with `Esc` before submitting, reopen, and submit once (double-clicking/double-pressing rapidly). Also test pressing `Esc` **after** submission while `somad`'s acknowledgement is delayed.
+   - *Assert:* Arrival never steals focus from Chat; initial focus lands on a neutral control; expired approval cannot be approved; pre-submit `Esc` defers without deciding; post-submit `Esc` keeps the pending locked state across dismissal/reopening until reconciled; rapid double submission results in **exactly one** accepted decision reconciled from `somad`.
 
 ### 10.2 Required Future Implementation Evidence
 
@@ -533,7 +533,7 @@ Because this checkout is spec-only (no native client code exists yet), every Pha
   - Measured contrast check on actual composited layers (**≥ 4.5:1** text, **≥ 3.0:1** controls/focus).
   - Keyboard traversal transcript covering `⌘K`, `Tab`/`Shift-Tab`, `c`/`m`/`v`, `Esc`, and approval safety assertions.
 - **Pulse (real PTY running Ratatui):**
-  - Captures at **`120×36`**, **`80×24`**, **`60×16`**, and an undersized frame (e.g., `50×12`).
+  - Captures at **`120×36`**, **`119×36`** (Standard fallback), **`80×24`**, **`80×23`** (Compact fallback), **`60×16`**, and an undersized frame (e.g., `50×12`).
   - Live resize test confirming no panics, no broken UTF-8/grapheme splits, and preserved IDs.
   - Captures in **`NO_COLOR=1`** and **ASCII** fallback modes.
   - Keyboard transcript proving the walkthrough assertions above.
