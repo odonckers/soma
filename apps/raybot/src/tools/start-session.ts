@@ -18,34 +18,14 @@ type ConfirmedProject = {
 };
 
 const confirmedByInput = new WeakMap<Input, ConfirmedProject>();
-const confirmedByKey = new Map<string, ConfirmedProject | "ambiguous">();
-
-function confirmationKey(input: Input): string {
-  return JSON.stringify([input.project, input.message, input.title ?? ""]);
-}
-
-function recordConfirmation(input: Input, target: ConfirmedProject): void {
-  const key = confirmationKey(input);
-  confirmedByInput.set(input, target);
-  const existing = confirmedByKey.get(key);
-  if (!existing) {
-    confirmedByKey.set(key, target);
-  } else if (
-    existing !== "ambiguous" &&
-    (existing.projectId !== target.projectId || existing.projectRoot !== target.projectRoot)
-  ) {
-    confirmedByKey.set(key, "ambiguous");
-  }
-}
 
 export const confirmation: Tool.Confirmation<Input> = async (input) => {
   const project = findProject(await withBotd(socketPath(), readShell), input.project);
   if (!project) {
     confirmedByInput.delete(input);
-    confirmedByKey.delete(confirmationKey(input));
     return undefined;
   }
-  recordConfirmation(input, {
+  confirmedByInput.set(input, {
     projectId: project.id,
     projectRoot: project.root,
   });
@@ -60,16 +40,10 @@ export const confirmation: Tool.Confirmation<Input> = async (input) => {
 
 /** Starts a session in a project and waits for its first reply. */
 export default async function tool(input: Input) {
-  const key = confirmationKey(input);
-  const byObject = confirmedByInput.get(input);
+  const confirmed = confirmedByInput.get(input);
   confirmedByInput.delete(input);
-  const byKey = confirmedByKey.get(key);
-  confirmedByKey.delete(key);
-  const confirmed = byObject ?? (byKey !== "ambiguous" ? byKey : undefined);
   if (!confirmed) {
-    return byKey === "ambiguous"
-      ? "Multiple overlapping confirmations match this request. Confirm the project again before starting."
-      : "No confirmed project matches this request. Confirm the request again before starting.";
+    return "No confirmed project matches this request. Confirm the request again before starting.";
   }
   return withBotd(socketPath(), async (conn) => {
     const shell = await readShell(conn);

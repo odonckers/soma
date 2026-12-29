@@ -17,38 +17,16 @@ type ConfirmedSession = {
 };
 
 const confirmedByInput = new WeakMap<Input, ConfirmedSession>();
-const confirmedByKey = new Map<string, ConfirmedSession | "ambiguous">();
-
-function confirmationKey(input: Input): string {
-  return JSON.stringify([input.session, input.message]);
-}
-
-function recordConfirmation(input: Input, target: ConfirmedSession): void {
-  const key = confirmationKey(input);
-  confirmedByInput.set(input, target);
-  const existing = confirmedByKey.get(key);
-  if (!existing) {
-    confirmedByKey.set(key, target);
-  } else if (
-    existing !== "ambiguous" &&
-    (existing.sessionId !== target.sessionId ||
-      existing.projectId !== target.projectId ||
-      existing.projectRoot !== target.projectRoot)
-  ) {
-    confirmedByKey.set(key, "ambiguous");
-  }
-}
 
 export const confirmation: Tool.Confirmation<Input> = async (input) => {
   const shell = await withBotd(socketPath(), readShell);
   const match = findSession(shell, input.session);
   if ("error" in match) {
     confirmedByInput.delete(input);
-    confirmedByKey.delete(confirmationKey(input));
     return undefined;
   }
   const project = shell.projects.find((p) => p.id === match.session.project);
-  recordConfirmation(input, {
+  confirmedByInput.set(input, {
     sessionId: match.session.id,
     projectId: match.session.project,
     projectRoot: project?.root,
@@ -69,16 +47,10 @@ export const confirmation: Tool.Confirmation<Input> = async (input) => {
  * when the reply took longer than the timeout.
  */
 export default async function tool(input: Input) {
-  const key = confirmationKey(input);
-  const byObject = confirmedByInput.get(input);
+  const confirmed = confirmedByInput.get(input);
   confirmedByInput.delete(input);
-  const byKey = confirmedByKey.get(key);
-  confirmedByKey.delete(key);
-  const confirmed = byObject ?? (byKey !== "ambiguous" ? byKey : undefined);
   if (!confirmed) {
-    return byKey === "ambiguous"
-      ? "Multiple overlapping confirmations match this request. Confirm the session again before sending."
-      : "No confirmed session matches this request. Confirm the request again before sending.";
+    return "No confirmed session matches this request. Confirm the request again before sending.";
   }
   return withBotd(socketPath(), async (conn) => {
     const shell = await readShell(conn);
