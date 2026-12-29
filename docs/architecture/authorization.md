@@ -243,7 +243,7 @@ Both daemons use `schema_version = 1` and validate all UUIDs, Circle DAG acyclic
 | `[audit].enabled` / `decisions_log` / `hash_chained` | bool / path / bool | `false` / — / `true` | Records `decision_id` + `context_hash` without raw `event.text`. |
 | `[trust.issuers.<alias>]` | table | *(required for `somad`)* | `host_id`, `ed25519_pubkey_sha256`, `max_assertion_ttl_secs` (`<= 60`). |
 | `[vaults.<slug>]` | table | — | `id` (UUID), `kind` (`mounted_dir` \| `workspace_docs` \| `agent_mind` \| `shared_mind`), `path`, `workspace_id`, `read_only`, `indexed`, `max_classification` (`public` \| `internal` \| `confidential` \| `restricted`), `write_policy` (`auto_within_audience` \| `require_approval`), `required_approver_circles`, `allowed_issuers`, `repo_memory_dir`, `publish_gate`. |
-| `[grants.tokens.<name>]` | table | `{}` | Optional static token grants for standalone `engramd` (`engramd mcp` without `somad`), evaluated by the exact same pre-retrieval index filter. |
+| `[grants.tokens.<name>]` | table | `{}` | Optional static token grants for standalone `engramd` (`engram mcp` without `somad`), evaluated by the exact same pre-retrieval index filter. |
 
 ### 2.3 Deterministic `mode = "personal"` Compile-Time Expansion
 
@@ -685,7 +685,7 @@ Every invocation, queued task, and cross-host hop carries an immutable, server-c
 - `workspace_id: Option<WorkspaceId>` — active workspace context, if any.
 - `peer_ceiling: Option<PeerCeiling>` — inbound peer grant ceiling on cross-host turns.
 - `hops: u8` — monotonically increasing bot-to-bot hop count.
-- `policy_generation: Uuid` — current policy snapshot generation.
+- `policy_generation: u64` — durable, strictly monotonically increasing per-issuer policy epoch (starts at `1`; persisted with `fsync` before use and incremented on startup and on every policy/grant mutation, never reused across restarts).
 
 **Rule:** Never derive authorization from `Origin.on_behalf_of`, which loop-closes at 16 display entries. `AuthContext` never truncates or collapses hops.
 
@@ -694,14 +694,15 @@ Every invocation, queued task, and cross-host hop carries an immutable, server-c
 #### Bot-Action Effective Tier
 
 ```text
-EffectiveTier(A, D, target) = min(
+EffectiveTier(A, D, V, target) = min(
     A.tier_ceiling,
     min_{d in D} GrantTier(d, target),
+    min_{u in V} GrantTier(u, target),
     PeerMaxTier(G_peer)
 )
 ```
 
-where `PeerMaxTier <= act` (never `approve`). Actions requiring `approve` when `EffectiveTier == act` and listed in `ask_before` transition to `HeldForApproval`, bound to `(AuthContext, payload_sha256, policy_generation)`. Approval requests are single-flight and idempotent, matching the UI approval contract in [oxi-pulse.md](../design/oxi-pulse.md).
+where `PeerMaxTier <= act` (never `approve`) and an empty or unknown `V` evaluates to `none` (fail closed). Actions requiring `approve` when `EffectiveTier == act` and listed in `ask_before` transition to `HeldForApproval`, bound to `(AuthContext, payload_sha256, policy_generation)`. Approval requests are single-flight and idempotent, matching the UI approval contract in [oxi-pulse.md](../design/oxi-pulse.md).
 
 #### Vault Effective Permissions (`actor ∩ delegator ∩ viewers ∩ workspace ∩ peer`)
 
@@ -725,12 +726,20 @@ where `Norm(P)` enforces:
 
 Using Worked Example B ([Section 2.5](#25-worked-example-b--family-household-stack-mode--standard)):
 
-| Invocation Path | Channel Viewers (`V`) | `Grants(actor)[parents-finance]` | Delegator / Viewer Grants | `EffVaultPerms(parents-finance)` | Security Property |
-| --- | --- | --- | --- | --- | --- |
-| `leo -> bot:hearth` (1:1) | `{leo}` | `{read, prime}` | `leo: ∅` | `∅` | Confused-deputy blocked |
-| `maya -> bot:hearth` (1:1) | `{maya}` | `{read, prime}` | `maya: {read, prime, write, admin}` | `{read, prime}` | Authorized parent recall |
-| `maya -> bot:hearth` (family channel) | `{maya, leo}` | `{read, prime}` | `maya: {r,p,w,a}`, `leo: ∅` | `∅` | Group-channel priming leak blocked |
-| `maya -> bot:tutor -> bot:hearth` | `{maya}` | `{read, prime}` | `maya: {r,p,w,a}`, `tutor: ∅` | `∅` | Multi-hop privilege laundering blocked |
+| Invocation Path | Channel Viewers (`V`) | `EffectiveTier` (on `hearth`) | `Grants(actor)[parents-finance]` | Delegator / Viewer Grants | `EffVaultPerms(parents-finance)` | Security Property |
+| --- | --- | --- | --- | --- | --- | --- |
+| `leo -> bot:hearth` (1:1) | `{leo}` | `min(act, chat, chat) = chat` | `{read, prime}` | `leo: ∅` | `∅` | Confused-deputy blocked (tier + vault) |
+| `maya -> bot:hearth` (1:1) | `{maya}` | `min(act, approve, approve) = act` | `{read, prime}` | `maya: {r, p, w, a}` | `{read, prime}` | Authorized parent recall |
+| `maya -> bot:hearth` (family channel) | `{maya, leo}` | `min(act, approve, chat) = chat` | `{read, prime}` | `maya: {r, p, w, a}`, `leo: ∅` | `∅` | Group-channel tier & priming leak blocked |
+
+#### Multi-Hop Intermediate Delegator Proof (Permitted Test Route)
+
+In Worked Example B, `bot:tutor` has no `downward` edge to `bot:hearth` by default, so that route is denied at routing. To prove that intermediate delegator attenuation executes **independently at the vault layer**, consider a permitted test route where `bot:tutor.policy.downward = ["bot:hearth"]` and `maya` holds `approve` on both `bot:tutor` and `bot:hearth`:
+
+| Test Case (`maya -> bot:tutor -> bot:hearth`, `V = {maya}`) | `bot:tutor` Vault Grant on `parents-finance` | `EffVaultPerms(parents-finance)` | Security Property |
+| --- | --- | --- | --- |
+| Positive control | `{read, prime}` | `{read, prime}` | Route and evaluation reach `engramd` vault check |
+| Intermediate grant withheld | `∅` | `∅` | Multi-hop privilege laundering blocked at vault layer |
 
 ### 3.4 Hop-Limit & Worker-Depth Invariants
 
@@ -754,7 +763,7 @@ On every `engram-client` request, `somad` transmits an Ed25519-signed `ScopeAsse
 | `workspace_id` | `Option<WorkspaceId>` | Required for `workspace_docs` access. |
 | `vault_grants` | `Map<VaultId, Set<VaultPerm>>` | `somad`-computed attenuated vault permissions. |
 | `max_classification` | enum | `public` \| `internal` \| `confidential` \| `restricted`. |
-| `policy_generation` | UUID | Must be `>= engramd`'s invalidated generation floor for `issuer_host_id`. |
+| `policy_generation` | `u64` | Strictly monotonically increasing per-issuer epoch. Must be `>= engramd`'s durably persisted `min_policy_generation` floor for `issuer_host_id` (updated atomically on invalidation and across restarts). |
 | `issued_at` / `expires_at` | UTC timestamp | `expires_at - issued_at <= max_assertion_ttl_secs` (`<= 60s`). |
 | `approval` | `Option<ApprovalAttestation>` | Required for `HeldForPromotionApproval` writes (`payload_sha256`-bound). |
 | `ed25519_sig` | bytes | Signature over canonical assertion encoding. |
@@ -791,8 +800,16 @@ sequenceDiagram
   SA->>EA: WriteRequest + ApprovalAttestation (payload_sha256)
   EA->>EA: Verify attestation & persist declassified_by
   HN-->>SA: Propose cross_server hand_off -> sec-scanner@sec-acme
-  SA->>SB: PeerTls mTLS + bilateral outbound/inbound grant check (hops=1)
-  SB-->>SA: Atomic receipt (UUIDv5 dedup)
+  SA->>H: Single-flight ApprovalRequest (gate="cross_server_handoff", new payload_sha256)
+  Note over SA,H: Prior promote_memory approval is payload-bound and cannot be reused
+  alt Approved (human-only gate)
+    H-->>SA: Approve cross_server_handoff
+    SA->>SB: PeerTls mTLS + bilateral outbound/inbound grant check (hops=1)
+    SB-->>SA: Atomic receipt (UUIDv5 dedup)
+  else Denied or timed out
+    H-->>SA: Deny
+    SA-->>HN: ErrorCode::Forbidden (zero outbound peer frame sent)
+  end
 ```
 
 ---
@@ -828,14 +845,16 @@ Background consolidation (`dream`, see [architecture.md](../legacy/memd/architec
 
 ### 4.4 Shared-Vault Promotion & Declassification Gate
 
-Promoting or writing from `vault_a` to `vault_b` requires `VaultPerm::Write ∈ EffVaultPerms(vault_b)`.
+Promoting or writing from `vault_a` to `vault_b` evaluates the rules below **strictly top-to-bottom (first match wins)** so mandatory gates always take precedence over `auto_within_audience`:
 
-| Outcome | Condition | Behavior |
-| --- | --- | --- |
-| **Auto-admit** | `vault_b.write_policy == "auto_within_audience"`, `Readers(vault_b) ⊆ A_turn`, `integrity_tier >= T2_Agent`, `!peer_tainted`, and `subject_ids` introduces no third-party human outside `A_turn`. | Written directly to `vault_b` with joined taint label and `derived_from`. |
-| **Approval gate (`HeldForPromotionApproval`)** | `Readers(vault_b) ⊄ A_turn` (audience widening / declassification), `write_policy == "require_approval"`, `subject_ids` names a human outside `A_turn`, or `vault_b.publish_gate == "pull_request_and_approval"` (repo `.memory/`). | Enqueues single-flight `ApprovalRequest` (`gate = "promote_memory"` or `"publish_project_memory"`) showing exact Markdown diff, source vs. target audience delta (newly exposed Circles), `subject_ids`, and `integrity_tier`. |
+| Order | Outcome | Condition | Behavior |
+| --- | --- | --- | --- |
+| 1 | **Hard refusal (`ErrorCode::Forbidden`)** | `VaultPerm::Write ∉ EffVaultPerms(vault_b)`, `vault_b.read_only == true`, `peer_tainted == true`, or secret scanner match. | Rejected immediately; no write or approval prompt. |
+| 2 | **Mandatory approval gate (`HeldForPromotionApproval`)** | Any of: `vault_b.publish_gate == "pull_request_and_approval"` (repo `.memory/`), `vault_b.write_policy == "require_approval"`, `Readers(vault_b) ⊄ A_turn` (audience widening / declassification), `subject_ids` names a human outside `A_turn`, or `integrity_tier < T2_Agent` (e.g., `T3_ToolOrDoc`, `T4_UntrustedExternal`). | Enqueues single-flight `ApprovalRequest` (`gate = "promote_memory"` or `"publish_project_memory"`) showing exact Markdown diff, source vs. target audience delta (newly exposed Circles), `subject_ids`, and `integrity_tier`. |
+| 3 | **Auto-admit** | Rules 1 and 2 did not match **and** `vault_b.write_policy == "auto_within_audience"`, `Readers(vault_b) ⊆ A_turn`, `integrity_tier >= T2_Agent`, `!peer_tainted`, and no outside `subject_ids`. | Written directly to `vault_b` with joined taint label and `derived_from`. |
+| 4 | **Default fallback (`HeldForPromotionApproval`)** | Any remaining combination (fail safe). | Held for human review using the same single-flight approval gate as Rule 2; never auto-admitted. |
 
-Sign-off requires a local `human` in `approvers` holding `read` on `vault_a` and `write` on `vault_b`. Upon approval, `somad` attaches `ApprovalAttestation` (`payload_sha256`-bound), and `engramd` records `declassified_by = { principal_id, approval_id, approved_at, reason }` (omitting private back-pointers into `vault_a`).
+Sign-off must be given by a local `human` holding `read` on `vault_a` and `write` on `vault_b` who satisfies **both** the initiating bot's `approvers` Circle **and** `vault_b.required_approver_circles` (when configured). Upon approval, `somad` attaches `ApprovalAttestation` (`payload_sha256`-bound), and `engramd` records `declassified_by = { principal_id, approval_id, approved_at, reason }` (omitting private back-pointers into `vault_a`).
 
 ---
 
@@ -843,7 +862,7 @@ Sign-off requires a local `human` in `approvers` holding `read` on `vault_a` and
 
 ### 5.1 Out-of-Band Enrollment & Pairwise `PeerTls` Handshake
 
-- `somad peer enroll` exchanges pinned `(HostId, DaemonName, tls_spki_sha256, ed25519_pubkey_sha256)` plus a one-time 32-byte credential (`spt_<64-hex>`, stored only as SHA-256 digest in the `0600` registry). New enrollments start at `grant_revision = 1` with **zero grants**.
+- `soma peer enroll` exchanges pinned `(HostId, DaemonName, tls_spki_sha256, ed25519_pubkey_sha256)` plus a one-time 32-byte credential (`spt_<64-hex>`, stored only as SHA-256 digest in the `0600` registry). New enrollments start at `grant_revision = 1` with **zero grants**.
 - Transport uses TLS 1.3 with mandatory mTLS leaf SPKI pin verification, ALPN `synapse-peer/1`, `0-RTT` disabled, a `10s` handshake deadline, and an Ed25519 transcript signature over RFC 9266 `EXPORTER-Channel-Binding` plus the `spt_` digest proof before granting `ConnectionRole::Peer`.
 
 ### 5.2 Bilateral Attenuated Peer Grants
@@ -859,7 +878,7 @@ The receiver commits the task and deduplication receipt atomically under `UUIDv5
 
 ### 5.3 Immediate Revocation & Fail-Closed Persistence
 
-Grant edits increment `grant_revision` monotonically. `somad peer revoke` deletes the enrollment—re-enrollment mints a **new `enrollment_id`** at `grant_revision = 1` with empty grants so prior receipts and sessions never revive—and rotates `policy_generation`.
+Grant edits increment `grant_revision` monotonically. `soma peer revoke` deletes the enrollment—re-enrollment mints a **new `enrollment_id`** at `grant_revision = 1` with empty grants so prior receipts and sessions never revive—and increments the durable per-issuer `policy_generation: u64` epoch (`fsync`ed before notifying peers or `engramd`). On startup after any restart, `somad` loads its last persisted `policy_generation` and increments it by `1`, and `engramd` persists its `min_policy_generation` floor per issuer so delayed invalidation messages or independent daemon restarts never admit stale assertions within their TTL.
 
 Live tear-down sequence (in exact order):
 
@@ -909,83 +928,123 @@ This specification does **not** prevent:
 | `INV-AUTH-07` | `hop_bound_and_no_worker_reset` | `somad` | Bot-to-bot edges strictly increment `hops <= effective_max_hops`, forbid handoff cycles, and preserve `hops` across sub-workers without reset. | Cycle, hop-limit, and worker-depth inheritance test |
 | `INV-AUTH-08` | `internal_bot_isolation` | `somad` | `contact = "internal"` bots remain invisible to directory/resolve queries and accept traffic solely from literal `internal_senders` UUIDs. | Contact visibility & non-sender rejection test |
 | `INV-AUTH-09` | `bilateral_peer_attenuation` | `somad` | Cross-host operations require live matching outbound + inbound grants on pinned mTLS enrollments with `vault_ceiling = {}` default. | Bilateral mismatch, expiry, and `vault_ceiling` test |
-| `INV-AUTH-10` | `atomic_revocation_fail_closed` | `somad`, `engram` | Policy/grant revocations rotate `policy_generation` / `grant_revision`, tear down active sessions and `engramd` assertion caches immediately, and fail closed on uncertain `fsync`. | Live revocation tear-down & fault-injected `fsync` test |
+| `INV-AUTH-10` | `atomic_revocation_fail_closed` | `somad`, `engram` | Policy/grant revocations monotonically increment durable `policy_generation: u64` / `grant_revision: u64`, persist `engramd`'s `min_policy_generation` floor across restarts, tear down active sessions and assertion caches immediately, and fail closed on uncertain `fsync`. | Live revocation tear-down, restart/delayed-invalidation, & fault-injected `fsync` test |
 
 ### 6.4 Ready-to-Encode `.ael/system.k` Specification
 
-Once `.ael/` is present on `main`, paste the following decision and invariants into `.ael/system.k` and bind concrete verifier symbols in `OOS-6` and `OOS-8`:
+Once `.ael/` is present on `main`, paste the following decision and invariants into `.ael/system.k` (matching PR #5's exact KCL schema) and bind concrete verifier symbols in `OOS-6` and `OOS-8`:
 
 ```kcl
-# Authorization decision and invariant placeholders for OOS-6 (somad) and OOS-8 (engramd)
-decision_obo_capability_envelope = ael.Decision(
-    name = "obo_capability_envelope",
-    summary = "Single-owner split: somad owns principals/circles/bots/peers and mints Ed25519 ScopeAssertions (TTL <= 60s); engramd owns vaults and enforces pre-retrieval index ceilings.",
-)
+# Authorization decision and invariants for OOS-6 (somad) and OOS-8 (engramd)
+obo_capability_envelope = ael.Decision("obo_capability_envelope") {
+    title = "Single-owner authz split with signed ScopeAssertion envelope"
+    statement = "somad exclusively owns principals, circles, bots, live viewers, and peers, and mints Ed25519-signed ScopeAssertions (TTL <= 60s); engramd exclusively owns vaults and enforces pre-retrieval index ceilings."
+    rationale = "Avoids dual-config revocation drift between somad and engramd while preserving somad_engram_isolation."
+    rejected_alternatives = {
+        replicated_circles = "Replicating [circles] in both daemons creates revocation drift windows and couples engramd to somad peer orchestration."
+    }
+    governs = [
+        ref.component("synapse"),
+        ref.component("somad"),
+        ref.component("engram"),
+        ref.interface("synapse_somad"),
+        ref.interface("synapse_engram"),
+    ]
+}
 
-inv_auth_01 = ael.Invariant(
-    name = "obo_monotonic_intersection",
-    owners = ["synapse", "somad", "engram"],
-    rule = "Effective tier and vault perms are bounded by actor ∩ delegators ∩ viewers ∩ peer_ceiling.",
-)
+obo_monotonic_intersection = ael.Invariant("obo_monotonic_intersection") {
+    title = "Monotonic OBO intersection"
+    statement = "Effective bot tier and vault permissions never exceed actor ∩ delegators ∩ viewers ∩ peer_ceiling."
+    category = "security"
+    scope = [ref.component("synapse"), ref.component("somad"), ref.component("engram")]
+}
 
-inv_auth_02 = ael.Invariant(
-    name = "human_only_approval_gate",
-    owners = ["somad"],
-    rule = "BotCapTier::Approve and ApprovalAttestation require an authenticated local human principal.",
-)
+human_only_approval_gate = ael.Invariant("human_only_approval_gate") {
+    title = "Human-only approval gate"
+    statement = "BotCapTier::Approve and ApprovalAttestation require an authenticated local human principal; bots, harnesses, and PeerTls peers cannot self-approve."
+    category = "security"
+    scope = [ref.component("somad")]
+}
 
-inv_auth_03 = ael.Invariant(
-    name = "engram_pre_retrieval_filter",
-    owners = ["engram"],
-    rule = "Vault, audience, and source_refs admission execute inside posting scan before scoring and budget packing.",
-)
+engram_pre_retrieval_filter = ael.Invariant("engram_pre_retrieval_filter") {
+    title = "Engram pre-retrieval index filter"
+    statement = "Vault, audience, and source_refs admission execute inside the posting scan before scoring and budget packing, with prime => read and indistinguishable NotFound refusals."
+    category = "security"
+    scope = [ref.component("engram"), ref.interface("synapse_engram")]
+}
 
-inv_auth_04 = ael.Invariant(
-    name = "workspace_and_mount_confinement",
-    owners = ["engram"],
-    rule = "workspace_docs enforce workspace_id equality; mounted_dir resolves with O_NOFOLLOW and enforces read_only.",
-)
+workspace_and_mount_confinement = ael.Invariant("workspace_and_mount_confinement") {
+    title = "Workspace and mount confinement"
+    statement = "workspace_docs enforce workspace_id equality; mounted_dir resolves with O_NOFOLLOW under its root and enforces read_only."
+    category = "security"
+    scope = [ref.component("engram")]
+}
 
-inv_auth_05 = ael.Invariant(
-    name = "narrowest_writeback_and_promotion_gate",
-    owners = ["somad", "engram"],
-    rule = "Auto-capture binds server audience into agent_mind; widening and T4 promotions require ApprovalAttestation; secrets and peer_tainted writes fail closed.",
-)
+narrowest_writeback_and_promotion_gate = ael.Invariant("narrowest_writeback_and_promotion_gate") {
+    title = "Narrowest write-back and promotion gate"
+    statement = "Auto-capture binds server audience into agent_mind; widening, mandatory publish gates, and low-integrity promotions require ApprovalAttestation; secrets and peer_tainted writes fail closed."
+    category = "security"
+    scope = [ref.component("somad"), ref.component("engram")]
+}
 
-inv_auth_06 = ael.Invariant(
-    name = "per_audience_consolidation",
-    owners = ["engram"],
-    rule = "Dreaming partitions strictly by (vault_id, audience_hash) and propagates joined taint labels and derived_from.",
-)
+per_audience_consolidation = ael.Invariant("per_audience_consolidation") {
+    title = "Per-audience consolidation isolation"
+    statement = "Dreaming partitions strictly by (vault_id, audience_hash) and propagates joined taint labels and derived_from references."
+    category = "consistency"
+    scope = [ref.component("engram")]
+}
 
-inv_auth_07 = ael.Invariant(
-    name = "hop_bound_and_no_worker_reset",
-    owners = ["somad"],
-    rule = "Bot-to-bot edges increment hops <= effective_max_hops, reject cycles, and never reset hops in sub-workers.",
-)
+hop_bound_and_no_worker_reset = ael.Invariant("hop_bound_and_no_worker_reset") {
+    title = "Hop bounds without worker reset"
+    statement = "Bot-to-bot edges strictly increment hops <= effective_max_hops, reject handoff cycles, and preserve hops across sub-workers without reset."
+    category = "safety"
+    scope = [ref.component("somad")]
+}
 
-inv_auth_08 = ael.Invariant(
-    name = "internal_bot_isolation",
-    owners = ["somad"],
-    rule = "contact=internal bots are hidden from contact discovery and reachable only by literal internal_senders UUIDs.",
-)
+internal_bot_isolation = ael.Invariant("internal_bot_isolation") {
+    title = "Internal bot isolation"
+    statement = "contact=internal bots remain hidden from contact discovery and accept traffic solely from literal internal_senders UUIDs."
+    category = "security"
+    scope = [ref.component("somad")]
+}
 
-inv_auth_09 = ael.Invariant(
-    name = "bilateral_peer_attenuation",
-    owners = ["somad"],
-    rule = "Cross-host operations require live matching outbound and inbound grants on pinned mTLS enrollments with vault_ceiling={} default.",
-)
+bilateral_peer_attenuation = ael.Invariant("bilateral_peer_attenuation") {
+    title = "Bilateral peer grant attenuation"
+    statement = "Cross-host operations require live matching outbound and inbound grants on pinned mTLS enrollments with vault_ceiling={} default."
+    category = "security"
+    scope = [ref.component("somad")]
+}
 
-inv_auth_10 = ael.Invariant(
-    name = "atomic_revocation_fail_closed",
-    owners = ["somad", "engram"],
-    rule = "Revocations rotate policy_generation/grant_revision, invalidate caches and sockets immediately, and fail closed on uncertain fsync.",
-)
+atomic_revocation_fail_closed = ael.Invariant("atomic_revocation_fail_closed") {
+    title = "Atomic revocation and fail-closed persistence"
+    statement = "Revocations monotonically increment durable policy_generation (u64) and grant_revision, persist engramd's generation floor, invalidate caches and sockets immediately, and fail closed on uncertain fsync."
+    category = "safety"
+    scope = [ref.component("somad"), ref.component("engram")]
+}
 
-# impl.Bind placeholders (replace with real Rust test/function symbols in OOS-6 and OOS-8)
-# impl.Bind(inv_auth_01, "crates/somad/src/authz/obo.rs::evaluate_effective_scope")
-# impl.Bind(inv_auth_03, "crates/engram/src/index/filter.rs::admit_record")
-# impl.Bind(inv_auth_10, "crates/somad/src/peers/revoke.rs::revoke_enrollment")
+# In addition to the definitions above, add `preserves` entries on the existing
+# `somad` and `engram` component definitions in `.ael/system.k` so
+# `arch/invariant-coverage` passes:
+#
+#   somad.preserves += [
+#       ref.invariant("obo_monotonic_intersection"),
+#       ref.invariant("human_only_approval_gate"),
+#       ref.invariant("narrowest_writeback_and_promotion_gate"),
+#       ref.invariant("hop_bound_and_no_worker_reset"),
+#       ref.invariant("internal_bot_isolation"),
+#       ref.invariant("bilateral_peer_attenuation"),
+#       ref.invariant("atomic_revocation_fail_closed"),
+#   ]
+#   engram.preserves += [
+#       ref.invariant("engram_pre_retrieval_filter"),
+#       ref.invariant("workspace_and_mount_confinement"),
+#       ref.invariant("per_audience_consolidation"),
+#   ]
+#
+# And bind real Rust verifier symbols in OOS-6 and OOS-8 using `verified_by`:
+#   impl.Bind(ref.invariant("obo_monotonic_intersection")) { verified_by = [impl.symbol("evaluate_effective_scope")] }
+#   impl.Bind(ref.invariant("engram_pre_retrieval_filter")) { verified_by = [impl.symbol("admit_record")] }
+#   impl.Bind(ref.invariant("atomic_revocation_fail_closed")) { verified_by = [impl.symbol("revoke_enrollment")] }
 ```
 
 ---
