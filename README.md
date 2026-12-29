@@ -22,8 +22,13 @@ Soma is an open-source, self-hostable multi-agent operating system built in Rust
 | Path | Purpose |
 | --- | --- |
 | `apps/raybot` | TypeScript Raycast extension (outside Cargo workspace members) |
+| `docs/architecture` | System architecture, security, and authorization specifications |
 | `docs/design` | Design and interaction specifications |
 | `docs/legacy` | Reference specs, wire schemas, and architecture docs audited from the 8 legacy repositories |
+
+## Architecture Specifications
+
+- [Circles, Vaults & Federated Authorization Specification](docs/architecture/authorization.md) — unified Principal/Circle/Vault model, TOML schemas (Personal, Family, Organization), On-Behalf-Of (`actor ∩ delegator`) scope evaluation, write-back tainting, cross-stack peer grants, and `.ael/` security invariants.
 
 ## Design Specifications
 
