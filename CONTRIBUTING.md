@@ -17,8 +17,8 @@ Thank you for contributing to Soma!
 | `crates/soma-client` | Rust SDK client for `somad` |
 | `crates/engram-client` | Rust SDK client for `engramd` |
 | `crates/heme` | Deferred standalone supervised agent loop harness |
-| `apps/oxi` | Native GPUI desktop client |
-| `apps/pulse` | Keyboard-first Ratatui terminal client |
+| `apps/desktop` | Native GPUI desktop client |
+| `apps/tui` | Keyboard-first Ratatui terminal client |
 | `apps/raybot` | TypeScript Raycast extension (non-Cargo) |
 | `docs/legacy` | Reference specs and architecture docs migrated from legacy repositories |
 

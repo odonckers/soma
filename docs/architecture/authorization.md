@@ -49,7 +49,7 @@ This document defines Soma's unified authorization, memory-scoping, and cross-st
 
 ### 1.1 Architectural Split: Single-Owner State & Signed Capability Envelope
 
-Authorization enforces a strict **single-owner split** aligned with `.ael/system.k` crate boundaries (`somad -> {synapse, engram-client}`, `engram -> {synapse}`, `oxi/pulse -> {soma-client, synapse}`):
+Authorization enforces a strict **single-owner split** aligned with `.ael/system.k` crate boundaries (`somad -> {synapse, engram-client}`, `engram -> {synapse}`, `soma-desktop/soma-tui -> {soma-client, synapse}`):
 
 1. **`somad`** exclusively owns `[principals]`, `[circles]`, `[bots]` directional policies, live channel viewer membership, multi-hop On-Behalf-Of (OBO) evaluation, single-flight human approvals, and `[peers]` federated grants.
 2. **`engramd`** exclusively owns `[vaults]` (`mounted_dir`, `workspace_docs`, `agent_mind`, `shared_mind`), record-level `audience`/`taint`/`source_refs` metadata, and pre-retrieval index-level admission filtering.
@@ -60,7 +60,7 @@ Replicating `[circles]` in both `somad.toml` and `engram.toml` is explicitly rej
 ```mermaid
 flowchart LR
   subgraph TB1["TB-1: Client ↔ Soma Node"]
-    CLI["Oxi / Pulse / Raybot"]
+    CLI["Soma Desktop / Soma TUI / Raybot"]
   end
 
   subgraph HOST_A["Host A (somad)"]
@@ -186,7 +186,7 @@ Minds are **never merged on disk**; priming slices each authorized vault within 
 
 | Boundary | Endpoints | Transport & Auth Contract |
 | --- | --- | --- |
-| `TB-1` | Client (`oxi`, `pulse`, `raybot`) ↔ `somad` | `LocalUnixOwner` (kernel `euid`), `PairedTls` (TLS 1.3 pinned DER + `sdt_` digest), or `GuestTls` (attenuated allowlist). |
+| `TB-1` | Client (`soma-desktop`, `soma-tui`, `raybot`) ↔ `somad` | `LocalUnixOwner` (kernel `euid`), `PairedTls` (TLS 1.3 pinned DER + `sdt_` digest), or `GuestTls` (attenuated allowlist). |
 | `TB-2` | `somad` ↔ External Harness | Loopback MCP + isolated worktree; `<memories>` framed as inert evidence (`Priming H3` in [priming.md](../legacy/botd/specs/priming.md)); zero direct disk access to `0700`/`0600` daemon stores. |
 | `TB-3` | `somad` ↔ `engramd` | `engram-client` over Synapse Unix socket or mTLS carrying Ed25519-signed `ScopeAssertion`. |
 | `TB-4` | `somad` Host A ↔ `somad` Host B | `PeerTls` mTLS 1.3, ALPN `synapse-peer/1`, pinned leaf SPKI + RFC 9266 `EXPORTER-Channel-Binding` Ed25519 transcript proof + bilateral grant check ([peer.md](../legacy/botd/specs/peer.md)). |
@@ -702,7 +702,7 @@ EffectiveTier(A, D, V, target) = min(
 )
 ```
 
-where `PeerMaxTier <= act` (never `approve`) and an empty or unknown `V` evaluates to `none` (fail closed). Actions requiring `approve` when `EffectiveTier == act` and listed in `ask_before` transition to `HeldForApproval`, bound to `(AuthContext, payload_sha256, policy_generation)`. Approval requests are single-flight and idempotent, matching the UI approval contract in [oxi-pulse.md](../design/oxi-pulse.md).
+where `PeerMaxTier <= act` (never `approve`) and an empty or unknown `V` evaluates to `none` (fail closed). Actions requiring `approve` when `EffectiveTier == act` and listed in `ask_before` transition to `HeldForApproval`, bound to `(AuthContext, payload_sha256, policy_generation)`. Approval requests are single-flight and idempotent, matching the UI approval contract in [soma-clients.md](../design/soma-clients.md).
 
 #### Vault Effective Permissions (`actor ∩ delegator ∩ viewers ∩ workspace ∩ peer`)
 

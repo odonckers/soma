@@ -187,7 +187,7 @@ impl JsonSchema for Capability {
 /// Client implementation metadata carried in `ClientHello`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ClientInfo {
-    /// Client product name (for example, `oxi` or `pulse`).
+    /// Client product name (for example, `soma-desktop` or `soma-tui`).
     pub name: String,
     /// Client version string.
     pub version: String,

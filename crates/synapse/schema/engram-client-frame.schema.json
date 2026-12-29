@@ -258,7 +258,7 @@
       "type": "object",
       "properties": {
         "name": {
-          "description": "Client product name (for example, `oxi` or `pulse`).",
+          "description": "Client product name (for example, `soma-desktop` or `soma-tui`).",
           "type": "string"
         },
         "version": {

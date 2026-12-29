@@ -63,7 +63,7 @@ Servers validate `wire_version == 1` (`version_mismatch` on failure) and exact `
   "protocol_version": "0.1.0",
   "service": "somad",
   "client": {
-    "name": "oxi",
+    "name": "soma-desktop",
     "version": "0.1.0"
   },
   "requested_capabilities": [
