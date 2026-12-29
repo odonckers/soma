@@ -8,8 +8,9 @@ import subprocess
 import sys
 from typing import Any
 
-# Direct workspace dependencies allowed per crate (normal and build kinds).
-# Mirrors `.ael/system.k`; any unlisted workspace member fails closed.
+# Direct workspace dependencies allowed per crate (normal, build, and dev kinds).
+# External (non-workspace) crates remain exempt. Mirrors `.ael/system.k`;
+# any unlisted workspace member fails closed.
 ALLOWED_DEPS: dict[str, frozenset[str]] = {
     "synapse": frozenset(),
     "soma-client": frozenset({"synapse"}),
@@ -39,8 +40,6 @@ def check_metadata(metadata: dict[str, Any]) -> list[str]:
 
         allowed = ALLOWED_DEPS[name]
         for dep in pkg["dependencies"]:
-            if dep.get("kind") == "dev":
-                continue
             dep_name = dep["name"]
             if dep_name not in workspace_names:
                 continue

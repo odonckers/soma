@@ -293,11 +293,33 @@ synapse_somad = ael.Interface("synapse_somad") {
 
 synapse_engram = ael.Interface("synapse_engram") {
     title = "Synapse Memory Protocol (engram)"
-    statement = "Wire contract for durable state served by engramd: Markdown memory store, recall, priming, and workspace docs."
+    statement = "Wire contract for durable state served by engramd: Markdown memory store, recall, priming, and dual-scope Documents (always-accessible mounted directories and workspace-specific documents)."
     mechanism = "wire"
     compatibility = "synapse 0.1.x"
     delivery = "Unix socket and authenticated TCP/TLS"
+    preserves = [ref.invariant("synapse_domain_split"), ref.invariant("workspace_doc_isolation")]
+}
+
+# ==============================================================================
+# State (engram-owned dual-scope Documents)
+# ==============================================================================
+
+mounted_documents = ael.State(ref.component("engram"), "mounted_documents") {
+    title = "Always-Accessible Mounted Directories"
+    statement = "Global, cross-workspace Markdown directories mounted into engramd and accessible at all times over Synapse."
+    form = "store"
+    persistence = "disk"
+    access = "owner_only"
     preserves = [ref.invariant("synapse_domain_split")]
+}
+
+workspace_documents = ael.State(ref.component("engram"), "workspace_documents") {
+    title = "Workspace-Specific Documents"
+    statement = "Documents scoped to a single workspace with Multica-style hierarchy, visibility isolation, and lifecycle, owned by engramd and exposed over Synapse."
+    form = "store"
+    persistence = "disk"
+    access = "owner_only"
+    preserves = [ref.invariant("synapse_domain_split"), ref.invariant("workspace_doc_isolation")]
 }
 
 external_harness = ael.Interface("external_harness") {
@@ -329,13 +351,25 @@ unsafe_code_forbidden = ael.Invariant("unsafe_code_forbidden") {
 
 synapse_domain_split = ael.Invariant("synapse_domain_split") {
     title = "Clean somad vs. engram wire ownership"
-    statement = "Live orchestration operations belong exclusively to somad (synapse_somad); durable Markdown memory, recall, priming, and workspace docs belong exclusively to engramd (synapse_engram)."
+    statement = "Live orchestration operations belong exclusively to somad (synapse_somad); durable Markdown memory, recall, priming, and dual-scope Documents (mounted directories and workspace-specific documents) belong exclusively to engramd (synapse_engram)."
     category = "consistency"
     scope = [
         ref.interface("synapse_somad"),
         ref.interface("synapse_engram"),
         ref.component("somad"),
         ref.component("engram"),
+    ]
+}
+
+workspace_doc_isolation = ael.Invariant("workspace_doc_isolation") {
+    title = "Workspace document visibility isolation"
+    statement = "Workspace-specific documents are strictly scoped to their owning workspace and never leak across workspaces, while always-accessible mounted directories remain globally readable across workspaces."
+    category = "consistency"
+    scope = [
+        ref.component("engram"),
+        ref.interface("synapse_engram"),
+        ref.component("engram").state("workspace_documents"),
+        ref.component("engram").state("mounted_documents"),
     ]
 }
 

@@ -16,7 +16,7 @@
       },
       "verifier_files": {
         "scripts/test_check_boundaries.py": {
-          "content_hash": "95fcfc25a73043177cd93acd1635b8a702bc63c63c7677ab6e82f873a5aac262"
+          "content_hash": "1300a16e47d86b9d35e28d9e4c631a07c191047412652d359a93e388b5e39693"
         }
       }
     },

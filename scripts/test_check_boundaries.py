@@ -78,15 +78,14 @@ class CheckBoundariesTest(unittest.TestCase):
         self.assertEqual(len(violations), 1)
         self.assertIn("new-crate: missing from ALLOWED_DEPS", violations[0])
 
-    def test_dev_dependency_and_external_crates_are_ignored(self) -> None:
-        metadata = make_metadata(
-            {
-                "oxi": [
-                    {"name": "somad", "kind": "dev"},
-                    {"name": "serde"},
-                ]
-            }
-        )
+    def test_dev_dependency_on_forbidden_workspace_crate_fails(self) -> None:
+        metadata = make_metadata({"oxi": [{"name": "somad", "kind": "dev"}]})
+        violations = check_metadata(metadata)
+        self.assertEqual(len(violations), 1)
+        self.assertIn("oxi -> somad (dev dep)", violations[0])
+
+    def test_external_crates_are_exempt(self) -> None:
+        metadata = make_metadata({"oxi": [{"name": "serde"}]})
         self.assertEqual(check_metadata(metadata), [])
 
 

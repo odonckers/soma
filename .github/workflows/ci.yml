@@ -59,13 +59,19 @@ jobs:
         run: npm install -g @0xff-ai/ael@0.2.0
 
       - name: Check architecture boundaries
+        shell: bash
         run: |
           if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
             git fetch --no-tags origin "$GITHUB_BASE_REF"
             TARGET="$(git merge-base "origin/$GITHUB_BASE_REF" HEAD)" || exit 1
             ael check --yes --strict --base "$TARGET" || exit 1
             if git cat-file -e "$TARGET:.ael/kcl.mod" 2>/dev/null; then
-              ael diff --base "$TARGET" HEAD --fail-on-breaking | tee -a "$GITHUB_STEP_SUMMARY"
+              ael diff --base "$TARGET" HEAD --fail-on-breaking >> "$GITHUB_STEP_SUMMARY" || {
+                status=$?
+                cat "$GITHUB_STEP_SUMMARY"
+                exit "$status"
+              }
+              cat "$GITHUB_STEP_SUMMARY"
             else
               ael diff --base "$TARGET" HEAD >> "$GITHUB_STEP_SUMMARY"
             fi
