@@ -44,7 +44,8 @@ Every frame is a 4-byte unsigned big-endian payload length followed by that exac
 
 - **Pre-auth limit (`MAX_HELLO_BYTES`)**: `4,096` bytes (4 KiB).
 - **Post-auth limit (`MAX_FRAME_BYTES`)**: `16,777,216` bytes (16 MiB).
-- **Pre-allocation validation**: Receivers MUST reject `len == 0` and `len > max_len` **before** allocating payload memory.
+- **Pre-allocation validation**: Receivers MUST reject `len == 0` and `len > max_len` **before** allocating or copying payload memory (`FrameDecoder::push` returns `FrameError` on an invalid header prefix).
+- **Unknown frame isolation**: After validating frame length and receiving the full payload, decoders MUST drain the offending frame even if JSON decoding encounters an unknown variant so subsequent valid frames on the connection remain readable.
 - **Integer fidelity**: `RequestId`, `SubscriptionId`, and `Sequence` are serialized as JSON integers carrying full `u64` range.
 
 ---
@@ -125,7 +126,8 @@ Clients persist a `CursorBinding` containing `(service, host_id, tls_fingerprint
 2. If `high_water` is absent or less than `cursor.sequence`, the client falls back to snapshot.
 3. On the server, visibility checks run **before** inspecting `after`, `min_retained_seq`, or `high_water`.
 4. Clients tolerate `snapshot` or `event` frames arriving either before or after `subscribed`.
-5. Each durable `event` carries `previous` and `sequence`. Events with `sequence <= last_applied` are suppressed as duplicates. A mismatch `previous != Some(last_applied)` triggers snapshot resynchronization (`resync` reasons: `behind`, `too_large`, `visibility_revoked`, `log_rotated`).
+5. Empty logs emit a `snapshot` with `at_sequence: null`. While `last_applied` is `None`, an event with `previous != null` is rejected with `GapResyncNeeded` without advancing the cursor; only the first head event (`previous: null`) transitions out of the empty-log state.
+6. Each durable `event` carries `previous` and `sequence`. Events with `sequence <= last_applied` are suppressed as duplicates. A mismatch `previous != Some(last_applied)` triggers snapshot resynchronization (`resync` reasons: `behind`, `too_large`, `visibility_revoked`, `log_rotated`).
 
 ### 6.2 Dense Run Logs
 
@@ -160,6 +162,8 @@ Top-level client frames (`SomadClientFrame`): `hello`, `request`, `subscribe`, `
 
 Top-level server frames (`SomadServerFrame`): `hello`, `response`, `subscribed`, `unsubscribed`, `snapshot`, `event`, `turn_delta`, `resync`, `error`, `ping`, `pong`.
 
+Chat history recovery is exposed via `list_sessions` (session picker), `get_thread_history` (paged prior `TurnRecord` history), and `SomadSnapshot::Thread { session, turns }`.
+
 ```synapse-json:somad_client
 {
   "frame": "request",
@@ -185,7 +189,7 @@ Top-level server frames (`EngramServerFrame`): `hello`, `response`, `subscribed`
 
 ### 9.1 Dual-Scope Markdown Documents
 
-`engramd` supports two document scopes under one unified API (`mount_list`, `doc_list`, `doc_get`, `doc_search`, `doc_create`, `doc_edit`, `doc_update`, `doc_move`, `doc_history`, `doc_restore`, `folder_list`, `folder_create`, `folder_rename`, `doc_comment_list`, `doc_comment_add`, `doc_comment_resolve`):
+`engramd` supports two document scopes under one unified API (`mount_list`, `doc_list`, `doc_get`, `doc_search`, `doc_create`, `doc_edit`, `doc_update`, `doc_move`, `doc_history`, `doc_restore` with `base_revision` guard, `folder_list`, `folder_create`, `folder_rename`, `folder_delete`, `doc_comment_list`, `doc_comment_add` with optional `parent_comment_id` reply threading, `doc_comment_resolve`):
 
 1. **Always-accessible mounted directories** (`scope: "mounted"`):
    Configured on `engramd` with a `MountDescriptor { mount_id, slug, display_name, read_only, indexed, root_fingerprint }` and addressed by validated `RelativeDocPath` (`1..=512` chars, `/`-separated, rejecting leading `/`, empty segments, `.`, `..`, `\`, and NUL). Accessible from every workspace.

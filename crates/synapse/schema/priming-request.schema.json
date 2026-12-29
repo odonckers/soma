@@ -44,18 +44,21 @@
           "type": "integer",
           "format": "uint32",
           "default": 1500,
+          "maximum": 20000,
           "minimum": 0
         },
         "recent": {
           "type": "integer",
           "format": "uint32",
           "default": 500,
+          "maximum": 20000,
           "minimum": 0
         },
         "standing": {
           "type": "integer",
           "format": "uint32",
           "default": 1500,
+          "maximum": 20000,
           "minimum": 0
         }
       }

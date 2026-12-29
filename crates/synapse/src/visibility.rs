@@ -154,7 +154,7 @@ pub enum TransportTrust {
 /// - `via` (daemon) never appears in `on_behalf_of`.
 /// - Re-entering an earlier hop closes the cycle back to that hop.
 /// - Length never exceeds [`MAX_ORIGIN_HOPS`], preserving element `0` and latest entries.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct Origin {
     /// Immediate author slug or identifier.
     pub author: String,
@@ -165,6 +165,26 @@ pub struct Origin {
     /// Bounded, loop-closed delegation chain.
     #[serde(default)]
     pub on_behalf_of: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for Origin {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct RawOrigin {
+            author: String,
+            principal: Principal,
+            via: DaemonName,
+            #[serde(default)]
+            on_behalf_of: Vec<String>,
+        }
+        let raw = RawOrigin::deserialize(deserializer)?;
+        Ok(Self::new(
+            raw.author,
+            raw.principal,
+            raw.via,
+            raw.on_behalf_of,
+        ))
+    }
 }
 
 impl Origin {

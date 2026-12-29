@@ -272,7 +272,7 @@
       ]
     },
     "CommandId": {
-      "description": "Idempotency key for mutating commands.\n\nClients generate `UUIDv4` or `UUIDv7` values; `UUIDv5` is reserved for server-side\ndeterministic command derivation.",
+      "description": "Idempotency key for mutating commands.\n\nClients generate `UUIDv4` or `UUIDv7` values; `UUIDv5` is reserved for server-side\ndeterministic command derivation and is rejected on wire deserialization.",
       "type": "string",
       "format": "uuid"
     },
@@ -670,6 +670,11 @@
         {
           "type": "object",
           "properties": {
+            "base_revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
             "command_id": {
               "$ref": "#/$defs/CommandId"
             },
@@ -690,6 +695,7 @@
             "method",
             "command_id",
             "doc_id",
+            "base_revision",
             "target_revision"
           ]
         },
@@ -780,6 +786,32 @@
         {
           "type": "object",
           "properties": {
+            "base_revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "folder_id": {
+              "$ref": "#/$defs/FolderId"
+            },
+            "method": {
+              "type": "string",
+              "const": "folder_delete"
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "folder_id",
+            "base_revision"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "doc_id": {
               "$ref": "#/$defs/DocId"
             },
@@ -814,6 +846,16 @@
             "method": {
               "type": "string",
               "const": "doc_comment_add"
+            },
+            "parent_comment_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ItemId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
           "required": [
@@ -1445,18 +1487,21 @@
           "type": "integer",
           "format": "uint32",
           "default": 1500,
+          "maximum": 20000,
           "minimum": 0
         },
         "recent": {
           "type": "integer",
           "format": "uint32",
           "default": 500,
+          "maximum": 20000,
           "minimum": 0
         },
         "standing": {
           "type": "integer",
           "format": "uint32",
           "default": 1500,
+          "maximum": 20000,
           "minimum": 0
         }
       }
@@ -1532,8 +1577,10 @@
       ]
     },
     "RelativeDocPath": {
-      "description": "Validated UTF-8 `/`-separated relative document path (`1..=512` chars).\n\nRejects leading `/`, trailing `/`, empty segments, `.`, `..`, `\\`, and NUL.",
-      "type": "string"
+      "description": "UTF-8 '/'-separated relative document path (1..=512 chars); rejects leading/trailing '/', empty segments, '.', '..', '\\', and NUL.",
+      "type": "string",
+      "maxLength": 512,
+      "minLength": 1
     },
     "RequestEnvelope": {
       "description": "Generic RPC request envelope.",

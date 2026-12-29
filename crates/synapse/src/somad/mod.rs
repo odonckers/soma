@@ -455,6 +455,18 @@ pub struct SessionRecord {
     pub latest_sequence: Sequence,
 }
 
+/// Durable committed turn returned in thread snapshots and history RPCs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TurnRecord {
+    pub turn_id: TurnId,
+    pub thread_id: ThreadId,
+    pub item_id: ItemId,
+    pub origin: Origin,
+    pub text: String,
+    pub sequence: Sequence,
+    pub created_at: Timestamp,
+}
+
 /// Squad dispatch mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -618,6 +630,17 @@ pub enum SomadRequest {
         thread_id: ThreadId,
         text: String,
     },
+    ListSessions {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_id: Option<WorkspaceId>,
+        limit: u32,
+    },
+    GetThreadHistory {
+        thread_id: ThreadId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<Sequence>,
+        limit: u32,
+    },
     ListSquads {
         workspace_id: WorkspaceId,
     },
@@ -645,27 +668,78 @@ pub enum SomadRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum SomadResponse {
-    Hosts { hosts: Vec<HostDescriptor> },
-    Bots { bots: Vec<BotDescriptor> },
-    Bot { bot: BotDescriptor },
-    Workspaces { workspaces: Vec<WorkspaceRecord> },
-    Projects { projects: Vec<ProjectRecord> },
-    Workflow { workflow: WorkflowDefinition },
-    TransitionPreview { preview: TransitionPreview },
-    Issue { issue: IssueRecord },
-    Comment { comment: IssueComment },
-    Run { run: TaskRunRecord },
-    PeerHandoff { handoff: PeerHandoffRecord },
-    InboxItem { item: InboxItem },
-    Approval { approval: ApprovalRecord },
-    ChatAccepted { turn_id: TurnId, sequence: Sequence },
-    Squads { squads: Vec<SquadRecord> },
-    Autopilots { autopilots: Vec<AutopilotRecord> },
-    PairingCode { code: String, expires_at: Timestamp },
-    Activity { entries: Vec<ActivityEntry> },
-    ActivityPruned { through_sequence: Sequence },
-    GatewayDocs { docs: Vec<GatewayDocSummary> },
-    GatewayMounts { mount_ids: Vec<MountId> },
+    Hosts {
+        hosts: Vec<HostDescriptor>,
+    },
+    Bots {
+        bots: Vec<BotDescriptor>,
+    },
+    Bot {
+        bot: BotDescriptor,
+    },
+    Workspaces {
+        workspaces: Vec<WorkspaceRecord>,
+    },
+    Projects {
+        projects: Vec<ProjectRecord>,
+    },
+    Workflow {
+        workflow: WorkflowDefinition,
+    },
+    TransitionPreview {
+        preview: TransitionPreview,
+    },
+    Issue {
+        issue: IssueRecord,
+    },
+    Comment {
+        comment: IssueComment,
+    },
+    Run {
+        run: TaskRunRecord,
+    },
+    PeerHandoff {
+        handoff: PeerHandoffRecord,
+    },
+    InboxItem {
+        item: InboxItem,
+    },
+    Approval {
+        approval: ApprovalRecord,
+    },
+    ChatAccepted {
+        turn_id: TurnId,
+        sequence: Sequence,
+    },
+    Sessions {
+        sessions: Vec<SessionRecord>,
+    },
+    ThreadHistory {
+        session: SessionRecord,
+        turns: Vec<TurnRecord>,
+    },
+    Squads {
+        squads: Vec<SquadRecord>,
+    },
+    Autopilots {
+        autopilots: Vec<AutopilotRecord>,
+    },
+    PairingCode {
+        code: String,
+        expires_at: Timestamp,
+    },
+    Activity {
+        entries: Vec<ActivityEntry>,
+    },
+    ActivityPruned {
+        through_sequence: Sequence,
+    },
+    GatewayDocs {
+        docs: Vec<GatewayDocSummary>,
+    },
+    GatewayMounts {
+        mount_ids: Vec<MountId>,
+    },
 }
 
 /// Authoritative snapshot payloads emitted by `somad` subscriptions.
@@ -703,6 +777,8 @@ pub enum SomadSnapshot {
     },
     Thread {
         session: SessionRecord,
+        #[serde(default)]
+        turns: Vec<TurnRecord>,
     },
     Automation {
         squads: Vec<SquadRecord>,

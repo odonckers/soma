@@ -86,12 +86,17 @@ pub struct Sequence(pub u64);
 /// Idempotency key for mutating commands.
 ///
 /// Clients generate `UUIDv4` or `UUIDv7` values; `UUIDv5` is reserved for server-side
-/// deterministic command derivation.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
-)]
+/// deterministic command derivation and is rejected on wire deserialization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, JsonSchema)]
 #[serde(transparent)]
 pub struct CommandId(Uuid);
+
+impl<'de> Deserialize<'de> for CommandId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let uuid = Uuid::deserialize(deserializer)?;
+        Self::from_client(uuid).map_err(serde::de::Error::custom)
+    }
+}
 
 impl CommandId {
     /// Creates a client `CommandId`, accepting only `UUIDv4` and `UUIDv7`.
@@ -436,8 +441,23 @@ impl<'de> Deserialize<'de> for QualifiedAddress {
 /// Validated UTF-8 `/`-separated relative document path (`1..=512` chars).
 ///
 /// Rejects leading `/`, trailing `/`, empty segments, `.`, `..`, `\`, and NUL.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RelativeDocPath(String);
+
+impl JsonSchema for RelativeDocPath {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("RelativeDocPath")
+    }
+
+    fn json_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "description": "UTF-8 '/'-separated relative document path (1..=512 chars); rejects leading/trailing '/', empty segments, '.', '..', '\\', and NUL."
+        })
+    }
+}
 
 impl RelativeDocPath {
     /// Validates and constructs a `RelativeDocPath`.
@@ -557,6 +577,20 @@ impl<'de> Deserialize<'de> for CertFingerprint {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, JsonSchema)]
 pub struct Timestamp(String);
 
+fn is_leap_year(year: u32) -> bool {
+    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
+}
+
+fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
 impl Timestamp {
     /// Validates and constructs a UTC RFC 3339 `Timestamp`.
     pub fn parse(raw: &str) -> Result<Self, IdError> {
@@ -576,6 +610,16 @@ impl Timestamp {
             && bytes[14..16].iter().all(u8::is_ascii_digit)
             && bytes[17..19].iter().all(u8::is_ascii_digit);
         if !ok_fixed {
+            return Err(IdError::InvalidTimestamp);
+        }
+        let year: u32 = raw[0..4].parse().map_err(|_| IdError::InvalidTimestamp)?;
+        let month: u32 = raw[5..7].parse().map_err(|_| IdError::InvalidTimestamp)?;
+        let day: u32 = raw[8..10].parse().map_err(|_| IdError::InvalidTimestamp)?;
+        let hour: u32 = raw[11..13].parse().map_err(|_| IdError::InvalidTimestamp)?;
+        let minute: u32 = raw[14..16].parse().map_err(|_| IdError::InvalidTimestamp)?;
+        let second: u32 = raw[17..19].parse().map_err(|_| IdError::InvalidTimestamp)?;
+        let max_day = days_in_month(year, month);
+        if max_day == 0 || day == 0 || day > max_day || hour > 23 || minute > 59 || second > 59 {
             return Err(IdError::InvalidTimestamp);
         }
         let middle = &raw[19..raw.len() - 1];

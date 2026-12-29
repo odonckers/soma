@@ -29,8 +29,9 @@ pub struct ResponseEnvelope<T> {
 pub struct SnapshotEnvelope<T> {
     /// Target subscription identifier.
     pub subscription_id: SubscriptionId,
-    /// Authoritative sequence number this snapshot reflects.
-    pub at_sequence: Sequence,
+    /// Authoritative sequence number this snapshot reflects (`None` for an empty log).
+    #[serde(default)]
+    pub at_sequence: Option<Sequence>,
     /// Domain-specific snapshot payload.
     pub body: T,
 }

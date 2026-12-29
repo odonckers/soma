@@ -139,7 +139,7 @@ fn framing_boundaries_chunked_coalesced_and_u64_fidelity() {
     let mut decoder = FrameDecoder::new(MAX_FRAME_BYTES);
     let mut frames_out = Vec::new();
     for b in wire {
-        decoder.push(&[b]);
+        decoder.push(&[b]).unwrap();
         while let Some(frame) = decoder.try_next::<SomadClientFrame>().unwrap() {
             frames_out.push(frame);
         }
@@ -287,36 +287,87 @@ fn round_trip_and_forward_compatibility() {
         engram_srv
     );
 
-    // Extra envelope frames compile and round-trip cleanly
-    let _ = SomadServerFrame::Unsubscribed {
-        id: RequestId(9),
-        ack: UnsubscribedAck {
+    // Round-trip extra envelope frames through both binary and JSON codecs
+}
+
+#[test]
+fn round_trip_envelopes_and_forward_compatibility() {
+    let extra_somad = vec![
+        SomadServerFrame::Unsubscribed {
+            id: RequestId(9),
+            ack: UnsubscribedAck {
+                subscription_id: SubscriptionId(3),
+            },
+        },
+        SomadServerFrame::Resync(ResyncFrame {
             subscription_id: SubscriptionId(3),
-        },
-    };
-    let _ = SomadServerFrame::Resync(ResyncFrame {
-        subscription_id: SubscriptionId(3),
-        reason: ResyncReason::Behind,
-        high_water: Some(Sequence(100)),
-    });
-    let _ = SomadServerFrame::Snapshot(SnapshotEnvelope {
-        subscription_id: SubscriptionId(3),
-        at_sequence: Sequence(10),
-        body: synapse::somad::SomadSnapshot::Inbox { items: Vec::new() },
-    });
-    let _ = SomadServerFrame::Event(EventEnvelope {
-        subscription_id: SubscriptionId(3),
-        previous: Some(Sequence(10)),
-        sequence: Sequence(11),
-        body: synapse::somad::SomadEvent::PersonMentioned {
-            person_id: PersonId::new_v4(),
-            issue_id: IssueId::new_v4(),
+            reason: ResyncReason::Behind,
+            high_water: Some(Sequence(100)),
+        }),
+        SomadServerFrame::Snapshot(SnapshotEnvelope {
+            subscription_id: SubscriptionId(3),
+            at_sequence: None,
+            body: synapse::somad::SomadSnapshot::Inbox { items: Vec::new() },
+        }),
+        SomadServerFrame::Snapshot(SnapshotEnvelope {
+            subscription_id: SubscriptionId(4),
+            at_sequence: Some(Sequence(10)),
+            body: synapse::somad::SomadSnapshot::Thread {
+                session: synapse::somad::SessionRecord {
+                    session_id: synapse::ids::SessionId::new_v4(),
+                    thread_id: synapse::ids::ThreadId::new_v4(),
+                    title: "Chat".to_owned(),
+                    peer_tainted: false,
+                    latest_sequence: Sequence(10),
+                },
+                turns: Vec::new(),
+            },
+        }),
+        SomadServerFrame::Event(EventEnvelope {
+            subscription_id: SubscriptionId(3),
+            previous: Some(Sequence(10)),
             sequence: Sequence(11),
+            body: synapse::somad::SomadEvent::PersonMentioned {
+                person_id: PersonId::new_v4(),
+                issue_id: IssueId::new_v4(),
+                sequence: Sequence(11),
+            },
+        }),
+        SomadServerFrame::TurnDelta(synapse::somad::TurnDeltaFrame {
+            subscription_id: SubscriptionId(4),
+            thread_id: synapse::ids::ThreadId::new_v4(),
+            turn_id: synapse::ids::TurnId::new_v4(),
+            item_id: synapse::ids::ItemId::new_v4(),
+            chunk_index: 0,
+            text_delta: "hi".to_owned(),
+        }),
+        SomadServerFrame::Error(ErrorFrame::request(
+            RequestId(9),
+            ErrorCode::EngramUnavailable,
+            "offline",
+            true,
+        )),
+    ];
+    for frame in extra_somad {
+        let bytes = encode_frame(&frame, MAX_FRAME_BYTES).unwrap();
+        let (decoded, used) = decode_frame::<SomadServerFrame>(&bytes, MAX_FRAME_BYTES).unwrap();
+        assert_eq!(used, bytes.len());
+        assert_eq!(decoded, frame);
+    }
+
+    let forgotten = EngramServerFrame::Response(ResponseEnvelope {
+        id: RequestId(8),
+        body: EngramResponse::Forgotten {
+            id: MemoryId::new_v4(),
         },
     });
-    let _ = EngramResponse::Forgotten {
-        id: MemoryId::new_v4(),
-    };
+    let bytes = encode_frame(&forgotten, MAX_FRAME_BYTES).unwrap();
+    assert_eq!(
+        decode_frame::<EngramServerFrame>(&bytes, MAX_FRAME_BYTES)
+            .unwrap()
+            .0,
+        forgotten
+    );
 
     // Forward-compat: unknown fields, error code, role, capability
     let raw_err = r#"{"id":5,"code":"future_rate_limited","message":"slow down","retryable":true,"extra":123}"#;
@@ -389,7 +440,7 @@ fn replay_reconnect_dense_run_logs_and_credits() {
 
     // Arrival order 1: Snapshot before Subscribed
     let mut s1 = SubscriptionStreamState::new(None);
-    assert_eq!(s1.on_snapshot(Sequence(10)), StreamStep::Apply);
+    assert_eq!(s1.on_snapshot(Some(Sequence(10))), StreamStep::Apply);
     s1.on_subscribed(false);
     assert_eq!(
         s1.on_event(Some(Sequence(10)), Sequence(12)),
@@ -407,7 +458,7 @@ fn replay_reconnect_dense_run_logs_and_credits() {
     // Arrival order 2: Subscribed before Snapshot
     let mut s2 = SubscriptionStreamState::new(None);
     s2.on_subscribed(true);
-    assert_eq!(s2.on_snapshot(Sequence(20)), StreamStep::Apply);
+    assert_eq!(s2.on_snapshot(Some(Sequence(20))), StreamStep::Apply);
     assert!(s2.is_acknowledged());
 
     // Dense run-log gap ranges across eviction
@@ -779,4 +830,217 @@ fn protocol_doc_json_examples_round_trip() {
 
     // Keep unused import check clean for DocId usage
     let _ = DocId::new_v4();
+}
+
+#[test]
+fn adversarial_review_regressions() {
+    // 1. Replay rejects event with predecessor before base snapshot; empty log transitions via previous=None
+    let mut s = SubscriptionStreamState::new(None);
+    assert_eq!(
+        s.on_event(Some(Sequence(10)), Sequence(12)),
+        StreamStep::GapResyncNeeded
+    );
+    assert_eq!(s.last_applied(), None);
+    assert_eq!(s.on_snapshot(None), StreamStep::Apply);
+    assert_eq!(s.on_event(None, Sequence(1)), StreamStep::Apply);
+    assert_eq!(s.last_applied(), Some(Sequence(1)));
+
+    // Empty-log snapshot decodes cleanly with at_sequence: null
+    let empty_snap = serde_json::json!({
+        "frame": "snapshot",
+        "subscription_id": 7,
+        "at_sequence": null,
+        "body": { "kind": "inbox", "items": [] }
+    });
+    let snap: SomadServerFrame = serde_json::from_value(empty_snap).unwrap();
+    let snap_bytes = encode_frame(&snap, MAX_FRAME_BYTES).unwrap();
+    assert_eq!(
+        decode_frame::<SomadServerFrame>(&snap_bytes, MAX_FRAME_BYTES)
+            .unwrap()
+            .0,
+        snap
+    );
+
+    // 2. Chat history RPCs round-trip through binary codec
+    let list_sessions = SomadClientFrame::Request(RequestEnvelope {
+        id: RequestId(20),
+        body: SomadRequest::ListSessions {
+            workspace_id: Some(WorkspaceId::new_v4()),
+            limit: 50,
+        },
+    });
+    let b = encode_frame(&list_sessions, MAX_FRAME_BYTES).unwrap();
+    assert_eq!(
+        decode_frame::<SomadClientFrame>(&b, MAX_FRAME_BYTES)
+            .unwrap()
+            .0,
+        list_sessions
+    );
+    let get_history = SomadClientFrame::Request(RequestEnvelope {
+        id: RequestId(21),
+        body: SomadRequest::GetThreadHistory {
+            thread_id: synapse::ids::ThreadId::new_v4(),
+            before: None,
+            limit: 100,
+        },
+    });
+    let b = encode_frame(&get_history, MAX_FRAME_BYTES).unwrap();
+    assert_eq!(
+        decode_frame::<SomadClientFrame>(&b, MAX_FRAME_BYTES)
+            .unwrap()
+            .0,
+        get_history
+    );
+
+    // 3. DocRestore preserves base_revision; reserved v5 CommandId rejected on wire
+    let doc_id = DocId::new_v4();
+    let restore = EngramClientFrame::Request(RequestEnvelope {
+        id: RequestId(3),
+        body: EngramRequest::DocRestore {
+            command_id: CommandId::new_v4(),
+            doc_id,
+            base_revision: 7,
+            target_revision: 2,
+        },
+    });
+    let rb = encode_frame(&restore, MAX_FRAME_BYTES).unwrap();
+    let (decoded_restore, _) = decode_frame::<EngramClientFrame>(&rb, MAX_FRAME_BYTES).unwrap();
+    assert_eq!(decoded_restore, restore);
+    assert_eq!(
+        serde_json::to_value(&decoded_restore).unwrap()["body"]["base_revision"],
+        7
+    );
+
+    let v5_cmd = serde_json::json!({
+        "frame": "request",
+        "id": 3,
+        "body": {
+            "method": "doc_restore",
+            "doc_id": doc_id,
+            "command_id": "01950000-0000-5000-8000-000000000099",
+            "base_revision": 7,
+            "target_revision": 2
+        }
+    });
+    assert!(serde_json::from_value::<EngramClientFrame>(v5_cmd).is_err());
+}
+
+#[test]
+fn adversarial_framing_draining_and_header_check() {
+    // 4. Unknown event frame is drained so subsequent valid ping remains readable
+    let unknown_event = serde_json::json!({
+        "frame": "event",
+        "subscription_id": 2,
+        "sequence": 12,
+        "previous": 10,
+        "body": { "event": "future" }
+    });
+    let mut wire = encode_frame(&unknown_event, MAX_FRAME_BYTES).unwrap();
+    let ping = SomadServerFrame::Ping(PingFrame { nonce: 9 });
+    wire.extend(encode_frame(&ping, MAX_FRAME_BYTES).unwrap());
+    let mut dec = FrameDecoder::new(MAX_FRAME_BYTES);
+    dec.push(&wire).unwrap();
+    assert!(matches!(
+        dec.try_next::<SomadServerFrame>(),
+        Err(FrameError::Json(_))
+    ));
+    assert_eq!(dec.try_next::<SomadServerFrame>().unwrap(), Some(ping));
+
+    // 5. Streaming length check rejects oversized frame before copying payload
+    let mut hello_dec = FrameDecoder::new(MAX_HELLO_BYTES);
+    let mut oversized = 8192u32.to_be_bytes().to_vec();
+    oversized.resize(8196, b' ');
+    assert!(matches!(
+        hello_dec.push(&oversized),
+        Err(FrameError::FrameTooLarge { .. })
+    ));
+    assert_eq!(hello_dec.buffered_len(), 0);
+}
+
+#[test]
+fn adversarial_validation_and_priming_packer_regressions() {
+    // 6. Document comment reply parent & folder delete round-trip
+    let comment_add = EngramClientFrame::Request(RequestEnvelope {
+        id: RequestId(30),
+        body: EngramRequest::DocCommentAdd {
+            command_id: CommandId::new_v4(),
+            doc_id: DocId::new_v4(),
+            parent_comment_id: Some(synapse::ids::ItemId::new_v4()),
+            anchor: Some("sec-1".to_owned()),
+            body: "reply".to_owned(),
+        },
+    });
+    let cb = encode_frame(&comment_add, MAX_FRAME_BYTES).unwrap();
+    assert_eq!(
+        decode_frame::<EngramClientFrame>(&cb, MAX_FRAME_BYTES)
+            .unwrap()
+            .0,
+        comment_add
+    );
+    let folder_del = EngramClientFrame::Request(RequestEnvelope {
+        id: RequestId(31),
+        body: EngramRequest::FolderDelete {
+            command_id: CommandId::new_v4(),
+            folder_id: synapse::ids::FolderId::new_v4(),
+            base_revision: 4,
+        },
+    });
+    let fb = encode_frame(&folder_del, MAX_FRAME_BYTES).unwrap();
+    assert_eq!(
+        decode_frame::<EngramClientFrame>(&fb, MAX_FRAME_BYTES)
+            .unwrap()
+            .0,
+        folder_del
+    );
+
+    // 7. Wire Origin normalization, strict calendar Timestamp, and PrimeBudget Deserialize
+    let raw_origin = serde_json::json!({
+        "author": "alice",
+        "via": "home",
+        "principal": { "subject": { "kind": "guest", "id": "alice" } },
+        "on_behalf_of": ["alice", "home", "a", "b", "a"]
+    });
+    let origin: Origin = serde_json::from_value(raw_origin).unwrap();
+    assert_eq!(origin.on_behalf_of, vec!["a"]);
+
+    assert!(Timestamp::parse("2025-02-29T25:60:99Z").is_err());
+    assert!(Timestamp::parse("2024-02-29T23:59:59Z").is_ok());
+    assert!(Timestamp::parse("2025-02-29T00:00:00Z").is_err());
+
+    let bad_budget = serde_json::json!({ "event": { "text": "x" }, "budget": { "cued": 20001 } });
+    assert!(serde_json::from_value::<PrimeRequest>(bad_budget).is_err());
+
+    // 8. Priming pack_layer enforces M1 before budget; zero budget omits only eligible items
+    let eligible = synapse::engram::priming::CandidateMemory {
+        item: PrimeItem {
+            id: MemoryId::new_v4(),
+            ref_id: "11112222".to_owned(),
+            kind: "fact".to_owned(),
+            content: "visible".to_owned(),
+            why: "matches_event".to_owned(),
+            change: None,
+            source: PrimeItemSource {
+                source_type: "user_stated".to_owned(),
+                source_trust: "t1_verified_user".to_owned(),
+                recorded_at: Timestamp::parse("2026-12-01T00:00:00Z").unwrap(),
+                written_by: "person".to_owned(),
+                author: None,
+                mind: None,
+            },
+            valid_to: None,
+            overdue: false,
+            tokens: 0,
+        },
+        readers: BTreeSet::from(["alice".to_owned(), "bob".to_owned()]),
+    };
+    let mut excluded = eligible.clone();
+    excluded.item.ref_id = "33334444".to_owned();
+    excluded.readers = BTreeSet::from(["alice".to_owned()]);
+    let channel = BTreeSet::from(["alice".to_owned(), "bob".to_owned()]);
+
+    let (layer, left_out) =
+        synapse::engram::priming::pack_layer(PrimeLayer::Cued, &[eligible, excluded], &channel, 0);
+    assert_eq!(layer.text, "");
+    assert_eq!(layer.items.len(), 0);
+    assert_eq!(left_out, 1);
 }

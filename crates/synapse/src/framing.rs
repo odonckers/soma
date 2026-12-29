@@ -192,14 +192,32 @@ impl FrameDecoder {
     }
 
     /// Appends raw transport bytes into the decoder buffer.
-    pub fn push(&mut self, bytes: &[u8]) {
+    ///
+    /// Validates the 4-byte length prefix of the next frame **before** copying
+    /// payload bytes into the buffer.
+    pub fn push(&mut self, bytes: &[u8]) -> Result<(), FrameError> {
+        if self.buf.len() < 4 && self.buf.len().saturating_add(bytes.len()) >= 4 {
+            let mut header = [0u8; 4];
+            let existing = self.buf.len();
+            header[..existing].copy_from_slice(&self.buf);
+            header[existing..4].copy_from_slice(&bytes[..4 - existing]);
+            let len_u32 = u32::from_be_bytes(header);
+            let len = usize::try_from(len_u32).map_err(|_| FrameError::FrameTooLarge {
+                len: usize::MAX,
+                max_len: self.max_len,
+            })?;
+            let _ = validate_len(len, self.max_len)?;
+        }
         self.buf.extend_from_slice(bytes);
+        Ok(())
     }
 
     /// Attempts to decode the next complete frame from the buffer.
     ///
     /// Returns `Ok(None)` when more bytes are needed. Rejects invalid header
     /// lengths before allocating or waiting for the remainder of the frame.
+    /// Always drains a complete valid-length frame before returning a JSON
+    /// decode error so subsequent valid frames remain readable.
     pub fn try_next<T: DeserializeOwned>(&mut self) -> Result<Option<T>, FrameError> {
         if self.buf.len() < 4 {
             return Ok(None);
@@ -218,8 +236,8 @@ impl FrameDecoder {
         if self.buf.len() < total {
             return Ok(None);
         }
-        let value = serde_json::from_slice(&self.buf[4..total])?;
+        let result = serde_json::from_slice(&self.buf[4..total]);
         self.buf.drain(..total);
-        Ok(Some(value))
+        Ok(Some(result?))
     }
 }

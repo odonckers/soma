@@ -1337,8 +1337,10 @@
       "type": "string"
     },
     "RelativeDocPath": {
-      "description": "Validated UTF-8 `/`-separated relative document path (`1..=512` chars).\n\nRejects leading `/`, trailing `/`, empty segments, `.`, `..`, `\\`, and NUL.",
-      "type": "string"
+      "description": "UTF-8 '/'-separated relative document path (1..=512 chars); rejects leading/trailing '/', empty segments, '.', '..', '\\', and NUL.",
+      "type": "string",
+      "maxLength": 512,
+      "minLength": 1
     },
     "ReplyAction": {
       "description": "One-click reply action attached to an issue comment.",
@@ -1714,8 +1716,16 @@
       "type": "object",
       "properties": {
         "at_sequence": {
-          "description": "Authoritative sequence number this snapshot reflects.",
-          "$ref": "#/$defs/Sequence"
+          "description": "Authoritative sequence number this snapshot reflects (`None` for an empty log).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Sequence"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "body": {
           "description": "Domain-specific snapshot payload.",
@@ -1728,7 +1738,6 @@
       },
       "required": [
         "subscription_id",
-        "at_sequence",
         "body"
       ]
     },
@@ -2217,6 +2226,48 @@
           "properties": {
             "result": {
               "type": "string",
+              "const": "sessions"
+            },
+            "sessions": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/SessionRecord"
+              }
+            }
+          },
+          "required": [
+            "result",
+            "sessions"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "result": {
+              "type": "string",
+              "const": "thread_history"
+            },
+            "session": {
+              "$ref": "#/$defs/SessionRecord"
+            },
+            "turns": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/TurnRecord"
+              }
+            }
+          },
+          "required": [
+            "result",
+            "session",
+            "turns"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "result": {
+              "type": "string",
               "const": "squads"
             },
             "squads": {
@@ -2530,6 +2581,13 @@
             },
             "session": {
               "$ref": "#/$defs/SessionRecord"
+            },
+            "turns": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/TurnRecord"
+              }
             }
           },
           "required": [
@@ -2791,6 +2849,42 @@
       "description": "Identifies a single turn within a session or thread.",
       "type": "string",
       "format": "uuid"
+    },
+    "TurnRecord": {
+      "description": "Durable committed turn returned in thread snapshots and history RPCs.",
+      "type": "object",
+      "properties": {
+        "created_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "item_id": {
+          "$ref": "#/$defs/ItemId"
+        },
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "sequence": {
+          "$ref": "#/$defs/Sequence"
+        },
+        "text": {
+          "type": "string"
+        },
+        "thread_id": {
+          "$ref": "#/$defs/ThreadId"
+        },
+        "turn_id": {
+          "$ref": "#/$defs/TurnId"
+        }
+      },
+      "required": [
+        "turn_id",
+        "thread_id",
+        "item_id",
+        "origin",
+        "text",
+        "sequence",
+        "created_at"
+      ]
     },
     "UnsubscribedAck": {
       "description": "Acknowledgment that a subscription was closed.",

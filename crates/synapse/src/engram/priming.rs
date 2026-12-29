@@ -74,14 +74,43 @@ pub struct PrimeEvent {
 }
 
 /// Per-layer token budgets requested for priming (`0..=20_000` each).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct PrimeBudget {
     #[serde(default = "default_standing_budget")]
+    #[schemars(range(min = 0, max = 20_000))]
     pub standing: u32,
     #[serde(default = "default_cued_budget")]
+    #[schemars(range(min = 0, max = 20_000))]
     pub cued: u32,
     #[serde(default = "default_recent_budget")]
+    #[schemars(range(min = 0, max = 20_000))]
     pub recent: u32,
+}
+
+impl<'de> serde::Deserialize<'de> for PrimeBudget {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct RawPrimeBudget {
+            #[serde(default = "default_standing_budget")]
+            standing: u32,
+            #[serde(default = "default_cued_budget")]
+            cued: u32,
+            #[serde(default = "default_recent_budget")]
+            recent: u32,
+        }
+        let raw = RawPrimeBudget::deserialize(deserializer)?;
+        let budget = Self {
+            standing: raw.standing,
+            cued: raw.cued,
+            recent: raw.recent,
+        };
+        if !budget.is_valid() {
+            return Err(serde::de::Error::custom(format!(
+                "prime budget layer exceeds maximum {MAX_LAYER_BUDGET}"
+            )));
+        }
+        Ok(budget)
+    }
 }
 
 fn default_standing_budget() -> u32 {
@@ -326,6 +355,67 @@ pub fn render_layer(layer: PrimeLayer, items: &[PrimeItem]) -> String {
     }
     out.push_str("\n</memories>");
     out
+}
+
+/// Memory candidate paired with its authoritative reader allow-list for M1 filtering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandidateMemory {
+    /// Candidate priming item.
+    pub item: PrimeItem,
+    /// Principals authorized to read this memory.
+    pub readers: BTreeSet<String>,
+}
+
+/// Filters candidates by Priming M1 (`can_include_in_priming`), enforces the layer
+/// token budget, computes item `tokens`, and returns `(RenderedLayer, left_out)`.
+///
+/// - Unauthorized candidates are dropped **before** budget packing and never
+///   increment `left_out`.
+/// - For [`PrimeLayer::Standing`], packing stops at the first eligible item that
+///   does not fit (counting it and all remaining eligible items in `left_out`).
+/// - For [`PrimeLayer::Cued`] and [`PrimeLayer::Recent`], oversized eligible items
+///   are skipped and counted in `left_out` while smaller subsequent items are tried.
+pub fn pack_layer(
+    layer: PrimeLayer,
+    candidates: &[CandidateMemory],
+    channel_readers: &BTreeSet<String>,
+    budget: u32,
+) -> (RenderedLayer, u32) {
+    let mut selected = Vec::new();
+    let mut used: u32 = 0;
+    let mut left_out: u32 = 0;
+    let mut stopped_standing = false;
+
+    for candidate in candidates {
+        if !crate::visibility::can_include_in_priming(&candidate.readers, channel_readers) {
+            continue;
+        }
+        if stopped_standing {
+            left_out = left_out.saturating_add(1);
+            continue;
+        }
+        let mut item = candidate.item.clone();
+        item.tokens = estimate_tokens_utf16(&render_memory_item(&item));
+        let next_used = used.saturating_add(item.tokens);
+        if next_used > budget {
+            left_out = left_out.saturating_add(1);
+            if layer == PrimeLayer::Standing {
+                stopped_standing = true;
+            }
+            continue;
+        }
+        used = next_used;
+        selected.push(item);
+    }
+
+    let text = render_layer(layer, &selected);
+    (
+        RenderedLayer {
+            text,
+            items: selected,
+        },
+        left_out,
+    )
 }
 
 /// Estimates token count as UTF-16 code units divided by 4, rounded up.

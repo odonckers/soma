@@ -313,7 +313,7 @@
       ]
     },
     "CommandId": {
-      "description": "Idempotency key for mutating commands.\n\nClients generate `UUIDv4` or `UUIDv7` values; `UUIDv5` is reserved for server-side\ndeterministic command derivation.",
+      "description": "Idempotency key for mutating commands.\n\nClients generate `UUIDv4` or `UUIDv7` values; `UUIDv5` is reserved for server-side\ndeterministic command derivation and is rejected on wire deserialization.",
       "type": "string",
       "format": "uuid"
     },
@@ -627,8 +627,10 @@
       "type": "string"
     },
     "RelativeDocPath": {
-      "description": "Validated UTF-8 `/`-separated relative document path (`1..=512` chars).\n\nRejects leading `/`, trailing `/`, empty segments, `.`, `..`, `\\`, and NUL.",
-      "type": "string"
+      "description": "UTF-8 '/'-separated relative document path (1..=512 chars); rejects leading/trailing '/', empty segments, '.', '..', '\\', and NUL.",
+      "type": "string",
+      "maxLength": 512,
+      "minLength": 1
     },
     "ReplyAction": {
       "description": "One-click reply action attached to an issue comment.",
@@ -1179,6 +1181,66 @@
             "command_id",
             "thread_id",
             "text"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "limit": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "method": {
+              "type": "string",
+              "const": "list_sessions"
+            },
+            "workspace_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WorkspaceId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "limit"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "before": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Sequence"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "limit": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "method": {
+              "type": "string",
+              "const": "get_thread_history"
+            },
+            "thread_id": {
+              "$ref": "#/$defs/ThreadId"
+            }
+          },
+          "required": [
+            "method",
+            "thread_id",
+            "limit"
           ]
         },
         {

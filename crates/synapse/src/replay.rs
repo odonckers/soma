@@ -183,25 +183,34 @@ impl SubscriptionStreamState {
         self.last_applied
     }
 
-    /// Records a snapshot anchored at `at_sequence`.
-    pub fn on_snapshot(&mut self, at_sequence: Sequence) -> StreamStep {
-        if let Some(last) = self.last_applied
-            && at_sequence < last
-        {
-            return StreamStep::Duplicate;
+    /// Records a snapshot anchored at `at_sequence` (`None` for an empty log).
+    pub fn on_snapshot(&mut self, at_sequence: Option<Sequence>) -> StreamStep {
+        match (self.last_applied, at_sequence) {
+            (Some(_), None) => StreamStep::Duplicate,
+            (Some(last), Some(seq)) if seq < last => StreamStep::Duplicate,
+            (_, next) => {
+                self.last_applied = next;
+                StreamStep::Apply
+            }
         }
-        self.last_applied = Some(at_sequence);
-        StreamStep::Apply
     }
 
     /// Validates and advances the sparse log chain (`previous -> sequence`).
     pub fn on_event(&mut self, previous: Option<Sequence>, sequence: Sequence) -> StreamStep {
-        if let Some(last) = self.last_applied {
-            if sequence <= last {
-                return StreamStep::Duplicate;
+        match self.last_applied {
+            None => {
+                // Without a base snapshot/cursor, only an empty-log head event (previous == None) is valid.
+                if previous.is_some() {
+                    return StreamStep::GapResyncNeeded;
+                }
             }
-            if previous != Some(last) {
-                return StreamStep::GapResyncNeeded;
+            Some(last) => {
+                if sequence <= last {
+                    return StreamStep::Duplicate;
+                }
+                if previous != Some(last) {
+                    return StreamStep::GapResyncNeeded;
+                }
             }
         }
         self.last_applied = Some(sequence);

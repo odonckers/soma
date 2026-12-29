@@ -197,6 +197,8 @@ pub struct DocComment {
     pub comment_id: ItemId,
     pub doc_id: DocId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_comment_id: Option<ItemId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor: Option<String>,
     pub origin: Origin,
     pub body: String,
@@ -323,6 +325,7 @@ pub enum EngramRequest {
     DocRestore {
         command_id: CommandId,
         doc_id: DocId,
+        base_revision: u64,
         target_revision: u64,
     },
     FolderList {
@@ -342,12 +345,19 @@ pub enum EngramRequest {
         base_revision: u64,
         name: String,
     },
+    FolderDelete {
+        command_id: CommandId,
+        folder_id: FolderId,
+        base_revision: u64,
+    },
     DocCommentList {
         doc_id: DocId,
     },
     DocCommentAdd {
         command_id: CommandId,
         doc_id: DocId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_comment_id: Option<ItemId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         anchor: Option<String>,
         body: String,
@@ -462,6 +472,9 @@ pub enum EngramResponse {
     Folder {
         folder: DocFolder,
     },
+    FolderDeleted {
+        folder_id: FolderId,
+    },
     DocComments {
         comments: Vec<DocComment>,
     },
@@ -523,11 +536,31 @@ pub enum EngramSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum EngramEvent {
-    DocUpdated { summary: DocSummary },
-    DocDeleted { doc_id: DocId, scope: DocumentScope },
-    FolderUpdated { folder: DocFolder },
-    DocCommentAdded { comment: DocComment },
-    MemoryUpdated { memory: MemoryRecord },
-    MemoryForgotten { id: MemoryId, mind: MindScope },
-    MountChanged { mount: MountDescriptor },
+    DocUpdated {
+        summary: DocSummary,
+    },
+    DocDeleted {
+        doc_id: DocId,
+        scope: DocumentScope,
+    },
+    FolderUpdated {
+        folder: DocFolder,
+    },
+    FolderDeleted {
+        folder_id: FolderId,
+        workspace_id: WorkspaceId,
+    },
+    DocCommentAdded {
+        comment: DocComment,
+    },
+    MemoryUpdated {
+        memory: MemoryRecord,
+    },
+    MemoryForgotten {
+        id: MemoryId,
+        mind: MindScope,
+    },
+    MountChanged {
+        mount: MountDescriptor,
+    },
 }

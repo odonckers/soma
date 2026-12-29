@@ -258,6 +258,16 @@
         "origin": {
           "$ref": "#/$defs/Origin"
         },
+        "parent_comment_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ItemId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "resolved": {
           "type": "boolean"
         }
@@ -570,6 +580,26 @@
         {
           "type": "object",
           "properties": {
+            "event": {
+              "type": "string",
+              "const": "folder_deleted"
+            },
+            "folder_id": {
+              "$ref": "#/$defs/FolderId"
+            },
+            "workspace_id": {
+              "$ref": "#/$defs/WorkspaceId"
+            }
+          },
+          "required": [
+            "event",
+            "folder_id",
+            "workspace_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "comment": {
               "$ref": "#/$defs/DocComment"
             },
@@ -765,6 +795,22 @@
           "required": [
             "result",
             "folder"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "folder_id": {
+              "$ref": "#/$defs/FolderId"
+            },
+            "result": {
+              "type": "string",
+              "const": "folder_deleted"
+            }
+          },
+          "required": [
+            "result",
+            "folder_id"
           ]
         },
         {
@@ -1801,8 +1847,10 @@
       ]
     },
     "RelativeDocPath": {
-      "description": "Validated UTF-8 `/`-separated relative document path (`1..=512` chars).\n\nRejects leading `/`, trailing `/`, empty segments, `.`, `..`, `\\`, and NUL.",
-      "type": "string"
+      "description": "UTF-8 '/'-separated relative document path (1..=512 chars); rejects leading/trailing '/', empty segments, '.', '..', '\\', and NUL.",
+      "type": "string",
+      "maxLength": 512,
+      "minLength": 1
     },
     "RenderedLayer": {
       "description": "Cued or recent layer response.",
@@ -2031,8 +2079,16 @@
       "type": "object",
       "properties": {
         "at_sequence": {
-          "description": "Authoritative sequence number this snapshot reflects.",
-          "$ref": "#/$defs/Sequence"
+          "description": "Authoritative sequence number this snapshot reflects (`None` for an empty log).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Sequence"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "body": {
           "description": "Domain-specific snapshot payload.",
@@ -2045,7 +2101,6 @@
       },
       "required": [
         "subscription_id",
-        "at_sequence",
         "body"
       ]
     },
