@@ -1,0 +1,12 @@
+[package]
+name = "heme"
+description = "Deferred standalone supervised agent loop harness for Soma"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
