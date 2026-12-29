@@ -48,6 +48,10 @@ async function snapshotOf<T>(
   let found: (value: T) => void = () => {};
   let lost: (error: Error) => void = () => {};
   const snapshot = new Promise<T>((resolve, reject) => ((found = resolve), (lost = reject)));
+  let cancelled = false;
+  void conn.closed.then((error) => {
+    if (!cancelled) lost(error);
+  });
   const subscription = await conn.subscribe(target, (frame) => {
     if (frame.type === "resync") return lost(new BotdError("resync", "botd dropped the stream. Try again."));
     const value = read(frame);
@@ -56,6 +60,7 @@ async function snapshotOf<T>(
   try {
     return await snapshot;
   } finally {
+    cancelled = true;
     await conn.unsubscribe(subscription).catch(() => {});
   }
 }
@@ -153,30 +158,38 @@ export async function waitForTurn(
   let t: Transcript = { id: thread, thread: null, version: 0, live: {} };
   let subscription: number | undefined;
   const result = await new Promise<TurnResult>((resolve, reject) => {
-    const settle = (state: TurnResult["state"]) => resolve({ state, reply: replyOf(t, turn), transcript: t });
+    let done = false;
+    const settle = (state: TurnResult["state"]) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve({ state, reply: replyOf(t, turn), transcript: t });
+    };
+    const fail = (error: Error) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      reject(error);
+    };
     const timer = setTimeout(() => settle("running"), timeoutMs);
+    void conn.closed.then(fail);
     const check = () => {
       const current = t.thread?.turns.find((x) => x.id === turn);
-      if (current && turnIsOver(current)) return (clearTimeout(timer), settle("settled"));
-      if (t.thread?.requests.some((x) => x.turn === turn && !x.resolution))
-        return (clearTimeout(timer), settle("waiting"));
+      if (current && turnIsOver(current)) return settle("settled");
+      if (t.thread?.requests.some((x) => x.turn === turn && !x.resolution)) return settle("waiting");
     };
     conn
       .subscribe({ kind: "thread", thread }, (frame) => {
+        if (done) return;
         if (frame.type === "snapshot" && frame.body.kind === "thread") t = fromSnapshot(frame.body.stream);
         else if (frame.type === "event" && frame.body.kind === "thread") t = applyRecord(t, frame.body);
         else if (frame.type === "delta") t = applyDelta(t, frame.delta);
-        else if (frame.type === "resync")
-          return (
-            clearTimeout(timer),
-            reject(new BotdError("resync", "botd dropped the session's stream. Try again."))
-          );
+        else if (frame.type === "resync") {
+          return fail(new BotdError("resync", "botd dropped the session's stream. Try again."));
+        }
         check();
       })
-      .then(
-        (id) => (subscription = id),
-        (error) => (clearTimeout(timer), reject(error)),
-      );
+      .then((id) => (subscription = id), fail);
   });
   if (subscription !== undefined) await conn.unsubscribe(subscription).catch(() => {});
   return result;

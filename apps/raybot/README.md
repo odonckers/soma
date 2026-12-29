@@ -9,9 +9,10 @@ See the [client guide](https://botd.sh/clients/#raybot).
 ## Setup
 
 1. [Install botd](https://botd.sh/install) and start the daemon. Use `botd service install` for a user service.
-2. To load this checkout on a Mac with Raycast and Node.js 22, run the commands below from the repository root.
+2. To load this extension on a Mac with Raycast and Node.js 22, run the commands below from `apps/raybot`.
 
 ```sh
+cd apps/raybot
 npm ci
 npm run dev
 ```
@@ -22,7 +23,7 @@ The extension looks for `$XDG_RUNTIME_DIR/botd/server.sock`, falling back to `$X
 
 ## Daemon compatibility
 
-[CI](./.github/workflows/ci.yml) tests the client against the botd commit in [protocol/SOURCE](./protocol/SOURCE). That revision has separate `botd` and `bot` binaries. The [integration tests](./test) also accept the unified `botd` binary. The extension connects over the socket without launching either command.
+This extension targets the legacy botd protocol revision recorded in [protocol/SOURCE](./protocol/SOURCE). The [integration tests](./test) accept the unified `botd` binary when `BOTD_BIN` is set. Root Soma [CI](../../.github/workflows/ci.yml) runs Rust workspace checks only and does not run Raybot or botd compatibility tests. The extension connects over the socket without launching the daemon.
 
 ## Commands
 
@@ -45,8 +46,8 @@ See the [botd roadmap](https://github.com/odonckers/botd/blob/main/ROADMAP.md) f
 
 ## Contributing
 
-Run `npm test` for the Node.js checks and `npm run protocol -- --check` to verify generated types. See [AGENTS.md](./AGENTS.md) for daemon fixtures, build checks and Raycast requirements.
+From `apps/raybot`, run `npm test` for the Node.js checks and `npm run protocol -- --check` to verify generated types. See the repository [CONTRIBUTING.md](../../CONTRIBUTING.md) for workspace conventions.
 
 ## License
 
-[MIT](./LICENSE).
+[MIT](../../LICENSE).

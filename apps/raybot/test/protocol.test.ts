@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
+import { mkdtempSync, rmdirSync } from "node:fs";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
-import { FrameReader, encodeFrame } from "../src/protocol/connection.ts";
+import { connect, readShell, waitForTurn } from "../src/botd.ts";
+import { BotdError, FrameReader, encodeFrame } from "../src/protocol/connection.ts";
 import { uuidv7 } from "../src/protocol/ids.ts";
 import { defaultSocketPath } from "../src/protocol/socket.ts";
 
@@ -37,4 +43,55 @@ test("ids are version 7 UUIDs that sort by time", () => {
   const b = uuidv7(1_700_000_000_001);
   assert.match(a, /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
   assert.ok(a < b);
+});
+
+test("readShell and waitForTurn reject promptly when the server closes after subscribe ack", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "raybot-disconnect-"));
+  const socketPath = join(dir, "fixture.sock");
+  const server = createServer((socket) => {
+    const reader = new FrameReader();
+    socket.on("data", (chunk: Buffer) => {
+      for (const frame of reader.push(chunk) as Array<{ type?: string; id?: number; body?: { method?: string } }>) {
+        if (frame.type === "hello") {
+          socket.write(
+            encodeFrame({
+              type: "hello",
+              protocol: 1,
+              role: "operator",
+              heartbeat_ms: 1000,
+              server: "fixture",
+              log_id: "00000000-0000-4000-8000-000000000000",
+            } as never),
+          );
+        } else if (frame.body?.method === "subscribe") {
+          socket.end(
+            encodeFrame({
+              type: "response",
+              id: frame.id,
+              body: { kind: "subscribed", resumed: false },
+            } as never),
+          );
+        }
+      }
+    });
+  });
+  server.listen(socketPath);
+  await once(server, "listening");
+  try {
+    const shellConn = await connect(socketPath);
+    await assert.rejects(
+      () => readShell(shellConn),
+      (error: unknown) => error instanceof BotdError && error.code === "closed",
+    );
+
+    const turnConn = await connect(socketPath);
+    await assert.rejects(
+      () => waitForTurn(turnConn, "thread", "turn", 10_000),
+      (error: unknown) => error instanceof BotdError && error.code === "closed",
+    );
+  } finally {
+    server.close();
+    await once(server, "close");
+    rmdirSync(dir);
+  }
 });
