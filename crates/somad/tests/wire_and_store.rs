@@ -84,6 +84,7 @@ impl EngramConnector for MockEngramGateway {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn wal_recovery_torn_tail_runlog_eviction_and_inbox_through_sequence() {
     let dir = std::env::temp_dir().join(format!("soma-store-test-{}", Uuid::new_v4()));
     ensure_private_dir(&dir).unwrap();
@@ -162,6 +163,50 @@ fn wal_recovery_torn_tail_runlog_eviction_and_inbox_through_sequence() {
         reopened.state().run_logs[&run_id].latest_run_seq,
         u64::try_from(MAX_RUN_LOG_LINES + 5).unwrap()
     );
+
+    // Compaction with populated command history must round-trip cleanly (Finding #2).
+    {
+        let mut store = EventStore::open(&dir).unwrap();
+        let owner = Uuid::now_v7();
+        let cmd = CommandId::new_v4();
+        let resp = SomadResponse::Workspaces {
+            workspaces: Vec::new(),
+        };
+        store
+            .record_command(owner, cmd, "digest-1".to_owned(), resp.clone())
+            .unwrap();
+        store.compact().unwrap();
+        let after = EventStore::open(&dir).unwrap();
+        assert_eq!(after.check_command(owner, cmd, "digest-1"), Ok(Some(resp)));
+        assert_eq!(
+            after.check_command(owner, cmd, "digest-2"),
+            Err(ErrorCode::CommandIdTaken)
+        );
+    }
+
+    // Missing trailing newline on last valid WAL record must be repaired before next append (Finding #1).
+    {
+        let wal = dir.join("events.wal.jsonl");
+        let bytes = std::fs::read(&wal).unwrap();
+        if bytes.ends_with(b"\n") {
+            std::fs::write(&wal, &bytes[..bytes.len() - 1]).unwrap();
+        }
+        let mut store = EventStore::open(&dir).unwrap();
+        let (issue_after, _) = store
+            .create_issue(
+                proj_id,
+                "After missing newline".to_owned(),
+                "d".to_owned(),
+                IssuePriority::Medium,
+                None,
+                None,
+                Uuid::now_v7(),
+            )
+            .unwrap();
+        drop(store);
+        let reopened2 = EventStore::open(&dir).unwrap();
+        assert!(reopened2.state().issues.contains_key(&issue_after.issue_id));
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -190,7 +235,8 @@ fn tailscale_bind_validation_fail_closed() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn unix_socket_and_paired_tls_enforce_pairing_and_operator_isolation() {
-    let dir = std::env::temp_dir().join(format!("soma-wire-test-{}", Uuid::new_v4()));
+    let dir = std::path::PathBuf::from("/tmp")
+        .join(format!("s6-{}", &Uuid::new_v4().simple().to_string()[..10]));
     ensure_private_dir(&dir).unwrap();
     let cfg = parse_config(&default_personal_config_toml(&dir, "wire-node")).unwrap();
     let node = SomadNode::open(

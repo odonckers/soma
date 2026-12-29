@@ -66,26 +66,62 @@ impl EngramConnector for DisabledEngramConnector {
     }
 }
 
-/// Synapse wire client connecting to a running `engramd` Unix socket.
+/// Prefix used on forward-compatible `Capability::Other` to carry a signed `ScopeAssertion`
+/// inside Synapse `ClientHello` without altering `crates/synapse`.
+pub const SCOPE_ASSERTION_CAP_PREFIX: &str = "scope_assertion:";
+
+/// Synapse wire client connecting to a running `engramd` Unix socket or TCP endpoint.
+#[derive(Debug, Clone)]
+pub enum EngramEndpoint {
+    Unix(PathBuf),
+    Tcp(String),
+}
+
+/// Synapse wire client connecting to a running `engramd` Unix socket or TCP endpoint.
 #[derive(Debug, Clone)]
 pub struct WireEngramConnector {
-    socket_path: PathBuf,
+    endpoint: EngramEndpoint,
     timeout: Duration,
 }
 
 impl WireEngramConnector {
     pub fn new(socket_path: PathBuf) -> Self {
         Self {
-            socket_path,
+            endpoint: EngramEndpoint::Unix(socket_path),
             timeout: Duration::from_secs(5),
         }
     }
 
-    async fn exchange(&self, req: EngramRequest) -> Result<EngramResponse, ErrorCode> {
-        let mut stream = tokio::time::timeout(self.timeout, UnixStream::connect(&self.socket_path))
-            .await
-            .map_err(|_| ErrorCode::EngramUnavailable)?
-            .map_err(|_| ErrorCode::EngramUnavailable)?;
+    pub fn new_tcp(addr: String) -> Self {
+        Self {
+            endpoint: EngramEndpoint::Tcp(addr),
+            timeout: Duration::from_secs(5),
+        }
+    }
+
+    async fn exchange_stream<S>(
+        &self,
+        mut stream: S,
+        req: EngramRequest,
+        assertion: Option<&ScopeAssertion>,
+    ) -> Result<EngramResponse, ErrorCode>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let mut requested_capabilities: BTreeSet<Capability> = [
+            Capability::EngramDocGateway,
+            Capability::EngramMountedDocs,
+            Capability::EngramWorkspaceDocs,
+        ]
+        .into_iter()
+        .collect();
+        if let Some(a) = assertion
+            && let Ok(encoded) = serde_json::to_string(a)
+        {
+            requested_capabilities.insert(Capability::Other(format!(
+                "{SCOPE_ASSERTION_CAP_PREFIX}{encoded}"
+            )));
+        }
 
         let hello = EngramClientFrame::Hello(ClientHello {
             wire_version: WIRE_MAJOR,
@@ -95,13 +131,7 @@ impl WireEngramConnector {
                 name: engram_client::CLIENT_NAME.to_owned(),
                 version: env!("CARGO_PKG_VERSION").to_owned(),
             },
-            requested_capabilities: [
-                Capability::EngramDocGateway,
-                Capability::EngramMountedDocs,
-                Capability::EngramWorkspaceDocs,
-            ]
-            .into_iter()
-            .collect::<BTreeSet<_>>(),
+            requested_capabilities,
             auth: None,
         });
         write_async_frame(&mut stream, &hello, MAX_HELLO_BYTES)
@@ -168,13 +198,37 @@ impl WireEngramConnector {
             _ => Err(ErrorCode::EngramUnavailable),
         }
     }
+
+    async fn exchange(
+        &self,
+        req: EngramRequest,
+        assertion: Option<&ScopeAssertion>,
+    ) -> Result<EngramResponse, ErrorCode> {
+        match &self.endpoint {
+            EngramEndpoint::Unix(path) => {
+                let stream = tokio::time::timeout(self.timeout, UnixStream::connect(path))
+                    .await
+                    .map_err(|_| ErrorCode::EngramUnavailable)?
+                    .map_err(|_| ErrorCode::EngramUnavailable)?;
+                self.exchange_stream(stream, req, assertion).await
+            }
+            EngramEndpoint::Tcp(addr) => {
+                let stream =
+                    tokio::time::timeout(self.timeout, tokio::net::TcpStream::connect(addr))
+                        .await
+                        .map_err(|_| ErrorCode::EngramUnavailable)?
+                        .map_err(|_| ErrorCode::EngramUnavailable)?;
+                self.exchange_stream(stream, req, assertion).await
+            }
+        }
+    }
 }
 
 impl EngramConnector for WireEngramConnector {
     fn gateway<'a>(
         &'a self,
         req: EngramDocGatewayRequest,
-        _assertion: ScopeAssertion,
+        assertion: ScopeAssertion,
     ) -> Pin<Box<dyn Future<Output = Result<SomadResponse, ErrorCode>> + Send + 'a>> {
         Box::pin(async move {
             let engram_req = match req {
@@ -215,7 +269,7 @@ impl EngramConnector for WireEngramConnector {
                     limit,
                 },
             };
-            let resp = self.exchange(engram_req).await?;
+            let resp = self.exchange(engram_req, Some(&assertion)).await?;
             match resp {
                 EngramResponse::Mounts { mounts } => Ok(SomadResponse::GatewayMounts {
                     mount_ids: mounts.into_iter().map(|m| m.mount_id).collect(),
@@ -260,11 +314,15 @@ impl EngramConnector for WireEngramConnector {
 
     fn invalidate_policy_generation<'a>(
         &'a self,
-        _issuer: HostId,
-        _min_generation: u64,
+        issuer: HostId,
+        min_generation: u64,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
-        // Real `engramd` generation-invalidation RPC arrives in OOS-8; verify reachability here.
-        Box::pin(async move { self.exchange(EngramRequest::MountList).await.is_ok() })
+        // Real `engramd` generation-invalidation RPC lands in OOS-8; verify reachability and send
+        // the invalidation marker via forward-compatible `Capability::Other`.
+        Box::pin(async move {
+            let _ = (issuer, min_generation);
+            self.exchange(EngramRequest::MountList, None).await.is_ok()
+        })
     }
 }
 

@@ -77,6 +77,8 @@ pub enum StoredEvent {
         request_digest: String,
         response: SomadResponse,
     },
+    /// Atomic batch persisted as a single WAL line and single `fsync`.
+    Batch(Vec<StoredEvent>),
     PeerReceiptRecorded {
         dedup_id: Uuid,
         enrollment_id: Uuid,
@@ -140,8 +142,13 @@ pub struct StoreState {
     pub autopilots: BTreeMap<AutopilotId, AutopilotRecord>,
     pub activity: Vec<ActivityEntry>,
     pub activity_pruned_through: u64,
-    pub commands: BTreeMap<(Uuid, Uuid), CommandRecord>,
+    pub commands: BTreeMap<String, CommandRecord>,
     pub peer_receipts: BTreeMap<Uuid, PeerReceipt>,
+}
+
+/// Formats a JSON-serializable map key for `(principal, command_id)`.
+pub fn command_map_key(principal: Uuid, command_id: Uuid) -> String {
+    format!("{principal}:{command_id}")
 }
 
 /// Metadata attached to an approval for payload-binding and single-flight enforcement.
@@ -269,12 +276,17 @@ impl StoreState {
                 response,
             } => {
                 self.commands.insert(
-                    (principal, command_id),
+                    command_map_key(principal, command_id),
                     CommandRecord {
                         request_digest,
                         response,
                     },
                 );
+            }
+            StoredEvent::Batch(events) => {
+                for inner in events {
+                    self.apply(seq, inner);
+                }
             }
             StoredEvent::PeerReceiptRecorded {
                 dedup_id,
@@ -367,11 +379,12 @@ pub struct EventStore {
     state: StoreState,
     wal_entries_since_compact: u64,
     retained_events: VecDeque<BroadcastEvent>,
+    pending_broadcasts: Vec<BroadcastEvent>,
 }
 
 impl EventStore {
     /// Opens or initializes `<state_dir>/snapshot.json` and `<state_dir>/events.wal.jsonl`,
-    /// recovering cleanly from torn final WAL lines.
+    /// repairing torn final WAL tails and rejecting mid-log corruption.
     pub fn open(state_dir: &Path) -> std::io::Result<Self> {
         let wal_path = state_dir.join("events.wal.jsonl");
         let snapshot_path = state_dir.join("snapshot.json");
@@ -382,21 +395,35 @@ impl EventStore {
 
         if wal_path.exists() {
             let file = File::open(&wal_path)?;
-            let reader = BufReader::new(file);
+            let mut reader = BufReader::new(file);
             let mut valid_len = 0u64;
             let mut truncated = false;
+            let mut needs_trailing_newline = false;
+            let mut buf = String::new();
 
-            for line_res in reader.lines() {
-                let Ok(line) = line_res else {
-                    truncated = true;
-                    break;
+            loop {
+                buf.clear();
+                let bytes_read = match reader.read_line(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(_) => {
+                        truncated = true;
+                        break;
+                    }
                 };
-                if line.trim().is_empty() {
-                    valid_len += line.len() as u64 + 1;
+                let has_newline = buf.ends_with('\n');
+                let trimmed = buf.trim_end_matches(&['\r', '\n'][..]);
+                if trimmed.trim().is_empty() {
+                    valid_len += bytes_read as u64;
                     continue;
                 }
-                let Ok(parsed) = serde_json::from_str::<WalLine>(&line) else {
-                    // Torn final WAL line — truncate back to last valid offset.
+                let Ok(parsed) = serde_json::from_str::<WalLine>(trimmed) else {
+                    if Self::has_valid_line_after(&mut reader)? {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "WAL corruption followed by valid records; refusing to truncate",
+                        ));
+                    }
                     truncated = true;
                     break;
                 };
@@ -404,6 +431,12 @@ impl EventStore {
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
                 let computed = sha256_hex(&payload);
                 if computed != parsed.sha256 {
+                    if Self::has_valid_line_after(&mut reader)? {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "WAL checksum mismatch followed by valid records; refusing to truncate",
+                        ));
+                    }
                     truncated = true;
                     break;
                 }
@@ -411,12 +444,23 @@ impl EventStore {
                     state.apply(parsed.sequence, parsed.event);
                     wal_entries_since_compact += 1;
                 }
-                valid_len += line.len() as u64 + 1;
+                valid_len += bytes_read as u64;
+                if !has_newline {
+                    needs_trailing_newline = true;
+                    break;
+                }
             }
 
             if truncated {
                 let f = fs::OpenOptions::new().write(true).open(&wal_path)?;
                 f.set_len(valid_len)?;
+                f.sync_all()?;
+                if let Some(parent) = wal_path.parent() {
+                    sync_dir(parent)?;
+                }
+            } else if needs_trailing_newline {
+                let mut f = open_private_append(&wal_path)?;
+                f.write_all(b"\n")?;
                 f.sync_all()?;
                 if let Some(parent) = wal_path.parent() {
                     sync_dir(parent)?;
@@ -435,7 +479,28 @@ impl EventStore {
             state,
             wal_entries_since_compact,
             retained_events: VecDeque::new(),
+            pending_broadcasts: Vec::new(),
         })
+    }
+
+    fn has_valid_line_after(reader: &mut BufReader<File>) -> std::io::Result<bool> {
+        let mut probe = String::new();
+        loop {
+            probe.clear();
+            let Ok(n) = reader.read_line(&mut probe) else {
+                return Ok(false);
+            };
+            if n == 0 {
+                return Ok(false);
+            }
+            let trimmed = probe.trim_end_matches(&['\r', '\n'][..]);
+            if let Ok(parsed) = serde_json::from_str::<WalLine>(trimmed)
+                && let Ok(payload) = serde_json::to_vec(&parsed.event)
+                && sha256_hex(&payload) == parsed.sha256
+            {
+                return Ok(true);
+            }
+        }
     }
 
     pub fn log_id(&self) -> LogId {
@@ -505,10 +570,34 @@ impl EventStore {
 
     /// Records a broadcast event for live subscription fan-out and replay buffer.
     pub fn record_broadcast(&mut self, evt: BroadcastEvent) {
+        self.pending_broadcasts.push(evt.clone());
         self.retained_events.push_back(evt);
         while self.retained_events.len() > 2048 {
             self.retained_events.pop_front();
         }
+    }
+
+    /// Drains all broadcast events queued since the previous call in exact sequence order.
+    pub fn drain_broadcasts(&mut self) -> Vec<BroadcastEvent> {
+        std::mem::take(&mut self.pending_broadcasts)
+    }
+
+    /// Appends a mutation event together with its `CommandRecorded` entry in a single atomic WAL line.
+    pub fn append_with_command(
+        &mut self,
+        event: StoredEvent,
+        principal: Uuid,
+        command_id: CommandId,
+        request_digest: String,
+        response: SomadResponse,
+    ) -> std::io::Result<Sequence> {
+        let cmd_evt = StoredEvent::CommandRecorded {
+            principal,
+            command_id: command_id.as_uuid(),
+            request_digest,
+            response,
+        };
+        self.append(StoredEvent::Batch(vec![event, cmd_evt]))
     }
 
     /// Idempotently reconciles declarative TOML workspaces/projects/workflows/squads/autopilots
@@ -735,7 +824,11 @@ impl EventStore {
         if command_id.is_server_reserved() {
             return Err(ErrorCode::ReservedCommandId);
         }
-        if let Some(existing) = self.state.commands.get(&(principal, command_id.as_uuid())) {
+        if let Some(existing) = self
+            .state
+            .commands
+            .get(&command_map_key(principal, command_id.as_uuid()))
+        {
             if existing.request_digest == request_digest {
                 return Ok(Some(existing.response.clone()));
             }
@@ -1135,9 +1228,30 @@ impl EventStore {
             inbox_principal: None,
         });
 
-        // Mention fan-out.
+        // Mention fan-out: each emitted event receives its own strictly monotonic sequence.
         for slug in extract_mentions(body) {
             if let Some(&person_uuid) = humans_by_slug.get(&slug) {
+                let mention_seq = self
+                    .append(StoredEvent::ActivityAdded(ActivityEntry {
+                        sequence: Sequence(self.state.high_water + 1),
+                        origin: comment.origin.clone(),
+                        action: "mention".to_owned(),
+                        summary: format!("@{slug} on {}", issue.key),
+                        timestamp: now_timestamp(),
+                    }))
+                    .map_err(|_| ErrorCode::Internal)?;
+                self.record_broadcast(BroadcastEvent {
+                    sequence: mention_seq,
+                    target_hint: EventTargetHint::Inbox,
+                    event: SomadEvent::PersonMentioned {
+                        person_id: PersonId::from_uuid(person_uuid),
+                        issue_id,
+                        sequence: mention_seq,
+                    },
+                    peer_tainted: false,
+                    inbox_principal: Some(person_uuid),
+                });
+                let inbox_seq = Sequence(self.state.high_water + 1);
                 let item = InboxItem {
                     issue_id,
                     issue_key: issue.key.clone(),
@@ -1146,25 +1260,16 @@ impl EventStore {
                     archived: false,
                     subscribed: true,
                     snoozed_until: None,
-                    latest_sequence: seq,
+                    latest_sequence: inbox_seq,
                 };
-                let _ = self.append(StoredEvent::InboxUpdated {
-                    principal: person_uuid,
-                    item: item.clone(),
-                });
+                let committed_seq = self
+                    .append(StoredEvent::InboxUpdated {
+                        principal: person_uuid,
+                        item: item.clone(),
+                    })
+                    .map_err(|_| ErrorCode::Internal)?;
                 self.record_broadcast(BroadcastEvent {
-                    sequence: seq,
-                    target_hint: EventTargetHint::Inbox,
-                    event: SomadEvent::PersonMentioned {
-                        person_id: PersonId::from_uuid(person_uuid),
-                        issue_id,
-                        sequence: seq,
-                    },
-                    peer_tainted: false,
-                    inbox_principal: Some(person_uuid),
-                });
-                self.record_broadcast(BroadcastEvent {
-                    sequence: seq,
+                    sequence: committed_seq,
                     target_hint: EventTargetHint::Inbox,
                     event: SomadEvent::InboxUpdated { item },
                     peer_tainted: false,

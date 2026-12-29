@@ -1334,6 +1334,10 @@ impl PolicyEpochStore {
         self.state.pending_invalidation
     }
 
+    pub fn pending_revoked_ids(&self) -> Vec<Uuid> {
+        self.state.pending_revoked_enrollments.clone()
+    }
+
     /// Increments `policy_generation` and persists with `fsync`.
     pub fn bump(&mut self) -> std::io::Result<u64> {
         self.state.policy_generation = self.state.policy_generation.saturating_add(1);

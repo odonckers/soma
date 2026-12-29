@@ -232,13 +232,15 @@ async fn serve_from_config(
         let (addr, _) = validate_remote_bind_addr(raw_addr, insp)?;
         tcp_addrs.push(addr);
     }
+    let mut peer_addrs = Vec::new();
     for raw_addr in &raw.host.listen_peer {
         let insp = if use_tailscale || !raw_addr.starts_with("127.") {
             Some(&inspector as &dyn somad::transport::tailscale::TailscaleInspector)
         } else {
             None
         };
-        let _ = validate_remote_bind_addr(raw_addr, insp)?;
+        let (addr, _) = validate_remote_bind_addr(raw_addr, insp)?;
+        peer_addrs.push(addr);
     }
 
     let node = SomadNode::open(
@@ -281,7 +283,7 @@ async fn serve_from_config(
     }
 
     let unix_path = resolve_path(base_dir, &raw.host.listen_unix);
-    node.serve(unix_path, tcp_addrs).await?;
+    node.serve(unix_path, tcp_addrs, peer_addrs).await?;
     Ok(())
 }
 
@@ -414,6 +416,17 @@ async fn handle_peer_action(
                 return Err(format!("peer '{alias}' not found").into());
             };
             let epoch = Mutex::new(somad::authz::PolicyEpochStore::open_and_bump(&state_dir)?);
+            let engram_cfg_sock = state_dir.join("run/engramd.sock");
+            let engram_host_id = synapse::ids::HostId::from_uuid(peer.host_id);
+            let engram_connector: Box<dyn somad::engram_bridge::EngramConnector> =
+                if engram_cfg_sock.exists() {
+                    Box::new(somad::engram_bridge::WireEngramConnector::new(
+                        engram_cfg_sock,
+                    ))
+                } else {
+                    Box::new(somad::engram_bridge::DisabledEngramConnector)
+                };
+            let new_gen_hint = epoch.lock().await.generation().saturating_add(1);
             let outcome = revoke_enrollment(
                 &registry,
                 &epoch,
@@ -422,7 +435,7 @@ async fn handle_peer_action(
                 |_| {},
                 |_| {},
                 |_| {},
-                async { true },
+                engram_connector.invalidate_policy_generation(engram_host_id, new_gen_hint),
             )
             .await;
             match outcome {

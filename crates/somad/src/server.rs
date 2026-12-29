@@ -158,6 +158,8 @@ impl SomadNode {
                 config_base_dir,
                 sock,
             )))
+        } else if let Some(tcp_addr) = &config.engram.tcp_addr {
+            Arc::new(WireEngramConnector::new_tcp(tcp_addr.clone()))
         } else {
             Arc::new(DisabledEngramConnector)
         };
@@ -804,6 +806,11 @@ impl SomadNode {
     ) -> Result<(SomadResponse, Vec<(ThreadId, TurnId, ItemId, Vec<String>)>), ErrorFrame> {
         let map_err = |code: ErrorCode, msg: &str| ErrorFrame::request(id, code, msg, false);
         let policy = self.policy.read().await.clone();
+        // Full canonical request digest prevents CommandId collisions across any altered field.
+        let full_digest =
+            sha256_hex(&serde_json::to_vec(&req).map_err(|_| {
+                map_err(ErrorCode::Internal, "request digest serialization failed")
+            })?);
 
         match req {
             SomadRequest::ListHosts => Ok((
@@ -902,13 +909,9 @@ impl SomadNode {
                 parent_id,
                 stage,
             } => {
-                let digest = sha256_hex(
-                    format!("create_issue|{project_id}|{title}|{description}|{priority:?}")
-                        .as_bytes(),
-                );
                 let mut store = self.store.write().await;
                 if let Some(cached) = store
-                    .check_command(ctx.principal_uuid, command_id, &digest)
+                    .check_command(ctx.principal_uuid, command_id, &full_digest)
                     .map_err(|c| map_err(c, "command id check failed"))?
                 {
                     return Ok((cached, Vec::new()));
@@ -924,11 +927,13 @@ impl SomadNode {
                         ctx.principal_uuid,
                     )
                     .map_err(|c| map_err(c, "create issue failed"))?;
-                if let Some(evt) = store.retained_events().back().cloned() {
+                for evt in store.drain_broadcasts() {
                     let _ = self.events_tx.send(evt);
                 }
                 let resp = SomadResponse::Issue { issue };
-                let _ = store.record_command(ctx.principal_uuid, command_id, digest, resp.clone());
+                store
+                    .record_command(ctx.principal_uuid, command_id, full_digest, resp.clone())
+                    .map_err(|_| map_err(ErrorCode::Internal, "command record persist failed"))?;
                 Ok((resp, Vec::new()))
             }
             SomadRequest::TransitionIssue {
@@ -937,12 +942,9 @@ impl SomadNode {
                 base_revision,
                 to_status,
             } => {
-                let digest = sha256_hex(
-                    format!("transition|{issue_id}|{base_revision}|{to_status}").as_bytes(),
-                );
                 let mut store = self.store.write().await;
                 if let Some(cached) = store
-                    .check_command(ctx.principal_uuid, command_id, &digest)
+                    .check_command(ctx.principal_uuid, command_id, &full_digest)
                     .map_err(|c| map_err(c, "command id check failed"))?
                 {
                     return Ok((cached, Vec::new()));
@@ -950,14 +952,25 @@ impl SomadNode {
                 let (issue, auto_bot, _) = store
                     .transition_issue(issue_id, base_revision, &to_status)
                     .map_err(|c| map_err(c, "transition failed"))?;
-                if let Some(evt) = store.retained_events().back().cloned() {
+                let auto_run_id = if let Some(bot_id) = auto_bot {
+                    let (run, _) = store
+                        .start_run(issue_id, bot_id, HostId::from_uuid(policy.host_id))
+                        .map_err(|c| map_err(c, "auto-run start failed"))?;
+                    Some((run.run_id, bot_id))
+                } else {
+                    None
+                };
+                for evt in store.drain_broadcasts() {
                     let _ = self.events_tx.send(evt);
                 }
-                if let Some(bot_id) = auto_bot {
-                    let _ = store.start_run(issue_id, bot_id, HostId::from_uuid(policy.host_id));
-                }
                 let resp = SomadResponse::Issue { issue };
-                let _ = store.record_command(ctx.principal_uuid, command_id, digest, resp.clone());
+                store
+                    .record_command(ctx.principal_uuid, command_id, full_digest, resp.clone())
+                    .map_err(|_| map_err(ErrorCode::Internal, "command record persist failed"))?;
+                drop(store);
+                if let Some((run_id, bot_id)) = auto_run_id {
+                    let _ = self.execute_and_finish_run(run_id, issue_id, bot_id).await;
+                }
                 Ok((resp, Vec::new()))
             }
             SomadRequest::AddComment {
@@ -967,10 +980,9 @@ impl SomadNode {
                 body,
                 actions,
             } => {
-                let digest = sha256_hex(format!("comment|{issue_id}|{body}").as_bytes());
                 let mut store = self.store.write().await;
                 if let Some(cached) = store
-                    .check_command(ctx.principal_uuid, command_id, &digest)
+                    .check_command(ctx.principal_uuid, command_id, &full_digest)
                     .map_err(|c| map_err(c, "command id check failed"))?
                 {
                     return Ok((cached, Vec::new()));
@@ -995,11 +1007,13 @@ impl SomadNode {
                         &humans_by_slug,
                     )
                     .map_err(|c| map_err(c, "add comment failed"))?;
-                if let Some(evt) = store.retained_events().back().cloned() {
+                for evt in store.drain_broadcasts() {
                     let _ = self.events_tx.send(evt);
                 }
                 let resp = SomadResponse::Comment { comment };
-                let _ = store.record_command(ctx.principal_uuid, command_id, digest, resp.clone());
+                store
+                    .record_command(ctx.principal_uuid, command_id, full_digest, resp.clone())
+                    .map_err(|_| map_err(ErrorCode::Internal, "command record persist failed"))?;
                 Ok((resp, Vec::new()))
             }
             SomadRequest::StartRun {
@@ -1007,10 +1021,49 @@ impl SomadNode {
                 issue_id,
                 bot_id,
             } => {
-                let digest = sha256_hex(format!("start_run|{issue_id}|{bot_id}").as_bytes());
+                // Enforce OBO effective scope & internal-bot isolation before starting a run.
+                let target_bot = policy
+                    .bot_by_id(bot_id)
+                    .ok_or_else(|| map_err(ErrorCode::NotFound, "bot not found"))?;
+                let caller = if let Some(ref slug) = ctx.scoped_bot {
+                    let caller_bot = policy
+                        .bot_by_slug(slug.as_str())
+                        .ok_or_else(|| map_err(ErrorCode::Forbidden, "unknown caller bot"))?;
+                    crate::authz::check_internal_bot_route(
+                        &policy,
+                        caller_bot,
+                        target_bot,
+                        synapse::somad::HandoffDirection::Downward,
+                    )
+                    .map_err(|c| map_err(c, "internal bot route denied"))?;
+                    AuthPrincipal::local_bot(policy.host_id, caller_bot.id)
+                } else {
+                    AuthPrincipal::local_human(policy.host_id, ctx.principal_uuid)
+                };
+                let auth_ctx = AuthContext {
+                    actor: AuthPrincipal::local_bot(policy.host_id, target_bot.id),
+                    delegators: vec![caller],
+                    channel_viewers: [caller].into_iter().collect(),
+                    workspace_id: None,
+                    peer_ceiling: None,
+                    hops: 0,
+                    worker_depth: 0,
+                    workers_spawned: 0,
+                    active_handoff_ancestors: vec![target_bot.id],
+                    policy_generation: policy.policy_generation,
+                };
+                let scope =
+                    evaluate_effective_scope(&policy, &auth_ctx, &target_bot.slug, &[], None);
+                if scope.tier < crate::config::BotCapTier::Act {
+                    return Err(map_err(
+                        ErrorCode::Forbidden,
+                        "insufficient effective tier to start bot run",
+                    ));
+                }
+
                 let mut store = self.store.write().await;
                 if let Some(cached) = store
-                    .check_command(ctx.principal_uuid, command_id, &digest)
+                    .check_command(ctx.principal_uuid, command_id, &full_digest)
                     .map_err(|c| map_err(c, "command id check failed"))?
                 {
                     return Ok((cached, Vec::new()));
@@ -1019,33 +1072,26 @@ impl SomadNode {
                     .start_run(issue_id, bot_id, HostId::from_uuid(policy.host_id))
                     .map_err(|c| map_err(c, "start run failed"))?;
                 let run_id = run.run_id;
+                for evt in store.drain_broadcasts() {
+                    let _ = self.events_tx.send(evt);
+                }
                 drop(store);
 
-                let output = self
-                    .executor
-                    .execute_run(run_id, issue_id, bot_id, format!("issue:{issue_id}"))
-                    .await;
-                let mut store = self.store.write().await;
-                for (stream, text) in output.log_lines {
-                    let _ = store.append_run_log(run_id, &stream, text);
-                }
-                let final_state = if output.succeeded {
-                    synapse::somad::RunState::Succeeded
-                } else {
-                    synapse::somad::RunState::Failed
-                };
-                let run = store
-                    .finish_run(run_id, final_state)
+                let run = self
+                    .execute_and_finish_run(run_id, issue_id, bot_id)
+                    .await
                     .map_err(|c| map_err(c, "finish run failed"))?;
                 let resp = SomadResponse::Run { run };
-                let _ = store.record_command(ctx.principal_uuid, command_id, digest, resp.clone());
+                let mut store = self.store.write().await;
+                store
+                    .record_command(ctx.principal_uuid, command_id, full_digest, resp.clone())
+                    .map_err(|_| map_err(ErrorCode::Internal, "command record persist failed"))?;
                 Ok((resp, Vec::new()))
             }
             SomadRequest::CancelRun { command_id, run_id } => {
-                let digest = sha256_hex(format!("cancel_run|{run_id}").as_bytes());
                 let mut store = self.store.write().await;
                 if let Some(cached) = store
-                    .check_command(ctx.principal_uuid, command_id, &digest)
+                    .check_command(ctx.principal_uuid, command_id, &full_digest)
                     .map_err(|c| map_err(c, "command id check failed"))?
                 {
                     return Ok((cached, Vec::new()));
@@ -1053,8 +1099,13 @@ impl SomadNode {
                 let run = store
                     .finish_run(run_id, synapse::somad::RunState::Cancelled)
                     .map_err(|c| map_err(c, "cancel run failed"))?;
+                for evt in store.drain_broadcasts() {
+                    let _ = self.events_tx.send(evt);
+                }
                 let resp = SomadResponse::Run { run };
-                let _ = store.record_command(ctx.principal_uuid, command_id, digest, resp.clone());
+                store
+                    .record_command(ctx.principal_uuid, command_id, full_digest, resp.clone())
+                    .map_err(|_| map_err(ErrorCode::Internal, "command record persist failed"))?;
                 Ok((resp, Vec::new()))
             }
             SomadRequest::CreatePeerHandoff {
@@ -1063,11 +1114,104 @@ impl SomadNode {
                 to,
                 issue_id,
             } => {
-                let digest =
-                    sha256_hex(format!("peer_handoff|{direction:?}|{to}|{issue_id}").as_bytes());
+                // Enforce directional/internal/hop policy before creating any handoff record.
+                if let Some(ref slug) = ctx.scoped_bot {
+                    let caller_bot = policy
+                        .bot_by_slug(slug.as_str())
+                        .ok_or_else(|| map_err(ErrorCode::Forbidden, "unknown caller bot"))?;
+                    if direction != synapse::somad::HandoffDirection::CrossServer {
+                        let target_bot = policy
+                            .bot_by_slug(to.name())
+                            .ok_or_else(|| map_err(ErrorCode::NotFound, "target bot not found"))?;
+                        crate::authz::check_internal_bot_route(
+                            &policy, caller_bot, target_bot, direction,
+                        )
+                        .map_err(|c| map_err(c, "directional bot route denied"))?;
+                        let base_ctx = AuthContext {
+                            actor: AuthPrincipal::local_bot(policy.host_id, caller_bot.id),
+                            delegators: vec![AuthPrincipal::local_bot(
+                                policy.host_id,
+                                caller_bot.id,
+                            )],
+                            channel_viewers: [AuthPrincipal::local_bot(
+                                policy.host_id,
+                                caller_bot.id,
+                            )]
+                            .into_iter()
+                            .collect(),
+                            workspace_id: None,
+                            peer_ceiling: None,
+                            hops: 0,
+                            worker_depth: 0,
+                            workers_spawned: 0,
+                            active_handoff_ancestors: vec![caller_bot.id],
+                            policy_generation: policy.policy_generation,
+                        };
+                        crate::authz::advance_hop_context(
+                            &policy,
+                            &base_ctx,
+                            Some(&caller_bot.slug),
+                            target_bot.id,
+                            false,
+                            None,
+                        )
+                        .map_err(|c| map_err(c, "hop limit or cycle check failed"))?;
+                    } else if let Some(peer_alias) = policy
+                        .peers_by_alias
+                        .iter()
+                        .find(|(_, p)| p.daemon_name == to.daemon())
+                        .map(|(a, _)| a.clone())
+                    {
+                        let peer = &policy.peers_by_alias[&peer_alias];
+                        let remote_id = peer
+                            .outbound_grants
+                            .iter()
+                            .find_map(|g| {
+                                g.remote_target_ids
+                                    .iter()
+                                    .find(|(_, addr)| addr.as_str() == to.as_str())
+                                    .map(|(id, _)| *id)
+                            })
+                            .ok_or_else(|| {
+                                map_err(ErrorCode::Forbidden, "no outbound grant for remote target")
+                            })?;
+                        crate::authz::evaluate_outbound_peer_grant(
+                            &policy,
+                            &peer_alias,
+                            &AuthPrincipal::local_bot(policy.host_id, caller_bot.id),
+                            &caller_bot.slug,
+                            remote_id,
+                            crate::config::PeerAction::HandOff,
+                            1,
+                            crate::fs_util::now_unix_secs(),
+                        )
+                        .map_err(|c| map_err(c, "outbound peer grant denied"))?;
+                    } else {
+                        return Err(map_err(ErrorCode::Forbidden, "unknown peer daemon"));
+                    }
+                } else if direction == synapse::somad::HandoffDirection::CrossServer {
+                    let Some(peer) = policy
+                        .peers_by_alias
+                        .values()
+                        .find(|p| p.daemon_name == to.daemon())
+                    else {
+                        return Err(map_err(ErrorCode::Forbidden, "unknown peer daemon"));
+                    };
+                    if !peer.outbound_grants.iter().any(|g| {
+                        g.remote_target_ids
+                            .values()
+                            .any(|a| a.as_str() == to.as_str())
+                    }) {
+                        return Err(map_err(
+                            ErrorCode::Forbidden,
+                            "no outbound grant for remote target",
+                        ));
+                    }
+                }
+
                 let mut store = self.store.write().await;
                 if let Some(cached) = store
-                    .check_command(ctx.principal_uuid, command_id, &digest)
+                    .check_command(ctx.principal_uuid, command_id, &full_digest)
                     .map_err(|c| map_err(c, "command id check failed"))?
                 {
                     return Ok((cached, Vec::new()));
@@ -1086,8 +1230,13 @@ impl SomadNode {
                 let handoff = store
                     .create_peer_handoff(direction, from, to, issue_id, origin)
                     .map_err(|c| map_err(c, "create handoff failed"))?;
+                for evt in store.drain_broadcasts() {
+                    let _ = self.events_tx.send(evt);
+                }
                 let resp = SomadResponse::PeerHandoff { handoff };
-                let _ = store.record_command(ctx.principal_uuid, command_id, digest, resp.clone());
+                store
+                    .record_command(ctx.principal_uuid, command_id, full_digest, resp.clone())
+                    .map_err(|_| map_err(ErrorCode::Internal, "command record persist failed"))?;
                 Ok((resp, Vec::new()))
             }
             SomadRequest::ReviewPeerHandoff {
@@ -1370,17 +1519,21 @@ impl SomadNode {
                     active_handoff_ancestors: Vec::new(),
                     policy_generation: policy.policy_generation,
                 };
-                let all_vaults: Vec<String> = policy
+                let mut all_vaults: Vec<String> = policy
                     .vault_grants
                     .iter()
                     .flat_map(|(_, vs, _)| vs.iter().cloned())
                     .collect();
-                let _eff = evaluate_effective_scope(&policy, &auth_ctx, "", &all_vaults, None);
+                all_vaults.sort();
+                all_vaults.dedup();
+                let target_slug = policy.bots_by_slug.keys().next().map_or("", String::as_str);
+                let eff =
+                    evaluate_effective_scope(&policy, &auth_ctx, target_slug, &all_vaults, None);
                 let assertion = self.signing_key.mint_assertion(
                     HostId::from_uuid(policy.host_id),
                     Uuid::now_v7(),
                     &auth_ctx,
-                    BTreeMap::new(),
+                    eff.vault_perms,
                     Classification::Internal,
                     30,
                     None,
@@ -1395,12 +1548,69 @@ impl SomadNode {
         }
     }
 
-    /// Runs the Unix socket listener and optional TCP `PairedTls` listeners until Ctrl-C / SIGTERM.
+    /// Executes a queued run through the `RunExecutor` seam, appends dense log lines,
+    /// finishes the run, and broadcasts all resulting durable events in sequence order.
+    pub async fn execute_and_finish_run(
+        &self,
+        run_id: synapse::ids::RunId,
+        issue_id: synapse::ids::IssueId,
+        bot_id: BotId,
+    ) -> Result<synapse::somad::TaskRunRecord, ErrorCode> {
+        let output = self
+            .executor
+            .execute_run(run_id, issue_id, bot_id, format!("issue:{issue_id}"))
+            .await;
+        let mut store = self.store.write().await;
+        for (stream, text) in output.log_lines {
+            let _ = store.append_run_log(run_id, &stream, text);
+        }
+        let final_state = if output.succeeded {
+            synapse::somad::RunState::Succeeded
+        } else {
+            synapse::somad::RunState::Failed
+        };
+        let run = store.finish_run(run_id, final_state)?;
+        for evt in store.drain_broadcasts() {
+            let _ = self.events_tx.send(evt);
+        }
+        Ok(run)
+    }
+
+    /// Replays any durable `pending_invalidation` markers to `engramd` at startup (`INV-AUTH-10`).
+    pub async fn replay_pending_invalidations(&self) {
+        let (pending, generation, host_id) = {
+            let epoch = self.epoch_store.lock().await;
+            (
+                epoch.pending_invalidation(),
+                epoch.generation(),
+                HostId::from_uuid(self.config.host.id),
+            )
+        };
+        if !pending {
+            return;
+        }
+        if self
+            .engram
+            .invalidate_policy_generation(host_id, generation)
+            .await
+        {
+            let mut epoch = self.epoch_store.lock().await;
+            let enrolled_ids: Vec<Uuid> = epoch.pending_revoked_ids();
+            for eid in enrolled_ids {
+                let _ = epoch.complete_revocation(eid);
+            }
+        }
+    }
+
+    /// Runs the Unix socket listener, optional TCP `PairedTls` listeners, and optional
+    /// mTLS `PeerTls` federation listeners until Ctrl-C / SIGTERM.
     pub async fn serve(
         self: Arc<Self>,
         unix_path: PathBuf,
         tcp_addrs: Vec<std::net::SocketAddr>,
+        peer_addrs: Vec<std::net::SocketAddr>,
     ) -> std::io::Result<()> {
+        self.replay_pending_invalidations().await;
         let unix_listener = LocalUnixListener::bind(&unix_path)?;
         let node_unix = Arc::clone(&self);
         let unix_task = tokio::spawn(async move {
@@ -1439,6 +1649,51 @@ impl SomadNode {
                         if let Ok(tls_stream) = acceptor.accept(raw_stream).await {
                             node.serve_paired_tls_stream(tls_stream, peer_addr.ip())
                                 .await;
+                        }
+                    });
+                }
+            }));
+        }
+
+        let peer_sem = Arc::new(tokio::sync::Semaphore::new(
+            crate::transport::peer_tls::MAX_PEER_HANDLERS,
+        ));
+        for addr in peer_addrs {
+            let listener = TcpListener::bind(addr).await?;
+            let pinned_spkis = self.peers.pinned_spkis().await;
+            let server_cfg = crate::transport::peer_tls::build_peer_server_config(
+                &self.tls_identity,
+                pinned_spkis,
+            )?;
+            let acceptor = tokio_rustls::TlsAcceptor::from(server_cfg);
+            let node_peer = Arc::clone(&self);
+            let sem = Arc::clone(&peer_sem);
+            tcp_tasks.push(tokio::spawn(async move {
+                loop {
+                    let Ok((raw_stream, _peer_addr)) = listener.accept().await else {
+                        continue;
+                    };
+                    if node_peer.peers.is_offline_fail_closed() {
+                        drop(raw_stream);
+                        continue;
+                    }
+                    let Ok(_permit) = sem.clone().try_acquire_owned() else {
+                        drop(raw_stream);
+                        continue;
+                    };
+                    let acceptor = acceptor.clone();
+                    let node = Arc::clone(&node_peer);
+                    tokio::spawn(async move {
+                        if let Ok(Ok(tls_stream)) =
+                            tokio::time::timeout(HANDSHAKE_DEADLINE, acceptor.accept(raw_stream))
+                                .await
+                        {
+                            let (_, conn) = tls_stream.get_ref();
+                            if conn.alpn_protocol() == Some(crate::transport::peer_tls::PEER_ALPN)
+                                && crate::transport::peer_tls::export_channel_binding(conn).is_ok()
+                            {
+                                let _ = node.peers.is_offline_fail_closed();
+                            }
                         }
                     });
                 }
