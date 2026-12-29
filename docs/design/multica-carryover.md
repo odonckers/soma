@@ -1,6 +1,6 @@
 # Multica Design Carry-Over Inventory
 
-Illustrated product structure and UI carry-over audit of **Multica** (`multica-ai/multica`) for **Soma**'s native clients: **Oxi** (`apps/oxi`, Rust + GPUI desktop) and **Pulse** (`apps/pulse`, Rust + Ratatui terminal).
+Illustrated product structure and UI carry-over audit of **Multica** (`multica-ai/multica`) for **Soma**'s native clients: **Soma Desktop** (`apps/desktop`, Rust + GPUI desktop) and **Soma TUI** (`soma` / `apps/tui`, Rust + Ratatui terminal).
 
 Purpose: give Owen and Juno a concrete visual inventory and proposed end structure to review together before **Clara (Design Engineer)** locks final Phase 3 direction alongside [oxi-pulse.md](oxi-pulse.md).
 
@@ -19,11 +19,11 @@ Purpose: give Owen and Juno a concrete visual inventory and proposed end structu
 
 | Surface | Carry Over As-Is | Adapt for Soma | Defer / Cut |
 | --- | --- | --- | --- |
-| **App Shell & Navigation** | Workspace switcher, pinned items, `⌘K` quick jump, `C` create issue, `G <key>` chords | Dual-pane rail → unified `232 pt` adaptive sidebar (Oxi) + `22`-col/switcher (Pulse); add **Node/Host** indicator & **Approvals** surface | Electron tray/auto-updater chrome, browser tabs (`+`), floating bottom-bar web overlay |
+| **App Shell & Navigation** | Workspace switcher, pinned items, `⌘K` quick jump, `C` create issue, `G <key>` chords | Dual-pane rail → unified `232 pt` adaptive sidebar (Soma Desktop) + `22`-col/switcher (Soma TUI); add **Node/Host** indicator & **Approvals** surface | Electron tray/auto-updater chrome, browser tabs (`+`), floating bottom-bar web overlay |
 | **Inbox** | Issue-grouped rows, `Inbox / Snoozed / Archived` tabs, `J/K` nav, `H` snooze, `E` archive, `D` done+archive, `U` unread, `Z` undo | Explicit read toggle (never auto-mark on keyboard focus per `oxi-pulse.md`); group **Approvals** badges separately without focus theft | `2,000`-row cloud cap, legacy background quick-create recovery notices |
 | **Projects & Overview** | Split Chat/Issues+Overview layout, private Lead Agent chat vs. shared Overview/Issues/Activity/Resources, progress formula, check-ins | Resources expand to **Vaults** & **Circles**; `somad` owns orchestration, `engramd` owns Overview/doc refs | Cloud plan-gated private projects (Soma uses Circles & deny-by-default TOML policy) |
 | **Issues & Sub-Issues** | Unified create dialog, 4 status categories, project workflows & handoff previews, staged sub-issues, `All/Comments/Activity` fold, Deliverables vN, Wakeups | Project-defined lane order; cross-host handoff preview showing source/dest Node; **no silent status flip** on run completion | LLM auto-title fallback (defer unless configured on local host), custom property limit of `20` |
-| **Chat / Sessions** | 1:1 private sessions, project context link, Steer vs. Queue during active runs, persistent wakeups, `$skill` injection, inline `html`/`mermaid` blocks | Persistent per-`(account, host, workspace, session, thread)` drafts; explicit `COMPOSE` mode in Pulse (`Return`=newline, `Ctrl-G`=send); no floating window in v1 | External SaaS chat bridges (Slack, Lark, DingTalk, WeChat, Telegram), mobile FAB |
+| **Chat / Sessions** | 1:1 private sessions, project context link, Steer vs. Queue during active runs, persistent wakeups, `$skill` injection, inline `html`/`mermaid` blocks | Persistent per-`(account, host, workspace, session, thread)` drafts; explicit `COMPOSE` mode in Soma TUI (`Return`=newline, `Ctrl-G`=send); no floating window in v1 | External SaaS chat bridges (Slack, Lark, DingTalk, WeChat, Telegram), mobile FAB |
 | **Agents, Squads, Skills & Autopilots** | Agent identity vs. runtime separation, Squad leader + `direct` handoff mode, `SKILL.md` bundles + Context Receipt, Autopilot schedule/webhook + Issue Wakeups tab | Availability comes from **Soma Node** heartbeats; effective scope enforces **On-Behalf-Of (`actor ∩ delegator`)**; Heme deferred as a future harness | Cloud agent marketplace cards (`Coming soon`), SaaS monthly autopilot quotas |
 | **Docs / Knowledge Base** | `Workspace` vs. `Only me` split, folders, manual/local sort, inline selection comments, `Create issue` from checklist/selection, version history & restore | Backed by **Engram (`engramd`)** as first-class **Vaults** — adding **always-accessible mounted directories** alongside workspace-scoped docs | Separate optional Collab WebSocket server in v1 (defer live multi-cursor co-editing) |
 | **Settings, Runtimes & Environments** | Split `My Account` vs. `Workspace` settings, machine-grouped runtimes, concurrency caps, online/lost/offline grace states | Replace single-server **Daemon/Runtimes** with **Soma Nodes**, **Circles** (groups), **Vaults**, and **federated peer capability grants** | Billing, Plans, Cloud subscriptions, Cloud PATs, Account suspension/deletion SaaS flows |
@@ -45,7 +45,7 @@ Purpose: give Owen and Juno a concrete visual inventory and proposed end structu
 ### Classification
 - **Carry Over As-Is:** Workspace switcher, `⌘K` grouped quick-find/command palette, `C` quick create, `?` keymap overlay, `G <key>` navigation chords, `⌘B` / `⌘/` sidebar toggles, live running-agents counter pill.
 - **Adapt for Soma:**
-  - Collapse Multica's **two-column** left navigation (app rail + secondary sidebar) into a **single unified `232 pt` adaptive sidebar** in Oxi (matching macOS HIG and `oxi-pulse.md`) with a `22`-col sidebar / `g` switcher in Pulse. This keeps 3-pane docked layouts fitting at `1014 pt` instead of pushing horizontal space into double chrome.
+  - Collapse Multica's **two-column** left navigation (app rail + secondary sidebar) into a **single unified `232 pt` adaptive sidebar** in Soma Desktop (matching macOS HIG and `oxi-pulse.md`) with a `22`-col sidebar / `g` switcher in Soma TUI. This keeps 3-pane docked layouts fitting at `1014 pt` instead of pushing horizontal space into double chrome.
   - Add **Host / Node connection indicator** (`soma@local` / federated peers) and a first-class **Approvals** destination with non-intrusive pending badge.
   - Keep `⌘K` ranked by exact scoped ID → title prefix → recency, showing host + workspace + type before activation. Opening a search result never dispatches work.
 - **Defer / Cut:** Multi-tab browser bar inside the desktop window, bottom-bar floating chat overlay (`Ask Multica`), Electron tray/updater chrome.
@@ -68,7 +68,7 @@ Purpose: give Owen and Juno a concrete visual inventory and proposed end structu
 ### Classification
 - **Carry Over As-Is:** Issue-grouped rows, `Inbox / Snoozed / Archived` split, natural-language snooze, `J`/`K` navigation, `H`/`E`/`D`/`U`/`⇧E`/`Z` triage loop, *Key updates only* noise filter, run-failed auto-archive behavior (except `blocked`), and explicit bulk actions (*Mark all as read*, *Archive all read*, *Archive completed*).
 - **Adapt for Soma:**
-  - **Explicit read state only:** Moving keyboard focus across an Inbox row in Oxi or Pulse must **never** auto-mark it read (`oxi-pulse.md` §6.2). Acknowledge only through the last displayed event; a later update keeps the group unread.
+  - **Explicit read state only:** Moving keyboard focus across an Inbox row in Soma Desktop or Soma TUI must **never** auto-mark it read (`oxi-pulse.md` §6.2). Acknowledge only through the last displayed event; a later update keeps the group unread.
   - **Defer reordering while navigating:** New updates queue behind a `Show updates` cue rather than jumping rows under the user's cursor.
   - **Approvals separation:** Show pending approvals as an explicit badge/queue accessible from Inbox and Sidebar without stealing focus mid-triage.
 - **Defer / Cut:** Hard `2,000`-notification cloud auto-archive cap, legacy background quick-create recovery notifications.
@@ -97,7 +97,7 @@ Purpose: give Owen and Juno a concrete visual inventory and proposed end structu
 - **Carry Over As-Is:** Clear separation between private Lead Agent chat and shared Overview/Issues/Activity/Resources, exact progress formula, independent project vs. issue status, scheduled *Check-in* clock (off by default), and `Chat ↔ Board/List` top switcher.
 - **Adapt for Soma:**
   - Project **Resources** expand beyond GitHub repos and raw local dirs to include **Engram Vaults** (always-accessible mounted dirs + workspace-scoped doc sets) and **Circle access policies**.
-  - **Pulse** defaults directly to the Project picker + Issues List/Board (with Lead Agent chat one key away in `Chat`), since two-pane chat+board needs `≥ 120` columns.
+  - **Soma TUI** defaults directly to the Project picker + Issues List/Board (with Lead Agent chat one key away in `Chat`), since two-pane chat+board needs `≥ 120` columns.
   - Replace Multica's `Entire workspace | Project members only` binary visibility with Soma **Circles** + deny-by-default TOML topology.
 - **Defer / Cut:** Business/Scale plan gating on private projects; Gantt view in v1 (keep List, Board, Table first).
 
@@ -157,8 +157,8 @@ Purpose: give Owen and Juno a concrete visual inventory and proposed end structu
 - **Adapt for Soma:**
   - **Strict draft keying:** Key unsent drafts by `(account, host, workspace, session, thread)` so switching hosts/sessions never drops or leaks draft text (`oxi-pulse.md` §6.6).
   - **Unknown-outcome write handling:** Distinguish *sending*, *delivered*, *failed* (safe to retry), and *unknown receipt* (lost ack — reconcile before resending).
-  - **Pulse terminal ergonomics:** Dedicated `COMPOSE` mode (`Return` inserts newline, `Ctrl-G` sends, `Esc` exits compose before leaving session).
-  - **No floating window in v1:** Chat lives as a first-class primary destination in Sidebar (`Chat`) and inside Project split view (Oxi wide).
+  - **Soma TUI terminal ergonomics:** Dedicated `COMPOSE` mode (`Return` inserts newline, `Ctrl-G` sends, `Esc` exits compose before leaving session).
+  - **No floating window in v1:** Chat lives as a first-class primary destination in Sidebar (`Chat`) and inside Project split view (Soma Desktop wide).
 - **Defer / Cut:** Floating desktop chat overlay (`⌘J`), mobile round FAB, external chat SaaS bridges (Slack, Lark, DingTalk, WeChat, Telegram).
 
 ---
@@ -246,7 +246,7 @@ Purpose: give Owen and Juno a concrete visual inventory and proposed end structu
 
 ### Information Architecture & Navigation Tree
 
-Both **Oxi** (GPUI, `232 pt` adaptive sidebar) and **Pulse** (Ratatui, `22`-col wide sidebar or `g` switcher) share one canonical hierarchy:
+Both **Soma Desktop** (GPUI, `232 pt` adaptive sidebar) and **Soma TUI** (`soma`, Ratatui, `22`-col wide sidebar or `g` switcher) share one canonical hierarchy:
 
 ```text
 [Node / Workspace Switcher]   soma@local ▾   (● Online | Peers: 2)
@@ -271,7 +271,7 @@ Settings                      → Account (Profile, Shortcuts, Notifications)
 
 ### Key Screen Map
 
-| Destination | Oxi (`≥ 1014 pt`, 3-pane) | Oxi (`653–1013 pt`, 2-pane) | Pulse (`120×36`, 3-pane) | Pulse (`80×24` / `60×16`) |
+| Destination | Soma Desktop (`≥ 1014 pt`, 3-pane) | Soma Desktop (`653–1013 pt`, 2-pane) | Soma TUI (`120×36`, 3-pane) | Soma TUI (`80×24` / `60×16`) |
 | --- | --- | --- | --- | --- |
 | **Inbox** | Sidebar · Grouped list · Issue + triage bar | Sidebar · In-place Issue w/ back | Sidebar · Grouped list · Inspector | 1-pane stack (`g` / `Esc`) |
 | **Approvals** | Sidebar · Queue · Review sheet (`10 pt` radius) | Sidebar · Review view (neutral focus) | Sidebar · Queue · Review pane | Full-page review view |
@@ -286,6 +286,6 @@ Settings                      → Account (Profile, Shortcuts, Notifications)
 ### Open Questions for Owen & Juno (Before Handing to Clara)
 
 1. **Docs top-level placement:** Does **Docs / Vaults** sit in the primary top group right below `Chat` (as proposed above), or nested under a `Knowledge` section separating **Mounted Directories** from **Workspace Docs**?
-2. **Project default tab:** Keep Multica's new **Chat-first** split view as the default when opening a project in Oxi, or default to **Board / List** with Lead Agent Chat toggled in a side pane?
-3. **Single-pane vs. dual-rail sidebar in Oxi:** Confirm collapsing Multica's far-left icon rail + secondary panel into one unified `232 pt` macOS-style sidebar (keeps `oxi-pulse.md`'s `1014 pt` 3-pane breakpoint intact).
+2. **Project default tab:** Keep Multica's new **Chat-first** split view as the default when opening a project in Soma Desktop, or default to **Board / List** with Lead Agent Chat toggled in a side pane?
+3. **Single-pane vs. dual-rail sidebar in Soma Desktop:** Confirm collapsing Multica's far-left icon rail + secondary panel into one unified `232 pt` macOS-style sidebar (keeps `oxi-pulse.md`'s `1014 pt` 3-pane breakpoint intact).
 4. **Missing reference screenshots:** Would you like to drop in authenticated screenshots of **Workspace Docs** and the open **`⌘K` command palette** before Clara begins Phase 3 visual polish?
