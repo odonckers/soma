@@ -1,12 +1,443 @@
 //! Entry point for the `soma` (Soma Node) binary (internal crate: `somad`).
-//!
-//! Commands such as `soma up` and `soma serve` (embedding/managing `engram` by
-//! default) are implemented in follow-up issues.
 
-fn main() {
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+
+use clap::{Parser, Subcommand};
+use somad::config::{
+    EngramMode, default_personal_config_toml, load_config, load_or_create_owner,
+    validate_and_expand,
+};
+use somad::engram_bridge::{ManagedEngramSupervisor, generate_managed_engram_toml};
+use somad::fs_util::{ensure_private_dir, resolve_path, write_private_atomic};
+use somad::server::SomadNode;
+use somad::transport::paired_tls::HostTlsIdentity;
+use somad::transport::peer_tls::{PeerRegistry, RevokeOutcome, revoke_enrollment};
+use somad::transport::tailscale::{CliTailscaleInspector, validate_remote_bind_addr};
+use somad::transport::{pre_auth_decoder, write_async_frame};
+use synapse::envelopes::RequestEnvelope;
+use synapse::framing::{MAX_FRAME_BYTES, MAX_HELLO_BYTES};
+use synapse::handshake::{Capability, ClientHello, ClientInfo, ServiceKind, WIRE_MAJOR};
+use synapse::ids::{CommandId, RequestId};
+use synapse::somad::{SomadClientFrame, SomadRequest, SomadResponse, SomadServerFrame};
+use tokio::io::AsyncReadExt;
+use tokio::net::UnixStream;
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+#[derive(Debug, Parser)]
+#[command(name = "soma", disable_version_flag = true)]
+struct Cli {
+    /// Print version string and exit.
+    #[arg(short = 'V', long = "version")]
+    version: bool,
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Bootstrap a default personal state directory and start Soma Node.
+    Up {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        #[arg(long)]
+        tailscale: bool,
+        #[arg(long)]
+        no_engram: bool,
+    },
+    /// Run Soma Node strictly from an existing `somad.toml` configuration.
+    Serve {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        #[arg(long)]
+        tailscale: bool,
+        #[arg(long)]
+        no_engram: bool,
+    },
+    /// Configuration inspection commands.
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
+    /// Request a single-use Crockford pairing code over `LocalUnixOwner`.
+    Pair {
+        #[arg(long)]
+        socket: PathBuf,
+        #[arg(long, default_value = "device")]
+        label: String,
+    },
+    /// Manage pinned peer enrollments and federated grants.
+    Peer {
+        #[command(subcommand)]
+        action: PeerAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfigAction {
+    /// Validate `somad.toml` schema, Circle DAG, bot policies, and peer grants.
+    Check {
+        #[arg(long)]
+        config: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PeerAction {
+    /// Initialize peer TLS identity and print SPKI/Ed25519 pins.
+    Init {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long, default_value = "soma")]
+        name: String,
+    },
+    /// Enroll a new peer with `grant_revision = 1` and empty grants.
+    Enroll {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        alias: String,
+        #[arg(long)]
+        host_id: Uuid,
+        #[arg(long)]
+        daemon_name: String,
+        #[arg(long)]
+        endpoint: String,
+        #[arg(long)]
+        tls_spki_sha256: String,
+        #[arg(long)]
+        ed25519_pubkey_hex: String,
+    },
+    /// List enrolled peers and their grant revisions.
+    Grants {
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
+    /// Revoke a peer enrollment using the 6-step fail-closed tear-down.
+    Revoke {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        alias: String,
+    },
+}
+
+fn default_state_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map_or_else(|| PathBuf::from("."), PathBuf::from)
+        .join(".soma")
+}
+
+fn print_version() {
     println!(
         "{} {} (Soma Node)",
         somad::SERVICE_NAME,
         env!("CARGO_PKG_VERSION")
     );
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    if cli.version || cli.command.is_none() {
+        print_version();
+        return ExitCode::SUCCESS;
+    }
+
+    match run(cli.command.expect("checked")).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("soma error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(cmd: Commands) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    match cmd {
+        Commands::Config {
+            action: ConfigAction::Check { config },
+        } => {
+            let raw = load_config(&config)?;
+            let _expanded = validate_and_expand(&raw, None)?;
+            println!("config ok: {}", config.display());
+            Ok(())
+        }
+        Commands::Up {
+            config,
+            state_dir,
+            tailscale,
+            no_engram,
+        } => {
+            let state_dir = state_dir.unwrap_or_else(default_state_dir);
+            ensure_private_dir(&state_dir)?;
+            let cfg_path = config.unwrap_or_else(|| state_dir.join("somad.toml"));
+            if !cfg_path.exists() {
+                let content = default_personal_config_toml(&state_dir, "local");
+                write_private_atomic(&cfg_path, content.as_bytes())?;
+            }
+            serve_from_config(&cfg_path, state_dir, tailscale, no_engram).await
+        }
+        Commands::Serve {
+            config,
+            state_dir,
+            tailscale,
+            no_engram,
+        } => {
+            let state_dir = state_dir.unwrap_or_else(|| {
+                config
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map_or_else(default_state_dir, Path::to_path_buf)
+            });
+            serve_from_config(&config, state_dir, tailscale, no_engram).await
+        }
+        Commands::Pair { socket, label } => request_pairing_code(&socket, label).await,
+        Commands::Peer { action } => handle_peer_action(action).await,
+    }
+}
+
+async fn serve_from_config(
+    cfg_path: &Path,
+    state_dir: PathBuf,
+    tailscale_flag: bool,
+    no_engram: bool,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let base_dir = cfg_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let raw = load_config(cfg_path)?;
+    let owner = (raw.mode == somad::config::DeploymentMode::Personal)
+        .then(|| load_or_create_owner(&state_dir))
+        .transpose()?;
+    let _ = validate_and_expand(&raw, owner.as_ref())?;
+
+    let inspector = CliTailscaleInspector;
+    let use_tailscale = tailscale_flag || raw.host.tailscale.enabled;
+    let mut tcp_addrs = Vec::new();
+    for raw_addr in &raw.host.listen_tcp {
+        let insp = if use_tailscale || !raw_addr.starts_with("127.") {
+            Some(&inspector as &dyn somad::transport::tailscale::TailscaleInspector)
+        } else {
+            None
+        };
+        let (addr, _) = validate_remote_bind_addr(raw_addr, insp)?;
+        tcp_addrs.push(addr);
+    }
+    for raw_addr in &raw.host.listen_peer {
+        let insp = if use_tailscale || !raw_addr.starts_with("127.") {
+            Some(&inspector as &dyn somad::transport::tailscale::TailscaleInspector)
+        } else {
+            None
+        };
+        let _ = validate_remote_bind_addr(raw_addr, insp)?;
+    }
+
+    let node = SomadNode::open(
+        raw.clone(),
+        base_dir,
+        state_dir.clone(),
+        None,
+        Duration::from_secs(1),
+    )?;
+
+    // Optional managed `engram` child process supervisor (never in-process library link).
+    let mut _engram_guard: Option<ManagedEngramSupervisor> = None;
+    if !no_engram && raw.engram.effective_mode() == EngramMode::Managed {
+        let engram_sock = raw.engram.socket.as_deref().map_or_else(
+            || state_dir.join("run/engramd.sock"),
+            |p| resolve_path(base_dir, p),
+        );
+        let engram_cfg_path = raw.engram.config_path.as_deref().map_or_else(
+            || state_dir.join("engram.toml"),
+            |p| resolve_path(base_dir, p),
+        );
+        if !engram_cfg_path.exists() {
+            let content = generate_managed_engram_toml(
+                raw.mode,
+                raw.host.id,
+                &raw.host.name,
+                &node.signing_key.pubkey_sha256_hex(),
+                &engram_sock,
+            );
+            write_private_atomic(&engram_cfg_path, content.as_bytes())?;
+        }
+        let bin = raw
+            .engram
+            .bin_path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("engram"));
+        if let Ok(sup) = ManagedEngramSupervisor::spawn(&bin, &engram_cfg_path) {
+            _engram_guard = Some(sup);
+        }
+    }
+
+    let unix_path = resolve_path(base_dir, &raw.host.listen_unix);
+    node.serve(unix_path, tcp_addrs).await?;
+    Ok(())
+}
+
+async fn request_pairing_code(
+    socket: &Path,
+    label: String,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut stream = UnixStream::connect(socket).await?;
+    let hello = SomadClientFrame::Hello(ClientHello {
+        wire_version: WIRE_MAJOR,
+        protocol_version: synapse::PROTOCOL_VERSION.to_owned(),
+        service: ServiceKind::Somad,
+        client: ClientInfo {
+            name: "soma-cli".to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+        },
+        requested_capabilities: [Capability::DevicePairing]
+            .into_iter()
+            .collect::<BTreeSet<_>>(),
+        auth: None,
+    });
+    write_async_frame(&mut stream, &hello, MAX_HELLO_BYTES).await?;
+    let mut decoder = pre_auth_decoder();
+    let mut buf = [0u8; 4096];
+    let _server_hello = loop {
+        if let Some(frame) = decoder.try_next::<SomadServerFrame>()? {
+            break frame;
+        }
+        let n = stream.read(&mut buf).await?;
+        if n == 0 {
+            return Err("daemon closed connection before ServerHello".into());
+        }
+        decoder.push(&buf[..n])?;
+    };
+    decoder.set_max_len(MAX_FRAME_BYTES);
+    let req = SomadClientFrame::Request(RequestEnvelope {
+        id: RequestId(1),
+        body: SomadRequest::CreatePairingCode {
+            command_id: CommandId::new_v4(),
+            label,
+        },
+    });
+    write_async_frame(&mut stream, &req, MAX_FRAME_BYTES).await?;
+    let reply = loop {
+        if let Some(frame) = decoder.try_next::<SomadServerFrame>()? {
+            break frame;
+        }
+        let n = stream.read(&mut buf).await?;
+        if n == 0 {
+            return Err("daemon closed connection before pairing response".into());
+        }
+        decoder.push(&buf[..n])?;
+    };
+    match reply {
+        SomadServerFrame::Response(env) => match env.body {
+            SomadResponse::PairingCode { code, expires_at } => {
+                println!("pairing_code={code}");
+                println!("expires_at={expires_at}");
+                println!("uri=soma-pair://localhost:7443?code={code}");
+                Ok(())
+            }
+            other => Err(format!("unexpected response: {other:?}").into()),
+        },
+        SomadServerFrame::Error(err) => Err(format!("{}: {}", err.code, err.message).into()),
+        other => Err(format!("unexpected frame: {other:?}").into()),
+    }
+}
+
+async fn handle_peer_action(
+    action: PeerAction,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    match action {
+        PeerAction::Init { state_dir, name } => {
+            ensure_private_dir(&state_dir)?;
+            let keys_dir = state_dir.join("keys");
+            ensure_private_dir(&keys_dir)?;
+            let signing_key =
+                somad::authz::HostSigningKey::load_or_generate(&keys_dir.join("host.ed25519"))?;
+            let tls_id = HostTlsIdentity::load_or_generate(
+                &keys_dir.join("host.der"),
+                &keys_dir.join("host.pk8"),
+                &name,
+            )?;
+            println!("tls_spki_sha256={}", tls_id.spki_sha256_hex());
+            println!("ed25519_pubkey_sha256={}", signing_key.pubkey_sha256_hex());
+            Ok(())
+        }
+        PeerAction::Enroll {
+            state_dir,
+            alias,
+            host_id,
+            daemon_name,
+            endpoint,
+            tls_spki_sha256,
+            ed25519_pubkey_hex,
+        } => {
+            let registry = PeerRegistry::open(&state_dir)?;
+            let (rec, spt) = registry
+                .enroll(
+                    alias,
+                    host_id,
+                    daemon_name,
+                    endpoint,
+                    tls_spki_sha256,
+                    ed25519_pubkey_hex,
+                )
+                .await?;
+            println!("enrollment_id={}", rec.enrollment_id);
+            println!("grant_revision={}", rec.grant_revision);
+            println!("spt_secret={spt}");
+            Ok(())
+        }
+        PeerAction::Grants { state_dir } => {
+            let registry = PeerRegistry::open(&state_dir)?;
+            for peer in registry.list().await {
+                println!(
+                    "{} host_id={} enrollment_id={} grant_revision={} endpoint={}",
+                    peer.alias,
+                    peer.host_id,
+                    peer.enrollment_id,
+                    peer.grant_revision,
+                    peer.endpoint
+                );
+            }
+            Ok(())
+        }
+        PeerAction::Revoke { state_dir, alias } => {
+            let registry = PeerRegistry::open(&state_dir)?;
+            let Some(peer) = registry.get(&alias).await else {
+                return Err(format!("peer '{alias}' not found").into());
+            };
+            let epoch = Mutex::new(somad::authz::PolicyEpochStore::open_and_bump(&state_dir)?);
+            let outcome = revoke_enrollment(
+                &registry,
+                &epoch,
+                &alias,
+                peer.enrollment_id,
+                |_| {},
+                |_| {},
+                |_| {},
+                async { true },
+            )
+            .await;
+            match outcome {
+                RevokeOutcome::Completed { new_generation } => {
+                    println!("revoked={alias} policy_generation={new_generation}");
+                    Ok(())
+                }
+                RevokeOutcome::PendingEngramAck { new_generation } => Err(format!(
+                    "revocation pending engram ack (generation={new_generation})"
+                )
+                .into()),
+                RevokeOutcome::OfflineFailClosed => {
+                    Err("revocation failed fsync; peer subsystem offline fail-closed".into())
+                }
+            }
+        }
+    }
 }

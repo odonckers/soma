@@ -1,9 +1,15 @@
 //! Soma Node orchestration host for agents, workspaces, Circles, and federation.
 //!
 //! Internal library crate name: `somad`. User-facing binary name: `soma`.
-//!
-//! Runtime scheduling, authorization topology, embedded `engram` management,
-//! harness adapters, and Synapse RPC serving are implemented in follow-up issues.
+
+pub mod authz;
+pub mod config;
+pub mod engram_bridge;
+pub mod executor;
+pub mod fs_util;
+pub mod server;
+pub mod store;
+pub mod transport;
 
 /// Canonical service name reported by `soma` (Soma Node).
 pub const SERVICE_NAME: &str = "soma";

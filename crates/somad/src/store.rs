@@ -1,0 +1,1702 @@
+//! Durable single-writer event-sourced store with append-only WAL, torn-tail recovery,
+//! atomic snapshot checkpoints, `CommandId` idempotency, and full Synapse projections.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use synapse::error::ErrorCode;
+use synapse::ids::{
+    ApprovalId, AutopilotId, BotId, CommandId, DaemonName, HostId, IssueId, IssueKey, ItemId,
+    LogId, PersonId, ProjectId, QualifiedAddress, RunId, Sequence, SessionId, SquadId, ThreadId,
+    TurnId, WorkspaceId,
+};
+use synapse::somad::{
+    ActivityEntry, ApprovalDecision, ApprovalRecord, ApprovalState, AutopilotRecord, BotDescriptor,
+    ExecutionMode, HandoffDirection, HandoffStatus, HostDescriptor, InboxItem, InboxMutation,
+    IssueComment, IssuePriority, IssueRecord, PeerHandoffRecord, ProjectRecord, ProjectResource,
+    ReplyAction, RunLogLine, RunState, SavedView, SessionRecord, SomadEvent, SomadResponse,
+    SomadSnapshot, SomadSubscriptionTarget, SquadRecord, TaskRunRecord, TransitionPreview,
+    TurnRecord, WorkflowColumn, WorkflowDefinition, WorkspaceRecord,
+};
+use synapse::visibility::{Origin, Principal, PrincipalSubject};
+use uuid::Uuid;
+
+use crate::config::{DeploymentMode, SomadConfig};
+use crate::fs_util::{
+    now_timestamp, open_private_append, read_json_optional, sha256_hex, sync_dir, write_json_atomic,
+};
+
+/// Maximum retained log lines per run before head eviction advances `evicted_through`.
+pub const MAX_RUN_LOG_LINES: usize = 1024;
+
+/// Default compaction threshold (number of WAL records appended since last snapshot).
+pub const DEFAULT_COMPACT_AFTER: u64 = 500;
+
+/// Single WAL record envelope with per-line SHA-256 integrity.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WalLine {
+    sequence: u64,
+    event: StoredEvent,
+    sha256: String,
+}
+
+/// Internal durable event union persisted in the WAL.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum StoredEvent {
+    WorkspaceUpserted(WorkspaceRecord),
+    ProjectUpserted(ProjectRecord),
+    WorkflowUpserted(WorkflowDefinition),
+    SquadUpserted(SquadRecord),
+    AutopilotUpserted(AutopilotRecord),
+    SessionCreated(SessionRecord),
+    IssueCreated(IssueRecord),
+    IssueUpdated(IssueRecord),
+    CommentAdded(IssueComment),
+    RunUpdated(TaskRunRecord),
+    RunLogAppended(RunLogLine),
+    PeerHandoffUpdated(PeerHandoffRecord),
+    InboxUpdated {
+        principal: Uuid,
+        item: InboxItem,
+    },
+    ApprovalUpdated(ApprovalRecord),
+    TurnCommitted {
+        turn: TurnRecord,
+        peer_tainted: bool,
+    },
+    ActivityAdded(ActivityEntry),
+    ActivityPruned {
+        through_sequence: Sequence,
+    },
+    CommandRecorded {
+        principal: Uuid,
+        command_id: Uuid,
+        request_digest: String,
+        response: SomadResponse,
+    },
+    PeerReceiptRecorded {
+        dedup_id: Uuid,
+        enrollment_id: Uuid,
+        grant_revision: u64,
+        receipt_hash: String,
+    },
+    PeerTurnsCancelled {
+        enrollment_id: Uuid,
+    },
+}
+
+/// Cached idempotent command entry keyed by `(principal, command_id)`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandRecord {
+    pub request_digest: String,
+    pub response: SomadResponse,
+}
+
+/// Per-run dense log ring buffer with eviction watermark.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RunLogBuffer {
+    pub evicted_through: u64,
+    pub latest_run_seq: u64,
+    pub lines: VecDeque<RunLogLine>,
+}
+
+impl RunLogBuffer {
+    pub fn append(&mut self, mut line: RunLogLine) -> RunLogLine {
+        self.latest_run_seq += 1;
+        line.run_seq = self.latest_run_seq;
+        self.lines.push_back(line.clone());
+        while self.lines.len() > MAX_RUN_LOG_LINES {
+            if let Some(evicted) = self.lines.pop_front() {
+                self.evicted_through = self.evicted_through.max(evicted.run_seq);
+            }
+        }
+        line
+    }
+}
+
+/// Materialized projection state persisted in `snapshot.json` and rebuilt from WAL.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreState {
+    pub log_id: LogId,
+    pub high_water: u64,
+    pub workspaces: BTreeMap<WorkspaceId, WorkspaceRecord>,
+    pub projects: BTreeMap<ProjectId, ProjectRecord>,
+    pub workflows: BTreeMap<ProjectId, WorkflowDefinition>,
+    pub issue_counters: BTreeMap<ProjectId, u64>,
+    pub issues: BTreeMap<IssueId, IssueRecord>,
+    pub comments: BTreeMap<IssueId, Vec<IssueComment>>,
+    pub runs: BTreeMap<RunId, TaskRunRecord>,
+    pub run_logs: BTreeMap<RunId, RunLogBuffer>,
+    pub peer_handoffs: BTreeMap<ItemId, PeerHandoffRecord>,
+    pub inbox: BTreeMap<Uuid, BTreeMap<IssueId, InboxItem>>,
+    pub approvals: BTreeMap<ApprovalId, ApprovalRecord>,
+    pub approval_meta: BTreeMap<ApprovalId, ApprovalMeta>,
+    pub sessions: BTreeMap<ThreadId, SessionRecord>,
+    pub turns: BTreeMap<ThreadId, Vec<TurnRecord>>,
+    pub squads: BTreeMap<SquadId, SquadRecord>,
+    pub autopilots: BTreeMap<AutopilotId, AutopilotRecord>,
+    pub activity: Vec<ActivityEntry>,
+    pub activity_pruned_through: u64,
+    pub commands: BTreeMap<(Uuid, Uuid), CommandRecord>,
+    pub peer_receipts: BTreeMap<Uuid, PeerReceipt>,
+}
+
+/// Metadata attached to an approval for payload-binding and single-flight enforcement.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalMeta {
+    pub target_bot_slug: String,
+    pub payload_sha256: String,
+    pub policy_generation: u64,
+    pub required_approver_circles: Vec<String>,
+}
+
+/// Atomic cross-server deduplication receipt keyed by `UUIDv5(sender_host_id, sender_command_id)`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerReceipt {
+    pub enrollment_id: Uuid,
+    pub grant_revision: u64,
+    pub receipt_hash: String,
+}
+
+impl StoreState {
+    fn empty() -> Self {
+        Self {
+            log_id: LogId::new_v4(),
+            high_water: 0,
+            workspaces: BTreeMap::new(),
+            projects: BTreeMap::new(),
+            workflows: BTreeMap::new(),
+            issue_counters: BTreeMap::new(),
+            issues: BTreeMap::new(),
+            comments: BTreeMap::new(),
+            runs: BTreeMap::new(),
+            run_logs: BTreeMap::new(),
+            peer_handoffs: BTreeMap::new(),
+            inbox: BTreeMap::new(),
+            approvals: BTreeMap::new(),
+            approval_meta: BTreeMap::new(),
+            sessions: BTreeMap::new(),
+            turns: BTreeMap::new(),
+            squads: BTreeMap::new(),
+            autopilots: BTreeMap::new(),
+            activity: Vec::new(),
+            activity_pruned_through: 0,
+            commands: BTreeMap::new(),
+            peer_receipts: BTreeMap::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn apply(&mut self, seq: u64, event: StoredEvent) {
+        self.high_water = self.high_water.max(seq);
+        match event {
+            StoredEvent::WorkspaceUpserted(ws) => {
+                self.workspaces.insert(ws.workspace_id, ws);
+            }
+            StoredEvent::ProjectUpserted(proj) => {
+                self.projects.insert(proj.project_id, proj);
+            }
+            StoredEvent::WorkflowUpserted(wf) => {
+                self.workflows.insert(wf.project_id, wf);
+            }
+            StoredEvent::SquadUpserted(squad) => {
+                self.squads.insert(squad.squad_id, squad);
+            }
+            StoredEvent::AutopilotUpserted(auto) => {
+                self.autopilots.insert(auto.autopilot_id, auto);
+            }
+            StoredEvent::SessionCreated(sess) => {
+                self.sessions.entry(sess.thread_id).or_insert(sess);
+            }
+            StoredEvent::IssueCreated(issue) => {
+                let counter = self.issue_counters.entry(issue.project_id).or_insert(0);
+                *counter += 1;
+                self.issues.insert(issue.issue_id, issue);
+            }
+            StoredEvent::IssueUpdated(issue) => {
+                self.issues.insert(issue.issue_id, issue);
+            }
+            StoredEvent::CommentAdded(comment) => {
+                self.comments
+                    .entry(comment.issue_id)
+                    .or_default()
+                    .push(comment);
+            }
+            StoredEvent::RunUpdated(run) => {
+                self.runs.insert(run.run_id, run);
+            }
+            StoredEvent::RunLogAppended(line) => {
+                let run_id = line.run_id;
+                let buf = self.run_logs.entry(run_id).or_default();
+                let stored = buf.append(line);
+                if let Some(run) = self.runs.get_mut(&run_id) {
+                    run.latest_run_seq = stored.run_seq;
+                }
+            }
+            StoredEvent::PeerHandoffUpdated(h) => {
+                self.peer_handoffs.insert(h.handoff_id, h);
+            }
+            StoredEvent::InboxUpdated { principal, item } => {
+                self.inbox
+                    .entry(principal)
+                    .or_default()
+                    .insert(item.issue_id, item);
+            }
+            StoredEvent::ApprovalUpdated(appr) => {
+                self.approvals.insert(appr.approval_id, appr);
+            }
+            StoredEvent::TurnCommitted { turn, peer_tainted } => {
+                if let Some(sess) = self.sessions.get_mut(&turn.thread_id) {
+                    sess.latest_sequence = turn.sequence;
+                    sess.peer_tainted |= peer_tainted;
+                }
+                self.turns.entry(turn.thread_id).or_default().push(turn);
+            }
+            StoredEvent::ActivityAdded(entry) => {
+                self.activity.push(entry);
+            }
+            StoredEvent::ActivityPruned { through_sequence } => {
+                self.activity_pruned_through = self.activity_pruned_through.max(through_sequence.0);
+                self.activity.retain(|e| e.sequence.0 > through_sequence.0);
+            }
+            StoredEvent::CommandRecorded {
+                principal,
+                command_id,
+                request_digest,
+                response,
+            } => {
+                self.commands.insert(
+                    (principal, command_id),
+                    CommandRecord {
+                        request_digest,
+                        response,
+                    },
+                );
+            }
+            StoredEvent::PeerReceiptRecorded {
+                dedup_id,
+                enrollment_id,
+                grant_revision,
+                receipt_hash,
+            } => {
+                self.peer_receipts.insert(
+                    dedup_id,
+                    PeerReceipt {
+                        enrollment_id,
+                        grant_revision,
+                        receipt_hash,
+                    },
+                );
+            }
+            StoredEvent::PeerTurnsCancelled { enrollment_id } => {
+                for handoff in self.peer_handoffs.values_mut() {
+                    if handoff.status == HandoffStatus::PendingReview {
+                        handoff.status = HandoffStatus::Revoked;
+                    }
+                }
+                let _ = enrollment_id;
+            }
+        }
+    }
+}
+
+/// Event emitted to live subscribers with sequence & optional target scoping metadata.
+#[derive(Debug, Clone)]
+pub struct BroadcastEvent {
+    pub sequence: Sequence,
+    pub target_hint: EventTargetHint,
+    pub event: SomadEvent,
+    pub peer_tainted: bool,
+    pub inbox_principal: Option<Uuid>,
+}
+
+/// Identifies which subscription streams should receive a durable event.
+#[derive(Debug, Clone)]
+pub enum EventTargetHint {
+    Directory,
+    Workspace(WorkspaceId),
+    Project(ProjectId),
+    Issue {
+        project_id: ProjectId,
+        issue_id: IssueId,
+    },
+    RunLog(RunId),
+    Inbox,
+    Approvals,
+    Thread(ThreadId),
+    Automation(WorkspaceId),
+    PeerHandoffs,
+}
+
+impl EventTargetHint {
+    pub fn matches(&self, target: &SomadSubscriptionTarget) -> bool {
+        match (self, target) {
+            (Self::Directory, SomadSubscriptionTarget::Directory)
+            | (Self::Inbox, SomadSubscriptionTarget::Inbox)
+            | (Self::Approvals, SomadSubscriptionTarget::Approvals)
+            | (Self::PeerHandoffs, SomadSubscriptionTarget::PeerHandoffs) => true,
+            (Self::Workspace(a), SomadSubscriptionTarget::Workspace { workspace_id })
+            | (Self::Automation(a), SomadSubscriptionTarget::Automation { workspace_id }) => {
+                a == workspace_id
+            }
+            (Self::Project(a), SomadSubscriptionTarget::Project { project_id }) => a == project_id,
+            (
+                Self::Issue {
+                    project_id,
+                    issue_id: _,
+                },
+                SomadSubscriptionTarget::Project { project_id: p },
+            ) => project_id == p,
+            (Self::Issue { issue_id, .. }, SomadSubscriptionTarget::Issue { issue_id: i }) => {
+                issue_id == i
+            }
+            (Self::RunLog(a), SomadSubscriptionTarget::RunLog { run_id }) => a == run_id,
+            (Self::Thread(a), SomadSubscriptionTarget::Thread { thread_id }) => a == thread_id,
+            _ => false,
+        }
+    }
+}
+
+/// Single-writer durable event store backed by `snapshot.json` + `events.wal.jsonl`.
+pub struct EventStore {
+    wal_path: PathBuf,
+    snapshot_path: PathBuf,
+    state: StoreState,
+    wal_entries_since_compact: u64,
+    retained_events: VecDeque<BroadcastEvent>,
+}
+
+impl EventStore {
+    /// Opens or initializes `<state_dir>/snapshot.json` and `<state_dir>/events.wal.jsonl`,
+    /// recovering cleanly from torn final WAL lines.
+    pub fn open(state_dir: &Path) -> std::io::Result<Self> {
+        let wal_path = state_dir.join("events.wal.jsonl");
+        let snapshot_path = state_dir.join("snapshot.json");
+        let mut state =
+            read_json_optional::<StoreState>(&snapshot_path)?.unwrap_or_else(StoreState::empty);
+        let snap_seq = state.high_water;
+        let mut wal_entries_since_compact = 0u64;
+
+        if wal_path.exists() {
+            let file = File::open(&wal_path)?;
+            let reader = BufReader::new(file);
+            let mut valid_len = 0u64;
+            let mut truncated = false;
+
+            for line_res in reader.lines() {
+                let Ok(line) = line_res else {
+                    truncated = true;
+                    break;
+                };
+                if line.trim().is_empty() {
+                    valid_len += line.len() as u64 + 1;
+                    continue;
+                }
+                let Ok(parsed) = serde_json::from_str::<WalLine>(&line) else {
+                    // Torn final WAL line — truncate back to last valid offset.
+                    truncated = true;
+                    break;
+                };
+                let payload = serde_json::to_vec(&parsed.event)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                let computed = sha256_hex(&payload);
+                if computed != parsed.sha256 {
+                    truncated = true;
+                    break;
+                }
+                if parsed.sequence > snap_seq {
+                    state.apply(parsed.sequence, parsed.event);
+                    wal_entries_since_compact += 1;
+                }
+                valid_len += line.len() as u64 + 1;
+            }
+
+            if truncated {
+                let f = fs::OpenOptions::new().write(true).open(&wal_path)?;
+                f.set_len(valid_len)?;
+                f.sync_all()?;
+                if let Some(parent) = wal_path.parent() {
+                    sync_dir(parent)?;
+                }
+            }
+        }
+
+        // Ensure snapshot exists on first boot so LogId is durable across restarts.
+        if !snapshot_path.exists() {
+            write_json_atomic(&snapshot_path, &state)?;
+        }
+
+        Ok(Self {
+            wal_path,
+            snapshot_path,
+            state,
+            wal_entries_since_compact,
+            retained_events: VecDeque::new(),
+        })
+    }
+
+    pub fn log_id(&self) -> LogId {
+        self.state.log_id
+    }
+
+    pub fn high_water(&self) -> Option<Sequence> {
+        (self.state.high_water > 0).then_some(Sequence(self.state.high_water))
+    }
+
+    pub fn state(&self) -> &StoreState {
+        &self.state
+    }
+
+    pub fn state_mut(&mut self) -> &mut StoreState {
+        &mut self.state
+    }
+
+    pub fn retained_events(&self) -> &VecDeque<BroadcastEvent> {
+        &self.retained_events
+    }
+
+    /// Appends an event to the WAL with per-line SHA-256 and `fsync`, updates projections,
+    /// and compacts to `snapshot.json` when threshold is crossed.
+    pub fn append(&mut self, event: StoredEvent) -> std::io::Result<Sequence> {
+        let next_seq = self.state.high_water + 1;
+        let payload = serde_json::to_vec(&event)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let wal_line = WalLine {
+            sequence: next_seq,
+            event: event.clone(),
+            sha256: sha256_hex(&payload),
+        };
+        let mut line = serde_json::to_vec(&wal_line)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        line.push(b'\n');
+
+        let mut file = open_private_append(&self.wal_path)?;
+        file.write_all(&line)?;
+        file.sync_all()?;
+
+        self.state.apply(next_seq, event);
+        self.wal_entries_since_compact += 1;
+
+        if self.wal_entries_since_compact >= DEFAULT_COMPACT_AFTER {
+            self.compact()?;
+        }
+
+        Ok(Sequence(next_seq))
+    }
+
+    /// Writes an atomic `0600` `snapshot.json` checkpoint and resets WAL compaction counter.
+    pub fn compact(&mut self) -> std::io::Result<()> {
+        write_json_atomic(&self.snapshot_path, &self.state)?;
+        let f = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&self.wal_path)?;
+        f.sync_all()?;
+        if let Some(parent) = self.wal_path.parent() {
+            sync_dir(parent)?;
+        }
+        self.wal_entries_since_compact = 0;
+        Ok(())
+    }
+
+    /// Records a broadcast event for live subscription fan-out and replay buffer.
+    pub fn record_broadcast(&mut self, evt: BroadcastEvent) {
+        self.retained_events.push_back(evt);
+        while self.retained_events.len() > 2048 {
+            self.retained_events.pop_front();
+        }
+    }
+
+    /// Idempotently reconciles declarative TOML workspaces/projects/workflows/squads/autopilots
+    /// and deterministic per-bot standing sessions. In `mode = "personal"` with zero declared
+    /// workspaces, auto-seeds a deterministic default workspace, project, and workflow.
+    #[allow(clippy::too_many_lines)]
+    pub fn bootstrap_from_config(&mut self, cfg: &SomadConfig) -> std::io::Result<()> {
+        let host_id = cfg.host.id;
+
+        if cfg.workspaces.is_empty() && cfg.mode == DeploymentMode::Personal {
+            let ws_id = WorkspaceId::from_uuid(Uuid::new_v5(&host_id, b"ws:default"));
+            if !self.state.workspaces.contains_key(&ws_id) {
+                self.append(StoredEvent::WorkspaceUpserted(WorkspaceRecord {
+                    workspace_id: ws_id,
+                    slug: "personal".to_owned(),
+                    display_name: "Personal".to_owned(),
+                    revision: 1,
+                }))?;
+            }
+            let proj_id = ProjectId::from_uuid(Uuid::new_v5(&host_id, b"proj:default"));
+            if !self.state.projects.contains_key(&proj_id) {
+                self.append(StoredEvent::ProjectUpserted(ProjectRecord {
+                    project_id: proj_id,
+                    workspace_id: ws_id,
+                    key_prefix: "SOMA".to_owned(),
+                    name: "Inbox & Tasks".to_owned(),
+                    execution_mode: ExecutionMode::InPlace,
+                    resources: Vec::new(),
+                    saved_views: Vec::new(),
+                    revision: 1,
+                }))?;
+                self.append(StoredEvent::WorkflowUpserted(default_workflow(proj_id)))?;
+            }
+        }
+
+        let mut ws_ids_by_slug = BTreeMap::new();
+        for (slug, ws) in &cfg.workspaces {
+            let ws_id = WorkspaceId::from_uuid(
+                ws.id
+                    .unwrap_or_else(|| Uuid::new_v5(&host_id, format!("ws:{slug}").as_bytes())),
+            );
+            ws_ids_by_slug.insert(slug.clone(), ws_id);
+            if !self.state.workspaces.contains_key(&ws_id) {
+                self.append(StoredEvent::WorkspaceUpserted(WorkspaceRecord {
+                    workspace_id: ws_id,
+                    slug: slug.clone(),
+                    display_name: ws.display_name.clone(),
+                    revision: 1,
+                }))?;
+            }
+        }
+
+        for (slug, proj) in &cfg.projects {
+            let ws_id = ws_ids_by_slug
+                .get(&proj.workspace)
+                .copied()
+                .unwrap_or_else(|| {
+                    WorkspaceId::from_uuid(Uuid::new_v5(
+                        &host_id,
+                        format!("ws:{}", proj.workspace).as_bytes(),
+                    ))
+                });
+            let proj_id = ProjectId::from_uuid(
+                proj.id
+                    .unwrap_or_else(|| Uuid::new_v5(&host_id, format!("proj:{slug}").as_bytes())),
+            );
+            if !self.state.projects.contains_key(&proj_id) {
+                self.append(StoredEvent::ProjectUpserted(ProjectRecord {
+                    project_id: proj_id,
+                    workspace_id: ws_id,
+                    key_prefix: proj.key_prefix.clone(),
+                    name: proj.name.clone(),
+                    execution_mode: proj.execution_mode,
+                    resources: proj
+                        .resources
+                        .iter()
+                        .map(|r| ProjectResource {
+                            kind: r.kind.clone(),
+                            label: r.label.clone(),
+                            locator: r.locator.clone(),
+                        })
+                        .collect(),
+                    saved_views: proj
+                        .saved_views
+                        .iter()
+                        .map(|v| SavedView {
+                            view_id: v.view_id.clone(),
+                            name: v.name.clone(),
+                            filter_expr: v.filter_expr.clone(),
+                        })
+                        .collect(),
+                    revision: 1,
+                }))?;
+                let wf = if proj.workflow.is_empty() {
+                    default_workflow(proj_id)
+                } else {
+                    WorkflowDefinition {
+                        project_id: proj_id,
+                        name: proj.name.clone(),
+                        columns: proj
+                            .workflow
+                            .iter()
+                            .map(|c| WorkflowColumn {
+                                key: c.key.clone(),
+                                label: c.label.clone(),
+                                category: c.category.clone(),
+                                position: c.position,
+                                handoff_bot: c.handoff_bot.as_deref().and_then(|bref| {
+                                    let bslug = bref.strip_prefix("bot:").unwrap_or(bref);
+                                    cfg.bots.get(bslug).map(|b| BotId::from_uuid(b.id))
+                                }),
+                                starts_run_on_enter: c.starts_run_on_enter,
+                                allowed_next: c.allowed_next.clone(),
+                            })
+                            .collect(),
+                        revision: 1,
+                    }
+                };
+                self.append(StoredEvent::WorkflowUpserted(wf))?;
+            }
+        }
+
+        for (slug, squad) in &cfg.squads {
+            let ws_id = ws_ids_by_slug
+                .get(&squad.workspace)
+                .copied()
+                .unwrap_or_else(|| {
+                    WorkspaceId::from_uuid(Uuid::new_v5(
+                        &host_id,
+                        format!("ws:{}", squad.workspace).as_bytes(),
+                    ))
+                });
+            let squad_id = SquadId::from_uuid(
+                squad
+                    .id
+                    .unwrap_or_else(|| Uuid::new_v5(&host_id, format!("squad:{slug}").as_bytes())),
+            );
+            if !self.state.squads.contains_key(&squad_id) {
+                let leader_bot_id = squad.leader.as_deref().and_then(|l| {
+                    let bslug = l.strip_prefix("bot:").unwrap_or(l);
+                    cfg.bots.get(bslug).map(|b| BotId::from_uuid(b.id))
+                });
+                let member_bot_ids = squad
+                    .members
+                    .iter()
+                    .filter_map(|m| {
+                        let bslug = m.strip_prefix("bot:").unwrap_or(m);
+                        cfg.bots.get(bslug).map(|b| BotId::from_uuid(b.id))
+                    })
+                    .collect();
+                self.append(StoredEvent::SquadUpserted(SquadRecord {
+                    squad_id,
+                    workspace_id: ws_id,
+                    name: squad.name.clone(),
+                    mode: squad.mode,
+                    leader_bot_id,
+                    member_bot_ids,
+                }))?;
+            }
+        }
+
+        for (slug, auto) in &cfg.autopilots {
+            let ws_id = ws_ids_by_slug
+                .get(&auto.workspace)
+                .copied()
+                .unwrap_or_else(|| {
+                    WorkspaceId::from_uuid(Uuid::new_v5(
+                        &host_id,
+                        format!("ws:{}", auto.workspace).as_bytes(),
+                    ))
+                });
+            let autopilot_id =
+                AutopilotId::from_uuid(auto.id.unwrap_or_else(|| {
+                    Uuid::new_v5(&host_id, format!("autopilot:{slug}").as_bytes())
+                }));
+            if !self.state.autopilots.contains_key(&autopilot_id) {
+                let bslug = auto
+                    .target_bot
+                    .strip_prefix("bot:")
+                    .unwrap_or(&auto.target_bot);
+                if let Some(bot) = cfg.bots.get(bslug) {
+                    self.append(StoredEvent::AutopilotUpserted(AutopilotRecord {
+                        autopilot_id,
+                        workspace_id: ws_id,
+                        name: auto.name.clone(),
+                        trigger: auto.trigger.clone(),
+                        enabled: auto.enabled,
+                        target_bot_id: BotId::from_uuid(bot.id),
+                    }))?;
+                }
+            }
+        }
+
+        // Deterministic standing session/thread for each declared bot.
+        for (slug, bot) in &cfg.bots {
+            let session_id =
+                SessionId::from_uuid(Uuid::new_v5(&host_id, format!("session:{slug}").as_bytes()));
+            let thread_id =
+                ThreadId::from_uuid(Uuid::new_v5(&host_id, format!("thread:{slug}").as_bytes()));
+            if !self.state.sessions.contains_key(&thread_id) {
+                let seq = self.append(StoredEvent::SessionCreated(SessionRecord {
+                    session_id,
+                    thread_id,
+                    title: bot.display_name.clone().unwrap_or_else(|| slug.clone()),
+                    peer_tainted: false,
+                    latest_sequence: Sequence(0),
+                }))?;
+                if let Some(s) = self.state.sessions.get_mut(&thread_id) {
+                    s.latest_sequence = seq;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Checks `CommandId` idempotency rules.
+    pub fn check_command(
+        &self,
+        principal: Uuid,
+        command_id: CommandId,
+        request_digest: &str,
+    ) -> Result<Option<SomadResponse>, ErrorCode> {
+        if command_id.is_server_reserved() {
+            return Err(ErrorCode::ReservedCommandId);
+        }
+        if let Some(existing) = self.state.commands.get(&(principal, command_id.as_uuid())) {
+            if existing.request_digest == request_digest {
+                return Ok(Some(existing.response.clone()));
+            }
+            return Err(ErrorCode::CommandIdTaken);
+        }
+        Ok(None)
+    }
+
+    /// Records a completed command response for future idempotent retries.
+    pub fn record_command(
+        &mut self,
+        principal: Uuid,
+        command_id: CommandId,
+        request_digest: String,
+        response: SomadResponse,
+    ) -> std::io::Result<()> {
+        let _ = self.append(StoredEvent::CommandRecorded {
+            principal,
+            command_id: command_id.as_uuid(),
+            request_digest,
+            response,
+        })?;
+        Ok(())
+    }
+
+    /// Checks whether a sub-issue's earlier stages and `blocked_by` issues are done/closed.
+    pub fn is_issue_unblocked(&self, issue: &IssueRecord) -> bool {
+        for blocker_id in &issue.blocked_by {
+            if let Some(blocker) = self.state.issues.get(blocker_id)
+                && !is_terminal_status(&self.state, blocker.project_id, &blocker.status)
+            {
+                return false;
+            }
+        }
+        if let (Some(parent_id), Some(stage)) = (issue.parent_id, issue.stage) {
+            for sibling in self.state.issues.values() {
+                if sibling.parent_id == Some(parent_id)
+                    && let Some(sib_stage) = sibling.stage
+                    && sib_stage < stage
+                    && !is_terminal_status(&self.state, sibling.project_id, &sibling.status)
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Builds a `SomadSnapshot` for a given subscription target.
+    #[allow(clippy::too_many_lines)]
+    pub fn build_snapshot(
+        &self,
+        target: &SomadSubscriptionTarget,
+        hosts: Vec<HostDescriptor>,
+        bots: Vec<BotDescriptor>,
+        caller_principal: Uuid,
+        include_peer_tainted: bool,
+    ) -> Result<SomadSnapshot, ErrorCode> {
+        match target {
+            SomadSubscriptionTarget::Directory => Ok(SomadSnapshot::Directory { hosts, bots }),
+            SomadSubscriptionTarget::Workspace { workspace_id } => {
+                let workspace = self
+                    .state
+                    .workspaces
+                    .get(workspace_id)
+                    .cloned()
+                    .ok_or(ErrorCode::NotFound)?;
+                let projects = self
+                    .state
+                    .projects
+                    .values()
+                    .filter(|p| p.workspace_id == *workspace_id)
+                    .cloned()
+                    .collect();
+                Ok(SomadSnapshot::Workspace {
+                    workspace,
+                    projects,
+                })
+            }
+            SomadSubscriptionTarget::Project { project_id } => {
+                let project = self
+                    .state
+                    .projects
+                    .get(project_id)
+                    .cloned()
+                    .ok_or(ErrorCode::NotFound)?;
+                let workflow = self
+                    .state
+                    .workflows
+                    .get(project_id)
+                    .cloned()
+                    .unwrap_or_else(|| default_workflow(*project_id));
+                let issues = self
+                    .state
+                    .issues
+                    .values()
+                    .filter(|i| i.project_id == *project_id)
+                    .cloned()
+                    .collect();
+                Ok(SomadSnapshot::Project {
+                    project,
+                    workflow,
+                    issues,
+                })
+            }
+            SomadSubscriptionTarget::Issue { issue_id } => {
+                let issue = self
+                    .state
+                    .issues
+                    .get(issue_id)
+                    .cloned()
+                    .ok_or(ErrorCode::NotFound)?;
+                let comments = self
+                    .state
+                    .comments
+                    .get(issue_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let runs = self
+                    .state
+                    .runs
+                    .values()
+                    .filter(|r| r.issue_id == *issue_id)
+                    .cloned()
+                    .collect();
+                Ok(SomadSnapshot::Issue {
+                    issue,
+                    comments,
+                    runs,
+                })
+            }
+            SomadSubscriptionTarget::RunLog { run_id } => {
+                let run = self
+                    .state
+                    .runs
+                    .get(run_id)
+                    .cloned()
+                    .ok_or(ErrorCode::NotFound)?;
+                let (lines, evicted_through) = self
+                    .state
+                    .run_logs
+                    .get(run_id)
+                    .map(|b| (b.lines.iter().cloned().collect(), b.evicted_through))
+                    .unwrap_or_default();
+                Ok(SomadSnapshot::RunLog {
+                    run,
+                    lines,
+                    evicted_through,
+                })
+            }
+            SomadSubscriptionTarget::Inbox => {
+                let items = self
+                    .state
+                    .inbox
+                    .get(&caller_principal)
+                    .map(|m| m.values().cloned().collect())
+                    .unwrap_or_default();
+                Ok(SomadSnapshot::Inbox { items })
+            }
+            SomadSubscriptionTarget::Approvals => Ok(SomadSnapshot::Approvals {
+                approvals: self.state.approvals.values().cloned().collect(),
+            }),
+            SomadSubscriptionTarget::Thread { thread_id } => {
+                let session = self
+                    .state
+                    .sessions
+                    .get(thread_id)
+                    .cloned()
+                    .ok_or(ErrorCode::NotFound)?;
+                if session.peer_tainted && !include_peer_tainted {
+                    return Err(ErrorCode::NotFound);
+                }
+                let turns = self.state.turns.get(thread_id).cloned().unwrap_or_default();
+                Ok(SomadSnapshot::Thread { session, turns })
+            }
+            SomadSubscriptionTarget::Automation { workspace_id } => {
+                let squads = self
+                    .state
+                    .squads
+                    .values()
+                    .filter(|s| s.workspace_id == *workspace_id)
+                    .cloned()
+                    .collect();
+                let autopilots = self
+                    .state
+                    .autopilots
+                    .values()
+                    .filter(|a| a.workspace_id == *workspace_id)
+                    .cloned()
+                    .collect();
+                Ok(SomadSnapshot::Automation { squads, autopilots })
+            }
+            SomadSubscriptionTarget::PeerHandoffs => Ok(SomadSnapshot::PeerHandoffs {
+                handoffs: self.state.peer_handoffs.values().cloned().collect(),
+            }),
+        }
+    }
+
+    /// Creates a new issue with monotonic project-scoped `IssueKey`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_issue(
+        &mut self,
+        project_id: ProjectId,
+        title: String,
+        description: String,
+        priority: IssuePriority,
+        parent_id: Option<IssueId>,
+        stage: Option<u32>,
+        owner_principal: Uuid,
+    ) -> Result<(IssueRecord, Sequence), ErrorCode> {
+        let project = self
+            .state
+            .projects
+            .get(&project_id)
+            .ok_or(ErrorCode::NotFound)?
+            .clone();
+        let next_num = self
+            .state
+            .issue_counters
+            .get(&project_id)
+            .copied()
+            .unwrap_or(0)
+            + 1;
+        let key_str = format!("{}-{next_num}", project.key_prefix);
+        let key = IssueKey::parse(&key_str).map_err(|_| ErrorCode::Malformed)?;
+        let initial_status = self
+            .state
+            .workflows
+            .get(&project_id)
+            .and_then(|w| w.columns.first())
+            .map_or_else(|| "backlog".to_owned(), |c| c.key.clone());
+        let issue = IssueRecord {
+            issue_id: IssueId::new_v4(),
+            key: key.clone(),
+            project_id,
+            title: title.clone(),
+            description,
+            status: initial_status,
+            priority,
+            parent_id,
+            stage,
+            blocked_by: Vec::new(),
+            properties: BTreeMap::new(),
+            revision: 1,
+            updated_at: now_timestamp(),
+        };
+        let seq = self
+            .append(StoredEvent::IssueCreated(issue.clone()))
+            .map_err(|_| ErrorCode::Internal)?;
+        let inbox_item = InboxItem {
+            issue_id: issue.issue_id,
+            issue_key: key,
+            title,
+            unread: true,
+            archived: false,
+            subscribed: true,
+            snoozed_until: None,
+            latest_sequence: seq,
+        };
+        let _ = self.append(StoredEvent::InboxUpdated {
+            principal: owner_principal,
+            item: inbox_item.clone(),
+        });
+        self.record_broadcast(BroadcastEvent {
+            sequence: seq,
+            target_hint: EventTargetHint::Issue {
+                project_id,
+                issue_id: issue.issue_id,
+            },
+            event: SomadEvent::IssueUpdated {
+                issue: issue.clone(),
+            },
+            peer_tainted: false,
+            inbox_principal: None,
+        });
+        Ok((issue, seq))
+    }
+
+    /// Previews a workflow transition.
+    pub fn preview_transition(
+        &self,
+        issue_id: IssueId,
+        to_status: &str,
+    ) -> Result<TransitionPreview, ErrorCode> {
+        let issue = self
+            .state
+            .issues
+            .get(&issue_id)
+            .ok_or(ErrorCode::NotFound)?;
+        let wf = self
+            .state
+            .workflows
+            .get(&issue.project_id)
+            .ok_or(ErrorCode::NotFound)?;
+        let target_col = wf
+            .columns
+            .iter()
+            .find(|c| c.key == to_status)
+            .ok_or(ErrorCode::Malformed)?;
+        if let Some(current_col) = wf.columns.iter().find(|c| c.key == issue.status)
+            && !current_col.allowed_next.is_empty()
+            && !current_col.allowed_next.iter().any(|k| k == to_status)
+        {
+            return Err(ErrorCode::Forbidden);
+        }
+        Ok(TransitionPreview {
+            issue_id,
+            from_status: issue.status.clone(),
+            to_status: to_status.to_owned(),
+            starts_run: target_col.starts_run_on_enter,
+            handoff_bot: target_col.handoff_bot,
+        })
+    }
+
+    /// Transitions an issue with `base_revision` optimistic concurrency check.
+    pub fn transition_issue(
+        &mut self,
+        issue_id: IssueId,
+        base_revision: u64,
+        to_status: &str,
+    ) -> Result<(IssueRecord, Option<BotId>, Sequence), ErrorCode> {
+        let preview = self.preview_transition(issue_id, to_status)?;
+        let mut issue = self
+            .state
+            .issues
+            .get(&issue_id)
+            .ok_or(ErrorCode::NotFound)?
+            .clone();
+        if issue.revision != base_revision {
+            return Err(ErrorCode::RevisionConflict);
+        }
+        to_status.clone_into(&mut issue.status);
+        issue.revision += 1;
+        issue.updated_at = now_timestamp();
+        let seq = self
+            .append(StoredEvent::IssueUpdated(issue.clone()))
+            .map_err(|_| ErrorCode::Internal)?;
+        self.record_broadcast(BroadcastEvent {
+            sequence: seq,
+            target_hint: EventTargetHint::Issue {
+                project_id: issue.project_id,
+                issue_id: issue.issue_id,
+            },
+            event: SomadEvent::IssueUpdated {
+                issue: issue.clone(),
+            },
+            peer_tainted: false,
+            inbox_principal: None,
+        });
+        let auto_run_bot = if preview.starts_run && self.is_issue_unblocked(&issue) {
+            preview.handoff_bot
+        } else {
+            None
+        };
+        Ok((issue, auto_run_bot, seq))
+    }
+
+    /// Adds a threaded comment and fans out `PersonMentioned` / `InboxUpdated` for `@<slug>`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_comment(
+        &mut self,
+        issue_id: IssueId,
+        parent_comment_id: Option<ItemId>,
+        origin: Origin,
+        body: &str,
+        actions: Vec<ReplyAction>,
+        humans_by_slug: &BTreeMap<String, Uuid>,
+    ) -> Result<(IssueComment, Sequence), ErrorCode> {
+        let issue = self
+            .state
+            .issues
+            .get(&issue_id)
+            .ok_or(ErrorCode::NotFound)?
+            .clone();
+        let comment = IssueComment {
+            comment_id: ItemId::new_v4(),
+            issue_id,
+            parent_comment_id,
+            origin,
+            body: body.to_owned(),
+            actions,
+            created_at: now_timestamp(),
+        };
+        let seq = self
+            .append(StoredEvent::CommentAdded(comment.clone()))
+            .map_err(|_| ErrorCode::Internal)?;
+        self.record_broadcast(BroadcastEvent {
+            sequence: seq,
+            target_hint: EventTargetHint::Issue {
+                project_id: issue.project_id,
+                issue_id,
+            },
+            event: SomadEvent::CommentAdded {
+                comment: comment.clone(),
+            },
+            peer_tainted: false,
+            inbox_principal: None,
+        });
+
+        // Mention fan-out.
+        for slug in extract_mentions(body) {
+            if let Some(&person_uuid) = humans_by_slug.get(&slug) {
+                let item = InboxItem {
+                    issue_id,
+                    issue_key: issue.key.clone(),
+                    title: issue.title.clone(),
+                    unread: true,
+                    archived: false,
+                    subscribed: true,
+                    snoozed_until: None,
+                    latest_sequence: seq,
+                };
+                let _ = self.append(StoredEvent::InboxUpdated {
+                    principal: person_uuid,
+                    item: item.clone(),
+                });
+                self.record_broadcast(BroadcastEvent {
+                    sequence: seq,
+                    target_hint: EventTargetHint::Inbox,
+                    event: SomadEvent::PersonMentioned {
+                        person_id: PersonId::from_uuid(person_uuid),
+                        issue_id,
+                        sequence: seq,
+                    },
+                    peer_tainted: false,
+                    inbox_principal: Some(person_uuid),
+                });
+                self.record_broadcast(BroadcastEvent {
+                    sequence: seq,
+                    target_hint: EventTargetHint::Inbox,
+                    event: SomadEvent::InboxUpdated { item },
+                    peer_tainted: false,
+                    inbox_principal: Some(person_uuid),
+                });
+            }
+        }
+
+        Ok((comment, seq))
+    }
+
+    /// Applies an inbox mutation honoring `through_sequence` read semantics.
+    pub fn apply_inbox_mutation(
+        &mut self,
+        principal: Uuid,
+        mutation: InboxMutation,
+    ) -> Result<InboxItem, ErrorCode> {
+        let issue_id = match &mutation {
+            InboxMutation::MarkRead { issue_id, .. }
+            | InboxMutation::MarkUnread { issue_id }
+            | InboxMutation::Archive { issue_id }
+            | InboxMutation::Snooze { issue_id, .. }
+            | InboxMutation::SetSubscribed { issue_id, .. } => *issue_id,
+        };
+        let mut item = self
+            .state
+            .inbox
+            .get(&principal)
+            .and_then(|m| m.get(&issue_id))
+            .cloned()
+            .or_else(|| {
+                let issue = self.state.issues.get(&issue_id)?;
+                Some(InboxItem {
+                    issue_id,
+                    issue_key: issue.key.clone(),
+                    title: issue.title.clone(),
+                    unread: false,
+                    archived: false,
+                    subscribed: true,
+                    snoozed_until: None,
+                    latest_sequence: Sequence(self.state.high_water),
+                })
+            })
+            .ok_or(ErrorCode::NotFound)?;
+
+        match mutation {
+            InboxMutation::MarkRead {
+                through_sequence, ..
+            } => {
+                // Only clear `unread` iff `latest_sequence <= through_sequence`.
+                if item.latest_sequence <= through_sequence {
+                    item.unread = false;
+                }
+            }
+            InboxMutation::MarkUnread { .. } => item.unread = true,
+            InboxMutation::Archive { .. } => item.archived = true,
+            InboxMutation::Snooze { until, .. } => item.snoozed_until = Some(until),
+            InboxMutation::SetSubscribed { subscribed, .. } => item.subscribed = subscribed,
+        }
+        let seq = self
+            .append(StoredEvent::InboxUpdated {
+                principal,
+                item: item.clone(),
+            })
+            .map_err(|_| ErrorCode::Internal)?;
+        self.record_broadcast(BroadcastEvent {
+            sequence: seq,
+            target_hint: EventTargetHint::Inbox,
+            event: SomadEvent::InboxUpdated { item: item.clone() },
+            peer_tainted: false,
+            inbox_principal: Some(principal),
+        });
+        Ok(item)
+    }
+
+    /// Creates a new `TaskRunRecord` in `Queued` state.
+    pub fn start_run(
+        &mut self,
+        issue_id: IssueId,
+        bot_id: BotId,
+        host_id: HostId,
+    ) -> Result<(TaskRunRecord, Sequence), ErrorCode> {
+        let project_id = self
+            .state
+            .issues
+            .get(&issue_id)
+            .ok_or(ErrorCode::NotFound)?
+            .project_id;
+        let run = TaskRunRecord {
+            run_id: RunId::new_v4(),
+            issue_id,
+            bot_id,
+            host_id,
+            state: RunState::Queued,
+            started_at: now_timestamp(),
+            finished_at: None,
+            latest_run_seq: 0,
+        };
+        let seq = self
+            .append(StoredEvent::RunUpdated(run.clone()))
+            .map_err(|_| ErrorCode::Internal)?;
+        self.record_broadcast(BroadcastEvent {
+            sequence: seq,
+            target_hint: EventTargetHint::Issue {
+                project_id,
+                issue_id,
+            },
+            event: SomadEvent::RunUpdated { run: run.clone() },
+            peer_tainted: false,
+            inbox_principal: None,
+        });
+        Ok((run, seq))
+    }
+
+    /// Appends a dense sequenced run log line (`run_seq: 1..`).
+    pub fn append_run_log(
+        &mut self,
+        run_id: RunId,
+        stream: &str,
+        text: String,
+    ) -> Result<RunLogLine, ErrorCode> {
+        if !self.state.runs.contains_key(&run_id) {
+            return Err(ErrorCode::NotFound);
+        }
+        let next_seq = self
+            .state
+            .run_logs
+            .get(&run_id)
+            .map_or(1, |b| b.latest_run_seq + 1);
+        let line = RunLogLine {
+            run_id,
+            run_seq: next_seq,
+            stream: stream.to_owned(),
+            text,
+            timestamp: now_timestamp(),
+        };
+        let seq = self
+            .append(StoredEvent::RunLogAppended(line.clone()))
+            .map_err(|_| ErrorCode::Internal)?;
+        self.record_broadcast(BroadcastEvent {
+            sequence: seq,
+            target_hint: EventTargetHint::RunLog(run_id),
+            event: SomadEvent::RunLogAppended { line: line.clone() },
+            peer_tainted: false,
+            inbox_principal: None,
+        });
+        Ok(line)
+    }
+
+    /// Updates a run's lifecycle state.
+    pub fn finish_run(
+        &mut self,
+        run_id: RunId,
+        state: RunState,
+    ) -> Result<TaskRunRecord, ErrorCode> {
+        let mut run = self
+            .state
+            .runs
+            .get(&run_id)
+            .ok_or(ErrorCode::NotFound)?
+            .clone();
+        run.state = state;
+        if matches!(
+            state,
+            RunState::Succeeded | RunState::Failed | RunState::Cancelled
+        ) {
+            run.finished_at = Some(now_timestamp());
+        }
+        let project_id = self
+            .state
+            .issues
+            .get(&run.issue_id)
+            .map(|i| i.project_id)
+            .ok_or(ErrorCode::NotFound)?;
+        let seq = self
+            .append(StoredEvent::RunUpdated(run.clone()))
+            .map_err(|_| ErrorCode::Internal)?;
+        self.record_broadcast(BroadcastEvent {
+            sequence: seq,
+            target_hint: EventTargetHint::Issue {
+                project_id,
+                issue_id: run.issue_id,
+            },
+            event: SomadEvent::RunUpdated { run: run.clone() },
+            peer_tainted: false,
+            inbox_principal: None,
+        });
+        Ok(run)
+    }
+
+    /// Commits a chat turn into durable storage and emits `TurnCommitted`.
+    pub fn commit_turn(
+        &mut self,
+        thread_id: ThreadId,
+        origin: Origin,
+        text: String,
+        peer_tainted: bool,
+    ) -> Result<(TurnRecord, Sequence), ErrorCode> {
+        if !self.state.sessions.contains_key(&thread_id) {
+            return Err(ErrorCode::NotFound);
+        }
+        let turn_id = TurnId::new_v4();
+        let item_id = ItemId::new_v4();
+        let next_seq = Sequence(self.state.high_water + 1);
+        let turn = TurnRecord {
+            turn_id,
+            thread_id,
+            item_id,
+            origin: origin.clone(),
+            text: text.clone(),
+            sequence: next_seq,
+            created_at: now_timestamp(),
+        };
+        let seq = self
+            .append(StoredEvent::TurnCommitted {
+                turn: turn.clone(),
+                peer_tainted,
+            })
+            .map_err(|_| ErrorCode::Internal)?;
+        self.record_broadcast(BroadcastEvent {
+            sequence: seq,
+            target_hint: EventTargetHint::Thread(thread_id),
+            event: SomadEvent::TurnCommitted {
+                thread_id,
+                turn_id,
+                item_id,
+                origin,
+                text,
+            },
+            peer_tainted,
+            inbox_principal: None,
+        });
+        Ok((turn, seq))
+    }
+
+    /// Creates a pending approval bound to `(target_bot_slug, payload_sha256, policy_generation)`.
+    pub fn create_approval(
+        &mut self,
+        record: ApprovalRecord,
+        meta: ApprovalMeta,
+    ) -> Result<(ApprovalRecord, Sequence), ErrorCode> {
+        let seq = self
+            .append(StoredEvent::ApprovalUpdated(record.clone()))
+            .map_err(|_| ErrorCode::Internal)?;
+        self.state.approval_meta.insert(record.approval_id, meta);
+        self.record_broadcast(BroadcastEvent {
+            sequence: seq,
+            target_hint: EventTargetHint::Approvals,
+            event: SomadEvent::ApprovalUpdated {
+                approval: record.clone(),
+            },
+            peer_tainted: false,
+            inbox_principal: None,
+        });
+        Ok((record, seq))
+    }
+
+    /// Applies an approval decision with `base_revision` optimistic concurrency check.
+    pub fn apply_approval_decision(
+        &mut self,
+        approval_id: ApprovalId,
+        base_revision: u64,
+        decision: ApprovalDecision,
+    ) -> Result<ApprovalRecord, ErrorCode> {
+        let mut appr = self
+            .state
+            .approvals
+            .get(&approval_id)
+            .ok_or(ErrorCode::NotFound)?
+            .clone();
+        if appr.revision != base_revision {
+            return Err(ErrorCode::RevisionConflict);
+        }
+        if appr.state != ApprovalState::Pending {
+            return Err(ErrorCode::RevisionConflict);
+        }
+        appr.state = match decision {
+            ApprovalDecision::Approve => ApprovalState::Approved,
+            ApprovalDecision::Deny => ApprovalState::Denied,
+        };
+        appr.revision += 1;
+        let seq = self
+            .append(StoredEvent::ApprovalUpdated(appr.clone()))
+            .map_err(|_| ErrorCode::Internal)?;
+        self.record_broadcast(BroadcastEvent {
+            sequence: seq,
+            target_hint: EventTargetHint::Approvals,
+            event: SomadEvent::ApprovalUpdated {
+                approval: appr.clone(),
+            },
+            peer_tainted: false,
+            inbox_principal: None,
+        });
+        Ok(appr)
+    }
+
+    /// Creates a peer handoff record with a single-use `review_challenge_id`.
+    pub fn create_peer_handoff(
+        &mut self,
+        direction: HandoffDirection,
+        from: QualifiedAddress,
+        to: QualifiedAddress,
+        issue_id: IssueId,
+        origin: Origin,
+    ) -> Result<PeerHandoffRecord, ErrorCode> {
+        let handoff = PeerHandoffRecord {
+            handoff_id: ItemId::new_v4(),
+            direction,
+            from,
+            to,
+            issue_id,
+            origin,
+            status: HandoffStatus::PendingReview,
+            review_challenge_id: Some(Uuid::new_v4().to_string()),
+            receipt_hash: None,
+            updated_at: now_timestamp(),
+        };
+        let seq = self
+            .append(StoredEvent::PeerHandoffUpdated(handoff.clone()))
+            .map_err(|_| ErrorCode::Internal)?;
+        self.record_broadcast(BroadcastEvent {
+            sequence: seq,
+            target_hint: EventTargetHint::PeerHandoffs,
+            event: SomadEvent::PeerHandoffUpdated {
+                handoff: handoff.clone(),
+            },
+            peer_tainted: false,
+            inbox_principal: None,
+        });
+        Ok(handoff)
+    }
+
+    /// Reviews a peer handoff consuming its single-use `review_challenge_id`.
+    pub fn review_peer_handoff(
+        &mut self,
+        handoff_id: ItemId,
+        challenge_id: &str,
+        accept: bool,
+    ) -> Result<PeerHandoffRecord, ErrorCode> {
+        let mut h = self
+            .state
+            .peer_handoffs
+            .get(&handoff_id)
+            .ok_or(ErrorCode::NotFound)?
+            .clone();
+        if h.status != HandoffStatus::PendingReview {
+            return Err(ErrorCode::RevisionConflict);
+        }
+        if h.review_challenge_id.as_deref() != Some(challenge_id) {
+            return Err(ErrorCode::Forbidden);
+        }
+        h.review_challenge_id = None;
+        h.status = if accept {
+            HandoffStatus::Accepted
+        } else {
+            HandoffStatus::Rejected
+        };
+        h.updated_at = now_timestamp();
+        let seq = self
+            .append(StoredEvent::PeerHandoffUpdated(h.clone()))
+            .map_err(|_| ErrorCode::Internal)?;
+        self.record_broadcast(BroadcastEvent {
+            sequence: seq,
+            target_hint: EventTargetHint::PeerHandoffs,
+            event: SomadEvent::PeerHandoffUpdated { handoff: h.clone() },
+            peer_tainted: false,
+            inbox_principal: None,
+        });
+        Ok(h)
+    }
+
+    /// Records an activity entry.
+    pub fn append_activity(
+        &mut self,
+        origin: Origin,
+        action: &str,
+        summary: String,
+    ) -> std::io::Result<Sequence> {
+        let seq = Sequence(self.state.high_water + 1);
+        let entry = ActivityEntry {
+            sequence: seq,
+            origin,
+            action: action.to_owned(),
+            summary,
+            timestamp: now_timestamp(),
+        };
+        self.append(StoredEvent::ActivityAdded(entry))
+    }
+
+    /// Queries activity entries after an optional cursor.
+    pub fn query_activity(&self, after: Option<Sequence>, limit: u32) -> Vec<ActivityEntry> {
+        let min_seq = after.map_or(0, |s| s.0);
+        let max = (limit as usize).clamp(1, 500);
+        self.state
+            .activity
+            .iter()
+            .filter(|e| e.sequence.0 > min_seq)
+            .take(max)
+            .cloned()
+            .collect()
+    }
+
+    /// Prunes activity entries through `through_sequence`.
+    pub fn prune_activity(&mut self, through_sequence: Sequence) -> std::io::Result<()> {
+        let _ = self.append(StoredEvent::ActivityPruned { through_sequence })?;
+        Ok(())
+    }
+
+    /// Builds a local `Origin` for a human principal.
+    #[allow(clippy::missing_panics_doc)]
+    pub fn local_human_origin(daemon_name: &str, slug: &str, person_id: Uuid) -> Origin {
+        Origin::new(
+            slug.to_owned(),
+            Principal {
+                subject: PrincipalSubject::Person {
+                    id: PersonId::from_uuid(person_id),
+                },
+                display_name: Some(slug.to_owned()),
+            },
+            DaemonName::parse(daemon_name)
+                .unwrap_or_else(|_| DaemonName::parse("soma").expect("valid")),
+            Vec::new(),
+        )
+    }
+
+    /// Builds a local `Origin` for a bot principal.
+    #[allow(clippy::missing_panics_doc)]
+    pub fn local_bot_origin(daemon_name: &str, slug: &str, bot_id: Uuid) -> Origin {
+        Origin::new(
+            slug.to_owned(),
+            Principal {
+                subject: PrincipalSubject::Bot {
+                    id: BotId::from_uuid(bot_id),
+                },
+                display_name: Some(slug.to_owned()),
+            },
+            DaemonName::parse(daemon_name)
+                .unwrap_or_else(|_| DaemonName::parse("soma").expect("valid")),
+            Vec::new(),
+        )
+    }
+}
+
+/// Default 6-column workflow matching Multica / Soma conventions.
+pub fn default_workflow(project_id: ProjectId) -> WorkflowDefinition {
+    let col =
+        |key: &str, label: &str, category: &str, position: u32, next: &[&str]| WorkflowColumn {
+            key: key.to_owned(),
+            label: label.to_owned(),
+            category: category.to_owned(),
+            position,
+            handoff_bot: None,
+            starts_run_on_enter: false,
+            allowed_next: next.iter().map(|s| (*s).to_owned()).collect(),
+        };
+    WorkflowDefinition {
+        project_id,
+        name: "Default".to_owned(),
+        columns: vec![
+            col(
+                "backlog",
+                "Backlog",
+                "backlog",
+                0,
+                &["todo", "in_progress", "cancelled"],
+            ),
+            col(
+                "todo",
+                "Todo",
+                "unstarted",
+                1,
+                &["in_progress", "blocked", "cancelled"],
+            ),
+            col(
+                "in_progress",
+                "In Progress",
+                "in_progress",
+                2,
+                &["in_review", "blocked", "done", "cancelled"],
+            ),
+            col(
+                "in_review",
+                "In Review",
+                "delivered",
+                3,
+                &["done", "in_progress", "cancelled"],
+            ),
+            col(
+                "blocked",
+                "Blocked",
+                "blocked",
+                4,
+                &["todo", "in_progress", "cancelled"],
+            ),
+            col("done", "Done", "done", 5, &[]),
+            col("cancelled", "Cancelled", "closed", 6, &[]),
+        ],
+        revision: 1,
+    }
+}
+
+fn is_terminal_status(state: &StoreState, project_id: ProjectId, status: &str) -> bool {
+    state
+        .workflows
+        .get(&project_id)
+        .and_then(|wf| wf.columns.iter().find(|c| c.key == status))
+        .is_some_and(|c| c.category == "done" || c.category == "closed")
+}
+
+/// Extracts `@<slug>` mentions from comment text.
+fn extract_mentions(body: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'@' {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_lowercase()
+                    || bytes[end].is_ascii_digit()
+                    || bytes[end] == b'-')
+            {
+                end += 1;
+            }
+            if end > start {
+                out.insert(body[start..end].to_owned());
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}

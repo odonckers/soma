@@ -161,7 +161,16 @@ somad = ael.Component("somad") {
             reason = "The daemon must not depend on client applications."
         }
     ]
-    preserves = [ref.invariant("unsafe_code_forbidden")]
+    preserves = [
+        ref.invariant("unsafe_code_forbidden"),
+        ref.invariant("obo_monotonic_intersection"),
+        ref.invariant("human_only_approval_gate"),
+        ref.invariant("narrowest_writeback_and_promotion_gate"),
+        ref.invariant("hop_bound_and_no_worker_reset"),
+        ref.invariant("internal_bot_isolation"),
+        ref.invariant("bilateral_peer_attenuation"),
+        ref.invariant("atomic_revocation_fail_closed"),
+    ]
 }
 
 engram = ael.Component("engram") {
@@ -375,6 +384,55 @@ workspace_doc_isolation = ael.Invariant("workspace_doc_isolation") {
     ]
 }
 
+obo_monotonic_intersection = ael.Invariant("obo_monotonic_intersection") {
+    title = "Monotonic OBO intersection"
+    statement = "Effective bot tier and vault permissions never exceed actor ∩ delegators ∩ viewers ∩ peer_ceiling."
+    category = "security"
+    scope = [ref.component("synapse"), ref.component("somad"), ref.component("engram")]
+}
+
+human_only_approval_gate = ael.Invariant("human_only_approval_gate") {
+    title = "Human-only approval gate"
+    statement = "BotCapTier::Approve and ApprovalAttestation require an authenticated local human principal; bots, harnesses, and PeerTls peers cannot self-approve."
+    category = "security"
+    scope = [ref.component("somad")]
+}
+
+narrowest_writeback_and_promotion_gate = ael.Invariant("narrowest_writeback_and_promotion_gate") {
+    title = "Narrowest write-back and promotion gate"
+    statement = "Auto-capture binds server audience into agent_mind; widening, mandatory publish gates, and low-integrity promotions require ApprovalAttestation; secrets and peer_tainted writes fail closed."
+    category = "security"
+    scope = [ref.component("somad"), ref.component("engram")]
+}
+
+hop_bound_and_no_worker_reset = ael.Invariant("hop_bound_and_no_worker_reset") {
+    title = "Hop bounds without worker reset"
+    statement = "Bot-to-bot edges strictly increment hops <= effective_max_hops, reject handoff cycles, and preserve hops across sub-workers without reset."
+    category = "safety"
+    scope = [ref.component("somad")]
+}
+
+internal_bot_isolation = ael.Invariant("internal_bot_isolation") {
+    title = "Internal bot isolation"
+    statement = "contact=internal bots remain hidden from contact discovery and accept traffic solely from literal internal_senders UUIDs."
+    category = "security"
+    scope = [ref.component("somad")]
+}
+
+bilateral_peer_attenuation = ael.Invariant("bilateral_peer_attenuation") {
+    title = "Bilateral peer grant attenuation"
+    statement = "Cross-host operations require live matching outbound and inbound grants on pinned mTLS enrollments with vault_ceiling={} default."
+    category = "security"
+    scope = [ref.component("somad")]
+}
+
+atomic_revocation_fail_closed = ael.Invariant("atomic_revocation_fail_closed") {
+    title = "Atomic revocation and fail-closed persistence"
+    statement = "Revocations monotonically increment durable policy_generation (u64) and grant_revision, persist engramd's generation floor, invalidate caches and sockets immediately, and fail closed on uncertain fsync."
+    category = "safety"
+    scope = [ref.component("somad"), ref.component("engram")]
+}
+
 # ==============================================================================
 # Decisions
 # ==============================================================================
@@ -440,6 +498,22 @@ external_harness_boundary = ael.Decision("external_harness_boundary") {
         ref.component("heme"),
         ref.component("somad"),
         ref.interface("external_harness"),
+    ]
+}
+
+obo_capability_envelope = ael.Decision("obo_capability_envelope") {
+    title = "Single-owner authz split with signed ScopeAssertion envelope"
+    statement = "somad exclusively owns principals, circles, bots, live viewers, and peers, and mints Ed25519-signed ScopeAssertions (TTL <= 60s); engramd exclusively owns vaults and enforces pre-retrieval index ceilings."
+    rationale = "Avoids dual-config revocation drift between somad and engramd while preserving somad_engram_isolation."
+    rejected_alternatives = {
+        replicated_circles = "Replicating [circles] in both daemons creates revocation drift windows and couples engramd to somad peer orchestration."
+    }
+    governs = [
+        ref.component("synapse"),
+        ref.component("somad"),
+        ref.component("engram"),
+        ref.interface("synapse_somad"),
+        ref.interface("synapse_engram"),
     ]
 }
 
@@ -515,6 +589,55 @@ impl.Bind(ref.component("raybot")) {
 
 impl.Bind(ref.invariant("unsafe_code_forbidden")) {
     verified_by = [impl.file("Cargo.toml", purpose = "Workspace lints forbid unsafe_code across all Rust members")]
+}
+
+impl.Bind(ref.invariant("obo_monotonic_intersection")) {
+    verified_by = [
+        impl.symbol("evaluate_effective_scope", file = "crates/somad/src/authz.rs"),
+        impl.file("crates/somad/tests/authorization_and_topology.rs"),
+    ]
+}
+
+impl.Bind(ref.invariant("human_only_approval_gate")) {
+    verified_by = [
+        impl.symbol("decide_approval", file = "crates/somad/src/authz.rs"),
+        impl.file("crates/somad/tests/authorization_and_topology.rs"),
+    ]
+}
+
+impl.Bind(ref.invariant("narrowest_writeback_and_promotion_gate")) {
+    verified_by = [
+        impl.symbol("evaluate_promotion_gate", file = "crates/somad/src/authz.rs"),
+        impl.file("crates/somad/tests/authorization_and_topology.rs"),
+    ]
+}
+
+impl.Bind(ref.invariant("hop_bound_and_no_worker_reset")) {
+    verified_by = [
+        impl.symbol("advance_hop_context", file = "crates/somad/src/authz.rs"),
+        impl.file("crates/somad/tests/authorization_and_topology.rs"),
+    ]
+}
+
+impl.Bind(ref.invariant("internal_bot_isolation")) {
+    verified_by = [
+        impl.symbol("check_internal_bot_route", file = "crates/somad/src/authz.rs"),
+        impl.file("crates/somad/tests/authorization_and_topology.rs"),
+    ]
+}
+
+impl.Bind(ref.invariant("bilateral_peer_attenuation")) {
+    verified_by = [
+        impl.symbol("evaluate_bilateral_peer_grant", file = "crates/somad/src/authz.rs"),
+        impl.file("crates/somad/tests/authorization_and_topology.rs"),
+    ]
+}
+
+impl.Bind(ref.invariant("atomic_revocation_fail_closed")) {
+    verified_by = [
+        impl.symbol("revoke_enrollment", file = "crates/somad/src/transport/peer_tls.rs"),
+        impl.file("crates/somad/tests/wire_and_store.rs"),
+    ]
 }
 
 impl.Bind(ref.component("ci_tooling")) {

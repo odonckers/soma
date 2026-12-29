@@ -1,0 +1,1455 @@
+//! Core `SomadNode` runtime serving Synapse Wire v1 over Unix, `PairedTls`, and `PeerTls`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use synapse::envelopes::{
+    EventEnvelope, PongFrame, ResponseEnvelope, ResyncFrame, SnapshotEnvelope, SubscribedAck,
+    UnsubscribedAck,
+};
+use synapse::error::{ErrorCode, ErrorFrame};
+use synapse::framing::{MAX_FRAME_BYTES, MAX_HELLO_BYTES};
+use synapse::handshake::{
+    Capability, ClientAuth, ClientHello, DEFAULT_HEARTBEAT_MS, FrameLimits, PairedDevice,
+    ServerHello, ServerIdentity, ServiceKind, VisibilityGrantSummary, WIRE_MAJOR,
+    negotiate_capabilities, validate_handshake,
+};
+use synapse::ids::{
+    AgentSlug, BotId, DaemonName, HostId, ItemId, QualifiedAddress, RequestId, Sequence,
+    SubscriptionId, ThreadId, TurnId,
+};
+use synapse::replay::{CreditWindow, ResyncReason, ServerResumePlan, evaluate_server_resume};
+use synapse::somad::{
+    BotDescriptor, HostDescriptor, Presence, SomadClientFrame, SomadRequest, SomadResponse,
+    SomadServerFrame, SomadSubscribeRequest, SomadSubscriptionTarget, TurnDeltaFrame,
+};
+use synapse::visibility::{
+    ConnectionRole, PrivilegedOperatorAction, TransportTrust, can_list_contact,
+    can_perform_operator_action, can_read_peer_tainted_thread,
+};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::net::TcpListener;
+use tokio::sync::{Mutex, RwLock, broadcast};
+use uuid::Uuid;
+
+use crate::authz::{
+    AuditLedger, AuthContext, AuthPrincipal, Classification, CompiledPolicy, HostSigningKey,
+    PolicyEpochStore, decide_approval, evaluate_effective_scope,
+};
+use crate::config::{DefaultDeviceRole, OwnerRecord, SomadConfig, load_or_create_owner};
+use crate::engram_bridge::{DisabledEngramConnector, EngramConnector, WireEngramConnector};
+use crate::executor::{DeterministicRunner, RunExecutor};
+use crate::fs_util::{ensure_private_dir, resolve_path, sha256_hex};
+use crate::store::{BroadcastEvent, EventStore};
+use crate::transport::paired_tls::{HostTlsIdentity, PairingRegistry};
+use crate::transport::peer_tls::PeerRegistry;
+use crate::transport::unix::LocalUnixListener;
+use crate::transport::{HANDSHAKE_DEADLINE, pre_auth_decoder, read_hello_frame, write_async_frame};
+
+/// Authenticated session context bound to a single wire connection.
+#[derive(Debug, Clone)]
+pub struct ConnectionContext {
+    pub trust: TransportTrust,
+    pub role: ConnectionRole,
+    pub principal_id: String,
+    pub principal_uuid: Uuid,
+    pub scoped_bot: Option<AgentSlug>,
+}
+
+/// Capabilities advertised by `somad`.
+pub fn somad_offered_capabilities() -> BTreeSet<Capability> {
+    [
+        Capability::SomadCore,
+        Capability::Workflows,
+        Capability::StagedIssues,
+        Capability::IssueProperties,
+        Capability::InboxGrouping,
+        Capability::ApprovalsIdempotent,
+        Capability::CursorReplay,
+        Capability::TurnStreamingCredit,
+        Capability::Squads,
+        Capability::Autopilots,
+        Capability::PeerHandoffs,
+        Capability::DevicePairing,
+        Capability::ActivityQuery,
+        Capability::EngramDocGateway,
+    ]
+    .into_iter()
+    .collect()
+}
+
+/// Shared runtime state for a running `soma` (Soma Node) instance.
+pub struct SomadNode {
+    pub state_dir: PathBuf,
+    pub instance_id: String,
+    pub config: SomadConfig,
+    pub owner: Option<OwnerRecord>,
+    pub policy: RwLock<Arc<CompiledPolicy>>,
+    pub epoch_store: Mutex<PolicyEpochStore>,
+    pub store: RwLock<EventStore>,
+    pub signing_key: HostSigningKey,
+    pub tls_identity: HostTlsIdentity,
+    pub pairing: PairingRegistry,
+    pub peers: PeerRegistry,
+    pub engram: Arc<dyn EngramConnector>,
+    pub executor: Arc<dyn RunExecutor>,
+    pub audit: Mutex<Option<AuditLedger>>,
+    pub events_tx: broadcast::Sender<BroadcastEvent>,
+    pub resync_tx: broadcast::Sender<(Uuid, ResyncReason)>,
+}
+
+impl SomadNode {
+    /// Initializes a `SomadNode` from validated config and persistent `<state_dir>`.
+    pub fn open(
+        config: SomadConfig,
+        config_base_dir: &Path,
+        state_dir: PathBuf,
+        engram_override: Option<Arc<dyn EngramConnector>>,
+        pairing_failure_delay: Duration,
+    ) -> Result<Arc<Self>, Box<dyn std::error::Error + Send + Sync>> {
+        ensure_private_dir(&state_dir)?;
+        let keys_dir = state_dir.join("keys");
+        ensure_private_dir(&keys_dir)?;
+
+        let owner = if config.mode == crate::config::DeploymentMode::Personal {
+            Some(load_or_create_owner(&state_dir)?)
+        } else {
+            None
+        };
+
+        let epoch_store = PolicyEpochStore::open_and_bump(&state_dir)?;
+        let policy = Arc::new(CompiledPolicy::compile(
+            &config,
+            owner.as_ref(),
+            epoch_store.generation(),
+        )?);
+
+        let mut store = EventStore::open(&state_dir)?;
+        store.bootstrap_from_config(&config)?;
+
+        let key_path = resolve_path(config_base_dir, &config.host.key_file);
+        let signing_key = HostSigningKey::load_or_generate(&key_path)?;
+
+        let cert_path = config.host.tls_cert.as_deref().map_or_else(
+            || keys_dir.join("host.der"),
+            |p| resolve_path(config_base_dir, p),
+        );
+        let tls_key_path = config.host.tls_key.as_deref().map_or_else(
+            || keys_dir.join("host.pk8"),
+            |p| resolve_path(config_base_dir, p),
+        );
+        let tls_identity =
+            HostTlsIdentity::load_or_generate(&cert_path, &tls_key_path, &config.host.name)?;
+
+        let default_role = match config.host.default_device_role {
+            DefaultDeviceRole::Observer => ConnectionRole::Observer,
+            DefaultDeviceRole::Operator => ConnectionRole::Operator,
+        };
+        let pairing = PairingRegistry::open(&state_dir, default_role, pairing_failure_delay)?;
+        let peers = PeerRegistry::open(&state_dir)?;
+
+        let engram: Arc<dyn EngramConnector> = if let Some(custom) = engram_override {
+            custom
+        } else if let Some(sock) = &config.engram.socket {
+            Arc::new(WireEngramConnector::new(resolve_path(
+                config_base_dir,
+                sock,
+            )))
+        } else {
+            Arc::new(DisabledEngramConnector)
+        };
+
+        let audit = if config.audit.enabled {
+            let path = config.audit.path.as_deref().map_or_else(
+                || state_dir.join("authz-ledger.jsonl"),
+                |p| resolve_path(config_base_dir, p),
+            );
+            Some(AuditLedger::open(
+                path,
+                config.audit.hash_chained,
+                config.audit.log_admissions,
+                config.audit.log_denials,
+            ))
+        } else {
+            None
+        };
+
+        let (events_tx, _) = broadcast::channel(512);
+        let (resync_tx, _) = broadcast::channel(64);
+
+        Ok(Arc::new(Self {
+            state_dir,
+            instance_id: Uuid::now_v7().to_string(),
+            config,
+            owner,
+            policy: RwLock::new(policy),
+            epoch_store: Mutex::new(epoch_store),
+            store: RwLock::new(store),
+            signing_key,
+            tls_identity,
+            pairing,
+            peers,
+            engram,
+            executor: Arc::new(DeterministicRunner),
+            audit: Mutex::new(audit),
+            events_tx,
+            resync_tx,
+        }))
+    }
+
+    /// Returns the current host descriptor.
+    #[allow(clippy::missing_panics_doc)]
+    pub async fn host_descriptors(&self) -> Vec<HostDescriptor> {
+        let policy = self.policy.read().await;
+        vec![HostDescriptor {
+            host_id: HostId::from_uuid(policy.host_id),
+            daemon_name: DaemonName::parse(&policy.daemon_name)
+                .unwrap_or_else(|_| DaemonName::parse("soma").expect("valid")),
+            presence: Presence::Online,
+            capabilities: somad_offered_capabilities(),
+            last_heartbeat_at: Some(crate::fs_util::now_timestamp()),
+        }]
+    }
+
+    /// Returns directory-visible bot descriptors honoring `ContactVisibility`.
+    pub async fn visible_bot_descriptors(&self, role: &ConnectionRole) -> Vec<BotDescriptor> {
+        let policy = self.policy.read().await;
+        let host_id = HostId::from_uuid(policy.host_id);
+        let mut out = Vec::new();
+        for bot in policy.bots_by_slug.values() {
+            if !can_list_contact(bot.contact, role) {
+                continue;
+            }
+            let Ok(slug) = AgentSlug::parse(&bot.slug) else {
+                continue;
+            };
+            let Ok(address) =
+                QualifiedAddress::parse(&format!("{}@{}", bot.slug, policy.daemon_name))
+            else {
+                continue;
+            };
+            out.push(BotDescriptor {
+                bot_id: BotId::from_uuid(bot.id),
+                slug,
+                address,
+                display_name: bot.display_name.clone(),
+                visibility: bot.contact,
+                presence: Presence::Online,
+                host_id,
+                capabilities: [Capability::SomadCore].into_iter().collect(),
+            });
+        }
+        out
+    }
+
+    /// Serves a verified `LocalUnixOwner` or `LocalUnixScoped` stream.
+    pub async fn serve_unix_stream<S>(self: Arc<Self>, mut stream: S)
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let mut decoder = pre_auth_decoder();
+        let hello_res = tokio::time::timeout(
+            HANDSHAKE_DEADLINE,
+            read_hello_frame(&mut stream, &mut decoder),
+        )
+        .await;
+        let (hello, trailing) = match hello_res {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(err)) => {
+                let _ =
+                    write_async_frame(&mut stream, &SomadServerFrame::Error(err), MAX_HELLO_BYTES)
+                        .await;
+                return;
+            }
+            Err(_) => {
+                let err =
+                    ErrorFrame::connection(ErrorCode::TimedOut, "handshake deadline exceeded");
+                let _ =
+                    write_async_frame(&mut stream, &SomadServerFrame::Error(err), MAX_HELLO_BYTES)
+                        .await;
+                return;
+            }
+        };
+
+        if let Err(err) = validate_handshake(&hello, ServiceKind::Somad) {
+            let _ = write_async_frame(
+                &mut stream,
+                &SomadServerFrame::Error(ErrorFrame::connection(err.code, err.message)),
+                MAX_HELLO_BYTES,
+            )
+            .await;
+            return;
+        }
+
+        let conn_ctx = if let Some(ClientAuth::ScopedBearer { agent, .. }) = &hello.auth {
+            let policy = self.policy.read().await;
+            let bot_uuid = policy
+                .bot_by_slug(agent.as_str())
+                .map_or_else(Uuid::nil, |b| b.id);
+            ConnectionContext {
+                trust: TransportTrust::LocalUnixScoped,
+                role: ConnectionRole::Agent,
+                principal_id: format!("bot:{}", agent.as_str()),
+                principal_uuid: bot_uuid,
+                scoped_bot: Some(agent.clone()),
+            }
+        } else {
+            let (pid, puuid) = self.owner_principal_identity().await;
+            ConnectionContext {
+                trust: TransportTrust::LocalUnixOwner,
+                role: ConnectionRole::Operator,
+                principal_id: pid,
+                principal_uuid: puuid,
+                scoped_bot: None,
+            }
+        };
+
+        let server_hello = self.build_server_hello(&hello, &conn_ctx, None).await;
+        if write_async_frame(
+            &mut stream,
+            &SomadServerFrame::Hello(server_hello),
+            MAX_FRAME_BYTES,
+        )
+        .await
+        .is_err()
+        {
+            return;
+        }
+        decoder.set_max_len(MAX_FRAME_BYTES);
+        if !trailing.is_empty() && decoder.push(&trailing).is_err() {
+            return;
+        }
+        self.run_authenticated_loop(stream, decoder, conn_ctx).await;
+    }
+
+    /// Serves a TLS 1.3 `PairedTls` stream.
+    #[allow(clippy::too_many_lines)]
+    pub async fn serve_paired_tls_stream<S>(self: Arc<Self>, mut stream: S, peer_ip: IpAddr)
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let mut decoder = pre_auth_decoder();
+        let hello_res = tokio::time::timeout(
+            HANDSHAKE_DEADLINE,
+            read_hello_frame(&mut stream, &mut decoder),
+        )
+        .await;
+        let (hello, trailing) = match hello_res {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(err)) => {
+                let _ =
+                    write_async_frame(&mut stream, &SomadServerFrame::Error(err), MAX_HELLO_BYTES)
+                        .await;
+                return;
+            }
+            Err(_) => {
+                let err =
+                    ErrorFrame::connection(ErrorCode::TimedOut, "handshake deadline exceeded");
+                let _ =
+                    write_async_frame(&mut stream, &SomadServerFrame::Error(err), MAX_HELLO_BYTES)
+                        .await;
+                return;
+            }
+        };
+
+        if let Err(err) = validate_handshake(&hello, ServiceKind::Somad) {
+            let _ = write_async_frame(
+                &mut stream,
+                &SomadServerFrame::Error(ErrorFrame::connection(err.code, err.message)),
+                MAX_HELLO_BYTES,
+            )
+            .await;
+            return;
+        }
+
+        let (conn_ctx, paired_reply) = match &hello.auth {
+            Some(ClientAuth::Pair { proof, device_name }) => {
+                match self
+                    .pairing
+                    .redeem_proof(peer_ip, device_name, proof, &self.tls_identity.cert_sha256)
+                    .await
+                {
+                    Ok((device_id, bearer_token, server_proof, role)) => {
+                        let (_, owner_uuid) = self.owner_principal_identity().await;
+                        let ctx = ConnectionContext {
+                            trust: TransportTrust::PairedTls,
+                            role,
+                            principal_id: format!("device:{device_id}"),
+                            principal_uuid: owner_uuid,
+                            scoped_bot: None,
+                        };
+                        let paired = PairedDevice {
+                            device_id,
+                            bearer_token,
+                            server_proof,
+                            tls_fingerprint: self.tls_identity.fingerprint.clone(),
+                        };
+                        (ctx, Some(paired))
+                    }
+                    Err(msg) => {
+                        let err = ErrorFrame::connection(ErrorCode::InvalidPairingCode, msg);
+                        let _ = write_async_frame(
+                            &mut stream,
+                            &SomadServerFrame::Error(err),
+                            MAX_HELLO_BYTES,
+                        )
+                        .await;
+                        return;
+                    }
+                }
+            }
+            Some(ClientAuth::Bearer { token }) => {
+                let Some(record) = self.pairing.authenticate_token(token).await else {
+                    let err = ErrorFrame::connection(
+                        ErrorCode::Unauthenticated,
+                        "invalid paired device bearer token",
+                    );
+                    let _ = write_async_frame(
+                        &mut stream,
+                        &SomadServerFrame::Error(err),
+                        MAX_HELLO_BYTES,
+                    )
+                    .await;
+                    return;
+                };
+                let (_, owner_uuid) = self.owner_principal_identity().await;
+                (
+                    ConnectionContext {
+                        trust: TransportTrust::PairedTls,
+                        role: record.role,
+                        principal_id: format!("device:{}", record.device_id),
+                        principal_uuid: owner_uuid,
+                        scoped_bot: None,
+                    },
+                    None,
+                )
+            }
+            _ => {
+                let err = ErrorFrame::connection(
+                    ErrorCode::Unauthenticated,
+                    "PairedTls requires Pair or Bearer auth in ClientHello",
+                );
+                let _ =
+                    write_async_frame(&mut stream, &SomadServerFrame::Error(err), MAX_HELLO_BYTES)
+                        .await;
+                return;
+            }
+        };
+
+        let server_hello = self
+            .build_server_hello(&hello, &conn_ctx, paired_reply)
+            .await;
+        if write_async_frame(
+            &mut stream,
+            &SomadServerFrame::Hello(server_hello),
+            MAX_FRAME_BYTES,
+        )
+        .await
+        .is_err()
+        {
+            return;
+        }
+        decoder.set_max_len(MAX_FRAME_BYTES);
+        if !trailing.is_empty() && decoder.push(&trailing).is_err() {
+            return;
+        }
+        self.run_authenticated_loop(stream, decoder, conn_ctx).await;
+    }
+
+    async fn owner_principal_identity(&self) -> (String, Uuid) {
+        if let Some(owner) = &self.owner {
+            return ("human:owner".to_owned(), owner.owner_id);
+        }
+        let policy = self.policy.read().await;
+        if let Some((id, slug)) = policy.humans_by_id.iter().next() {
+            return (format!("human:{slug}"), *id);
+        }
+        ("human:owner".to_owned(), Uuid::nil())
+    }
+
+    async fn build_server_hello(
+        &self,
+        hello: &ClientHello,
+        ctx: &ConnectionContext,
+        paired: Option<PairedDevice>,
+    ) -> ServerHello {
+        let offered = somad_offered_capabilities();
+        let negotiated = negotiate_capabilities(&hello.requested_capabilities, &offered);
+        let policy = self.policy.read().await;
+        let (log_id, high_water) = {
+            let store = self.store.read().await;
+            (store.log_id(), store.high_water())
+        };
+        ServerHello {
+            wire_version: WIRE_MAJOR,
+            protocol_version: synapse::PROTOCOL_VERSION.to_owned(),
+            service: ServiceKind::Somad,
+            server: ServerIdentity {
+                host_id: HostId::from_uuid(policy.host_id),
+                server_name: DaemonName::parse(&policy.daemon_name)
+                    .unwrap_or_else(|_| DaemonName::parse("soma").expect("valid")),
+                instance_id: self.instance_id.clone(),
+            },
+            log_id,
+            high_water,
+            role: ctx.role.clone(),
+            visibility: VisibilityGrantSummary {
+                principal_id: ctx.principal_id.clone(),
+                mounted_docs: false,
+                allowed_minds: BTreeSet::new(),
+            },
+            capabilities: negotiated,
+            limits: FrameLimits {
+                max_frame_bytes: u32::try_from(MAX_FRAME_BYTES).unwrap_or(u32::MAX),
+                heartbeat_ms: DEFAULT_HEARTBEAT_MS,
+            },
+            paired,
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn run_authenticated_loop<S>(
+        self: Arc<Self>,
+        mut stream: S,
+        mut decoder: synapse::framing::FrameDecoder,
+        ctx: ConnectionContext,
+    ) where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        struct ActiveSub {
+            target: SomadSubscriptionTarget,
+            stream_cursor: Option<Sequence>,
+            credits: CreditWindow,
+        }
+        let mut subs: BTreeMap<SubscriptionId, ActiveSub> = BTreeMap::new();
+        let mut next_sub_id = 1u64;
+        let mut events_rx = self.events_tx.subscribe();
+        let mut resync_rx = self.resync_tx.subscribe();
+        let mut buf = [0u8; 8192];
+
+        loop {
+            tokio::select! {
+                read_res = stream.read(&mut buf) => {
+                    let n = match read_res {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    if let Err(err) = decoder.push(&buf[..n]) {
+                        let _ = write_async_frame(
+                            &mut stream,
+                            &SomadServerFrame::Error(crate::transport::frame_err_to_wire(err)),
+                            MAX_FRAME_BYTES,
+                        ).await;
+                        break;
+                    }
+                    loop {
+                        let frame_opt = match decoder.try_next::<SomadClientFrame>() {
+                            Ok(f) => f,
+                            Err(err) => {
+                                let _ = write_async_frame(
+                                    &mut stream,
+                                    &SomadServerFrame::Error(crate::transport::frame_err_to_wire(err)),
+                                    MAX_FRAME_BYTES,
+                                ).await;
+                                return;
+                            }
+                        };
+                        let Some(frame) = frame_opt else { break };
+                        match frame {
+                            SomadClientFrame::Hello(_) => {
+                                let err = ErrorFrame::connection(
+                                    ErrorCode::Malformed,
+                                    "unexpected duplicate ClientHello",
+                                );
+                                let _ = write_async_frame(&mut stream, &SomadServerFrame::Error(err), MAX_FRAME_BYTES).await;
+                                return;
+                            }
+                            SomadClientFrame::Ping(p) => {
+                                let _ = write_async_frame(
+                                    &mut stream,
+                                    &SomadServerFrame::Pong(PongFrame { nonce: p.nonce }),
+                                    MAX_FRAME_BYTES,
+                                ).await;
+                            }
+                            SomadClientFrame::Pong(_) => {}
+                            SomadClientFrame::GrantCredits { subscription_id, credits } => {
+                                if let Some(sub) = subs.get_mut(&subscription_id) {
+                                    let _ = sub.credits.grant(credits);
+                                }
+                            }
+                            SomadClientFrame::Unsubscribe { id, subscription_id } => {
+                                subs.remove(&subscription_id);
+                                let _ = write_async_frame(
+                                    &mut stream,
+                                    &SomadServerFrame::Unsubscribed {
+                                        id,
+                                        ack: UnsubscribedAck { subscription_id },
+                                    },
+                                    MAX_FRAME_BYTES,
+                                ).await;
+                            }
+                            SomadClientFrame::Subscribe(req) => {
+                                let sub_id = SubscriptionId(next_sub_id);
+                                next_sub_id += 1;
+                                let target = req.target.clone();
+                                let initial_credits = req.initial_credits;
+                                match self.handle_subscribe(
+                                    &mut stream,
+                                    &ctx,
+                                    sub_id,
+                                    req,
+                                ).await {
+                                    Ok(cursor) => {
+                                        subs.insert(
+                                            sub_id,
+                                            ActiveSub {
+                                                target,
+                                                stream_cursor: cursor,
+                                                credits: CreditWindow::new(initial_credits),
+                                            },
+                                        );
+                                    }
+                                    Err(err_frame) => {
+                                        let _ = write_async_frame(&mut stream, &SomadServerFrame::Error(err_frame), MAX_FRAME_BYTES).await;
+                                    }
+                                }
+                            }
+                            SomadClientFrame::Request(env) => {
+                                match self.handle_request(&ctx, env.id, env.body).await {
+                                    Ok((resp, delta_frames)) => {
+                                        let _ = write_async_frame(
+                                            &mut stream,
+                                            &SomadServerFrame::Response(ResponseEnvelope {
+                                                id: env.id,
+                                                body: resp,
+                                            }),
+                                            MAX_FRAME_BYTES,
+                                        ).await;
+                                        for (thread_id, turn_id, item_id, chunks) in delta_frames {
+                                            for (&sid, sub) in &mut subs {
+                                                if sub.target == (SomadSubscriptionTarget::Thread { thread_id }) {
+                                                    for (idx, text_delta) in chunks.iter().enumerate() {
+                                                        if !sub.credits.try_consume_delta() {
+                                                            break;
+                                                        }
+                                                        let delta = SomadServerFrame::TurnDelta(TurnDeltaFrame {
+                                                            subscription_id: sid,
+                                                            thread_id,
+                                                            turn_id,
+                                                            item_id,
+                                                            chunk_index: u32::try_from(idx).unwrap_or(u32::MAX),
+                                                            text_delta: text_delta.clone(),
+                                                        });
+                                                        let _ = write_async_frame(&mut stream, &delta, MAX_FRAME_BYTES).await;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(err_frame) => {
+                                        let _ = write_async_frame(
+                                            &mut stream,
+                                            &SomadServerFrame::Error(err_frame),
+                                            MAX_FRAME_BYTES,
+                                        ).await;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                evt_res = events_rx.recv() => {
+                    let Ok(evt) = evt_res else { continue };
+                    for (&sub_id, sub) in &mut subs {
+                        if !evt.target_hint.matches(&sub.target) {
+                            continue;
+                        }
+                        if evt.peer_tainted && !can_read_peer_tainted_thread(true, &ctx.role, false) {
+                            continue;
+                        }
+                        if let Some(target_principal) = evt.inbox_principal
+                            && target_principal != ctx.principal_uuid
+                        {
+                            continue;
+                        }
+                        let previous = sub.stream_cursor;
+                        if previous.is_some_and(|p| evt.sequence <= p) {
+                            continue;
+                        }
+                        sub.stream_cursor = Some(evt.sequence);
+                        let frame = SomadServerFrame::Event(EventEnvelope {
+                            subscription_id: sub_id,
+                            previous,
+                            sequence: evt.sequence,
+                            body: evt.event.clone(),
+                        });
+                        if write_async_frame(&mut stream, &frame, MAX_FRAME_BYTES).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                resync_res = resync_rx.recv() => {
+                    let Ok((_enrollment_id, reason)) = resync_res else { continue };
+                    let hw = self.store.read().await.high_water();
+                    for &sub_id in subs.keys() {
+                        let frame = SomadServerFrame::Resync(ResyncFrame {
+                            subscription_id: sub_id,
+                            reason,
+                            high_water: hw,
+                        });
+                        let _ = write_async_frame(&mut stream, &frame, MAX_FRAME_BYTES).await;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn handle_subscribe<S: AsyncWrite + Unpin>(
+        &self,
+        stream: &mut S,
+        ctx: &ConnectionContext,
+        subscription_id: SubscriptionId,
+        req: SomadSubscribeRequest,
+    ) -> Result<Option<Sequence>, ErrorFrame> {
+        let hosts = self.host_descriptors().await;
+        let bots = self.visible_bot_descriptors(&ctx.role).await;
+        let include_peer_tainted = can_read_peer_tainted_thread(true, &ctx.role, false);
+
+        let store = self.store.read().await;
+        let hw = store.high_water();
+        let min_retained = store.retained_events().front().map(|e| e.sequence);
+
+        let is_visible = match &req.target {
+            SomadSubscriptionTarget::Thread { thread_id } => store
+                .state()
+                .sessions
+                .get(thread_id)
+                .is_some_and(|s| !s.peer_tainted || include_peer_tainted),
+            _ => true,
+        };
+        let plan = evaluate_server_resume(req.after, min_retained, hw, is_visible);
+        match plan {
+            ServerResumePlan::NotFound => Err(ErrorFrame::request(
+                req.id,
+                ErrorCode::NotFound,
+                "subscription target not found",
+                false,
+            )),
+            ServerResumePlan::ReplayAfter(cursor) => {
+                let ack = SomadServerFrame::Subscribed {
+                    id: req.id,
+                    ack: SubscribedAck {
+                        subscription_id,
+                        resumed: true,
+                    },
+                };
+                let _ = write_async_frame(stream, &ack, MAX_FRAME_BYTES).await;
+                let mut prev = Some(cursor);
+                for evt in store.retained_events() {
+                    if evt.sequence <= cursor || !evt.target_hint.matches(&req.target) {
+                        continue;
+                    }
+                    if evt.peer_tainted && !include_peer_tainted {
+                        continue;
+                    }
+                    let frame = SomadServerFrame::Event(EventEnvelope {
+                        subscription_id,
+                        previous: prev,
+                        sequence: evt.sequence,
+                        body: evt.event.clone(),
+                    });
+                    prev = Some(evt.sequence);
+                    let _ = write_async_frame(stream, &frame, MAX_FRAME_BYTES).await;
+                }
+                Ok(prev)
+            }
+            ServerResumePlan::SnapshotAt { snapshot_at, .. } => {
+                let snapshot = store
+                    .build_snapshot(
+                        &req.target,
+                        hosts,
+                        bots,
+                        ctx.principal_uuid,
+                        include_peer_tainted,
+                    )
+                    .map_err(|code| ErrorFrame::request(req.id, code, "snapshot failed", false))?;
+                let ack = SomadServerFrame::Subscribed {
+                    id: req.id,
+                    ack: SubscribedAck {
+                        subscription_id,
+                        resumed: false,
+                    },
+                };
+                let _ = write_async_frame(stream, &ack, MAX_FRAME_BYTES).await;
+                let snap_frame = SomadServerFrame::Snapshot(SnapshotEnvelope {
+                    subscription_id,
+                    at_sequence: snapshot_at,
+                    body: snapshot,
+                });
+                let _ = write_async_frame(stream, &snap_frame, MAX_FRAME_BYTES).await;
+                Ok(snapshot_at)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn handle_request(
+        &self,
+        ctx: &ConnectionContext,
+        id: RequestId,
+        req: SomadRequest,
+    ) -> Result<(SomadResponse, Vec<(ThreadId, TurnId, ItemId, Vec<String>)>), ErrorFrame> {
+        let map_err = |code: ErrorCode, msg: &str| ErrorFrame::request(id, code, msg, false);
+        let policy = self.policy.read().await.clone();
+
+        match req {
+            SomadRequest::ListHosts => Ok((
+                SomadResponse::Hosts {
+                    hosts: self.host_descriptors().await,
+                },
+                Vec::new(),
+            )),
+            SomadRequest::ListBots => Ok((
+                SomadResponse::Bots {
+                    bots: self.visible_bot_descriptors(&ctx.role).await,
+                },
+                Vec::new(),
+            )),
+            SomadRequest::ResolveBot { query } => {
+                let Some(bot) = policy.visible_bot_for_resolve(&query, &ctx.role) else {
+                    return Err(map_err(ErrorCode::NotFound, "bot not found"));
+                };
+                let slug = AgentSlug::parse(&bot.slug)
+                    .map_err(|_| map_err(ErrorCode::Malformed, "invalid slug"))?;
+                let address =
+                    QualifiedAddress::parse(&format!("{}@{}", bot.slug, policy.daemon_name))
+                        .map_err(|_| map_err(ErrorCode::Malformed, "invalid address"))?;
+                Ok((
+                    SomadResponse::Bot {
+                        bot: BotDescriptor {
+                            bot_id: BotId::from_uuid(bot.id),
+                            slug,
+                            address,
+                            display_name: bot.display_name.clone(),
+                            visibility: bot.contact,
+                            presence: Presence::Online,
+                            host_id: HostId::from_uuid(policy.host_id),
+                            capabilities: [Capability::SomadCore].into_iter().collect(),
+                        },
+                    },
+                    Vec::new(),
+                ))
+            }
+            SomadRequest::ListWorkspaces => {
+                let store = self.store.read().await;
+                Ok((
+                    SomadResponse::Workspaces {
+                        workspaces: store.state().workspaces.values().cloned().collect(),
+                    },
+                    Vec::new(),
+                ))
+            }
+            SomadRequest::ListProjects { workspace_id } => {
+                let store = self.store.read().await;
+                let projects = store
+                    .state()
+                    .projects
+                    .values()
+                    .filter(|p| p.workspace_id == workspace_id)
+                    .cloned()
+                    .collect();
+                Ok((SomadResponse::Projects { projects }, Vec::new()))
+            }
+            SomadRequest::GetWorkflow { project_id } => {
+                let store = self.store.read().await;
+                let wf = store
+                    .state()
+                    .workflows
+                    .get(&project_id)
+                    .cloned()
+                    .ok_or_else(|| map_err(ErrorCode::NotFound, "workflow not found"))?;
+                Ok((SomadResponse::Workflow { workflow: wf }, Vec::new()))
+            }
+            SomadRequest::PreviewTransition {
+                issue_id,
+                to_status,
+            } => {
+                let store = self.store.read().await;
+                let preview = store
+                    .preview_transition(issue_id, &to_status)
+                    .map_err(|c| map_err(c, "cannot preview transition"))?;
+                Ok((SomadResponse::TransitionPreview { preview }, Vec::new()))
+            }
+            SomadRequest::GetIssue { issue_id } => {
+                let store = self.store.read().await;
+                let issue = store
+                    .state()
+                    .issues
+                    .get(&issue_id)
+                    .cloned()
+                    .ok_or_else(|| map_err(ErrorCode::NotFound, "issue not found"))?;
+                Ok((SomadResponse::Issue { issue }, Vec::new()))
+            }
+            SomadRequest::CreateIssue {
+                command_id,
+                project_id,
+                title,
+                description,
+                priority,
+                parent_id,
+                stage,
+            } => {
+                let digest = sha256_hex(
+                    format!("create_issue|{project_id}|{title}|{description}|{priority:?}")
+                        .as_bytes(),
+                );
+                let mut store = self.store.write().await;
+                if let Some(cached) = store
+                    .check_command(ctx.principal_uuid, command_id, &digest)
+                    .map_err(|c| map_err(c, "command id check failed"))?
+                {
+                    return Ok((cached, Vec::new()));
+                }
+                let (issue, _) = store
+                    .create_issue(
+                        project_id,
+                        title,
+                        description,
+                        priority,
+                        parent_id,
+                        stage,
+                        ctx.principal_uuid,
+                    )
+                    .map_err(|c| map_err(c, "create issue failed"))?;
+                if let Some(evt) = store.retained_events().back().cloned() {
+                    let _ = self.events_tx.send(evt);
+                }
+                let resp = SomadResponse::Issue { issue };
+                let _ = store.record_command(ctx.principal_uuid, command_id, digest, resp.clone());
+                Ok((resp, Vec::new()))
+            }
+            SomadRequest::TransitionIssue {
+                command_id,
+                issue_id,
+                base_revision,
+                to_status,
+            } => {
+                let digest = sha256_hex(
+                    format!("transition|{issue_id}|{base_revision}|{to_status}").as_bytes(),
+                );
+                let mut store = self.store.write().await;
+                if let Some(cached) = store
+                    .check_command(ctx.principal_uuid, command_id, &digest)
+                    .map_err(|c| map_err(c, "command id check failed"))?
+                {
+                    return Ok((cached, Vec::new()));
+                }
+                let (issue, auto_bot, _) = store
+                    .transition_issue(issue_id, base_revision, &to_status)
+                    .map_err(|c| map_err(c, "transition failed"))?;
+                if let Some(evt) = store.retained_events().back().cloned() {
+                    let _ = self.events_tx.send(evt);
+                }
+                if let Some(bot_id) = auto_bot {
+                    let _ = store.start_run(issue_id, bot_id, HostId::from_uuid(policy.host_id));
+                }
+                let resp = SomadResponse::Issue { issue };
+                let _ = store.record_command(ctx.principal_uuid, command_id, digest, resp.clone());
+                Ok((resp, Vec::new()))
+            }
+            SomadRequest::AddComment {
+                command_id,
+                issue_id,
+                parent_comment_id,
+                body,
+                actions,
+            } => {
+                let digest = sha256_hex(format!("comment|{issue_id}|{body}").as_bytes());
+                let mut store = self.store.write().await;
+                if let Some(cached) = store
+                    .check_command(ctx.principal_uuid, command_id, &digest)
+                    .map_err(|c| map_err(c, "command id check failed"))?
+                {
+                    return Ok((cached, Vec::new()));
+                }
+                let humans_by_slug: BTreeMap<String, Uuid> = policy
+                    .humans_by_id
+                    .iter()
+                    .map(|(uid, slug)| (slug.clone(), *uid))
+                    .collect();
+                let origin = EventStore::local_human_origin(
+                    &policy.daemon_name,
+                    &ctx.principal_id,
+                    ctx.principal_uuid,
+                );
+                let (comment, _) = store
+                    .add_comment(
+                        issue_id,
+                        parent_comment_id,
+                        origin,
+                        &body,
+                        actions,
+                        &humans_by_slug,
+                    )
+                    .map_err(|c| map_err(c, "add comment failed"))?;
+                if let Some(evt) = store.retained_events().back().cloned() {
+                    let _ = self.events_tx.send(evt);
+                }
+                let resp = SomadResponse::Comment { comment };
+                let _ = store.record_command(ctx.principal_uuid, command_id, digest, resp.clone());
+                Ok((resp, Vec::new()))
+            }
+            SomadRequest::StartRun {
+                command_id,
+                issue_id,
+                bot_id,
+            } => {
+                let digest = sha256_hex(format!("start_run|{issue_id}|{bot_id}").as_bytes());
+                let mut store = self.store.write().await;
+                if let Some(cached) = store
+                    .check_command(ctx.principal_uuid, command_id, &digest)
+                    .map_err(|c| map_err(c, "command id check failed"))?
+                {
+                    return Ok((cached, Vec::new()));
+                }
+                let (run, _) = store
+                    .start_run(issue_id, bot_id, HostId::from_uuid(policy.host_id))
+                    .map_err(|c| map_err(c, "start run failed"))?;
+                let run_id = run.run_id;
+                drop(store);
+
+                let output = self
+                    .executor
+                    .execute_run(run_id, issue_id, bot_id, format!("issue:{issue_id}"))
+                    .await;
+                let mut store = self.store.write().await;
+                for (stream, text) in output.log_lines {
+                    let _ = store.append_run_log(run_id, &stream, text);
+                }
+                let final_state = if output.succeeded {
+                    synapse::somad::RunState::Succeeded
+                } else {
+                    synapse::somad::RunState::Failed
+                };
+                let run = store
+                    .finish_run(run_id, final_state)
+                    .map_err(|c| map_err(c, "finish run failed"))?;
+                let resp = SomadResponse::Run { run };
+                let _ = store.record_command(ctx.principal_uuid, command_id, digest, resp.clone());
+                Ok((resp, Vec::new()))
+            }
+            SomadRequest::CancelRun { command_id, run_id } => {
+                let digest = sha256_hex(format!("cancel_run|{run_id}").as_bytes());
+                let mut store = self.store.write().await;
+                if let Some(cached) = store
+                    .check_command(ctx.principal_uuid, command_id, &digest)
+                    .map_err(|c| map_err(c, "command id check failed"))?
+                {
+                    return Ok((cached, Vec::new()));
+                }
+                let run = store
+                    .finish_run(run_id, synapse::somad::RunState::Cancelled)
+                    .map_err(|c| map_err(c, "cancel run failed"))?;
+                let resp = SomadResponse::Run { run };
+                let _ = store.record_command(ctx.principal_uuid, command_id, digest, resp.clone());
+                Ok((resp, Vec::new()))
+            }
+            SomadRequest::CreatePeerHandoff {
+                command_id,
+                direction,
+                to,
+                issue_id,
+            } => {
+                let digest =
+                    sha256_hex(format!("peer_handoff|{direction:?}|{to}|{issue_id}").as_bytes());
+                let mut store = self.store.write().await;
+                if let Some(cached) = store
+                    .check_command(ctx.principal_uuid, command_id, &digest)
+                    .map_err(|c| map_err(c, "command id check failed"))?
+                {
+                    return Ok((cached, Vec::new()));
+                }
+                let from = QualifiedAddress::parse(&format!(
+                    "{}@{}",
+                    ctx.principal_id.split(':').next_back().unwrap_or("owner"),
+                    policy.daemon_name
+                ))
+                .map_err(|_| map_err(ErrorCode::Malformed, "invalid from address"))?;
+                let origin = EventStore::local_human_origin(
+                    &policy.daemon_name,
+                    &ctx.principal_id,
+                    ctx.principal_uuid,
+                );
+                let handoff = store
+                    .create_peer_handoff(direction, from, to, issue_id, origin)
+                    .map_err(|c| map_err(c, "create handoff failed"))?;
+                let resp = SomadResponse::PeerHandoff { handoff };
+                let _ = store.record_command(ctx.principal_uuid, command_id, digest, resp.clone());
+                Ok((resp, Vec::new()))
+            }
+            SomadRequest::ReviewPeerHandoff {
+                command_id,
+                handoff_id,
+                challenge_id,
+                accept,
+            } => {
+                if !can_perform_operator_action(
+                    ctx.trust,
+                    &ctx.role,
+                    PrivilegedOperatorAction::PeerReviewOrRevoke,
+                ) {
+                    return Err(map_err(
+                        ErrorCode::Forbidden,
+                        "ReviewPeerHandoff requires LocalUnixOwner",
+                    ));
+                }
+                let digest = sha256_hex(
+                    format!("review_handoff|{handoff_id}|{challenge_id}|{accept}").as_bytes(),
+                );
+                let mut store = self.store.write().await;
+                if let Some(cached) = store
+                    .check_command(ctx.principal_uuid, command_id, &digest)
+                    .map_err(|c| map_err(c, "command id check failed"))?
+                {
+                    return Ok((cached, Vec::new()));
+                }
+                let handoff = store
+                    .review_peer_handoff(handoff_id, &challenge_id, accept)
+                    .map_err(|c| map_err(c, "review handoff failed"))?;
+                let resp = SomadResponse::PeerHandoff { handoff };
+                let _ = store.record_command(ctx.principal_uuid, command_id, digest, resp.clone());
+                Ok((resp, Vec::new()))
+            }
+            SomadRequest::ApplyInboxMutation {
+                command_id,
+                mutation,
+            } => {
+                let digest = sha256_hex(format!("inbox|{mutation:?}").as_bytes());
+                let mut store = self.store.write().await;
+                if let Some(cached) = store
+                    .check_command(ctx.principal_uuid, command_id, &digest)
+                    .map_err(|c| map_err(c, "command id check failed"))?
+                {
+                    return Ok((cached, Vec::new()));
+                }
+                let item = store
+                    .apply_inbox_mutation(ctx.principal_uuid, mutation)
+                    .map_err(|c| map_err(c, "inbox mutation failed"))?;
+                let resp = SomadResponse::InboxItem { item };
+                let _ = store.record_command(ctx.principal_uuid, command_id, digest, resp.clone());
+                Ok((resp, Vec::new()))
+            }
+            SomadRequest::GetApproval { approval_id } => {
+                let store = self.store.read().await;
+                let approval = store
+                    .state()
+                    .approvals
+                    .get(&approval_id)
+                    .cloned()
+                    .ok_or_else(|| map_err(ErrorCode::NotFound, "approval not found"))?;
+                Ok((SomadResponse::Approval { approval }, Vec::new()))
+            }
+            SomadRequest::DecideApproval {
+                command_id,
+                approval_id,
+                base_revision,
+                decision,
+            } => {
+                let digest = sha256_hex(
+                    format!("decide_approval|{approval_id}|{base_revision}|{decision:?}")
+                        .as_bytes(),
+                );
+                let mut store = self.store.write().await;
+                if let Some(cached) = store
+                    .check_command(ctx.principal_uuid, command_id, &digest)
+                    .map_err(|c| map_err(c, "command id check failed"))?
+                {
+                    return Ok((cached, Vec::new()));
+                }
+                let meta = store
+                    .state()
+                    .approval_meta
+                    .get(&approval_id)
+                    .cloned()
+                    .ok_or_else(|| map_err(ErrorCode::NotFound, "approval metadata missing"))?;
+                let approver = AuthPrincipal::local_human(policy.host_id, ctx.principal_uuid);
+                decide_approval(
+                    &policy,
+                    ctx.trust,
+                    &ctx.role,
+                    &approver,
+                    &meta.target_bot_slug,
+                    &meta.required_approver_circles,
+                    &meta.payload_sha256,
+                    &meta.payload_sha256,
+                    meta.policy_generation,
+                )
+                .map_err(|c| map_err(c, "approval decision denied"))?;
+                let approval = store
+                    .apply_approval_decision(approval_id, base_revision, decision)
+                    .map_err(|c| map_err(c, "apply approval decision failed"))?;
+                let resp = SomadResponse::Approval { approval };
+                let _ = store.record_command(ctx.principal_uuid, command_id, digest, resp.clone());
+                Ok((resp, Vec::new()))
+            }
+            SomadRequest::SendChatMessage {
+                command_id,
+                thread_id,
+                text,
+            } => {
+                let digest = sha256_hex(format!("chat|{thread_id}|{text}").as_bytes());
+                let mut store = self.store.write().await;
+                if let Some(cached) = store
+                    .check_command(ctx.principal_uuid, command_id, &digest)
+                    .map_err(|c| map_err(c, "command id check failed"))?
+                {
+                    return Ok((cached, Vec::new()));
+                }
+                let origin = EventStore::local_human_origin(
+                    &policy.daemon_name,
+                    &ctx.principal_id,
+                    ctx.principal_uuid,
+                );
+                let (turn, seq) = store
+                    .commit_turn(thread_id, origin, text.clone(), false)
+                    .map_err(|c| map_err(c, "chat commit failed"))?;
+                if let Some(evt) = store.retained_events().back().cloned() {
+                    let _ = self.events_tx.send(evt);
+                }
+                let resp = SomadResponse::ChatAccepted {
+                    turn_id: turn.turn_id,
+                    sequence: seq,
+                };
+                let _ = store.record_command(ctx.principal_uuid, command_id, digest, resp.clone());
+                let delta_chunks = vec![text];
+                Ok((
+                    resp,
+                    vec![(thread_id, turn.turn_id, turn.item_id, delta_chunks)],
+                ))
+            }
+            SomadRequest::ListSessions { limit, .. } => {
+                let store = self.store.read().await;
+                let include_tainted = can_read_peer_tainted_thread(true, &ctx.role, false);
+                let sessions = store
+                    .state()
+                    .sessions
+                    .values()
+                    .filter(|s| !s.peer_tainted || include_tainted)
+                    .take((limit as usize).clamp(1, 500))
+                    .cloned()
+                    .collect();
+                Ok((SomadResponse::Sessions { sessions }, Vec::new()))
+            }
+            SomadRequest::GetThreadHistory {
+                thread_id,
+                before,
+                limit,
+            } => {
+                let store = self.store.read().await;
+                let include_tainted = can_read_peer_tainted_thread(true, &ctx.role, false);
+                let session = store
+                    .state()
+                    .sessions
+                    .get(&thread_id)
+                    .cloned()
+                    .ok_or_else(|| map_err(ErrorCode::NotFound, "thread not found"))?;
+                if session.peer_tainted && !include_tainted {
+                    return Err(map_err(ErrorCode::NotFound, "thread not found"));
+                }
+                let max_seq = before.map_or(u64::MAX, |s| s.0);
+                let turns = store
+                    .state()
+                    .turns
+                    .get(&thread_id)
+                    .map(|v| {
+                        v.iter()
+                            .filter(|t| t.sequence.0 < max_seq)
+                            .take((limit as usize).clamp(1, 500))
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Ok((SomadResponse::ThreadHistory { session, turns }, Vec::new()))
+            }
+            SomadRequest::ListSquads { workspace_id } => {
+                let store = self.store.read().await;
+                let squads = store
+                    .state()
+                    .squads
+                    .values()
+                    .filter(|s| s.workspace_id == workspace_id)
+                    .cloned()
+                    .collect();
+                Ok((SomadResponse::Squads { squads }, Vec::new()))
+            }
+            SomadRequest::ListAutopilots { workspace_id } => {
+                let store = self.store.read().await;
+                let autopilots = store
+                    .state()
+                    .autopilots
+                    .values()
+                    .filter(|a| a.workspace_id == workspace_id)
+                    .cloned()
+                    .collect();
+                Ok((SomadResponse::Autopilots { autopilots }, Vec::new()))
+            }
+            SomadRequest::CreatePairingCode { label, .. } => {
+                if !can_perform_operator_action(
+                    ctx.trust,
+                    &ctx.role,
+                    PrivilegedOperatorAction::PeerReviewOrRevoke,
+                ) {
+                    return Err(map_err(
+                        ErrorCode::Forbidden,
+                        "CreatePairingCode requires LocalUnixOwner",
+                    ));
+                }
+                let (code, expires_str) = self.pairing.create_code(label).await;
+                let expires_at = synapse::ids::Timestamp::parse(&expires_str)
+                    .map_err(|_| map_err(ErrorCode::Internal, "timestamp error"))?;
+                Ok((SomadResponse::PairingCode { code, expires_at }, Vec::new()))
+            }
+            SomadRequest::QueryActivity {
+                after,
+                limit,
+                include_full,
+            } => {
+                if include_full
+                    && !can_perform_operator_action(
+                        ctx.trust,
+                        &ctx.role,
+                        PrivilegedOperatorAction::ActivityFullOrPrune,
+                    )
+                {
+                    return Err(map_err(
+                        ErrorCode::Forbidden,
+                        "QueryActivity include_full requires LocalUnixOwner",
+                    ));
+                }
+                let store = self.store.read().await;
+                let entries = store.query_activity(after, limit);
+                Ok((SomadResponse::Activity { entries }, Vec::new()))
+            }
+            SomadRequest::PruneActivity {
+                through_sequence, ..
+            } => {
+                if !can_perform_operator_action(
+                    ctx.trust,
+                    &ctx.role,
+                    PrivilegedOperatorAction::ActivityFullOrPrune,
+                ) {
+                    return Err(map_err(
+                        ErrorCode::Forbidden,
+                        "PruneActivity requires LocalUnixOwner",
+                    ));
+                }
+                let mut store = self.store.write().await;
+                store
+                    .prune_activity(through_sequence)
+                    .map_err(|_| map_err(ErrorCode::Internal, "prune failed"))?;
+                Ok((
+                    SomadResponse::ActivityPruned { through_sequence },
+                    Vec::new(),
+                ))
+            }
+            SomadRequest::EngramDocGateway(gw_req) => {
+                let caller = AuthPrincipal::local_human(policy.host_id, ctx.principal_uuid);
+                let viewers = [caller].into_iter().collect();
+                let auth_ctx = AuthContext {
+                    actor: caller,
+                    delegators: vec![caller],
+                    channel_viewers: viewers,
+                    workspace_id: None,
+                    peer_ceiling: None,
+                    hops: 0,
+                    worker_depth: 0,
+                    workers_spawned: 0,
+                    active_handoff_ancestors: Vec::new(),
+                    policy_generation: policy.policy_generation,
+                };
+                let all_vaults: Vec<String> = policy
+                    .vault_grants
+                    .iter()
+                    .flat_map(|(_, vs, _)| vs.iter().cloned())
+                    .collect();
+                let _eff = evaluate_effective_scope(&policy, &auth_ctx, "", &all_vaults, None);
+                let assertion = self.signing_key.mint_assertion(
+                    HostId::from_uuid(policy.host_id),
+                    Uuid::now_v7(),
+                    &auth_ctx,
+                    BTreeMap::new(),
+                    Classification::Internal,
+                    30,
+                    None,
+                );
+                let resp = self
+                    .engram
+                    .gateway(gw_req, assertion)
+                    .await
+                    .map_err(|c| map_err(c, "engram gateway unavailable or refused"))?;
+                Ok((resp, Vec::new()))
+            }
+        }
+    }
+
+    /// Runs the Unix socket listener and optional TCP `PairedTls` listeners until Ctrl-C / SIGTERM.
+    pub async fn serve(
+        self: Arc<Self>,
+        unix_path: PathBuf,
+        tcp_addrs: Vec<std::net::SocketAddr>,
+    ) -> std::io::Result<()> {
+        let unix_listener = LocalUnixListener::bind(&unix_path)?;
+        let node_unix = Arc::clone(&self);
+        let unix_task = tokio::spawn(async move {
+            loop {
+                match unix_listener.accept_verified().await {
+                    Ok((stream, _uid)) => {
+                        let node = Arc::clone(&node_unix);
+                        tokio::spawn(async move {
+                            node.serve_unix_stream(stream).await;
+                        });
+                    }
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                }
+            }
+        });
+
+        let mut tcp_tasks = Vec::new();
+        for addr in tcp_addrs {
+            let listener = TcpListener::bind(addr).await?;
+            let acceptor = self.tls_identity.acceptor()?;
+            let node_tcp = Arc::clone(&self);
+            tcp_tasks.push(tokio::spawn(async move {
+                loop {
+                    let Ok((raw_stream, peer_addr)) = listener.accept().await else {
+                        continue;
+                    };
+                    let Some(_permit) = node_tcp.pairing.try_acquire_pre_auth() else {
+                        drop(raw_stream);
+                        continue;
+                    };
+                    let acceptor = acceptor.clone();
+                    let node = Arc::clone(&node_tcp);
+                    tokio::spawn(async move {
+                        if let Ok(tls_stream) = acceptor.accept(raw_stream).await {
+                            node.serve_paired_tls_stream(tls_stream, peer_addr.ip())
+                                .await;
+                        }
+                    });
+                }
+            }));
+        }
+
+        let _ = tokio::signal::ctrl_c().await;
+        unix_task.abort();
+        for t in tcp_tasks {
+            t.abort();
+        }
+        Ok(())
+    }
+}

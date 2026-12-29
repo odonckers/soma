@@ -1,5 +1,103 @@
 {
   "entities": {
+    "invariant.atomic_revocation_fail_closed": {
+      "verifier_files": {
+        "crates/somad/tests/wire_and_store.rs": {
+          "content_hash": "204139496588b5f53909ddb22f4d57765b6b0a88b25a4ba65d7e20d6f6ce3eab"
+        }
+      },
+      "verifier_symbols": {
+        "crates::somad::src::transport::peer_tls::revoke_enrollment": {
+          "file": "crates/somad/src/transport/peer_tls.rs",
+          "signature_hash": "f6822e0a0e43a80333f682aa9fbdb52619b75dc5784038d7ee197a37f4c0026d",
+          "body_hash": "94913177a8b07535cd93a34e42c32000a934e0473d848b6e6b04c1fe13b1093e"
+        }
+      }
+    },
+    "invariant.bilateral_peer_attenuation": {
+      "verifier_files": {
+        "crates/somad/tests/authorization_and_topology.rs": {
+          "content_hash": "2193b27c278d006680fa053f96861e0cda76199f23fd95a344dc02499024be68"
+        }
+      },
+      "verifier_symbols": {
+        "crates::somad::src::authz::evaluate_bilateral_peer_grant": {
+          "file": "crates/somad/src/authz.rs",
+          "signature_hash": "36f18fe4c8eab37bd387db55f7be1ae4ab3daf86147354dd2ed555ef930e73ab",
+          "body_hash": "8eeea792171252569a134db2bf5ff6db087cfd3125823f682b830eb35023b716"
+        }
+      }
+    },
+    "invariant.hop_bound_and_no_worker_reset": {
+      "verifier_files": {
+        "crates/somad/tests/authorization_and_topology.rs": {
+          "content_hash": "2193b27c278d006680fa053f96861e0cda76199f23fd95a344dc02499024be68"
+        }
+      },
+      "verifier_symbols": {
+        "crates::somad::src::authz::advance_hop_context": {
+          "file": "crates/somad/src/authz.rs",
+          "signature_hash": "234f0fb0792856a15e0340ffd7779c324daaa2e50343d4755a91a4fe9f6e6c5f",
+          "body_hash": "cd52be6da64bb9a78e0e1650f9221a2034a0a28a97083b087ecdff385ee9450d"
+        }
+      }
+    },
+    "invariant.human_only_approval_gate": {
+      "verifier_files": {
+        "crates/somad/tests/authorization_and_topology.rs": {
+          "content_hash": "2193b27c278d006680fa053f96861e0cda76199f23fd95a344dc02499024be68"
+        }
+      },
+      "verifier_symbols": {
+        "crates::somad::src::authz::decide_approval": {
+          "file": "crates/somad/src/authz.rs",
+          "signature_hash": "67b113b9db49e40012125a562fe2543aff2d57845daa52ce0d84c8e92628b002",
+          "body_hash": "993d5255c96d36461d1fecfa107a235c1ea77cc785c792fb48346c344b87d758"
+        }
+      }
+    },
+    "invariant.internal_bot_isolation": {
+      "verifier_files": {
+        "crates/somad/tests/authorization_and_topology.rs": {
+          "content_hash": "2193b27c278d006680fa053f96861e0cda76199f23fd95a344dc02499024be68"
+        }
+      },
+      "verifier_symbols": {
+        "crates::somad::src::authz::check_internal_bot_route": {
+          "file": "crates/somad/src/authz.rs",
+          "signature_hash": "ebde2a43ed6784dca297ab550cd4114e69daef1fd1287990c5bddab9a87c5385",
+          "body_hash": "552430a75564f5a9b7933647e61b6fdb503d52e636354dc5fbc465f6493c95b5"
+        }
+      }
+    },
+    "invariant.narrowest_writeback_and_promotion_gate": {
+      "verifier_files": {
+        "crates/somad/tests/authorization_and_topology.rs": {
+          "content_hash": "2193b27c278d006680fa053f96861e0cda76199f23fd95a344dc02499024be68"
+        }
+      },
+      "verifier_symbols": {
+        "crates::somad::src::authz::evaluate_promotion_gate": {
+          "file": "crates/somad/src/authz.rs",
+          "signature_hash": "e87fce9a4af03ea3683299c743385a60b1bdff17e7746aaf0f78427e4b5e4f9a",
+          "body_hash": "f73b5cc748fbf3c223014f858457f97e30f327c4064e6a01ef3025e61767afd7"
+        }
+      }
+    },
+    "invariant.obo_monotonic_intersection": {
+      "verifier_files": {
+        "crates/somad/tests/authorization_and_topology.rs": {
+          "content_hash": "2193b27c278d006680fa053f96861e0cda76199f23fd95a344dc02499024be68"
+        }
+      },
+      "verifier_symbols": {
+        "crates::somad::src::authz::evaluate_effective_scope": {
+          "file": "crates/somad/src/authz.rs",
+          "signature_hash": "de3bd67db5f1eb80c104ab2d5db64fdd03167fa15017c1ee65e5a3cec2c2aff1",
+          "body_hash": "e48864c6ac7d953bd71ced0c2a9f7752853a1fb2f188a3553afa33e6f4f53fdb"
+        }
+      }
+    },
     "invariant.unsafe_code_forbidden": {
       "verifier_files": {
         "Cargo.toml": {
