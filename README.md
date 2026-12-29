@@ -27,6 +27,7 @@ Soma is an open-source, self-hostable multi-agent operating system built in Rust
 
 ## Design Specifications
 
+- [Synapse Open Wire Protocol Specification](docs/protocol/synapse.md) — versioned wire protocol, framing, replay, visibility, and dual-scope document/memory contracts for `somad` and `engramd`.
 - [Oxi & Pulse Design and Interaction Specification](docs/design/oxi-pulse.md) — canonical Phase 3 visual, layout, keyboard, and verification contract for Oxi (GPUI) and Pulse (Ratatui).
 
 ## Quickstart

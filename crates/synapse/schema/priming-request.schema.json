@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PrimeRequest",
+  "description": "Priming request sent before every model turn.",
+  "type": "object",
+  "properties": {
+    "budget": {
+      "description": "Token budgets per layer.",
+      "$ref": "#/$defs/PrimeBudget",
+      "default": {
+        "cued": 1500,
+        "recent": 500,
+        "standing": 1500
+      }
+    },
+    "channel_id": {
+      "description": "Target channel UUID where the reply will be read.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "event": {
+      "description": "Event used for cueing (MUST NOT be persisted verbatim by `engramd`).",
+      "$ref": "#/$defs/PrimeEvent"
+    },
+    "standing_hash": {
+      "description": "Previously cached standing layer SHA-256 hash.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "event"
+  ],
+  "$defs": {
+    "PrimeBudget": {
+      "description": "Per-layer token budgets requested for priming (`0..=20_000` each).",
+      "type": "object",
+      "properties": {
+        "cued": {
+          "type": "integer",
+          "format": "uint32",
+          "default": 1500,
+          "minimum": 0
+        },
+        "recent": {
+          "type": "integer",
+          "format": "uint32",
+          "default": 500,
+          "minimum": 0
+        },
+        "standing": {
+          "type": "integer",
+          "format": "uint32",
+          "default": 1500,
+          "minimum": 0
+        }
+      }
+    },
+    "PrimeEvent": {
+      "description": "Incoming event descriptor used to cue memories (never stored verbatim).",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "description": "Event kind (defaults to `message`).",
+          "$ref": "#/$defs/PrimeEventKind",
+          "default": "message"
+        },
+        "subject_ids": {
+          "description": "Optional subject UUIDs (up to 50).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "text": {
+          "description": "Incoming text (1..=20,000 characters).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ]
+    },
+    "PrimeEventKind": {
+      "description": "Event kind carried in a `PrimeRequest`.",
+      "type": "string",
+      "enum": [
+        "message",
+        "routine",
+        "event"
+      ]
+    }
+  }
+}

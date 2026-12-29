@@ -1,0 +1,533 @@
+//! `engramd` durable knowledge, dual-scope Markdown documents, memory, and priming contracts.
+//!
+//! `engramd` exclusively owns:
+//! 1. **Dual-scope Markdown Documents**:
+//!    - Always-accessible mounted directories (`DocumentScope::Mounted`) configured on
+//!      `engramd` and accessible across all workspaces at all times.
+//!    - Workspace-specific documents (`DocumentScope::Workspace`) with Multica-style
+//!      folder hierarchies, revisions, review comment threads, and visibility isolation.
+//! 2. Rebuildable local search/cue indexing metadata.
+//! 3. Seven-kind durable Markdown memories (`Fact`, `Episode`, `Intent`, `Skill`,
+//!    `Trait`, `Narrative`, `Belief`), BM25 + cue recall, curation/supersession,
+//!    spaced-use, triggers, dreaming, working-self, active-day clock, and canonical
+//!    `+++` TOML-front-matter import/export.
+//! 4. Budgeted early-turn Priming ([`priming`]).
+
+pub mod priming;
+
+use std::collections::BTreeMap;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::envelopes::{
+    EventEnvelope, PingFrame, PongFrame, RequestEnvelope, ResponseEnvelope, ResyncFrame,
+    SnapshotEnvelope, SubscribedAck, UnsubscribedAck,
+};
+use crate::error::ErrorFrame;
+use crate::handshake::{ClientHello, ServerHello};
+use crate::ids::{
+    CommandId, DocId, FolderId, ItemId, MemoryId, MountId, RelativeDocPath, RequestId, Sequence,
+    SubscriptionId, Timestamp, WorkspaceId,
+};
+use crate::visibility::{DocumentScope, MindScope, Origin, WorkspaceDocVisibility};
+
+use self::priming::{PrimeAnswer, PrimeRequest};
+
+/// Top-level frame sent by a client connected to `engramd`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "frame", rename_all = "snake_case")]
+pub enum EngramClientFrame {
+    /// Initial handshake frame (must be sent first).
+    Hello(ClientHello),
+    /// Typed RPC request.
+    Request(RequestEnvelope<EngramRequest>),
+    /// Establish a live subscription against `engramd` state.
+    Subscribe(EngramSubscribeRequest),
+    /// Close an active subscription.
+    Unsubscribe {
+        id: RequestId,
+        subscription_id: SubscriptionId,
+    },
+    /// Keepalive ping.
+    Ping(PingFrame),
+    /// Keepalive pong.
+    Pong(PongFrame),
+}
+
+/// Top-level frame sent by `engramd` to a connected client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "frame", rename_all = "snake_case")]
+pub enum EngramServerFrame {
+    /// Handshake reply.
+    Hello(ServerHello),
+    /// Typed RPC response.
+    Response(ResponseEnvelope<EngramResponse>),
+    /// Subscription established acknowledgment.
+    Subscribed { id: RequestId, ack: SubscribedAck },
+    /// Subscription closed acknowledgment.
+    Unsubscribed { id: RequestId, ack: UnsubscribedAck },
+    /// Authoritative subscription snapshot.
+    Snapshot(SnapshotEnvelope<EngramSnapshot>),
+    /// Durable sparse event-log entry.
+    Event(EventEnvelope<EngramEvent>),
+    /// Server-mandated resync signal.
+    Resync(ResyncFrame),
+    /// Connection-fatal (`id: None`) or request-scoped (`id: Some`) error frame.
+    Error(ErrorFrame),
+    /// Keepalive ping.
+    Ping(PingFrame),
+    /// Keepalive pong.
+    Pong(PongFrame),
+}
+
+/// Targets clients can subscribe to on `engramd`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "target", rename_all = "snake_case")]
+pub enum EngramSubscriptionTarget {
+    /// Dual-scope document and folder change stream.
+    Docs { scope: DocScopeQuery },
+    /// Memory curation/update stream for an authorized mind.
+    Memories { mind: MindScope },
+}
+
+/// Request to open an `engramd` subscription.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct EngramSubscribeRequest {
+    pub id: RequestId,
+    pub target: EngramSubscriptionTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<Sequence>,
+}
+
+/// Descriptor for an always-accessible mounted Markdown directory on `engramd`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MountDescriptor {
+    pub mount_id: MountId,
+    pub slug: String,
+    pub display_name: String,
+    pub read_only: bool,
+    pub indexed: bool,
+    pub root_fingerprint: String,
+}
+
+/// Folder node in a workspace-scoped document hierarchy (cycle-free).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DocFolder {
+    pub folder_id: FolderId,
+    pub workspace_id: WorkspaceId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_folder_id: Option<FolderId>,
+    pub name: String,
+    pub visibility: WorkspaceDocVisibility,
+    pub revision: u64,
+}
+
+/// Scope selector for listing, searching, or subscribing to `engramd` documents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "scope", rename_all = "snake_case")]
+pub enum DocScopeQuery {
+    /// Always-accessible mounted directory (optionally narrowed by relative prefix).
+    Mounted {
+        mount_id: MountId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefix: Option<RelativeDocPath>,
+    },
+    /// Workspace-specific documents (optionally narrowed to a folder).
+    Workspace {
+        workspace_id: WorkspaceId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder_id: Option<FolderId>,
+    },
+    /// Union of all mounted directories plus the active workspace's documents (if supplied).
+    AllAccessible {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_id: Option<WorkspaceId>,
+    },
+}
+
+/// Lightweight document metadata record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DocSummary {
+    pub doc_id: DocId,
+    pub scope: DocumentScope,
+    pub title: String,
+    pub revision: u64,
+    pub content_sha256: String,
+    pub updated_at: Timestamp,
+    pub updated_by: String,
+}
+
+/// Full Markdown document record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DocRecord {
+    pub doc_id: DocId,
+    pub scope: DocumentScope,
+    pub title: String,
+    pub markdown_body: String,
+    #[serde(default)]
+    pub front_matter: BTreeMap<String, String>,
+    pub revision: u64,
+    pub content_sha256: String,
+    pub updated_at: Timestamp,
+    pub updated_by: String,
+}
+
+/// Document search hit with matched snippet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DocSearchHit {
+    pub summary: DocSummary,
+    pub snippet: String,
+    pub score_micro: u32,
+}
+
+/// Historical revision entry for a document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DocRevisionEntry {
+    pub revision: u64,
+    pub content_sha256: String,
+    pub updated_at: Timestamp,
+    pub updated_by: String,
+    pub summary: String,
+}
+
+/// Inline review comment attached to a document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DocComment {
+    pub comment_id: ItemId,
+    pub doc_id: DocId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<String>,
+    pub origin: Origin,
+    pub body: String,
+    pub resolved: bool,
+    pub created_at: Timestamp,
+}
+
+/// Seven durable memory kinds owned by `engramd`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryKind {
+    Fact,
+    Episode,
+    Intent,
+    Skill,
+    Trait,
+    Narrative,
+    Belief,
+}
+
+/// Durable Markdown memory record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MemoryRecord {
+    pub id: MemoryId,
+    pub kind: MemoryKind,
+    pub mind: MindScope,
+    pub content: String,
+    pub source_type: String,
+    pub source_trust: String,
+    pub written_by: String,
+    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<MemoryId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_to: Option<Timestamp>,
+    pub use_count: u32,
+    pub recorded_at: Timestamp,
+    pub revision: u64,
+}
+
+/// Recall search hit returned by BM25 + cue retrieval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MemoryRecallHit {
+    pub memory: MemoryRecord,
+    pub score_micro: u32,
+    pub matched_cues: Vec<String>,
+}
+
+/// Trigger rule stored by `engramd`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TriggerRecord {
+    pub trigger_id: ItemId,
+    pub mind: MindScope,
+    pub cue_pattern: String,
+    pub action: String,
+    pub enabled: bool,
+}
+
+/// Working-self snapshot maintained by `engramd`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkingSelfRecord {
+    pub mind: MindScope,
+    pub summary: String,
+    pub active_day: String,
+    pub revision: u64,
+}
+
+/// Typed RPC requests accepted by `engramd`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "method", rename_all = "snake_case")]
+pub enum EngramRequest {
+    // --- Dual-scope Markdown Documents ---
+    MountList,
+    DocList {
+        query: DocScopeQuery,
+    },
+    DocGet {
+        doc_id: DocId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_workspace: Option<WorkspaceId>,
+    },
+    DocSearch {
+        scope: DocScopeQuery,
+        query: String,
+        limit: u32,
+    },
+    DocCreate {
+        command_id: CommandId,
+        scope: DocumentScope,
+        title: String,
+        markdown_body: String,
+        #[serde(default)]
+        front_matter: BTreeMap<String, String>,
+    },
+    DocEdit {
+        command_id: CommandId,
+        doc_id: DocId,
+        base_revision: u64,
+        old_text: String,
+        new_text: String,
+    },
+    DocUpdate {
+        command_id: CommandId,
+        doc_id: DocId,
+        base_revision: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        markdown_body: String,
+        #[serde(default)]
+        front_matter: BTreeMap<String, String>,
+    },
+    DocMove {
+        command_id: CommandId,
+        doc_id: DocId,
+        base_revision: u64,
+        target_scope: DocumentScope,
+    },
+    DocHistory {
+        doc_id: DocId,
+        limit: u32,
+    },
+    DocRestore {
+        command_id: CommandId,
+        doc_id: DocId,
+        target_revision: u64,
+    },
+    FolderList {
+        workspace_id: WorkspaceId,
+    },
+    FolderCreate {
+        command_id: CommandId,
+        workspace_id: WorkspaceId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_folder_id: Option<FolderId>,
+        name: String,
+        visibility: WorkspaceDocVisibility,
+    },
+    FolderRename {
+        command_id: CommandId,
+        folder_id: FolderId,
+        base_revision: u64,
+        name: String,
+    },
+    DocCommentList {
+        doc_id: DocId,
+    },
+    DocCommentAdd {
+        command_id: CommandId,
+        doc_id: DocId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anchor: Option<String>,
+        body: String,
+    },
+    DocCommentResolve {
+        command_id: CommandId,
+        doc_id: DocId,
+        comment_id: ItemId,
+        resolved: bool,
+    },
+    // --- Durable Memories, Recall, Priming, & Curation ---
+    Remember {
+        command_id: CommandId,
+        kind: MemoryKind,
+        mind: MindScope,
+        content: String,
+        source_type: String,
+        source_trust: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        valid_to: Option<Timestamp>,
+        #[serde(default)]
+        payload: BTreeMap<String, String>,
+    },
+    Recall {
+        query: String,
+        mind: MindScope,
+        #[serde(default)]
+        kinds: Vec<MemoryKind>,
+        limit: u32,
+    },
+    GetMemory {
+        id: MemoryId,
+    },
+    ListMemories {
+        mind: MindScope,
+        #[serde(default)]
+        kinds: Vec<MemoryKind>,
+        limit: u32,
+    },
+    PatchMemory {
+        command_id: CommandId,
+        id: MemoryId,
+        base_revision: u64,
+        content: String,
+    },
+    SupersedeMemory {
+        command_id: CommandId,
+        old_id: MemoryId,
+        new_content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    SetMemoryPinned {
+        command_id: CommandId,
+        id: MemoryId,
+        pinned: bool,
+    },
+    ForgetMemory {
+        command_id: CommandId,
+        id: MemoryId,
+    },
+    RecordSpacedUse {
+        command_id: CommandId,
+        ids: Vec<MemoryId>,
+    },
+    Prime(PrimeRequest),
+    ExportMarkdown {
+        mind: MindScope,
+    },
+    ImportMarkdown {
+        command_id: CommandId,
+        mind: MindScope,
+        toml_markdown_bundle: String,
+    },
+    ListTriggers {
+        mind: MindScope,
+    },
+    RunDream {
+        command_id: CommandId,
+        mind: MindScope,
+    },
+    GetWorkingSelf {
+        mind: MindScope,
+    },
+    GetActiveClock {
+        mind: MindScope,
+    },
+}
+
+/// Typed RPC responses returned by `engramd`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum EngramResponse {
+    Mounts {
+        mounts: Vec<MountDescriptor>,
+    },
+    DocSummaries {
+        docs: Vec<DocSummary>,
+    },
+    Doc {
+        doc: DocRecord,
+    },
+    DocSearchHits {
+        hits: Vec<DocSearchHit>,
+    },
+    DocHistory {
+        entries: Vec<DocRevisionEntry>,
+    },
+    Folders {
+        folders: Vec<DocFolder>,
+    },
+    Folder {
+        folder: DocFolder,
+    },
+    DocComments {
+        comments: Vec<DocComment>,
+    },
+    DocComment {
+        comment: DocComment,
+    },
+    Memory {
+        memory: MemoryRecord,
+    },
+    Memories {
+        memories: Vec<MemoryRecord>,
+    },
+    RecallHits {
+        hits: Vec<MemoryRecallHit>,
+    },
+    Forgotten {
+        id: MemoryId,
+    },
+    SpacedUseRecorded {
+        count: u32,
+    },
+    Prime(PrimeAnswer),
+    MarkdownBundle {
+        bundle: String,
+        record_count: u32,
+    },
+    Triggers {
+        triggers: Vec<TriggerRecord>,
+    },
+    DreamScheduled {
+        mind: MindScope,
+        completed_at: Timestamp,
+    },
+    WorkingSelf {
+        working_self: WorkingSelfRecord,
+    },
+    ActiveClock {
+        mind: MindScope,
+        active_day: String,
+    },
+}
+
+/// Authoritative snapshot payloads emitted by `engramd` subscriptions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EngramSnapshot {
+    Docs {
+        mounts: Vec<MountDescriptor>,
+        folders: Vec<DocFolder>,
+        docs: Vec<DocSummary>,
+    },
+    Memories {
+        mind: MindScope,
+        memories: Vec<MemoryRecord>,
+    },
+}
+
+/// Durable sparse event payloads emitted by `engramd` subscriptions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum EngramEvent {
+    DocUpdated { summary: DocSummary },
+    DocDeleted { doc_id: DocId, scope: DocumentScope },
+    FolderUpdated { folder: DocFolder },
+    DocCommentAdded { comment: DocComment },
+    MemoryUpdated { memory: MemoryRecord },
+    MemoryForgotten { id: MemoryId, mind: MindScope },
+    MountChanged { mount: MountDescriptor },
+}
