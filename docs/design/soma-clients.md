@@ -204,7 +204,11 @@ Combined fit thresholds:
 
 ### 3.8 State Restoration
 
-Persist and restore **focus target**, **scroll offset**, **active filters**, **selected IDs**, and **unsent drafts** keyed by `(local_node_id, workspace_id, object_id)`. Switching workspaces or reconnecting restores each workspace's exact anchor rather than resetting to row 0.
+Keep **view state** separate from **draft storage**:
+- **View state** (`focus target`, `scroll offset`, `active filters`, `selected IDs`): keyed by `(account_id, local_node_id, workspace_id, object_id)`.
+- **Draft storage** (unsent compose text): keyed by `(account_id, host_id, workspace_id, session_id, thread_id)`, where `host_id` records the origin/provenance host for peer work.
+
+Switching accounts on the same local node and workspace never exposes or restores another account's private Lead Agent draft. Switching workspaces or reconnecting restores only the active account's exact anchor and conversation/reply draft rather than resetting to row 0.
 
 ---
 
@@ -290,8 +294,8 @@ Rank authorized jumps by exact scoped ID, title prefix, then recency. Show works
 | Pane / Overlay | Enter via | Focus return on close / `Esc` |
 |---|---|---|
 | **Sidebar / Switcher** | `⌘B` / `Tab` (Desktop), `g` / `Tab` (TUI) | Selecting destination focuses Main; closing drawer/switcher restores invoking button or prior pane & row |
-| **Main / Collection** | `Tab` or destination select | Restores saved selected ID and scroll offset per `(local_node_id, workspace_id, object_id)` |
-| **Inspector / Companion** | `⌥⌘B` / `Tab` / `Return` (Desktop), `i` / `Tab` / `Return` (TUI) | Restores focus to exact invoking row, card, or chat turn in Main |
+| **Main / Collection** | `Tab` or destination select | Restores saved selected ID and scroll offset per `(account_id, local_node_id, workspace_id, object_id)` |
+| **Inspector / Companion** | `⌥⌘B` / `Tab` / `Return` (Desktop), `i` / `Tab` / `Return` (TUI) | If Issue Detail replaced the **Issues companion** (Chat in Main), `Esc` / `< Back` restores the **Issues companion** (scroll and focused row). If opened from focused Board/List in **Main**, returns focus to the exact invoking row/card in **Main** |
 | **Composer (`COMPOSE`)** | `e` / click | `Esc` exits compose without sending and focuses the enclosing thread/session |
 | **Command Palette (`⌘K` / `:`)** | `⌘K` / `:` | `Esc` restores invoking control ID without changing selection |
 | **Approval Review Sheet** | Explicit open from badge / Inbox / `⌘K` / `g a` | Pre-submit `Esc` defers & restores prior pane/draft untouched; post-submit `Esc` hides sheet while keeping pending lock |
@@ -366,18 +370,18 @@ Acknowledge only through the last displayed event. A later update keeps the grou
 
 **Chat-first split view is the default on both Soma Desktop and Soma TUI:**
 - **Main pane:** Private **Lead Agent Chat** (with optional scheduled *Check-in* clock, off by default, and running-issues strip).
-- **Companion pane (right):** Shared **Issues** list or **Overview** (description injected into runs, status, priority, dates, progress bar, resources including **Engram Vaults** and **Circle** policies, and newest-first Activity feed).
-- **Focused Board/List mode:** Toggling to **Board** or **List** puts Board/List in the **Main** pane for focused work. Opening an **Issue Detail** **replaces the companion pane** — **never requiring a fourth pane**.
+- **Companion pane (right):** Shared **Issues List**, **Issues Board** (single lane with neighbor counts at `360 pt` / `42` cells), or **Overview** (description injected into runs, status, priority, dates, progress bar, resources including **Engram Vaults** and **Circle** policies, and newest-first Activity feed). Pressing `v` inside the **Issues companion** toggles List ↔ Board **in place inside the Companion pane** without displacing Chat.
+- **Focused Board/List mode vs. companion toggle:** Explicitly expanding/opening **focused Board/List** (separate from pressing `v` in the companion) moves Board/List into the **Main** pane for full-width work. Opening an **Issue Detail** **replaces the companion pane** — **never requiring a fourth pane**. Closing Issue Detail with `Esc` / `< Back` restores the **Issues companion** (its scroll offset and focused row) when Chat is in Main, or returns focus to the invoking row/card in **Main** when opened from focused Board/List.
 - **Narrow viewports:** Stack vertically / switch in place (`Chat | Issues | Overview`) with explicit `< Back` controls.
-- **Preserved state:** Switching between `Chat`, `Issues`, `Board`, `List`, and `Overview` preserves the unsent **draft**, **selection**, **active filters**, and **scroll offset**.
+- **Preserved state:** Switching between `Chat`, `Issues` (List/Board), focused `Board/List`, and `Overview` preserves the active account's unsent **draft** (keyed by `(account_id, host_id, workspace_id, session_id, thread_id)`, including origin for peer work), **selection**, **active filters**, and **scroll offset**.
 - **Progress formula:** `done / (total − closed)` rounded down (100% strictly means every in-scope issue is done). When `total − closed == 0`, omit progress rather than dividing by zero. Project status stays independent from issue statuses.
 
 | Property | Soma Desktop (GPUI) | Soma TUI (Ratatui) |
 |---|---|---|
-| Layout | `≥ 1014 pt`: Sidebar · Chat (Main) · Issues or Overview (Companion). Switching to Board/List moves it to Main; Issue Detail replaces Companion. `653–1013 pt`: Sidebar · in-place switcher w/ `< Back` | `120×36`: Sidebar (`22`) · Chat (Main, `54`) · Issues or Overview (Companion, `42`). Board/List takes Main; Issue Detail replaces Companion. `< 120×36`: picker → stacked views w/ explicit `Esc` Back |
+| Layout | `≥ 1014 pt`: Sidebar · Chat (Main) · Issues (List or single-lane Board) or Overview (Companion). Pressing `v` in Companion toggles List ↔ Board beside Chat; entering focused Board/List moves it to Main. Issue Detail replaces Companion. `653–1013 pt`: Sidebar · in-place switcher w/ `< Back` | `120×36`: Sidebar (`22`) · Chat (Main, `54`) · Issues (List or 1-lane Board w/ neighbor counts) or Overview (Companion, `42`). Pressing `v` in Companion keeps Chat in Main; focused Board/List takes Main. Issue Detail replaces Companion. `< 120×36`: picker → stacked views w/ explicit `Esc` Back |
 | Entry | Sidebar Pinned/All Projects, `g p`, or `⌘K` | Navigation picker, `g p`, or `:project <name>` |
-| Primary action | Message Lead Agent in Chat, switch to Issues/Overview/Board/List, or open an issue | Same via `Tab` (wide), `Chat \| Issues \| Overview` switcher, and `v` inside Issues |
-| Exit / Focus return | Restores draft, selected issue/filter, and scroll per `(local_node_id, workspace_id, project_id)` | Same |
+| Primary action | Message Lead Agent in Chat, toggle Issues (List/Board) or Overview in Companion, enter focused Board/List, or open an issue | Same via `Tab` (wide), `Chat \| Issues \| Overview` switcher, and `v` |
+| Exit / Focus return | View state restores per `(account_id, local_node_id, workspace_id, project_id)`; private drafts restore strictly per `(account_id, host_id, workspace_id, session_id, thread_id)`. `Esc` / `< Back` from Issue Detail restores the replaced Issues companion (or Main row if opened from focused Board/List) | Same |
 | Loading / Empty / Denied / Offline | Shared rules; empty filtered Issues offers `Clear filters` as primary button | Shared rules with `[NO MATCHES] Clear filters (x)` |
 
 ### 6.4 Board and List
@@ -595,7 +599,7 @@ Math: 232 (sidebar) + 1 (divider) + 846 (collection) + 1 (divider) + 360 (inspec
       48 (toolbar) + 852 (content) = 900 pt tall.
 ```
 
-*(Default Project view opens **private Lead Agent Chat** in the `846 pt` Main pane with shared **Issues** or **Overview** in the `360 pt` Companion pane. Switching to Board/List moves Board/List to Main; opening Issue Detail replaces Companion — never a 4th pane.)*
+*(Default Project view opens **private Lead Agent Chat** in the `846 pt` Main pane with shared **Issues** (List or Board) or **Overview** in the `360 pt` Companion pane. Pressing `v` inside Companion toggles List ↔ Board alongside Chat; explicitly entering focused Board/List moves it to Main, where Issue Detail replaces Companion — never a 4th pane.)*
 
 ### 9.2 Soma Desktop — `800 × 600 pt` (2-pane in-place detail)
 
@@ -673,7 +677,7 @@ Sections:
 Divider and bar lines are exact **60** display columns. Focus (`>`) sits at col 0 and selection (`*`) at col 1 (`>*Thread (2)`).
 
 ```text
-local/oos  OOS-4 [in_progress]  Kit        [COMPACT | Local]
+local/oos  OOS-4 [in_progress]  Kit       [BROWSE | COMPACT]
 ------------------------------------------------------------
 Apple-grade native design & interaction spec
 for Soma Desktop (GPUI) and Soma TUI (Ratatui).
@@ -693,9 +697,9 @@ for Soma Desktop (GPUI) and Soma TUI (Ratatui).
 
 1. **Grouped notification:** Open `Inbox`, confirm multiple updates for one issue are grouped into one row with an unread marker. Toggle read/unread explicitly, open the issue, then press `Esc`/Back.
    - *Assert:* Focus and scroll return to the exact same grouped Inbox row; no unrelated row was marked read.
-2. **Project Chat-first → Issues → Board switch:** Open project `soma`. Confirm **private Lead Agent Chat** opens in the Main pane with shared **Issues** or **Overview** alongside (never a 4th pane). Type a partial draft in Chat, **enter the Issues view**, apply a filter, select a staged child issue, and press `v`.
-   - *Assert:* Lanes follow project-defined workflow order; active filter and selected child ID remain selected across the switch; returning to Chat preserves the unsent draft and scroll offset.
-   - **Soma TUI at `120×36`** — Switch List → Board inside Issues with the inspector open. Verify the same selected child and active filter, one lane with neighbor counts in the 54-cell Collection, and both dividers fixed at columns 23 and 78 (one-based). The sidebar and inspector remain 22 and 42 cells wide. With two or more workflow statuses and no reserved gutters, resize to `122×36` then `123×36`. Expect one lane at 56 cells and two at 57.
+2. **Project Chat-first → Companion toggle → Focused Board/List switch:** Open project `soma`. Confirm **private Lead Agent Chat** opens in the Main pane with shared **Issues** (List/Board) or **Overview** alongside (never a 4th pane). Type a partial draft in Chat, focus the **Issues companion**, and press `v` to toggle List ↔ Board **beside Chat**. Then explicitly **enter focused Board/List** in Main, apply a filter, select a staged child issue, and press `v` again.
+   - *Assert:* Pressing `v` inside the companion toggles List ↔ Board in place (single lane with neighbor counts in the `42`-cell TUI companion) without displacing Chat. In focused Board/List, lanes follow project-defined workflow order, and active filter and selected child ID remain selected across the switch. Opening Issue Detail from the companion and pressing `Esc` / `< Back` restores the replaced **Issues companion** (scroll and focused row); opening from focused Board/List returns to **Main**. Returning to Chat preserves the active account's unsent draft and scroll offset.
+   - **Soma TUI at `120×36`** — Test both transitions with the inspector/companion open: first press `v` inside the `42`-cell Issues companion beside Chat (single lane with neighbor counts, Chat stays in Main), then enter focused Issues in Main and switch List → Board with the inspector open. Verify the same selected child and active filter, one lane with neighbor counts in the 54-cell Collection, and both dividers fixed at columns 23 and 78 (one-based). The sidebar and inspector remain 22 and 42 cells wide. With two or more workflow statuses and no reserved gutters, resize to `122×36` then `123×36`. Expect one lane at 56 cells and two at 57.
 3. **Move selected child:** Press `m` (or drag in Soma Desktop) on the selected child toward a status that triggers a run.
    - *Assert:* A run-start warning appears before committing; cancelling with `Esc` causes zero unintended dispatches.
 4. **Live run log & scroll-back:** Start or inspect a live run log at the tail (`[FOLLOW]`). Scroll up by ≥ 3 lines while new events arrive.
@@ -737,7 +741,7 @@ Use a disposable workspace on the local node with one federated peer provenance 
 |---|---|---|
 | Desktop fit | At default text size resize through `1014`, `1013`, `653`, and `652 pt`, then back. Repeat at 200% text with VoiceOver. | At default size show three, two, two, and one docked panes respectively. Preserve the same issue, draft, and focus. At large text reflow before clipping. VoiceOver reads node, title, state, and actions in order. |
 | Terminal fit | Resize `140×20 → 100×40 → 120×36 → 122×36 → 123×36 → 50×12` while editing a draft containing `東京`, a combining accent, and a family emoji. | Compact → Standard → Wide (1 lane → 1 lane → 2 lanes) → Undersized. Return to `80×24` with identical draft bytes, intact glyphs, and zero sends. |
-| Scope & cache isolation | Open a matching key from peer provenance while a local reply is unsent. Revoke access (`VisibilityRevoked`) to a Vault doc and local issue. | No draft or selection crosses targets. Revoked view immediately purges cached details, outline, and drafts. |
+| Scope & cache isolation | Open a matching key from peer provenance while a local reply is unsent. Leave a private Lead Agent draft in project `P`, then open `P` under another account on the same local node and workspace. Revoke access (`VisibilityRevoked`) to a Vault doc and local issue. | No draft or selection crosses targets or accounts (each account sees only its own conversation/reply draft, keyed with origin for peer work). Revoked view immediately purges cached details, outline, and drafts. |
 | Node lifecycle & peer loss | Disconnect the federated peer while editing locally; then drop/reconnect the local `soma` socket during active run streaming. | Peer loss leaves all local work usable. Local drop shows reconnect banner with zero duplicate spawn and zero silent mutation replay. |
 | Stream pressure | Feed 100 events per second for 60 seconds while scrolling back and invoking search 20 times. Repeat with a test history cap of 500 events to force eviction. | Preserve the reading anchor or show an explicit history boundary. Record peak buffered events and input-to-paint time. At least 19 of 20 search invocations paint within 100 ms on the recorded machine. |
 | Decision race | Change scope or expire a request after review opens. Hold `Return` through the change, then disconnect during a fresh decision. | Stale confirmation records zero decisions. A held key never activates `Confirm`. Reconnect shows the authoritative outcome before any retry. |
