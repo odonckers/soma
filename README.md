@@ -22,7 +22,12 @@ Soma is an open-source, self-hostable multi-agent operating system built in Rust
 | Path | Purpose |
 | --- | --- |
 | `apps/raybot` | TypeScript Raycast extension (outside Cargo workspace members) |
+| `docs/design` | Design and interaction specifications |
 | `docs/legacy` | Reference specs, wire schemas, and architecture docs audited from the 8 legacy repositories |
+
+## Design Specifications
+
+- [Oxi & Pulse Design and Interaction Specification](docs/design/oxi-pulse.md) — canonical Phase 3 visual, layout, keyboard, and verification contract for Oxi (GPUI) and Pulse (Ratatui).
 
 ## Quickstart
 
