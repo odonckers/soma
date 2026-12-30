@@ -1,5 +1,13 @@
 # Onboarding, Memory Ownership & Authorized Bot Discovery Specification
 
+| Field | Value |
+| --- | --- |
+| **Spec ID** | `SOMA-SPEC-ONBOARDING` |
+| **Version** | `1.0.0` |
+| **Status** | Living Specification |
+| **Governing ADRs** | [ADR-0003](../adr/0003-synapse-open-wire-protocol.md), [ADR-0005](../adr/0005-engram-dual-scope-documents-and-vaults.md), [ADR-0006](../adr/0006-circles-vaults-obo-federated-authorization.md), [ADR-0007](../adr/0007-apple-first-local-node-and-tailscale-networking.md), [ADR-0008](../adr/0008-cognitect-adrs-and-openid-living-specifications.md), [ADR-0009](../adr/0009-glass-box-xdg-and-zero-friction-ux.md) |
+| **Normative References** | RFC 2119, RFC 8174, RFC 9266, [`.ael/system.k`](../../.ael/system.k), [authorization.md](authorization.md), [synapse.md](../protocol/synapse.md), [soma-clients.md](../design/soma-clients.md) |
+
 This document specifies how a human joins a **personal**, **family**, or **organization** Soma stack, immediately receives transparent ownership and access over their authorized **Engram** Vaults and memory, and discovers a live **catalog of authorized bots, teams/squads, workspaces, and Spaces**—all strictly over **Synapse** (`synapse`) with zero client-only state or out-of-band endpoints.
 
 > **Status:** Canonical architecture specification for `OOS-25`. Reconciles [authorization.md](authorization.md), [synapse.md](../protocol/synapse.md), [soma-clients.md](../design/soma-clients.md), and the Rust wire/daemon implementations in `crates/synapse`, `crates/somad`, and `crates/engram`. Aligns with `OOS-24` (`docs/architecture/profiles-spaces.md`, pending on `main`).
@@ -38,6 +46,10 @@ This document specifies how a human joins a **personal**, **family**, or **organ
   - [6.3 Disconnected Clients & Loss-of-Freshness Rules](#63-disconnected-clients--loss-of-freshness-rules)
 - [7. Security & Threat Review](#7-security--threat-review)
 - [8. Conformance & Future Runtime Verification Matrix](#8-conformance--future-runtime-verification-matrix)
+
+## Requirements Notation
+
+The key words **"MUST"**, **"MUST NOT"**, **"REQUIRED"**, **"SHALL"**, **"SHALL NOT"**, **"SHOULD"**, **"SHOULD NOT"**, **"RECOMMENDED"**, **"NOT RECOMMENDED"**, **"MAY"**, and **"OPTIONAL"** in this document are to be interpreted as described in BCP 14 (RFC 2119, RFC 8174) when, and only when, they appear in all capitals, as shown here.
 
 ---
 
@@ -99,8 +111,8 @@ flowchart LR
 
 On a personal machine, the user runs zero manual configuration or path wiring:
 
-1. **Attach or Start Local Node:** Soma Desktop probes `<state_dir>/run/somad.sock` (`0600`). If a compatible node responds, it attaches (`ExternalService`, never stopped on quit); on confirmed absence under `SpawnLock` (`<state_dir>/run/desktop-spawn.lock`), it spawns bundled `soma up` (`DesktopManaged`), which supervises embedded `engramd` (`apps/desktop/src/node.rs`).
-2. **Deterministic Policy Compilation:** `somad` loads `<state_dir>/owner.json` (`0600`, stable UUIDv7 `owner_id` bound to OS `euid`) and compiles `mode = "personal"` into the exact same policy AST used by `standard` and `organization` ([authorization.md](authorization.md) §2.3):
+1. **Attach or Start Local Node:** Soma Desktop probes `$XDG_RUNTIME_DIR/soma/somad.sock` (fallback `0700` `~/.local/state/soma/run/somad.sock` on macOS when `XDG_RUNTIME_DIR` is unset; never `~/Library/Application Support/Soma`). If a compatible node responds, it attaches (`ExternalService`, never stopped on quit); on confirmed absence under `SpawnLock` (`desktop-spawn.lock` in the same runtime dir), it spawns bundled `soma up` (`DesktopManaged`), which supervises embedded `engramd` (`apps/desktop/src/node.rs`).
+2. **Deterministic Policy Compilation & Glass-Box XDG Sync:** `somad` loads `$XDG_STATE_HOME/soma/owner.json` (default `~/.local/state/soma/owner.json`, `0600`, stable UUIDv7 `owner_id` bound to OS `euid`) and syncs open-format TOML/Markdown/JSONL under `~/.config/soma`, `~/.local/share/soma`, `~/.local/state/soma`, and disposable `~/.cache/soma` (`ADR-0009`). It compiles `mode = "personal"` into the exact same policy AST used by `standard` and `organization` ([authorization.md](authorization.md) §2.3):
    - `circle:owner = { members = ["human:owner"] }`
    - `grants.bot`: `circle:owner` → all non-`internal` local bots at `tier = "approve"`
    - `grants.vault`: `circle:owner` → all local vaults at `{read, prime, write, admin}` (still clamped by `read_only = true` in `engramd`)
@@ -691,7 +703,8 @@ When a client loses connectivity to its local `somad` (or a peer host disconnect
 
 ---
 
-## 7. Security & Threat Review
+<a id="7-security--threat-review"></a>
+## 7. Security Considerations & Threat Review
 
 | Threat | Mitigation in This Spec |
 | --- | --- |

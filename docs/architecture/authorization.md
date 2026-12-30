@@ -1,5 +1,13 @@
 # Circles, Vaults & Federated Authorization Specification
 
+| Field | Value |
+| --- | --- |
+| **Spec ID** | `SOMA-SPEC-AUTHZ` |
+| **Version** | `1.0.0` |
+| **Status** | Living Specification |
+| **Governing ADRs** | [ADR-0005](../adr/0005-engram-dual-scope-documents-and-vaults.md), [ADR-0006](../adr/0006-circles-vaults-obo-federated-authorization.md), [ADR-0008](../adr/0008-cognitect-adrs-and-openid-living-specifications.md), [ADR-0009](../adr/0009-glass-box-xdg-and-zero-friction-ux.md) |
+| **Normative References** | RFC 2119, RFC 8174, [`.ael/system.k`](../../.ael/system.k), [synapse.md](../protocol/synapse.md), [onboarding-discovery.md](onboarding-discovery.md) |
+
 This document defines Soma's unified authorization, memory-scoping, and cross-stack federation model. It enables a single self-hostable stack—**Soma Node** (`soma` / `somad`) and **Engram** (`engram` / `engramd`)—to scale from **personal** workstations to **families** and **organizations** with deny-by-default security and zero runtime backdoors.
 
 > **Status:** Canonical architecture specification feeding into `OOS-6` (`somad` TOML authorization topology) and `OOS-8` (`engramd` Vault storage, recall, and priming enforcement). Internal crate names (`crates/somad`, `crates/engram`, `crates/synapse`) are referenced for implementation clarity; user-facing and CLI terminology uses **Soma Node** (`soma`) and **Engram** (`engram`).
@@ -42,6 +50,11 @@ This document defines Soma's unified authorization, memory-scoping, and cross-st
   - [6.3 Formal Invariant Catalog (`INV-AUTH-01` – `INV-AUTH-10`)](#63-formal-invariant-catalog-inv-auth-01--inv-auth-10)
   - [6.4 Ready-to-Encode `.ael/system.k` Specification](#64-ready-to-encode-aelsystemk-specification)
 - [7. Conformance & Verification Matrix](#7-conformance--verification-matrix)
+- [8. Security Considerations](#8-security-considerations)
+
+## Requirements Notation
+
+The key words **"MUST"**, **"MUST NOT"**, **"REQUIRED"**, **"SHALL"**, **"SHALL NOT"**, **"SHOULD"**, **"SHOULD NOT"**, **"RECOMMENDED"**, **"NOT RECOMMENDED"**, **"MAY"**, and **"OPTIONAL"** in this document are to be interpreted as described in BCP 14 (RFC 2119, RFC 8174) when, and only when, they appear in all capitals, as shown here.
 
 ---
 
@@ -195,7 +208,21 @@ Minds are **never merged on disk**; priming slices each authorized vault within 
 
 ## 2. Concrete TOML Configuration Schema & Progressive Topologies
 
-Both daemons use `schema_version = 1` and validate all UUIDs, Circle DAG acyclicity (depth `<= 8`), and unknown fields at startup and hot-reload.
+Both daemons use `schema_version = 1` and validate all UUIDs, Circle DAG acyclicity (depth `<= 8`), and unknown fields (`deny_unknown_fields`) at startup and hot-reload.
+
+### Canonical XDG Storage Layout (`ADR-0009`)
+
+On all Unix platforms—**including macOS** (never `~/Library/Application Support/Soma`)—Soma MUST store open-format configuration, data, state, caches, and runtime sockets under standard XDG Base Directory paths:
+
+| Variable | Default (Linux & macOS) | Contents |
+| --- | --- | --- |
+| `$XDG_CONFIG_HOME/soma` | `~/.config/soma` | `somad.toml`, `engram.toml`, Profiles, Spaces, policies (TOML) |
+| `$XDG_DATA_HOME/soma` | `~/.local/share/soma` | Engram Markdown Vaults, memories, `workspace_docs` |
+| `$XDG_STATE_HOME/soma` | `~/.local/state/soma` | `owner.json` (`0600`), clocks, working-self state, audit logs (JSONL) |
+| `$XDG_CACHE_HOME/soma` | `~/.cache/soma` | Disposable rebuildable search/priming indexes |
+| `$XDG_RUNTIME_DIR/soma` | `0700` `~/.local/state/soma/run` (fallback when unset) | Unix sockets (`somad.sock`), spawn locks (`desktop-spawn.lock`) |
+
+Private keys and secrets MUST remain owner-only (`0600`) or use OS Keychain references.
 
 ### 2.1 `somad.toml` Field-Level Schema
 
@@ -1064,3 +1091,12 @@ atomic_revocation_fail_closed = ael.Invariant("atomic_revocation_fail_closed") {
 | `OOS-15` (this spec PR) | `docs/architecture/authorization.md` + `README.md` | `git diff --check`, relative link & GFM anchor verification, Python `tomllib.loads()` on all 6 TOML examples, UUID validity & acyclic `[circles]` DAG check, `cargo fmt`/`clippy`/`check`/`test` green. |
 | `OOS-6` (`somad`) | TOML loader, `mode = "personal"` compiler, Circle DAG validator, OBO evaluator, hop/worker guards, `ScopeAssertion` Ed25519 minter, `PeerTls` bilateral grants, atomic revocation ledger. | Bind and pass `INV-AUTH-01`, `INV-AUTH-02`, `INV-AUTH-05`, `INV-AUTH-07`, `INV-AUTH-08`, `INV-AUTH-09`, `INV-AUTH-10`; run `ael check --yes --strict`. |
 | `OOS-8` (`engramd`) | `[vaults]` loader, `ScopeAssertion` verifier, 4-stage `admit_record` index filter, `O_NOFOLLOW` mount confinement, taint/secret scanner, per-audience dreaming, `ApprovalAttestation` promotion gate. | Bind and pass `INV-AUTH-01`, `INV-AUTH-03`, `INV-AUTH-04`, `INV-AUTH-05`, `INV-AUTH-06`, `INV-AUTH-10`; run `ael check --yes --strict`. |
+
+---
+
+## 8. Security Considerations
+
+- **Deny-by-Default & Fail-Closed Validation:** Unknown TOML fields, invalid UUIDs, cyclic `[circles]` DAGs, expired assertions, and uncertain revocation `fsync` states MUST fail closed.
+- **Monotonic OBO Attenuation:** No caller, bot, worker, or peer grant MAY widen effective authority beyond `actor ∩ delegators ∩ viewers ∩ peer_ceiling`.
+- **Single-Owner State & Revocation Floor:** `somad` MUST remain the sole owner of principals, Circles, and peer grants; `engramd` MUST persist its `min_policy_generation` floor before revocation completes.
+- **Detailed Threat Model:** Specific attack surfaces, trust boundaries (`TB-1`–`TB-4`), and `.ael/` invariant bindings are enumerated in [Section 6](#6-threat-model--ael-invariants).

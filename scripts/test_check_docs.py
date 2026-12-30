@@ -1,0 +1,329 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+from check_docs import LIVING_SPECS, validate_repo
+
+
+def _write(root: Path, rel: str, content: str) -> None:
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+
+
+def _make_valid_repo(root: Path) -> None:
+    _write(root, "README.md", "# Repo\n\nSee [ADRs](docs/adr/README.md).\n")
+    _write(root, "DESIGN.md", "# Design\n")
+    _write(root, ".ael/system.k", "# cites ADR-0001\n")
+    _write(root, "docs/adr/TEMPLATE.md", "# Template\n")
+    _write(
+        root,
+        "docs/adr/README.md",
+        "# ADRs\n\n## Active ADRs\n\n- [ADR-0001](0001-initial.md)\n\n"
+        "## Superseded / Deprecated ADRs\n\nNone.\n",
+    )
+    _write(
+        root,
+        "docs/adr/0001-initial.md",
+        """---
+id: ADR-0001
+title: Initial Decision
+status: accepted # proposed | accepted | deprecated | superseded
+date: 2026-12-30
+supersedes: []
+superseded_by: null
+affects:
+  - .ael/system.k
+  - docs/protocol/synapse.md
+  - docs/architecture/authorization.md
+  - docs/architecture/onboarding-discovery.md
+  - docs/design/soma-clients.md
+---
+
+# ADR-0001: Initial Decision
+
+## Status
+
+Accepted.
+
+## Context
+
+Context text.
+
+## Decision
+
+Decision text.
+
+## Consequences
+
+Consequences text.
+""",
+    )
+    for idx, rel in enumerate(LIVING_SPECS, start=1):
+        _write(
+            root,
+            rel,
+            f"""# Spec {idx}
+
+| Field | Value |
+| --- | --- |
+| **Spec ID** | `SOMA-SPEC-{idx}` |
+| **Version** | `1.0.0` |
+| **Status** | Living Specification |
+| **Governing ADRs** | [ADR-0001]({"../" * (rel.count("/") - 1)}adr/0001-initial.md) |
+| **Normative References** | RFC 2119, RFC 8174 |
+
+## Requirements Notation
+
+MUST and MUST NOT follow RFC 2119.
+
+## 1. Overview
+
+Overview.
+
+## 2. Conformance Matrix
+
+Matrix.
+
+## 3. Security Considerations
+
+Security.
+""",
+        )
+
+
+class CheckDocsTests(unittest.TestCase):
+    def test_real_repo_passes(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        self.assertEqual(validate_repo(repo_root), [])
+
+    def test_fixture_happy_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_valid_repo(root)
+            self.assertEqual(validate_repo(root), [])
+
+    def test_missing_and_unknown_frontmatter_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_valid_repo(root)
+            _write(
+                root,
+                "docs/adr/0001-initial.md",
+                """---
+id: ADR-0001
+title: Initial
+status: accepted
+date: 2026-12-30
+extra_key: oops
+---
+
+# ADR-0001: Initial
+
+## Status
+Accepted.
+## Context
+C.
+## Decision
+D.
+## Consequences
+E.
+""",
+            )
+            errs = "\n".join(validate_repo(root))
+            self.assertIn("missing frontmatter keys", errs)
+            self.assertIn("unknown frontmatter keys", errs)
+
+    def test_sequence_gap_and_id_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_valid_repo(root)
+            _write(
+                root,
+                "docs/adr/0003-gap.md",
+                """---
+id: ADR-0002
+title: Gap
+status: accepted
+date: 2026-12-30
+supersedes: []
+superseded_by: null
+affects:
+  - README.md
+---
+
+# ADR-0003: Gap
+
+## Status
+Accepted.
+## Context
+C.
+## Decision
+D.
+## Consequences
+E.
+""",
+            )
+            errs = "\n".join(validate_repo(root))
+            self.assertIn("does not match filename", errs)
+            self.assertIn("contiguous starting at 0001", errs)
+
+    def test_bidirectional_supersession_and_banner(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_valid_repo(root)
+            _write(
+                root,
+                "docs/adr/0001-initial.md",
+                """---
+id: ADR-0001
+title: Initial
+status: superseded
+date: 2026-12-30
+supersedes: []
+superseded_by: ADR-0002
+affects:
+  - .ael/system.k
+---
+
+# ADR-0001: Initial
+
+> [!WARNING]
+> SUPERSEDED by ADR-0002 — Do not implement from this record.
+
+## Status
+Superseded.
+## Context
+C.
+## Decision
+D.
+## Consequences
+E.
+""",
+            )
+            _write(
+                root,
+                "docs/adr/0002-next.md",
+                """---
+id: ADR-0002
+title: Next
+status: accepted
+date: 2026-12-30
+supersedes:
+  - ADR-0001
+superseded_by: null
+affects:
+  - .ael/system.k
+  - docs/protocol/synapse.md
+  - docs/architecture/authorization.md
+  - docs/architecture/onboarding-discovery.md
+  - docs/design/soma-clients.md
+---
+
+# ADR-0002: Next
+
+## Status
+Accepted.
+## Context
+C.
+## Decision
+D.
+## Consequences
+E.
+""",
+            )
+            # Missing README move and spec update -> should fail cleanly
+            errs = "\n".join(validate_repo(root))
+            self.assertIn("superseded ADR-0001", errs)
+            self.assertIn("cannot cite superseded 'ADR-0001'", errs)
+
+            # Fix README, .ael, and living specs -> must pass
+            _write(root, ".ael/system.k", "# cites ADR-0002\n")
+            _write(
+                root,
+                "docs/adr/README.md",
+                "# ADRs\n\n## Active ADRs\n\n- [ADR-0002](0002-next.md)\n\n"
+                "## Superseded / Deprecated ADRs\n\n- [ADR-0001](0001-initial.md) (superseded by ADR-0002)\n",
+            )
+            for idx, rel in enumerate(LIVING_SPECS, start=1):
+                p = root / rel
+                p.write_text(
+                    p.read_text(encoding="utf-8")
+                    .replace("ADR-0001", "ADR-0002")
+                    .replace("0001-initial.md", "0002-next.md"),
+                    encoding="utf-8",
+                )
+            self.assertEqual(validate_repo(root), [])
+
+    def test_one_way_supersession_and_stale_banner_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_valid_repo(root)
+            _write(
+                root,
+                "docs/adr/0002-next.md",
+                """---
+id: ADR-0002
+title: Next
+status: accepted
+date: 2026-12-30
+supersedes:
+  - ADR-0001
+superseded_by: null
+affects:
+  - README.md
+---
+
+# ADR-0002: Next
+
+> [!WARNING] SUPERSEDED by ADR-9999 — Do not implement from this record.
+
+## Status
+Accepted.
+## Context
+C.
+## Decision
+D.
+## Consequences
+E.
+""",
+            )
+            errs = "\n".join(validate_repo(root))
+            self.assertIn("must have status: superseded and superseded_by: ADR-0002", errs)
+            self.assertIn("must not carry a SUPERSEDED warning banner", errs)
+
+    def test_affects_traversal_and_nonexistent_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_valid_repo(root)
+            p = root / "docs/adr/0001-initial.md"
+            p.write_text(
+                p.read_text(encoding="utf-8").replace(
+                    "  - .ael/system.k\n",
+                    "  - ../escape.md\n  - missing/file.md\n",
+                ),
+                encoding="utf-8",
+            )
+            errs = "\n".join(validate_repo(root))
+            self.assertIn("invalid affects path '../escape.md'", errs)
+            self.assertIn("affects path does not exist: 'missing/file.md'", errs)
+
+    def test_broken_anchor_and_non_contiguous_spec_sections(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_valid_repo(root)
+            p = root / "docs/protocol/synapse.md"
+            p.write_text(
+                p.read_text(encoding="utf-8").replace(
+                    "## 3. Security Considerations",
+                    "## 4. Security Considerations\n\nSee [bad](#does-not-exist).",
+                ),
+                encoding="utf-8",
+            )
+            errs = "\n".join(validate_repo(root))
+            self.assertIn("must be contiguous", errs)
+            self.assertIn("broken anchor '#does-not-exist'", errs)
+
+
+if __name__ == "__main__":
+    unittest.main()

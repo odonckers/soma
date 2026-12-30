@@ -292,7 +292,7 @@ raybot = ael.Component("raybot") {
 
 ci_tooling = ael.Component("ci_tooling") {
     title = "CI Architecture Boundary Checks"
-    statement = "Cargo metadata dependency-graph checker enforcing workspace boundaries that AST import checks alone miss (such as direct Cargo.toml path dependencies and fully-qualified references)."
+    statement = "Cargo metadata dependency-graph and docs governance checkers enforcing workspace boundaries and ADR/living-spec integrity (ADR-0002, ADR-0008)."
     runtime = "python_cli"
     preserves = [ref.invariant("synapse_domain_split")]
 }
@@ -358,7 +358,7 @@ external_harness = ael.Interface("external_harness") {
 
 unsafe_code_forbidden = ael.Invariant("unsafe_code_forbidden") {
     title = "No unsafe Rust code"
-    statement = "All Rust workspace crates forbid unsafe code via `[workspace.lints.rust] unsafe_code = \"forbid\"`."
+    statement = "All Rust workspace crates forbid unsafe code via `[workspace.lints.rust] unsafe_code = \"forbid\"` (ADR-0001)."
     category = "safety"
     scope = [
         ref.component("synapse"),
@@ -374,7 +374,7 @@ unsafe_code_forbidden = ael.Invariant("unsafe_code_forbidden") {
 
 synapse_domain_split = ael.Invariant("synapse_domain_split") {
     title = "Clean somad vs. engram wire ownership"
-    statement = "Live orchestration operations belong exclusively to somad (synapse_somad); durable Markdown memory, recall, priming, and dual-scope Documents (mounted directories and workspace-specific documents) belong exclusively to engramd (synapse_engram)."
+    statement = "Live orchestration belongs exclusively to somad (synapse_somad); durable Markdown memory, recall, priming, and dual-scope Documents belong exclusively to engramd (synapse_engram) (ADR-0003, ADR-0005)."
     category = "consistency"
     scope = [
         ref.interface("synapse_somad"),
@@ -386,7 +386,7 @@ synapse_domain_split = ael.Invariant("synapse_domain_split") {
 
 workspace_doc_isolation = ael.Invariant("workspace_doc_isolation") {
     title = "Workspace document visibility isolation"
-    statement = "Workspace-specific documents are strictly scoped to their owning workspace and never leak across workspaces, while always-accessible mounted directories remain globally readable across workspaces."
+    statement = "Workspace-specific documents are strictly scoped to their owning workspace while mounted directories remain globally readable across authorized workspaces (ADR-0005)."
     category = "consistency"
     scope = [
         ref.component("engram"),
@@ -473,7 +473,7 @@ per_audience_consolidation = ael.Invariant("per_audience_consolidation") {
 synapse_wire_ownership = ael.Decision("synapse_wire_ownership") {
     title = "Split Synapse wire ownership between somad and engram"
     statement = "Expose all client-facing capabilities over Synapse, cleanly partitioned between somad (live orchestration) and engramd (durable memory, recall, priming, docs)."
-    rationale = "Keeps live orchestration and durable Markdown knowledge independently replaceable and lets third-party clients or servers target either contract cleanly."
+    rationale = "See ADR-0003, ADR-0004, ADR-0005, and ADR-0009."
     rejected_alternatives = {
         monolithic_daemon = "Couples durable Markdown memory indexing and priming lifecycle directly to live orchestration restarts and locks."
     }
@@ -491,7 +491,7 @@ synapse_wire_ownership = ael.Decision("synapse_wire_ownership") {
 client_sdk_boundary = ael.Decision("client_sdk_boundary") {
     title = "Clients depend only on soma-client and Synapse"
     statement = "apps/desktop (soma-desktop), apps/tui (soma-tui), and apps/raybot consume soma-client and/or Synapse wire contracts and never depend on somad, engram, or harness internals."
-    rationale = "Prevents UI crates from coupling to daemon internals and keeps replacement clients viable over the published open wire protocol."
+    rationale = "See ADR-0003 and ADR-0004."
     rejected_alternatives = {
         in_process_daemon_link = "Lets GUI/TUI apps reach into somad state directly, breaking remote multi-host federation and client replaceability."
     }
@@ -508,7 +508,7 @@ client_sdk_boundary = ael.Decision("client_sdk_boundary") {
 somad_engram_isolation = ael.Decision("somad_engram_isolation") {
     title = "somad talks to engram only via engram-client"
     statement = "somad communicates with engramd exclusively through the engram-client Rust SDK over Synapse."
-    rationale = "Preserves engramd as a standalone service and prevents cross-daemon storage or locking leaks between orchestration and memory."
+    rationale = "See ADR-0003 and ADR-0005."
     rejected_alternatives = {
         direct_engram_crate_dep = "Allows somad to bypass Synapse contracts and couple directly to engram's on-disk Markdown store layout."
     }
@@ -523,7 +523,7 @@ somad_engram_isolation = ael.Decision("somad_engram_isolation") {
 external_harness_boundary = ael.Decision("external_harness_boundary") {
     title = "External harnesses first behind a uniform contract"
     statement = "Wrap external harnesses behind the external_harness trait/protocol first; keep heme isolated until it plugs into somad through that same contract."
-    rationale = "Avoids coupling somad to a single custom agent loop before the uniform harness contract is proven against external harnesses."
+    rationale = "See ADR-0001 and ADR-0003."
     rejected_alternatives = {
         hardwire_heme_into_somad = "Locks somad's scheduler to heme internals and delays supporting Antigravity, Codex, Claude Code, OpenCode, and Mistral Vibe."
     }
@@ -537,7 +537,7 @@ external_harness_boundary = ael.Decision("external_harness_boundary") {
 obo_capability_envelope = ael.Decision("obo_capability_envelope") {
     title = "Single-owner authz split with signed ScopeAssertion envelope"
     statement = "somad exclusively owns principals, circles, bots, live viewers, and peers, and mints Ed25519-signed ScopeAssertions (TTL <= 60s); engramd exclusively owns vaults and enforces pre-retrieval index ceilings."
-    rationale = "Avoids dual-config revocation drift between somad and engramd while preserving somad_engram_isolation."
+    rationale = "See ADR-0006 and ADR-0009."
     rejected_alternatives = {
         replicated_circles = "Replicating [circles] in both daemons creates revocation drift windows and couples engramd to somad peer orchestration."
     }
@@ -701,7 +701,13 @@ impl.Bind(ref.invariant("per_audience_consolidation")) {
 }
 
 impl.Bind(ref.component("ci_tooling")) {
-    owns = [impl.glob("scripts/**", purpose = "CI boundary enforcement scripts")]
-    code = [impl.symbol("check_metadata", file = "scripts/check_boundaries.py", purpose = "Cargo workspace dependency allowlist enforcement")]
-    verified_by = [impl.file("scripts/test_check_boundaries.py", purpose = "Regression tests for allowed SDK edges, forbidden/aliased deps, build deps, and fail-closed unknown crates")]
+    owns = [impl.glob("scripts/**", purpose = "CI boundary and documentation governance scripts")]
+    code = [
+        impl.symbol("check_metadata", file = "scripts/check_boundaries.py", purpose = "Cargo workspace dependency allowlist enforcement"),
+        impl.symbol("validate_repo", file = "scripts/check_docs.py", purpose = "ADR frontmatter, supersession, living-spec, and anchor validator"),
+    ]
+    verified_by = [
+        impl.file("scripts/test_check_boundaries.py", purpose = "Regression tests for allowed SDK edges, forbidden/aliased deps, build deps, and fail-closed unknown crates"),
+        impl.file("scripts/test_check_docs.py", purpose = "Unit tests for ADR schema, bidirectional supersession, README indexing, and living-spec validation"),
+    ]
 }

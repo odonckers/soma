@@ -1,8 +1,34 @@
 # Synapse Wire Protocol Specification (v0.1.0)
 
+| Field | Value |
+| --- | --- |
+| **Spec ID** | `SOMA-SPEC-SYNAPSE` |
+| **Version** | `0.1.0` |
+| **Status** | Living Specification |
+| **Governing ADRs** | [ADR-0003](../adr/0003-synapse-open-wire-protocol.md), [ADR-0004](../adr/0004-unified-soma-canonical-naming.md), [ADR-0005](../adr/0005-engram-dual-scope-documents-and-vaults.md), [ADR-0006](../adr/0006-circles-vaults-obo-federated-authorization.md), [ADR-0008](../adr/0008-cognitect-adrs-and-openid-living-specifications.md), [ADR-0009](../adr/0009-glass-box-xdg-and-zero-friction-ux.md) |
+| **Normative References** | RFC 2119, RFC 8174, [`.ael/system.k`](../../.ael/system.k), [`crates/synapse/schema/`](../../crates/synapse/schema/), [authorization.md](../architecture/authorization.md), [onboarding-discovery.md](../architecture/onboarding-discovery.md) |
+
 Synapse (`WIRE_MAJOR = 1`, `PROTOCOL_VERSION = "0.1.0"`) is the open, versioned, client-agnostic wire protocol for the Soma ecosystem. It defines one transport-agnostic framed byte-stream protocol across both **`somad`** (live orchestration) and **`engramd`** (durable Markdown knowledge, dual-scope documents, memory, recall, and priming), so anyone can build replacement clients or servers.
 
 Authoritative Rust definitions live in `crates/synapse`. Machine-readable Draft 2020-12 JSON Schemas live in `crates/synapse/schema/`.
+
+## Table of Contents
+
+- [1. Overview and Authority Split](#1-overview-and-authority-split)
+- [2. Transports and Security](#2-transports-and-security)
+- [3. Binary Framing and Limits](#3-binary-framing-and-limits)
+- [4. Handshake and Capability Negotiation](#4-handshake-and-capability-negotiation)
+- [5. RPC, Idempotency, Revisions, and Error Codes](#5-rpc-idempotency-revisions-and-error-codes)
+- [6. Event-Sourced Subscriptions, Replay, and Delta Credits](#6-event-sourced-subscriptions-replay-and-delta-credits)
+- [7. Visibility Isolation](#7-visibility-isolation)
+- [8. `somad` Wire Reference](#8-somad-wire-reference)
+- [9. `engramd` Wire Reference](#9-engramd-wire-reference)
+- [10. Conformance Matrix](#10-conformance-matrix)
+- [11. Security Considerations](#11-security-considerations)
+
+## Requirements Notation
+
+The key words **"MUST"**, **"MUST NOT"**, **"REQUIRED"**, **"SHALL"**, **"SHALL NOT"**, **"SHOULD"**, **"SHOULD NOT"**, **"RECOMMENDED"**, **"NOT RECOMMENDED"**, **"MAY"**, and **"OPTIONAL"** in this document are to be interpreted as described in BCP 14 (RFC 2119, RFC 8174) when, and only when, they appear in all capitals, as shown here.
 
 ---
 
@@ -245,3 +271,12 @@ Automated conformance suites in `crates/synapse/tests/conformance.rs` verify:
 4. Replay & reconnect matrix (snapshot/subscribed arrival orders, sparse chain resume/gap/dedup, cursor invalidation on binding changes, dense run-log gaps across eviction, credit backpressure & overflow).
 5. Visibility & Priming invariants (contact visibility matrix, `LocalUnixOwner` vs `PairedTls`, peer taint, cross-mind `NotFound`, `Origin` loop-closing 16-hop cap, mounted cross-workspace access & `MountReadOnly` vs workspace tenant isolation & path traversal rejection, M1 reader intersection, canonical Ana Ruiz `<memories layer="cued">` escaping vector, `standing_hash`, `context_hash`, `Memories used:` parser).
 6. Byte-for-byte drift checks against `crates/synapse/schema/*.schema.json` and every `synapse-json` example in this specification.
+
+---
+
+## 11. Security Considerations
+
+- **Transport & Pre-Auth Bounds:** Implementations MUST enforce the pre-auth (`4 KiB`) and post-auth (`16 MiB`) frame limits before buffer allocation, reject unauthenticated TCP peers, and require mutual authentication (`PairedTls` / `PeerTls`) outside local Unix sockets (`0600`).
+- **Least-Privilege Authority Split:** `somad` and `engramd` MUST NOT share mutable disk state or bypass the `engram-client` boundary. All cross-daemon mutations MUST carry verified `ScopeAssertion` envelopes (`TTL <= 60s`) as defined in [authorization.md](../architecture/authorization.md).
+- **Visibility & Existence Oracles:** Unauthorized queries across `private`/`internal` bots, workspaces, or Vault documents MUST return indistinguishable `NotFound` errors without leaking existence or timing metadata.
+- **Open-Format Persistence:** Wire mutations persisted to disk MUST map to human-readable open formats under pure XDG paths (`ADR-0009`) with fail-closed validation (`deny_unknown_fields`); clients MUST NOT maintain hidden client-only state or private wire side channels.
