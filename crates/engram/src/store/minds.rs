@@ -510,22 +510,25 @@ impl MindStore {
         Ok(next)
     }
 
-    /// Exports all authorized memories in `mind` as a canonical `+++` Markdown bundle.
+    /// Exports all authorized memories in `mind` as a byte-length-prefixed Markdown bundle
+    /// so arbitrary body content (including delimiter-like markers) round-trips losslessly.
     pub fn export_bundle(&self, records: &[&StoredMemory]) -> Result<(String, u32), StoreError> {
-        const BUNDLE_DELIM: &str = "\n<!-- engram-record-boundary-v1 -->\n";
+        use std::fmt::Write as _;
         let mut out = String::new();
-        for (i, rec) in records.iter().enumerate() {
-            if i > 0 {
-                out.push_str(BUNDLE_DELIM);
-            }
-            out.push_str(&rec.to_markdown()?);
+        for rec in records {
+            let md = rec.to_markdown()?;
+            let _ = write!(out, "<!-- engram-len:{} -->\n{md}", md.len());
         }
         let count = u32::try_from(records.len()).unwrap_or(u32::MAX);
         Ok((out, count))
     }
 
-    /// Imports a bundle of `+++` Markdown notes (or minimal plain notes assigned deterministic `UUIDv5` IDs).
-    #[allow(clippy::needless_pass_by_value)]
+    /// Imports a bundle of `+++` Markdown notes (length-prefixed or single-record, or legacy
+    /// delimiter-separated) or minimal plain notes assigned deterministic `UUIDv5` IDs.
+    ///
+    /// Parses and validates every record before persisting any of them, so a rejected import
+    /// leaves the store and event log untouched.
+    #[allow(clippy::needless_pass_by_value, clippy::too_many_lines)]
     pub fn import_bundle(
         &mut self,
         vault_id: VaultId,
@@ -535,10 +538,50 @@ impl MindStore {
         audience: RecordAudience,
         classification: DataClassification,
     ) -> Result<Vec<StoredMemory>, StoreError> {
-        const BUNDLE_DELIM: &str = "\n<!-- engram-record-boundary-v1 -->\n";
+        const LEN_PREFIX: &str = "<!-- engram-len:";
+        const LEN_SUFFIX: &str = " -->\n";
+        const LEGACY_DELIM: &str = "\n<!-- engram-record-boundary-v1 -->\n";
+
+        let chunks: Vec<&str> = if bundle.trim_start().starts_with(LEN_PREFIX) {
+            let mut rest = bundle;
+            let mut parsed_chunks = Vec::new();
+            while !rest.is_empty() {
+                if rest.trim().is_empty() {
+                    break;
+                }
+                let after_prefix = rest.strip_prefix(LEN_PREFIX).ok_or_else(|| {
+                    StoreError::new(
+                        ErrorCode::Malformed,
+                        "expected length-prefixed bundle header",
+                    )
+                })?;
+                let (len_str, after_header) =
+                    after_prefix.split_once(LEN_SUFFIX).ok_or_else(|| {
+                        StoreError::new(ErrorCode::Malformed, "malformed bundle length header")
+                    })?;
+                let len: usize = len_str.parse().map_err(|_| {
+                    StoreError::new(ErrorCode::Malformed, "invalid bundle record length")
+                })?;
+                if after_header.len() < len || !after_header.is_char_boundary(len) {
+                    return Err(StoreError::new(
+                        ErrorCode::Malformed,
+                        "truncated length-prefixed bundle record",
+                    ));
+                }
+                let (rec, tail) = after_header.split_at(len);
+                parsed_chunks.push(rec);
+                rest = tail;
+            }
+            parsed_chunks
+        } else if bundle.contains(LEGACY_DELIM) {
+            bundle.split(LEGACY_DELIM).collect()
+        } else {
+            vec![bundle]
+        };
+
         let m_hash = mind_hash(mind);
-        let mut imported = Vec::new();
-        for chunk in bundle.split(BUNDLE_DELIM) {
+        let mut pending = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
             let trimmed = chunk.trim();
             if trimmed.is_empty() {
                 continue;
@@ -606,6 +649,11 @@ impl MindStore {
             if mem.meta.audience.is_none() {
                 mem.meta.audience = Some(audience.clone());
             }
+            pending.push(mem);
+        }
+
+        let mut imported = Vec::with_capacity(pending.len());
+        for mem in pending {
             imported.push(self.put(mem)?);
         }
         Ok(imported)

@@ -146,7 +146,7 @@
         "crates::engram::src::memory_model::run_dream_consolidation": {
           "file": "crates/engram/src/memory_model.rs",
           "signature_hash": "7fb5261ac652a08fabaf81d309c4c0c95092c0d41459358236ee847c86ebb24e",
-          "body_hash": "d4ab0a5e2450c24e7433c2beb7d17058ac8ca431ac55dcbcf310f61e4427da30"
+          "body_hash": "a6a4537c3113d2a773280f40bb506937c2643af8e3175a5a6d01580f04138de3"
         }
       }
     },

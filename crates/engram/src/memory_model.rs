@@ -109,13 +109,13 @@ pub fn format_supersession_change(
     }
 }
 
-/// **AEL verifier (`INV-AUTH-06`):** Partitions episodes strictly by `(vault_id, audience_hash)`
+/// **AEL verifier (`INV-AUTH-06`):** Partitions episodes strictly by `(vault_id, mind_hash, audience_hash)`
 /// and consolidates groups of 2+ active episodes into `Belief` records with `derived_from`
 /// and joined taint labels (minimum integrity tier, max classification, union sensitive tags).
 ///
-/// Episodes are NEVER merged across vaults or distinct audiences.
+/// Episodes are NEVER merged across vaults, minds, or distinct audiences.
 pub fn run_dream_consolidation(records: &[&StoredMemory]) -> Vec<StoredMemory> {
-    let mut buckets: BTreeMap<(VaultId, String), Vec<&StoredMemory>> = BTreeMap::new();
+    let mut buckets: BTreeMap<(VaultId, String, String), Vec<&StoredMemory>> = BTreeMap::new();
     for rec in records {
         if rec.meta.kind != MemoryKind::Episode {
             continue;
@@ -123,12 +123,16 @@ pub fn run_dream_consolidation(records: &[&StoredMemory]) -> Vec<StoredMemory> {
         if rec.meta.status.unwrap_or(RecordStatus::Active) != RecordStatus::Active {
             continue;
         }
-        let key = (rec.meta.vault_id, rec.audience_hash());
+        let key = (
+            rec.meta.vault_id,
+            crate::store::minds::mind_hash(&rec.meta.mind),
+            rec.audience_hash(),
+        );
         buckets.entry(key).or_default().push(rec);
     }
 
     let mut synthesized = Vec::new();
-    for ((vault_id, audience_hash), group) in buckets {
+    for ((vault_id, _mind_h, audience_hash), group) in buckets {
         if group.len() < 2 {
             continue;
         }

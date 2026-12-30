@@ -123,6 +123,12 @@ fn validate_backup_source(from: &Path, state_dir: &Path) -> Result<(), String> {
             from.display()
         ));
     }
+    if !from.join("minds").is_dir() {
+        return Err(format!(
+            "backup source {} is missing required minds directory",
+            from.display()
+        ));
+    }
     Ok(())
 }
 
@@ -244,17 +250,24 @@ async fn main() -> ExitCode {
                 if let Err(e) = check_no_overlap(&out, &state_dir, "backup destination") {
                     Err(e)
                 } else {
-                    match is_dir_nonempty(&out) {
-                        Ok(true) => Err(format!(
-                            "backup destination {} is not empty; choose a fresh directory",
-                            out.display()
-                        )),
-                        Ok(false) => copy_dir_recursive(&state_dir, &out)
-                            .map(|()| {
-                                println!("backed up {} -> {}", state_dir.display(), out.display());
-                            })
-                            .map_err(|e| e.to_string()),
-                        Err(e) => Err(e.to_string()),
+                    match engram::store::StoreLock::acquire(&state_dir) {
+                        Err(e) => Err(format!("cannot backup while store is busy: {e}")),
+                        Ok(_guard) => match is_dir_nonempty(&out) {
+                            Ok(true) => Err(format!(
+                                "backup destination {} is not empty; choose a fresh directory",
+                                out.display()
+                            )),
+                            Ok(false) => copy_dir_recursive(&state_dir, &out)
+                                .map(|()| {
+                                    println!(
+                                        "backed up {} -> {}",
+                                        state_dir.display(),
+                                        out.display()
+                                    );
+                                })
+                                .map_err(|e| e.to_string()),
+                            Err(e) => Err(e.to_string()),
+                        },
                     }
                 }
             }
@@ -271,9 +284,12 @@ async fn main() -> ExitCode {
                         let prev = parent.join(format!(".restore-prev-{id}"));
                         let stage_res = (|| -> Result<(), String> {
                             copy_dir_recursive(&from, &stage).map_err(|e| e.to_string())?;
-                            // Validate all durable Markdown records strictly before touching live state.
+                            // Validate all durable Markdown records and doc_meta sidecars strictly
+                            // before touching live state.
                             engram::store::minds::MindStore::validate_dir(&stage)
                                 .map_err(|e| format!("invalid backup markdown: {e}"))?;
+                            engram::store::docs::DocStore::validate_dir(&stage)
+                                .map_err(|e| format!("invalid backup doc_meta: {e}"))?;
                             // Validate the entire staged backup by opening it with EngramCore
                             // before touching the live state_dir.
                             let validated = EngramCore::open(cfg, stage.clone())

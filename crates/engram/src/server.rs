@@ -132,7 +132,25 @@ impl EngramCore {
     /// Runs per-audience dreaming consolidation across all mind vaults.
     pub fn dream_all(&mut self) -> Result<usize, StoreError> {
         let all: Vec<StoredMemory> = self.mind_store.all_memories().cloned().collect();
-        let refs: Vec<&StoredMemory> = all.iter().collect();
+        self.apply_dream(&all)
+    }
+
+    /// Runs per-audience dreaming consolidation restricted to a single `mind`.
+    pub fn dream_mind(
+        &mut self,
+        mind: &synapse::visibility::MindScope,
+    ) -> Result<usize, StoreError> {
+        let scoped: Vec<StoredMemory> = self
+            .mind_store
+            .all_memories()
+            .filter(|m| &m.meta.mind == mind)
+            .cloned()
+            .collect();
+        self.apply_dream(&scoped)
+    }
+
+    fn apply_dream(&mut self, records: &[StoredMemory]) -> Result<usize, StoreError> {
+        let refs: Vec<&StoredMemory> = records.iter().collect();
         let synthesized = run_dream_consolidation(&refs);
         let count = synthesized.len();
         for mem in synthesized {
@@ -226,6 +244,22 @@ impl EngramCore {
         required: &[VaultPerm],
     ) -> Result<Option<synapse::ids::WorkspaceId>, (ErrorCode, String)> {
         if let Some(ws_id) = self.doc_store.workspace_id_for_doc(doc_id) {
+            let _ = self.authorize_workspace_vault(scope, ws_id, required)?;
+            return Ok(Some(ws_id));
+        }
+        Ok(scope.workspace_id)
+    }
+
+    /// Resolves the active workspace for an existing folder ID and enforces the
+    /// configured `workspace_docs` vault permission (`Read` / `Write`) consistently
+    /// across both bound scopes and the personal local owner.
+    fn resolve_folder_workspace(
+        &self,
+        scope: &EffectiveScope,
+        folder_id: synapse::ids::FolderId,
+        required: &[VaultPerm],
+    ) -> Result<Option<synapse::ids::WorkspaceId>, (ErrorCode, String)> {
+        if let Some(ws_id) = self.doc_store.workspace_id_for_folder(folder_id) {
             let _ = self.authorize_workspace_vault(scope, ws_id, required)?;
             return Ok(Some(ws_id));
         }
@@ -1002,11 +1036,14 @@ impl EngramCore {
                 Ok(resp)
             }
 
-            EngramRequest::FolderList { workspace_id } => Ok(EngramResponse::Folders {
-                folders: self
-                    .doc_store
-                    .list_folders(workspace_id, scope.workspace_id),
-            }),
+            EngramRequest::FolderList { workspace_id } => {
+                let _ = self.authorize_workspace_vault(scope, workspace_id, &[VaultPerm::Read])?;
+                Ok(EngramResponse::Folders {
+                    folders: self
+                        .doc_store
+                        .list_folders(workspace_id, Some(workspace_id)),
+                })
+            }
 
             EngramRequest::FolderCreate {
                 command_id,
@@ -1067,9 +1104,14 @@ impl EngramCore {
                 {
                     return Ok(cached);
                 }
+                let active_ws = self.resolve_folder_workspace(
+                    scope,
+                    folder_id,
+                    &[VaultPerm::Read, VaultPerm::Write],
+                )?;
                 let folder = self
                     .doc_store
-                    .rename_folder(folder_id, base_revision, name, scope.workspace_id)
+                    .rename_folder(folder_id, base_revision, name, active_ws)
                     .map_err(|e| (e.code, e.message))?;
                 let _ = self.emit_event(EngramEvent::FolderUpdated {
                     folder: folder.clone(),
@@ -1094,9 +1136,14 @@ impl EngramCore {
                 {
                     return Ok(cached);
                 }
+                let active_ws = self.resolve_folder_workspace(
+                    scope,
+                    folder_id,
+                    &[VaultPerm::Read, VaultPerm::Write],
+                )?;
                 let workspace_id = self
                     .doc_store
-                    .delete_folder(folder_id, base_revision, scope.workspace_id)
+                    .delete_folder(folder_id, base_revision, active_ws)
                     .map_err(|e| (e.code, e.message))?;
                 let _ = self.emit_event(EngramEvent::FolderDeleted {
                     folder_id,
@@ -1831,7 +1878,7 @@ impl EngramCore {
                 {
                     return Ok(cached);
                 }
-                let _ = self.dream_all().map_err(|e| (e.code, e.message))?;
+                let _ = self.dream_mind(&mind).map_err(|e| (e.code, e.message))?;
                 let resp = EngramResponse::DreamScheduled {
                     mind,
                     completed_at: now_timestamp(),

@@ -231,6 +231,38 @@ pub struct DocStore {
 }
 
 impl DocStore {
+    /// Validates all persisted `doc_meta` sidecar JSON files under `<state_dir>/doc_meta/`.
+    /// Fails closed on any unreadable or malformed sidecar.
+    pub fn validate_dir(state_dir: &Path) -> Result<(), StoreError> {
+        let meta_root = state_dir.join("doc_meta");
+        if !meta_root.exists() {
+            return Ok(());
+        }
+        let entries = fs::read_dir(&meta_root)
+            .map_err(|e| StoreError::new(ErrorCode::Internal, format!("read doc_meta dir: {e}")))?;
+        for entry in entries {
+            let path = entry
+                .map_err(|e| StoreError::new(ErrorCode::Internal, e.to_string()))?
+                .path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            let raw = fs::read_to_string(&path).map_err(|e| {
+                StoreError::new(
+                    ErrorCode::Malformed,
+                    format!("unreadable doc_meta {}: {e}", path.display()),
+                )
+            })?;
+            serde_json::from_str::<DocMetaSidecar>(&raw).map_err(|e| {
+                StoreError::new(
+                    ErrorCode::Malformed,
+                    format!("corrupt doc_meta {}: {e}", path.display()),
+                )
+            })?;
+        }
+        Ok(())
+    }
+
     /// Loads workspace document metadata from `<state_dir>/workspace_docs.json`.
     pub fn load(state_dir: &Path) -> Result<Self, StoreError> {
         fs::create_dir_all(state_dir.join("doc_meta"))
@@ -428,6 +460,11 @@ impl DocStore {
     /// Returns the owning `WorkspaceId` for a workspace document, if `doc_id` is one.
     pub fn workspace_id_for_doc(&self, doc_id: DocId) -> Option<WorkspaceId> {
         self.db.docs.get(&doc_id).map(|d| d.workspace_id)
+    }
+
+    /// Returns the owning `WorkspaceId` for a workspace folder, if `folder_id` exists.
+    pub fn workspace_id_for_folder(&self, folder_id: FolderId) -> Option<WorkspaceId> {
+        self.db.folders.get(&folder_id).map(|f| f.workspace_id)
     }
 
     /// Returns true if `doc_id` is a workspace document visible to `(caller_principal, viewers)`.
