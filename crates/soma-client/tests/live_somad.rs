@@ -56,11 +56,21 @@ fn soma_binary_path() -> PathBuf {
         return PathBuf::from(explicit);
     }
     let bin_name = if cfg!(windows) { "soma.exe" } else { "soma" };
-    let path = target_dir().join("debug").join(bin_name);
+    let tdir = target_dir();
+    let path = tdir.join("debug").join(bin_name);
     if !path.exists() {
         BUILD_SOMA.call_once(|| {
             let status = Command::new("cargo")
-                .args(["build", "--locked", "-p", "somad", "--bin", "soma"])
+                .args([
+                    "build",
+                    "--locked",
+                    "-p",
+                    "somad",
+                    "--bin",
+                    "soma",
+                    "--target-dir",
+                ])
+                .arg(&tdir)
                 .current_dir(workspace_root())
                 .status()
                 .expect("spawn cargo build for soma binary");
@@ -456,30 +466,67 @@ async fn live_somad_cursor_resume_replays_retained_events() {
     let proj_id = Uuid::now_v7();
     write_test_config(&state_dir, host_id, bot_id, ws_id, proj_id);
 
-    let sock = state_dir.join("run/somad.sock");
+    let real_sock = state_dir.join("run/somad.sock");
+    let proxy_sock = state_dir.join("run/proxy.sock");
     let mut daemon = SomaProcess::spawn(&state_dir);
-    wait_for_socket(&sock, Duration::from_secs(10)).await;
+    wait_for_socket(&real_sock, Duration::from_secs(10)).await;
 
-    let reader = HostConnection::connect(HostEndpoint::new(
+    // Minimal Unix proxy allowing deterministic reader disconnect without killing `soma`.
+    let listener = tokio::net::UnixListener::bind(&proxy_sock).expect("bind proxy socket");
+    let cut_first = std::sync::Arc::new(tokio::sync::Notify::new());
+    let allow_second = std::sync::Arc::new(tokio::sync::Notify::new());
+    let cut_c = std::sync::Arc::clone(&cut_first);
+    let allow_c = std::sync::Arc::clone(&allow_second);
+    let upstream_path = real_sock.clone();
+    tokio::spawn(async move {
+        if let Ok((mut client, _)) = listener.accept().await
+            && let Ok(mut server) = tokio::net::UnixStream::connect(&upstream_path).await
+        {
+            tokio::select! {
+                _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
+                () = cut_c.notified() => {}
+            }
+            drop(client);
+            drop(server);
+        }
+        allow_c.notified().await;
+        while let Ok((mut client, _)) = listener.accept().await {
+            let up = upstream_path.clone();
+            tokio::spawn(async move {
+                if let Ok(mut server) = tokio::net::UnixStream::connect(&up).await {
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                }
+            });
+        }
+    });
+
+    let ep = HostEndpoint::new(
         "reader",
-        TransportConfig::Unix { path: sock.clone() },
-    ))
-    .await
-    .expect("connect reader");
+        TransportConfig::Unix {
+            path: proxy_sock.clone(),
+        },
+    )
+    .with_reconnect(ReconnectPolicy {
+        initial_backoff: Duration::from_millis(50),
+        max_backoff: Duration::from_millis(150),
+        max_attempts: None,
+        heartbeat_timeout_factor: 3,
+    });
+    let reader = HostConnection::connect(ep).await.expect("connect reader");
     let projects = reader
         .list_projects(reader.list_workspaces().await.unwrap()[0].workspace_id)
         .await
         .unwrap();
     let project_id = projects[0].project_id;
 
-    let sub1 = reader
+    let proj_sub = reader
         .subscribe(SomadSubscriptionTarget::Project { project_id }, None, 0)
         .await
         .unwrap();
     wait_for_condition(
         Duration::from_secs(3),
         "initial snapshot",
-        || matches!(sub1.state(), ProjectionState::Project(p) if p.project.is_some()),
+        || matches!(proj_sub.state(), ProjectionState::Project(p) if p.project.is_some()),
     )
     .await;
 
@@ -496,16 +543,27 @@ async fn live_somad_cursor_resume_replays_retained_events() {
         .await
         .unwrap();
     wait_for_condition(Duration::from_secs(3), "first issue event", || {
-        matches!(sub1.state(), ProjectionState::Project(p) if p.issues.contains_key(&first.issue_id))
+        matches!(proj_sub.state(), ProjectionState::Project(p) if p.issues.contains_key(&first.issue_id))
     })
     .await;
-    let saved_cursor = sub1.last_applied().expect("saved cursor");
+    let saved_cursor = proj_sub.last_applied().expect("saved cursor");
 
-    // Disconnect reader while keeping soma alive, then create an offline issue.
-    reader.close();
+    let mut events = reader.subscribe_events();
+    let state_rx = reader.watch_state();
+
+    // Drop the reader's connection while keeping `soma` alive.
+    cut_first.notify_one();
+    wait_for_condition(Duration::from_secs(3), "reader reconnecting", || {
+        matches!(*state_rx.borrow(), ConnectionState::Reconnecting { .. })
+    })
+    .await;
+
+    // Second client creates an issue while reader is offline.
     let writer = HostConnection::connect(HostEndpoint::new(
         "writer",
-        TransportConfig::Unix { path: sock.clone() },
+        TransportConfig::Unix {
+            path: real_sock.clone(),
+        },
     ))
     .await
     .unwrap();
@@ -523,79 +581,49 @@ async fn live_somad_cursor_resume_replays_retained_events() {
         .unwrap();
     writer.close();
 
-    // Reconnect and verify direct synapse-level cursor replay (resumed: true, no snapshot).
-    let stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
-    let (rh, wh) = tokio::io::split(stream);
-    let mut rd = soma_client::framing::FrameReader::new_pre_auth(rh);
-    let mut wr = soma_client::framing::FrameWriter::new(wh, synapse::framing::MAX_HELLO_BYTES);
-    let hello = synapse::somad::SomadClientFrame::Hello(synapse::handshake::ClientHello {
-        wire_version: synapse::WIRE_MAJOR,
-        protocol_version: synapse::PROTOCOL_VERSION.to_owned(),
-        service: synapse::handshake::ServiceKind::Somad,
-        client: synapse::handshake::ClientInfo {
-            name: "resume-check".to_owned(),
-            version: "0.1.0".to_owned(),
-        },
-        requested_capabilities: [Capability::SomadCore, Capability::CursorReplay]
-            .into_iter()
-            .collect(),
-        auth: None,
-    });
-    wr.send(&hello).await.unwrap();
-    let _srv_hello = rd
-        .next_frame::<synapse::somad::SomadServerFrame>()
-        .await
-        .unwrap()
-        .expect("server hello");
-    rd.enter_post_auth(synapse::framing::MAX_FRAME_BYTES)
-        .unwrap();
-    wr.set_max_len(synapse::framing::MAX_FRAME_BYTES);
-    wr.send(&synapse::somad::SomadClientFrame::Subscribe(
-        synapse::somad::SomadSubscribeRequest {
-            id: synapse::ids::RequestId(1),
-            target: SomadSubscriptionTarget::Project { project_id },
-            after: Some(saved_cursor),
-            initial_credits: 0,
-        },
-    ))
-    .await
-    .unwrap();
+    // Re-open the proxy so the original SDK handle auto-resumes via cursor replay.
+    allow_second.notify_one();
 
-    let mut saw_resumed = false;
     let mut saw_snapshot = false;
     let mut saw_missed_event = false;
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline && !saw_missed_event {
-        let frame = tokio::time::timeout(
-            Duration::from_millis(200),
-            rd.next_frame::<synapse::somad::SomadServerFrame>(),
-        )
-        .await
-        .expect("frame timeout")
-        .unwrap()
-        .expect("unexpected EOF");
-        match frame {
-            synapse::somad::SomadServerFrame::Subscribed { ack, .. } => {
-                saw_resumed = ack.resumed;
-            }
-            synapse::somad::SomadServerFrame::Snapshot(_) => {
-                saw_snapshot = true;
-            }
-            synapse::somad::SomadServerFrame::Event(env) => {
-                if let synapse::somad::SomadEvent::IssueUpdated { issue } = env.body
-                    && issue.issue_id == missed.issue_id
-                {
-                    assert_eq!(env.previous, Some(saved_cursor));
+        if let Ok(Ok(frame)) = tokio::time::timeout(Duration::from_millis(100), events.recv()).await
+        {
+            match frame {
+                ConnectionEvent::Snapshot {
+                    snapshot: synapse::somad::SomadSnapshot::Project { .. },
+                    ..
+                } => {
+                    saw_snapshot = true;
+                }
+                ConnectionEvent::Event {
+                    previous,
+                    event: synapse::somad::SomadEvent::IssueUpdated { issue },
+                    ..
+                } if issue.issue_id == missed.issue_id => {
+                    assert_eq!(previous, Some(saved_cursor));
                     saw_missed_event = true;
                 }
+                _ => {}
             }
-            _ => {}
         }
     }
-    assert!(saw_resumed, "expected resumed=true on retained history");
-    assert!(!saw_snapshot, "expected delta replay without snapshot");
-    assert!(saw_missed_event, "expected offline issue in delta replay");
 
+    assert!(
+        !saw_snapshot,
+        "expected SDK cursor replay without a replacement Project snapshot"
+    );
+    assert!(
+        saw_missed_event,
+        "expected original handle to receive missed IssueUpdated event"
+    );
+    assert!(matches!(
+        proj_sub.state(),
+        ProjectionState::Project(p) if p.issues.contains_key(&missed.issue_id)
+    ));
+
+    reader.close();
     daemon.kill_and_wait();
     let _ = fs::remove_dir_all(&state_dir);
 }
