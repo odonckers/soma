@@ -10,7 +10,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use synapse::error::ErrorCode;
-use synapse::ids::{BotId, HostId, Timestamp, WorkspaceId};
+use synapse::ids::{BotId, HostId, ProjectId, Timestamp, WorkspaceId};
 use synapse::somad::HandoffDirection;
 use synapse::visibility::{ConnectionRole, ContactVisibility, TransportTrust};
 use uuid::Uuid;
@@ -255,6 +255,12 @@ pub struct CompiledPolicy {
     pub peers_by_enrollment: BTreeMap<Uuid, String>,
     pub read_only_vaults: BTreeSet<String>,
     pub vault_workspaces: BTreeMap<String, WorkspaceId>,
+    pub workspace_viewers: BTreeMap<WorkspaceId, BTreeSet<AuthPrincipal>>,
+    pub project_viewers: BTreeMap<ProjectId, BTreeSet<AuthPrincipal>>,
+    pub project_lead_bots: BTreeMap<ProjectId, String>,
+    /// Current declared non-internal squad leader per workspace (compiled from `cfg.squads`,
+    /// never from stale WAL-retained squad records).
+    pub workspace_squad_leaders: BTreeMap<WorkspaceId, Option<String>>,
 }
 
 impl CompiledPolicy {
@@ -495,6 +501,80 @@ impl CompiledPolicy {
             vault_grants.push((subjects, vaults, perms));
         }
 
+        // Compile workspace & project viewers and explicit lead bot bindings.
+        let mut workspace_viewers: BTreeMap<WorkspaceId, BTreeSet<AuthPrincipal>> = BTreeMap::new();
+        let mut ws_ids_by_slug: BTreeMap<String, WorkspaceId> = BTreeMap::new();
+        for (slug, ws) in &cfg.workspaces {
+            let ws_id = WorkspaceId::from_uuid(
+                ws.id
+                    .unwrap_or_else(|| Uuid::new_v5(&host_id, format!("ws:{slug}").as_bytes())),
+            );
+            ws_ids_by_slug.insert(slug.clone(), ws_id);
+            if !ws.viewers.is_empty() {
+                let mut viewers = BTreeSet::new();
+                for v in &ws.viewers {
+                    resolve_subject_principals(v, &cfg, &circles, &peers_by_alias, &mut viewers);
+                }
+                workspace_viewers.insert(ws_id, viewers);
+            }
+        }
+        let mut project_viewers: BTreeMap<ProjectId, BTreeSet<AuthPrincipal>> = BTreeMap::new();
+        let mut project_lead_bots: BTreeMap<ProjectId, String> = BTreeMap::new();
+        for (slug, proj) in &cfg.projects {
+            let proj_id = ProjectId::from_uuid(
+                proj.id
+                    .unwrap_or_else(|| Uuid::new_v5(&host_id, format!("proj:{slug}").as_bytes())),
+            );
+            if !proj.viewers.is_empty() {
+                let mut viewers = BTreeSet::new();
+                for v in &proj.viewers {
+                    resolve_subject_principals(v, &cfg, &circles, &peers_by_alias, &mut viewers);
+                }
+                project_viewers.insert(proj_id, viewers);
+            }
+            if let Some(raw_lead) = proj.lead_bot.as_deref() {
+                let bot_slug = raw_lead.strip_prefix("bot:").unwrap_or(raw_lead);
+                project_lead_bots.insert(proj_id, bot_slug.to_owned());
+            }
+        }
+
+        // Compile current declared non-internal squad leaders per workspace.
+        let mut ws_leader_sets: BTreeMap<WorkspaceId, BTreeSet<String>> = BTreeMap::new();
+        for squad in cfg.squads.values() {
+            let ws_id = ws_ids_by_slug
+                .get(&squad.workspace)
+                .copied()
+                .unwrap_or_else(|| {
+                    WorkspaceId::from_uuid(Uuid::new_v5(
+                        &host_id,
+                        format!("ws:{}", squad.workspace).as_bytes(),
+                    ))
+                });
+            if let Some(raw_leader) = squad.leader.as_deref() {
+                let bot_slug = raw_leader.strip_prefix("bot:").unwrap_or(raw_leader);
+                if bots_by_slug
+                    .get(bot_slug)
+                    .is_some_and(|b| b.contact != ContactVisibility::Internal)
+                {
+                    ws_leader_sets
+                        .entry(ws_id)
+                        .or_default()
+                        .insert(bot_slug.to_owned());
+                }
+            }
+        }
+        let workspace_squad_leaders: BTreeMap<WorkspaceId, Option<String>> = ws_leader_sets
+            .into_iter()
+            .map(|(ws_id, leaders)| {
+                let unique = if leaders.len() == 1 {
+                    leaders.into_iter().next()
+                } else {
+                    None
+                };
+                (ws_id, unique)
+            })
+            .collect();
+
         Ok(Self {
             policy_generation,
             host_id,
@@ -515,6 +595,10 @@ impl CompiledPolicy {
             peers_by_enrollment,
             read_only_vaults: BTreeSet::new(),
             vault_workspaces: BTreeMap::new(),
+            workspace_viewers,
+            project_viewers,
+            project_lead_bots,
+            workspace_squad_leaders,
         })
     }
 
@@ -567,6 +651,145 @@ impl CompiledPolicy {
             .get(slug)
             .copied()
             .filter(|p| p.kind == PrincipalKind::Human)
+    }
+
+    /// Returns true if every principal in `{actor} ∪ delegators` is allowed to view `workspace_id`.
+    /// Empty `viewers` preserves default local visibility.
+    pub fn can_view_workspace(
+        &self,
+        workspace_id: WorkspaceId,
+        actor: &AuthPrincipal,
+        delegators: &[AuthPrincipal],
+    ) -> bool {
+        let Some(viewers) = self.workspace_viewers.get(&workspace_id) else {
+            return true;
+        };
+        if viewers.is_empty() {
+            return true;
+        }
+        viewers.contains(actor) && delegators.iter().all(|d| viewers.contains(d))
+    }
+
+    /// Returns true if every principal in `{actor} ∪ delegators` is allowed to view `project_id`
+    /// within `workspace_id`. Empty `viewers` preserves default local visibility.
+    pub fn can_view_project(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        actor: &AuthPrincipal,
+        delegators: &[AuthPrincipal],
+    ) -> bool {
+        if !self.can_view_workspace(workspace_id, actor, delegators) {
+            return false;
+        }
+        let Some(viewers) = self.project_viewers.get(&project_id) else {
+            return true;
+        };
+        if viewers.is_empty() {
+            return true;
+        }
+        viewers.contains(actor) && delegators.iter().all(|d| viewers.contains(d))
+    }
+
+    /// Resolves a project's non-internal lead bot without guessing:
+    /// 1. Explicit `project.lead_bot`
+    /// 2. Unique workspace squad leader (non-internal)
+    /// 3. Sole non-internal bot declared on the host
+    /// 4. Otherwise `None`
+    pub fn resolve_project_lead_bot(
+        &self,
+        project_id: ProjectId,
+        workspace_id: WorkspaceId,
+        _squads: &BTreeMap<synapse::ids::SquadId, synapse::somad::SquadRecord>,
+    ) -> Option<&CompiledBot> {
+        if let Some(slug) = self.project_lead_bots.get(&project_id) {
+            return self
+                .bots_by_slug
+                .get(slug)
+                .filter(|b| b.contact != ContactVisibility::Internal);
+        }
+
+        if let Some(Some(slug)) = self.workspace_squad_leaders.get(&workspace_id) {
+            return self
+                .bots_by_slug
+                .get(slug)
+                .filter(|b| b.contact != ContactVisibility::Internal);
+        }
+
+        let non_internal: Vec<&CompiledBot> = self
+            .bots_by_slug
+            .values()
+            .filter(|b| b.contact != ContactVisibility::Internal)
+            .collect();
+        if non_internal.len() == 1 {
+            return Some(non_internal[0]);
+        }
+
+        None
+    }
+
+    /// Authorizes a private project chat binding for `actor` (with optional `delegators`).
+    /// Enforces `role ∈ {Operator, Agent}`, workspace/project `viewers`, non-internal lead bot
+    /// resolution, and `evaluate_effective_scope >= BotCapTier::Chat` under `actor ∩ delegators`.
+    pub fn authorize_project_chat(
+        &self,
+        role: &ConnectionRole,
+        actor: &AuthPrincipal,
+        delegators: &[AuthPrincipal],
+        project_id: ProjectId,
+        workspace_id: WorkspaceId,
+        squads: &BTreeMap<synapse::ids::SquadId, synapse::somad::SquadRecord>,
+    ) -> Option<&CompiledBot> {
+        if !matches!(role, ConnectionRole::Operator | ConnectionRole::Agent) {
+            return None;
+        }
+        if !self.can_view_project(workspace_id, project_id, actor, delegators) {
+            return None;
+        }
+        let lead = self.resolve_project_lead_bot(project_id, workspace_id, squads)?;
+        let mut channel_viewers = BTreeSet::new();
+        channel_viewers.insert(*actor);
+        for d in delegators {
+            channel_viewers.insert(*d);
+        }
+        let auth_ctx = AuthContext {
+            actor: *actor,
+            delegators: delegators.to_vec(),
+            channel_viewers,
+            workspace_id: Some(workspace_id),
+            peer_ceiling: None,
+            hops: 0,
+            worker_depth: 0,
+            workers_spawned: 0,
+            active_handoff_ancestors: Vec::new(),
+            policy_generation: self.policy_generation,
+        };
+        let eff = evaluate_effective_scope(self, &auth_ctx, &lead.slug, &[], None);
+        if eff.tier >= BotCapTier::Chat {
+            Some(lead)
+        } else {
+            None
+        }
+    }
+
+    /// Deterministic per-`(host_id, project_id, viewer_principal_uuid, lead_bot_id)` IDs
+    /// for a private project chat session and thread.
+    pub fn project_chat_ids(
+        &self,
+        project_id: ProjectId,
+        viewer_principal_uuid: Uuid,
+        lead_bot_id: BotId,
+    ) -> (synapse::ids::SessionId, synapse::ids::ThreadId) {
+        let session_id = synapse::ids::SessionId::from_uuid(Uuid::new_v5(
+            &self.host_id,
+            format!("project-session:{project_id}:{viewer_principal_uuid}:{lead_bot_id}")
+                .as_bytes(),
+        ));
+        let thread_id = synapse::ids::ThreadId::from_uuid(Uuid::new_v5(
+            &self.host_id,
+            format!("project-thread:{project_id}:{viewer_principal_uuid}:{lead_bot_id}").as_bytes(),
+        ));
+        (session_id, thread_id)
     }
 
     /// Resolves whether a caller may list or resolve a bot contact (`INV-AUTH-08`).

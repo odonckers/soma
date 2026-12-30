@@ -200,7 +200,23 @@ pub struct ProjectRecord {
     pub saved_views: Vec<SavedView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead_thread_id: Option<ThreadId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_chat: Option<ProjectChatBinding>,
     pub revision: u64,
+}
+
+/// Node-verified private project chat binding scoped to the authenticated caller.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectChatBinding {
+    pub project_id: ProjectId,
+    pub workspace_id: WorkspaceId,
+    pub session_id: SessionId,
+    pub thread_id: ThreadId,
+    pub lead_bot_id: BotId,
+    pub lead_bot_slug: AgentSlug,
+    pub lead_display_name: String,
+    pub peer_tainted: bool,
+    pub policy_generation: u64,
 }
 
 /// Workflow status column definition.
@@ -447,6 +463,27 @@ pub struct TurnDeltaFrame {
     pub text_delta: String,
 }
 
+/// Scope discriminator for chat sessions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "scope", rename_all = "snake_case")]
+pub enum SessionKind {
+    Standing {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bot_id: Option<BotId>,
+    },
+    ProjectChat {
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        lead_bot_id: BotId,
+    },
+}
+
+impl Default for SessionKind {
+    fn default() -> Self {
+        Self::Standing { bot_id: None }
+    }
+}
+
 /// Session and thread descriptor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SessionRecord {
@@ -455,6 +492,8 @@ pub struct SessionRecord {
     pub title: String,
     pub peer_tainted: bool,
     pub latest_sequence: Sequence,
+    #[serde(default)]
+    pub kind: SessionKind,
 }
 
 /// Durable committed turn returned in thread snapshots and history RPCs.
@@ -556,6 +595,9 @@ pub enum SomadRequest {
     ListWorkspaces,
     ListProjects {
         workspace_id: WorkspaceId,
+    },
+    ResolveProjectChat {
+        project_id: ProjectId,
     },
     GetWorkflow {
         project_id: ProjectId,
@@ -685,6 +727,13 @@ pub enum SomadResponse {
     Projects {
         projects: Vec<ProjectRecord>,
     },
+    ProjectChat {
+        project_id: ProjectId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binding: Option<ProjectChatBinding>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<SessionRecord>,
+    },
     Workflow {
         workflow: WorkflowDefinition,
     },
@@ -800,6 +849,9 @@ pub enum SomadEvent {
     },
     BotUpdated {
         bot: BotDescriptor,
+    },
+    ProjectUpdated {
+        project: ProjectRecord,
     },
     IssueUpdated {
         issue: IssueRecord,

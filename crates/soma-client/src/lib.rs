@@ -29,7 +29,8 @@ pub use manager::SomaClient;
 pub use projections::{
     ApprovalsProjection, AutomationProjection, DirectoryProjection, InboxProjection,
     IssueProjection, PeerHandoffsProjection, ProjectProjection, ProjectionState, ProjectionStep,
-    RunLogProjection, SubscriptionProjection, ThreadProjection, WorkspaceProjection,
+    RunLogProjection, ScopedDraftKey, ScopedDraftStore, SubscriptionProjection, ThreadProjection,
+    WorkspaceProjection,
 };
 pub use tls::sha256_bytes;
 

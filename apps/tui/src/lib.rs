@@ -88,6 +88,24 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
                 app.upsert_sessions(sessions);
             }
         }
+        BackendMsg::ProjectChatsResolved { epoch, chats } => {
+            if epoch == app.reset_epoch {
+                let prev_tid = (app.main_view == state::MainView::ProjectChat)
+                    .then(|| app.active_session().map(|s| s.thread_id))
+                    .flatten();
+                for (_, (binding, session)) in chats {
+                    app.upsert_project_chat(binding, session);
+                }
+                if app.main_view == state::MainView::ProjectChat {
+                    let new_tid = app.active_session().map(|s| s.thread_id);
+                    if new_tid != prev_tid
+                        && let Some(thread_id) = new_tid
+                    {
+                        return vec![BackendCmd::SelectThread { thread_id }];
+                    }
+                }
+            }
+        }
         BackendMsg::Event { sequence, event } => {
             app.apply_event(sequence, event);
         }

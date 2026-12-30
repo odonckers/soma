@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
     App, AppContext, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
@@ -55,6 +56,8 @@ pub struct SomaDesktopApp {
     pub bridge: Option<SomaBridge>,
     pub focus_handle: Option<FocusHandle>,
     active_snooze_ids: std::collections::BTreeSet<IssueId>,
+    draft_scroll_handle: gpui::ScrollHandle,
+    scroll_draft_to_tail: std::cell::Cell<bool>,
 }
 
 impl SomaDesktopApp {
@@ -64,6 +67,8 @@ impl SomaDesktopApp {
             bridge,
             focus_handle: None,
             active_snooze_ids: std::collections::BTreeSet::new(),
+            draft_scroll_handle: gpui::ScrollHandle::new(),
+            scroll_draft_to_tail: std::cell::Cell::new(false),
         }
     }
 
@@ -285,6 +290,7 @@ impl SomaDesktopApp {
                 squads,
                 autopilots,
                 sessions,
+                project_chats,
                 mounts,
                 docs,
                 engram_available,
@@ -319,6 +325,7 @@ impl SomaDesktopApp {
                     self.state.active_session_id = sessions.first().map(|s| s.session_id);
                 }
                 self.state.sessions = sessions;
+                self.state.project_chats = project_chats;
                 self.state.mounts = mounts;
                 self.state.docs = docs;
                 self.state.engram_available = engram_available;
@@ -459,6 +466,19 @@ impl SomaDesktopApp {
                         *slot = bot;
                     } else {
                         self.state.bots.push(bot);
+                    }
+                }
+                SomadEvent::ProjectUpdated { project } => {
+                    self.state.sync_project_chat_from_record(&project);
+                    if let Some(slot) = self
+                        .state
+                        .projects
+                        .iter_mut()
+                        .find(|p| p.project_id == project.project_id)
+                    {
+                        *slot = project;
+                    } else {
+                        self.state.projects.push(project);
                     }
                 }
                 SomadEvent::TurnCommitted {
@@ -647,6 +667,7 @@ impl SomaDesktopApp {
             BridgeEvent::VisibilityRevoked => {
                 self.state
                     .purge_all_docs_for_policy_change(self.state.policy_generation + 1);
+                let _ = self.send_command(BridgeCommand::Resync);
             }
             BridgeEvent::Error(err) => {
                 self.state.status_banner = Some(err);
@@ -666,6 +687,7 @@ impl SomaDesktopApp {
                 workflow,
                 issues,
             } => {
+                self.state.sync_project_chat_from_record(&project);
                 if let Some(slot) = self
                     .state
                     .projects
@@ -728,11 +750,12 @@ impl SomaDesktopApp {
                         entry.push(turn);
                     }
                 }
-                if !self
-                    .state
-                    .sessions
-                    .iter()
-                    .any(|s| s.session_id == session.session_id)
+                if matches!(session.kind, synapse::somad::SessionKind::Standing { .. })
+                    && !self
+                        .state
+                        .sessions
+                        .iter()
+                        .any(|s| s.session_id == session.session_id)
                 {
                     self.state.sessions.push(session);
                 }
@@ -793,34 +816,17 @@ impl SomaDesktopApp {
                     return;
                 }
                 "enter"
-                    if self.state.destination == Destination::Chat
-                        && !self.state.show_command_palette
+                    if !self.state.show_command_palette
                         && !self.state.show_help_overlay
                         && !self.state.show_quit_sheet
+                        && !self.state.show_create_issue
+                        && self.state.move_picker.is_none()
+                        && self.state.pending_move_warning.is_none()
+                        && !self.state.log_search_focused
                         && self.state.approval_review.open_approval_id.is_none()
-                        && (self.state.layout() == PaneLayout::ThreePane
-                            || self.state.inspector_issue_id.is_none()) =>
+                        && self.state.active_chat_target().is_some() =>
                 {
-                    if let Some(session) = self
-                        .state
-                        .active_session_id
-                        .and_then(|sid| self.state.sessions.iter().find(|s| s.session_id == sid))
-                        .or_else(|| self.state.sessions.first())
-                    {
-                        let thread_id = session.thread_id;
-                        let session_id = session.session_id;
-                        let host_id = self
-                            .state
-                            .hosts
-                            .first()
-                            .map_or_else(HostId::new_v4, |h| h.host_id);
-                        let draft_key = DraftKey {
-                            account_id: self.state.account_id.clone(),
-                            host_id,
-                            workspace_id: self.state.active_workspace_id,
-                            session_id,
-                            thread_id,
-                        };
+                    if let Some((draft_key, thread_id)) = self.state.active_chat_target() {
                         let text = self.state.draft_for(&draft_key).to_owned();
                         if !text.is_empty() && self.state.synced {
                             if let Some(command_id) = self.state.begin_chat_send(draft_key.clone())
@@ -981,6 +987,8 @@ impl SomaDesktopApp {
                 self.state.move_picker = None;
             } else if self.state.log_search_focused {
                 self.state.log_search_focused = false;
+            } else if self.state.compose_focused {
+                self.state.compose_focused = false;
             } else if self.state.inspector_issue_id.is_some() {
                 self.close_detail_and_unsubscribe();
             }
@@ -1154,21 +1162,40 @@ impl SomaDesktopApp {
                     return;
                 }
             }
-            let chat_visible = self.state.destination == Destination::Chat
+            let standalone_chat_visible = self.state.destination == Destination::Chat
                 && (self.state.layout() == PaneLayout::ThreePane
                     || self.state.inspector_issue_id.is_none());
+            let project_chat_visible = matches!(
+                self.state.destination,
+                Destination::Project(pid) if self.state.project_chat_composer_visible(pid)
+            );
+            let chat_visible = standalone_chat_visible || project_chat_visible;
+            let strict_compose =
+                standalone_chat_visible || (project_chat_visible && self.state.compose_focused);
+            if project_chat_visible
+                && self.state.compose_focused
+                && (key == "escape" || key == "tab")
+            {
+                self.state.compose_focused = false;
+                cx.notify();
+                return;
+            }
             match key {
-                "v" if !chat_visible => {
+                "e" if project_chat_visible && !self.state.compose_focused && !event.is_held => {
+                    self.state.compose_focused = true;
+                    cx.notify();
+                }
+                "v" if !strict_compose => {
                     self.state.toggle_issue_view_mode();
                     cx.notify();
                 }
-                "f" if !chat_visible => {
+                "f" if !strict_compose => {
                     for buf in self.state.run_logs.values_mut() {
                         buf.resume_tail();
                     }
                     cx.notify();
                 }
-                "c" if !chat_visible && !event.is_held => {
+                "c" if !strict_compose && !event.is_held => {
                     self.state.show_create_issue = true;
                     self.state.create_issue_title.clear();
                     self.state.create_issue_project_id = if let Destination::Project(pid) =
@@ -1191,7 +1218,7 @@ impl SomaDesktopApp {
                     };
                     cx.notify();
                 }
-                "m" if !chat_visible && !event.is_held => {
+                "m" if !strict_compose && !event.is_held => {
                     let inspector_visible =
                         self.state.inspector_open || self.state.layout() != PaneLayout::ThreePane;
                     let visible_issue_id = self
@@ -1357,38 +1384,30 @@ impl SomaDesktopApp {
                     }
                 }
                 _ if chat_visible => {
-                    if let Some(session) = self
-                        .state
-                        .active_session_id
-                        .and_then(|sid| self.state.sessions.iter().find(|s| s.session_id == sid))
-                        .or_else(|| self.state.sessions.first())
-                    {
-                        let host_id = self
-                            .state
-                            .hosts
-                            .first()
-                            .map_or_else(HostId::new_v4, |h| h.host_id);
-                        let draft_key = DraftKey {
-                            account_id: self.state.account_id.clone(),
-                            host_id,
-                            workspace_id: self.state.active_workspace_id,
-                            session_id: session.session_id,
-                            thread_id: session.thread_id,
-                        };
+                    if let Some((draft_key, _)) = self.state.active_chat_target() {
                         if key == "backspace" {
                             let mut buf = self.state.draft_for(&draft_key).to_owned();
                             buf.pop();
                             self.state.set_draft(draft_key, buf);
+                            if project_chat_visible {
+                                self.scroll_draft_to_tail.set(true);
+                            }
                             cx.notify();
                         } else if key == "enter" {
                             let mut buf = self.state.draft_for(&draft_key).to_owned();
                             buf.push('\n');
                             self.state.set_draft(draft_key, buf);
+                            if project_chat_visible {
+                                self.scroll_draft_to_tail.set(true);
+                            }
                             cx.notify();
                         } else if let Some(ch) = event.keystroke.key_char.as_deref() {
                             let mut buf = self.state.draft_for(&draft_key).to_owned();
                             buf.push_str(ch);
                             self.state.set_draft(draft_key, buf);
+                            if project_chat_visible {
+                                self.scroll_draft_to_tail.set(true);
+                            }
                             cx.notify();
                         }
                     }
@@ -3120,7 +3139,7 @@ impl SomaDesktopApp {
         let progress_label = project_progress_percent(&all_proj_issues, wf)
             .map_or_else(|| "—".to_owned(), |pct| format!("{pct}%"));
 
-        let mut root = div().flex().flex_col().gap(px(SPACE_12));
+        let mut root = div().flex().flex_col().flex_1().min_h_0().gap(px(SPACE_12));
         root = root.child(
             div()
                 .flex()
@@ -3151,9 +3170,33 @@ impl SomaDesktopApp {
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.state.focused_board_list = !this.state.focused_board_list;
+                                if this.state.focused_board_list
+                                    && this.state.project_companion
+                                        == ProjectCompanionView::Overview
+                                {
+                                    this.state.project_companion = ProjectCompanionView::Issues;
+                                }
                                 cx.notify();
                             })),
                         )
+                        .when(self.state.layout() != PaneLayout::ThreePane, |row| {
+                            row.child(
+                                tab_chip(
+                                    "proj-chat",
+                                    "Chat",
+                                    self.state.project_companion == ProjectCompanionView::Chat,
+                                    p,
+                                    scale,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.state.focused_board_list = false;
+                                        this.state.project_companion = ProjectCompanionView::Chat;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                        })
                         .child(
                             tab_chip(
                                 "proj-issues",
@@ -3183,24 +3226,266 @@ impl SomaDesktopApp {
                 ),
         );
 
-        if self.state.project_companion == ProjectCompanionView::Overview {
-            let res_count = project.map_or(0, |pr| pr.resources.len());
-            root = root
-                .child(info_card(
-                    "Project Overview",
-                    &format!(
-                        "{} issue(s) · Progress: {progress_label} · {res_count} resource(s)",
-                        all_proj_issues.len()
-                    ),
-                    p,
-                    scale,
-                ))
-                .child(info_card(
+        if !self.state.focused_board_list
+            && (self.state.layout() == PaneLayout::ThreePane
+                || self.state.project_companion == ProjectCompanionView::Chat)
+        {
+            if let Some((binding, _)) = self.state.verified_project_chat(pid) {
+                let audience = if binding.peer_tainted {
+                    format!(
+                        "Peer-tainted · Project: {project_name} · Private Lead Agent ({})",
+                        binding.lead_display_name
+                    )
+                } else {
+                    format!(
+                        "Project: {project_name} · Private Lead Agent ({})",
+                        binding.lead_display_name
+                    )
+                };
+                let host_id = self
+                    .state
+                    .hosts
+                    .first()
+                    .map_or_else(HostId::new_v4, |h| h.host_id);
+                let draft_key = DraftKey {
+                    account_id: self.state.account_id.clone(),
+                    host_id,
+                    workspace_id: Some(binding.workspace_id),
+                    session_id: binding.session_id,
+                    thread_id: binding.thread_id,
+                };
+                let thread_id = binding.thread_id;
+                let draft = self.state.draft_for(&draft_key).to_owned();
+                let delivery = self.state.chat_delivery.get(&draft_key).cloned();
+                let delivery_label = match &delivery {
+                    Some(ChatDeliveryState::Idle) | None => "Ready",
+                    Some(ChatDeliveryState::Sending { .. }) => "Sending...",
+                    Some(ChatDeliveryState::Delivered { .. }) => "Delivered",
+                    Some(
+                        ChatDeliveryState::Failed { reason, .. }
+                        | ChatDeliveryState::UnknownReceipt { reason, .. },
+                    ) => reason.as_str(),
+                };
+                let turns: Vec<_> = self
+                    .state
+                    .thread_turns
+                    .get(&thread_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut transcript = div()
+                    .id("proj-chat-transcript")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .gap(px(SPACE_8));
+                if turns.is_empty() {
+                    transcript = transcript.child(info_card(
+                        &audience,
+                        "No messages yet. Start a private thread with this project's lead agent.",
+                        p,
+                        scale,
+                    ));
+                } else {
+                    for turn in &turns {
+                        let author = turn
+                            .origin
+                            .principal
+                            .display_name
+                            .as_deref()
+                            .unwrap_or("Message");
+                        transcript = transcript.child(info_card(author, &turn.text, p, scale));
+                    }
+                }
+                if self.scroll_draft_to_tail.replace(false) {
+                    self.draft_scroll_handle.scroll_to_bottom();
+                }
+                let composer_border = if self.state.compose_focused {
+                    p.accent
+                } else {
+                    p.border
+                };
+                let composer_hint = if self.state.compose_focused {
+                    "Composing · Esc/Tab to browse · Return newline · ⌘Return send"
+                } else {
+                    "Click or press e to compose · ⌘Return to send"
+                };
+                let send_draft_key = draft_key.clone();
+                let send_text = draft.clone();
+                root = root
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(scaled_pt(TYPE_META_PT, scale)))
+                                    .text_color(color(p.secondary))
+                                    .child(audience),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(scaled_pt(TYPE_META_PT, scale)))
+                                    .text_color(color(p.secondary))
+                                    .child(delivery_label.to_owned()),
+                            ),
+                    )
+                    .child(transcript)
+                    .child(
+                        div()
+                            .id("proj-chat-composer")
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(SPACE_8))
+                            .p(px(SPACE_12))
+                            .rounded(px(8.0))
+                            .bg(color(p.elevated))
+                            .border_1()
+                            .border_color(color(composer_border))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.compose_focused = true;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .id("proj-chat-draft-scroll")
+                                    .track_scroll(&self.draft_scroll_handle)
+                                    .max_h(px(160.0))
+                                    .overflow_y_scroll()
+                                    .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
+                                    .text_color(color(if draft.is_empty() {
+                                        p.secondary
+                                    } else {
+                                        p.text
+                                    }))
+                                    .child(if draft.is_empty() {
+                                        "Message private project lead...".to_owned()
+                                    } else {
+                                        draft
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(scaled_pt(TYPE_META_PT, scale)))
+                                            .text_color(color(p.secondary))
+                                            .child(composer_hint),
+                                    )
+                                    .child(
+                                        toolbar_button(
+                                            "proj-chat-send",
+                                            "Send (⌘Return)",
+                                            p,
+                                            scale,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                if !send_text.is_empty() && this.state.synced {
+                                                    if let Some(command_id) = this
+                                                        .state
+                                                        .begin_chat_send(send_draft_key.clone())
+                                                        && let Err(err) = this.send_command(
+                                                            BridgeCommand::SendChatMessage {
+                                                                command_id,
+                                                                thread_id,
+                                                                text: send_text.clone(),
+                                                            },
+                                                        )
+                                                    {
+                                                        this.state.record_chat_unknown_receipt(
+                                                            &send_draft_key,
+                                                            command_id,
+                                                            err,
+                                                        );
+                                                    }
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        ),
+                                    ),
+                            ),
+                    );
+            } else {
+                root = root.child(info_card(
                     "Lead Agent Chat",
-                    "No verified project thread binding is exposed by Synapse yet; sending is disabled here so messages cannot route to an unrelated session. Use Chat in the sidebar for standing sessions.",
+                    "No verified private project thread binding is available from somad for your account; sending is disabled here so messages cannot route to an unrelated session. Use Chat in the sidebar for standing sessions.",
                     p,
                     scale,
                 ));
+            }
+            return root;
+        }
+
+        if self.state.project_companion == ProjectCompanionView::Overview {
+            let res_count = project.map_or(0, |pr| pr.resources.len());
+            root = root.child(info_card(
+                "Project Overview",
+                &format!(
+                    "{} issue(s) · Progress: {progress_label} · {res_count} resource(s)",
+                    all_proj_issues.len()
+                ),
+                p,
+                scale,
+            ));
+            if let Some((binding, _)) = self.state.verified_project_chat(pid) {
+                let audience = if binding.peer_tainted {
+                    format!(
+                        "Peer-tainted · Project: {} · Private Lead Agent ({})",
+                        project.map_or("Project", |pr| pr.name.as_str()),
+                        binding.lead_display_name
+                    )
+                } else {
+                    format!(
+                        "Project: {} · Private Lead Agent ({})",
+                        project.map_or("Project", |pr| pr.name.as_str()),
+                        binding.lead_display_name
+                    )
+                };
+                let host_id = self
+                    .state
+                    .hosts
+                    .first()
+                    .map_or_else(HostId::new_v4, |h| h.host_id);
+                let draft_key = DraftKey {
+                    account_id: self.state.account_id.clone(),
+                    host_id,
+                    workspace_id: Some(binding.workspace_id),
+                    session_id: binding.session_id,
+                    thread_id: binding.thread_id,
+                };
+                let draft = self.state.draft_for(&draft_key);
+                let turn_count = self
+                    .state
+                    .thread_turns
+                    .get(&binding.thread_id)
+                    .map_or(0, Vec::len);
+                let mode_hint = if self.state.compose_focused {
+                    "Composing (Esc/Tab to browse · ⌘Return to send)"
+                } else {
+                    "Press e to compose · ⌘Return to send"
+                };
+                root = root.child(info_card(
+                    &audience,
+                    &format!("{turn_count} turn(s) · Draft: \"{draft}\" · {mode_hint}"),
+                    p,
+                    scale,
+                ));
+            } else {
+                root = root.child(info_card(
+                    "Lead Agent Chat",
+                    "No verified private project thread binding is available from somad for your account; sending is disabled here so messages cannot route to an unrelated session. Use Chat in the sidebar for standing sessions.",
+                    p,
+                    scale,
+                ));
+            }
             return root;
         }
 
@@ -4231,6 +4516,208 @@ impl SomaDesktopApp {
 
         if self.state.inspector_issue_id.is_some() {
             insp = insp.child(self.render_issue_detail_content(p, scale, cx));
+        } else if let Destination::Project(pid) = self.state.destination {
+            let proj = self.state.projects.iter().find(|pr| pr.project_id == pid);
+            let proj_name = proj.map_or("Project", |pr| pr.name.as_str());
+            let all_issues: Vec<_> = self
+                .state
+                .issues
+                .values()
+                .filter(|i| i.project_id == pid)
+                .collect();
+            let mode = if self.state.focused_board_list {
+                self.state.focused_issue_mode
+            } else {
+                self.state.companion_issue_mode
+            };
+            insp = insp
+                .child(heading(&format!("{proj_name} Companion"), p, scale))
+                .child(
+                    div()
+                        .text_size(px(scaled_pt(TYPE_META_PT, scale)))
+                        .text_color(color(p.secondary))
+                        .child(format!(
+                            "{mode:?} · {} issue(s) · Press v to toggle",
+                            all_issues.len()
+                        )),
+                );
+            if self.state.project_companion == ProjectCompanionView::Overview {
+                let res_count = proj.map_or(0, |pr| pr.resources.len());
+                insp = insp.child(info_card(
+                    "Overview",
+                    &format!("{} issue(s) · {res_count} resource(s)", all_issues.len()),
+                    p,
+                    scale,
+                ));
+            } else if all_issues.is_empty() {
+                insp = insp.child(info_card(
+                    "Issues",
+                    "No issues in this project yet.",
+                    p,
+                    scale,
+                ));
+            } else if mode == IssueViewMode::Board {
+                let lanes: Vec<(String, String)> = self
+                    .state
+                    .workflows
+                    .get(&pid)
+                    .map(|wf| {
+                        let mut cols = wf.columns.clone();
+                        cols.sort_by_key(|c| c.position);
+                        cols.into_iter().map(|c| (c.key, c.label)).collect()
+                    })
+                    .filter(|v: &Vec<(String, String)>| !v.is_empty())
+                    .unwrap_or_else(|| {
+                        let mut seen = std::collections::BTreeSet::new();
+                        all_issues
+                            .iter()
+                            .filter(|i| seen.insert(i.status.clone()))
+                            .map(|i| (i.status.clone(), i.status.clone()))
+                            .collect()
+                    });
+                let lane_idx = self
+                    .state
+                    .companion_lane_idx
+                    .min(lanes.len().saturating_sub(1));
+                let mut lane_bar = div().flex().flex_wrap().gap(px(SPACE_4));
+                for (idx, (key, label)) in lanes.iter().enumerate() {
+                    let count = all_issues.iter().filter(|i| i.status == *key).count();
+                    lane_bar = lane_bar.child(
+                        tab_chip(
+                            format!("comp-lane-{idx}"),
+                            &format!("{label} ({count})"),
+                            idx == lane_idx,
+                            p,
+                            scale,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.companion_lane_idx = idx;
+                            cx.notify();
+                        })),
+                    );
+                }
+                insp = insp.child(lane_bar);
+                let active_key = lanes.get(lane_idx).map(|(k, _)| k.as_str());
+                let lane_issues: Vec<_> = all_issues
+                    .into_iter()
+                    .filter(|i| active_key.is_none_or(|k| i.status == k))
+                    .collect();
+                if lane_issues.is_empty() {
+                    insp = insp.child(info_card("Lane", "No issues in this lane.", p, scale));
+                } else {
+                    let mut list = div()
+                        .id("comp-board-scroll")
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .gap(px(SPACE_8));
+                    for issue in lane_issues {
+                        let iid = issue.issue_id;
+                        let key_label = issue.key.to_string();
+                        let status_label = issue.status.clone();
+                        let title = issue.title.clone();
+                        list = list.child(
+                            div()
+                                .id(SharedString::from(format!("comp-issue-{iid}")))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .p(px(SPACE_8))
+                                .rounded(px(6.0))
+                                .bg(color(p.elevated))
+                                .border_1()
+                                .border_color(color(p.border))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_issue_and_subscribe(iid, true);
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(px(scaled_pt(TYPE_META_PT, scale)))
+                                                .text_color(color(p.secondary))
+                                                .child(key_label),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(scaled_pt(TYPE_META_PT, scale)))
+                                                .text_color(color(p.secondary))
+                                                .child(status_label),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
+                                        .text_color(color(p.text))
+                                        .child(title),
+                                ),
+                        );
+                    }
+                    insp = insp.child(list);
+                }
+            } else {
+                let mut list = div()
+                    .id("comp-list-scroll")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .gap(px(SPACE_8));
+                for issue in all_issues {
+                    let iid = issue.issue_id;
+                    let key_label = issue.key.to_string();
+                    let status_label = issue.status.clone();
+                    let title = issue.title.clone();
+                    list = list.child(
+                        div()
+                            .id(SharedString::from(format!("comp-issue-{iid}")))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .p(px(SPACE_8))
+                            .rounded(px(6.0))
+                            .bg(color(p.elevated))
+                            .border_1()
+                            .border_color(color(p.border))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_issue_and_subscribe(iid, true);
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(scaled_pt(TYPE_META_PT, scale)))
+                                            .text_color(color(p.secondary))
+                                            .child(key_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(scaled_pt(TYPE_META_PT, scale)))
+                                            .text_color(color(p.secondary))
+                                            .child(status_label),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
+                                    .text_color(color(p.text))
+                                    .child(title),
+                            ),
+                    );
+                }
+                insp = insp.child(list);
+            }
         } else {
             insp = insp
                 .child(heading("Inspector", p, scale))

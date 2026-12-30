@@ -476,6 +476,8 @@ pub struct WorkspaceBootstrapConfig {
     #[serde(default)]
     pub id: Option<Uuid>,
     pub display_name: String,
+    #[serde(default)]
+    pub viewers: Vec<String>,
 }
 
 /// Optional declarative `[projects.<slug>]` bootstrap entry.
@@ -497,6 +499,8 @@ pub struct ProjectBootstrapConfig {
     pub workflow: Vec<WorkflowColumnBootstrap>,
     #[serde(default)]
     pub lead_bot: Option<String>,
+    #[serde(default)]
+    pub viewers: Vec<String>,
 }
 
 fn default_execution_mode() -> ExecutionMode {
@@ -935,13 +939,30 @@ pub fn validate_and_expand(
         }
     }
 
+    for (slug, ws) in &cfg.workspaces {
+        let ctx = format!("workspaces.{slug}.viewers");
+        for viewer in &ws.viewers {
+            validate_subject_ref(&cfg, viewer, &pinned_remote_principals, &ctx)?;
+        }
+    }
+
     for (slug, proj) in &cfg.projects {
-        if let Some(bot_slug) = proj.lead_bot.as_deref()
-            && !cfg.bots.contains_key(bot_slug)
-        {
-            return Err(ConfigError::Validation(format!(
-                "projects.{slug}.lead_bot: unresolved bot '{bot_slug}'"
-            )));
+        let ctx = format!("projects.{slug}.viewers");
+        for viewer in &proj.viewers {
+            validate_subject_ref(&cfg, viewer, &pinned_remote_principals, &ctx)?;
+        }
+        if let Some(raw_lead) = proj.lead_bot.as_deref() {
+            let bot_slug = raw_lead.strip_prefix("bot:").unwrap_or(raw_lead);
+            let Some(bot) = cfg.bots.get(bot_slug) else {
+                return Err(ConfigError::Validation(format!(
+                    "projects.{slug}.lead_bot: unresolved bot '{raw_lead}'"
+                )));
+            };
+            if bot.contact == ContactVisibility::Internal {
+                return Err(ConfigError::Validation(format!(
+                    "projects.{slug}.lead_bot: internal bot '{bot_slug}' cannot be a project lead (INV-AUTH-08)"
+                )));
+            }
         }
     }
 

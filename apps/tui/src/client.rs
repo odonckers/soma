@@ -144,6 +144,17 @@ pub enum BackendMsg {
         epoch: u64,
         sessions: Vec<synapse::somad::SessionRecord>,
     },
+    /// Node-verified private project chat bindings resolved separately from standing sessions.
+    ProjectChatsResolved {
+        epoch: u64,
+        chats: std::collections::BTreeMap<
+            ProjectId,
+            (
+                synapse::somad::ProjectChatBinding,
+                synapse::somad::SessionRecord,
+            ),
+        >,
+    },
     Event {
         sequence: Sequence,
         event: SomadEvent,
@@ -457,23 +468,27 @@ async fn bootstrap_initial(
             )
             .await;
 
-        let mut lead_thread_ids = Vec::new();
         if let Ok(projects) = conn.list_projects(ws_id).await {
             if reset_epoch.load(Ordering::Acquire) != epoch {
                 return;
-            }
-            for proj in &projects {
-                if let Some(tid) = proj.lead_thread_id
-                    && !lead_thread_ids.contains(&tid)
-                {
-                    lead_thread_ids.push(tid);
-                }
             }
             let _ = tx.send(BackendMsg::WorkspaceListed {
                 epoch,
                 workspace: ws.clone(),
                 projects: projects.clone(),
             });
+            let mut chats = std::collections::BTreeMap::new();
+            for proj in &projects {
+                if let Ok(Some((binding, session))) =
+                    conn.resolve_project_chat(proj.project_id).await
+                {
+                    if reset_epoch.load(Ordering::Acquire) != epoch {
+                        return;
+                    }
+                    chats.insert(proj.project_id, (binding, session));
+                }
+            }
+            let _ = tx.send(BackendMsg::ProjectChatsResolved { epoch, chats });
             let target_proj = subs
                 .selected_project_id
                 .and_then(|pid| projects.iter().find(|p| p.project_id == pid))
@@ -498,22 +513,9 @@ async fn bootstrap_initial(
             }
         }
 
-        if let Ok(mut sessions) = conn.list_sessions(Some(ws_id), 50).await {
+        if let Ok(sessions) = conn.list_sessions(Some(ws_id), 50).await {
             if reset_epoch.load(Ordering::Acquire) != epoch {
                 return;
-            }
-            // Resolve any configured project lead threads beyond the first page via an
-            // authorized single-thread lookup so large session lists never break binding.
-            for tid in lead_thread_ids {
-                if sessions.iter().any(|s| s.thread_id == tid) {
-                    continue;
-                }
-                if let Ok((session, _)) = conn.get_thread_history(tid, None, 1).await {
-                    if reset_epoch.load(Ordering::Acquire) != epoch {
-                        return;
-                    }
-                    sessions.push(session);
-                }
             }
             // Send metadata only with request epoch so stale refreshes never leak after reset.
             let _ = tx.send(BackendMsg::SessionsListed {

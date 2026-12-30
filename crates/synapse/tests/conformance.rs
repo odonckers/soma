@@ -319,6 +319,7 @@ fn round_trip_envelopes_and_forward_compatibility() {
                     title: "Chat".to_owned(),
                     peer_tainted: false,
                     latest_sequence: Sequence(10),
+                    kind: synapse::somad::SessionKind::default(),
                 },
                 turns: Vec::new(),
             },
@@ -1391,4 +1392,101 @@ fn remaining_top_level_frame_variants_round_trip() {
             false,
         ))
     );
+}
+
+#[test]
+fn private_project_chat_binding_round_trips() {
+    use synapse::somad::{
+        ProjectChatBinding, ProjectRecord, SessionKind, SessionRecord, SomadEvent, SomadRequest,
+        SomadResponse,
+    };
+
+    let workspace_id = WorkspaceId::new_v4();
+    let project_id = ProjectId::new_v4();
+    let session_id = synapse::ids::SessionId::new_v4();
+    let thread_id = synapse::ids::ThreadId::new_v4();
+    let lead_bot_id = BotId::new_v4();
+
+    let binding = ProjectChatBinding {
+        project_id,
+        workspace_id,
+        session_id,
+        thread_id,
+        lead_bot_id,
+        lead_bot_slug: AgentSlug::parse("chief").unwrap(),
+        lead_display_name: "Chief".to_owned(),
+        peer_tainted: false,
+        policy_generation: 3,
+    };
+    let session = SessionRecord {
+        session_id,
+        thread_id,
+        title: "Alpha · Chief".to_owned(),
+        peer_tainted: false,
+        latest_sequence: Sequence(4),
+        kind: SessionKind::ProjectChat {
+            workspace_id,
+            project_id,
+            lead_bot_id,
+        },
+    };
+    let project = ProjectRecord {
+        project_id,
+        workspace_id,
+        key_prefix: "ALPHA".to_owned(),
+        name: "Alpha".to_owned(),
+        execution_mode: synapse::somad::ExecutionMode::InPlace,
+        resources: Vec::new(),
+        saved_views: Vec::new(),
+        lead_thread_id: Some(thread_id),
+        private_chat: Some(binding.clone()),
+        revision: 2,
+    };
+
+    let req = SomadClientFrame::Request(RequestEnvelope {
+        id: RequestId(9),
+        body: SomadRequest::ResolveProjectChat { project_id },
+    });
+    let req_json = serde_json::to_string(&req).unwrap();
+    assert_eq!(
+        serde_json::from_str::<SomadClientFrame>(&req_json).unwrap(),
+        req
+    );
+
+    let resp = SomadServerFrame::Response(ResponseEnvelope {
+        id: RequestId(9),
+        body: SomadResponse::ProjectChat {
+            project_id,
+            binding: Some(binding.clone()),
+            session: Some(session.clone()),
+        },
+    });
+    let resp_json = serde_json::to_string(&resp).unwrap();
+    assert_eq!(
+        serde_json::from_str::<SomadServerFrame>(&resp_json).unwrap(),
+        resp
+    );
+
+    let evt = SomadServerFrame::Event(EventEnvelope {
+        subscription_id: SubscriptionId(2),
+        previous: Some(Sequence(1)),
+        sequence: Sequence(2),
+        body: SomadEvent::ProjectUpdated { project },
+    });
+    let evt_json = serde_json::to_string(&evt).unwrap();
+    assert_eq!(
+        serde_json::from_str::<SomadServerFrame>(&evt_json).unwrap(),
+        evt
+    );
+
+    // Back-compat: legacy SessionRecord without `kind` defaults to Standing.
+    let legacy = serde_json::json!({
+        "session_id": session_id,
+        "thread_id": thread_id,
+        "title": "Legacy",
+        "peer_tainted": false,
+        "latest_sequence": 0
+    });
+    let parsed: SessionRecord = serde_json::from_value(legacy).unwrap();
+    assert_eq!(parsed.kind, SessionKind::Standing { bot_id: None });
 }
