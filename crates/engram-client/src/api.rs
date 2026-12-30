@@ -9,9 +9,7 @@ use synapse::engram::{
     EngramRequest, EngramResponse, MemoryKind, MemoryRecallHit, MountDescriptor, ScopeAssertion,
     WorkingSelfRecord,
 };
-use synapse::ids::{
-    CommandId, DocId, FolderId, HostId, ItemId, MemoryId, Timestamp, WorkspaceId,
-};
+use synapse::ids::{CommandId, DocId, FolderId, HostId, ItemId, MemoryId, Timestamp, WorkspaceId};
 use synapse::visibility::{DocumentScope, MindScope, WorkspaceDocVisibility};
 
 use crate::connection::{ClientError, EngramClient};
@@ -44,7 +42,10 @@ impl EngramClient {
     }
 
     /// Queries `engramd` health and persisted `min_policy_generation` floors.
-    pub async fn health(&self, assertion: Option<&ScopeAssertion>) -> Result<HealthStatus, ClientError> {
+    pub async fn health(
+        &self,
+        assertion: Option<&ScopeAssertion>,
+    ) -> Result<HealthStatus, ClientError> {
         match self.call(EngramRequest::Health, assertion).await? {
             EngramResponse::Health {
                 status,
@@ -61,7 +62,9 @@ impl EngramClient {
                 vault_count,
                 min_policy_generations,
             }),
-            other => Err(ClientError::Protocol(format!("unexpected health reply: {other:?}"))),
+            other => Err(ClientError::Protocol(format!(
+                "unexpected health reply: {other:?}"
+            ))),
         }
     }
 
@@ -72,7 +75,9 @@ impl EngramClient {
     ) -> Result<Vec<MountDescriptor>, ClientError> {
         match self.call(EngramRequest::MountList, assertion).await? {
             EngramResponse::Mounts { mounts } => Ok(mounts),
-            other => Err(ClientError::Protocol(format!("unexpected mount_list reply: {other:?}"))),
+            other => Err(ClientError::Protocol(format!(
+                "unexpected mount_list reply: {other:?}"
+            ))),
         }
     }
 
@@ -82,9 +87,14 @@ impl EngramClient {
         query: DocScopeQuery,
         assertion: Option<&ScopeAssertion>,
     ) -> Result<Vec<DocSummary>, ClientError> {
-        match self.call(EngramRequest::DocList { query }, assertion).await? {
+        match self
+            .call(EngramRequest::DocList { query }, assertion)
+            .await?
+        {
             EngramResponse::DocSummaries { docs } => Ok(docs),
-            other => Err(ClientError::Protocol(format!("unexpected doc_list reply: {other:?}"))),
+            other => Err(ClientError::Protocol(format!(
+                "unexpected doc_list reply: {other:?}"
+            ))),
         }
     }
 
@@ -106,7 +116,9 @@ impl EngramClient {
             .await?
         {
             EngramResponse::Doc { doc } => Ok(doc),
-            other => Err(ClientError::Protocol(format!("unexpected doc_get reply: {other:?}"))),
+            other => Err(ClientError::Protocol(format!(
+                "unexpected doc_get reply: {other:?}"
+            ))),
         }
     }
 
@@ -130,7 +142,9 @@ impl EngramClient {
             .await?
         {
             EngramResponse::DocSearchHits { hits } => Ok(hits),
-            other => Err(ClientError::Protocol(format!("unexpected doc_search reply: {other:?}"))),
+            other => Err(ClientError::Protocol(format!(
+                "unexpected doc_search reply: {other:?}"
+            ))),
         }
     }
 
@@ -157,7 +171,9 @@ impl EngramClient {
             .await?
         {
             EngramResponse::Doc { doc } => Ok(doc),
-            other => Err(ClientError::Protocol(format!("unexpected doc_create reply: {other:?}"))),
+            other => Err(ClientError::Protocol(format!(
+                "unexpected doc_create reply: {other:?}"
+            ))),
         }
     }
 
@@ -186,7 +202,9 @@ impl EngramClient {
             .await?
         {
             EngramResponse::Doc { doc } => Ok(doc),
-            other => Err(ClientError::Protocol(format!("unexpected doc_update reply: {other:?}"))),
+            other => Err(ClientError::Protocol(format!(
+                "unexpected doc_update reply: {other:?}"
+            ))),
         }
     }
 
@@ -202,7 +220,9 @@ impl EngramClient {
             .await?
         {
             EngramResponse::DocHistory { entries } => Ok(entries),
-            other => Err(ClientError::Protocol(format!("unexpected doc_history reply: {other:?}"))),
+            other => Err(ClientError::Protocol(format!(
+                "unexpected doc_history reply: {other:?}"
+            ))),
         }
     }
 
@@ -229,7 +249,9 @@ impl EngramClient {
             .await?
         {
             EngramResponse::Folder { folder } => Ok(folder),
-            other => Err(ClientError::Protocol(format!("unexpected folder_create reply: {other:?}"))),
+            other => Err(ClientError::Protocol(format!(
+                "unexpected folder_create reply: {other:?}"
+            ))),
         }
     }
 
@@ -256,7 +278,9 @@ impl EngramClient {
             .await?
         {
             EngramResponse::DocComment { comment } => Ok(comment),
-            other => Err(ClientError::Protocol(format!("unexpected comment_add reply: {other:?}"))),
+            other => Err(ClientError::Protocol(format!(
+                "unexpected comment_add reply: {other:?}"
+            ))),
         }
     }
 
@@ -268,7 +292,9 @@ impl EngramClient {
     ) -> Result<synapse::engram::MemoryRecord, ClientError> {
         match self.call(req, assertion).await? {
             EngramResponse::Memory { memory } => Ok(memory),
-            other => Err(ClientError::Protocol(format!("unexpected remember reply: {other:?}"))),
+            other => Err(ClientError::Protocol(format!(
+                "unexpected remember reply: {other:?}"
+            ))),
         }
     }
 
@@ -294,7 +320,9 @@ impl EngramClient {
             .await?
         {
             EngramResponse::RecallHits { hits } => Ok(hits),
-            other => Err(ClientError::Protocol(format!("unexpected recall reply: {other:?}"))),
+            other => Err(ClientError::Protocol(format!(
+                "unexpected recall reply: {other:?}"
+            ))),
         }
     }
 
@@ -304,9 +332,14 @@ impl EngramClient {
         id: MemoryId,
         assertion: Option<&ScopeAssertion>,
     ) -> Result<synapse::engram::MemoryRecord, ClientError> {
-        match self.call(EngramRequest::GetMemory { id }, assertion).await? {
+        match self
+            .call(EngramRequest::GetMemory { id }, assertion)
+            .await?
+        {
             EngramResponse::Memory { memory } => Ok(memory),
-            other => Err(ClientError::Protocol(format!("unexpected get_memory reply: {other:?}"))),
+            other => Err(ClientError::Protocol(format!(
+                "unexpected get_memory reply: {other:?}"
+            ))),
         }
     }
 
@@ -327,7 +360,9 @@ impl EngramClient {
             .await?
         {
             EngramResponse::Forgotten { id } => Ok(id),
-            other => Err(ClientError::Protocol(format!("unexpected forget reply: {other:?}"))),
+            other => Err(ClientError::Protocol(format!(
+                "unexpected forget reply: {other:?}"
+            ))),
         }
     }
 
@@ -350,7 +385,9 @@ impl EngramClient {
             .await?
         {
             EngramResponse::WorkingSelf { working_self } => Ok(working_self),
-            other => Err(ClientError::Protocol(format!("unexpected working_self reply: {other:?}"))),
+            other => Err(ClientError::Protocol(format!(
+                "unexpected working_self reply: {other:?}"
+            ))),
         }
     }
 
@@ -380,7 +417,9 @@ impl EngramClient {
             EngramResponse::PolicyGenerationInvalidated { min_generation, .. } => {
                 Ok(min_generation)
             }
-            other => Err(ClientError::Protocol(format!("unexpected invalidate reply: {other:?}"))),
+            other => Err(ClientError::Protocol(format!(
+                "unexpected invalidate reply: {other:?}"
+            ))),
         }
     }
 
@@ -410,7 +449,9 @@ impl EngramClient {
                 min_policy_generation,
                 ..
             } => Ok(min_policy_generation),
-            other => Err(ClientError::Protocol(format!("unexpected heartbeat reply: {other:?}"))),
+            other => Err(ClientError::Protocol(format!(
+                "unexpected heartbeat reply: {other:?}"
+            ))),
         }
     }
 
@@ -430,11 +471,20 @@ impl EngramClient {
         let actor_id = self.server_hello().visibility.principal_id.clone();
 
         let answer = match self
-            .call_with_deadline(EngramRequest::Prime(request.clone()), assertion, deadline, "prime")
+            .call_with_deadline(
+                EngramRequest::Prime(request.clone()),
+                assertion,
+                deadline,
+                "prime",
+            )
             .await?
         {
             EngramResponse::Prime(ans) => ans,
-            other => return Err(ClientError::Protocol(format!("unexpected prime reply: {other:?}"))),
+            other => {
+                return Err(ClientError::Protocol(format!(
+                    "unexpected prime reply: {other:?}"
+                )));
+            }
         };
 
         let cache_key = (
@@ -453,7 +503,12 @@ impl EngramClient {
                 let mut retry_req = request;
                 retry_req.standing_hash = None;
                 let fresh = match self
-                    .call_with_deadline(EngramRequest::Prime(retry_req), assertion, deadline, "prime_retry")
+                    .call_with_deadline(
+                        EngramRequest::Prime(retry_req),
+                        assertion,
+                        deadline,
+                        "prime_retry",
+                    )
                     .await?
                 {
                     EngramResponse::Prime(ans) => ans,
@@ -464,18 +519,16 @@ impl EngramClient {
                     }
                 };
                 if let Some(st) = &fresh.standing.text {
-                    let fk = (
-                        server_id,
-                        actor_id,
-                        None,
-                        fresh.standing.hash.clone(),
-                    );
+                    let fk = (server_id, actor_id, None, fresh.standing.hash.clone());
                     self.standing_cache().lock().await.insert(fk, st.clone());
                 }
                 return Ok(fresh);
             }
         } else if let Some(st) = &answer.standing.text {
-            self.standing_cache().lock().await.insert(cache_key, st.clone());
+            self.standing_cache()
+                .lock()
+                .await
+                .insert(cache_key, st.clone());
         }
 
         Ok(answer)

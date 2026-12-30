@@ -33,9 +33,7 @@ use synapse::handshake::{
     DEFAULT_HEARTBEAT_MS, FrameLimits, ServerHello, ServerIdentity, ServiceKind,
     VisibilityGrantSummary, WIRE_MAJOR,
 };
-use synapse::ids::{
-    CertFingerprint, DaemonName, DecisionId, HostId, LogId, WorkspaceId,
-};
+use synapse::ids::{CertFingerprint, DaemonName, DecisionId, HostId, LogId, WorkspaceId};
 use synapse::replay::{ClientResumeDecision, CursorBinding};
 use synapse::visibility::{ConnectionRole, DocumentScope, WorkspaceDocVisibility};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -77,6 +75,7 @@ fn sample_server_hello(host_id: HostId, log_id: LogId) -> ServerHello {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn run_mock_engram<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     host_id: HostId,
@@ -192,6 +191,7 @@ async fn run_mock_engram<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn unix_standing_cache_degradation_and_security_propagation() {
     let dir = tmp_dir("unix-client");
     let sock = dir.join("engramd.sock");
@@ -205,7 +205,9 @@ async fn unix_standing_cache_degradation_and_security_propagation() {
         run_mock_engram(stream, host_id, log_id, Duration::ZERO, false).await;
     });
 
-    let client = EngramClient::connect(ClientConfig::unix(&sock)).await.unwrap();
+    let client = EngramClient::connect(ClientConfig::unix(&sock))
+        .await
+        .unwrap();
     let health = client.health(None).await.unwrap();
     assert_eq!(health.status, "ok");
 
@@ -243,27 +245,28 @@ async fn unix_standing_cache_degradation_and_security_propagation() {
     assert!(p2.standing.unchanged);
 
     // Offline client degrades prime_or_degrade and maps doc_gateway_call to EngramUnavailable.
-    let deg = prime_or_degrade(None, PrimeRequest {
-        channel_id: None,
-        event: PrimeEvent {
-            kind: PrimeEventKind::Message,
-            text: "hi".to_owned(),
-            subject_ids: Vec::new(),
+    let deg = prime_or_degrade(
+        None,
+        PrimeRequest {
+            channel_id: None,
+            event: PrimeEvent {
+                kind: PrimeEventKind::Message,
+                text: "hi".to_owned(),
+                subject_ids: Vec::new(),
+            },
+            budget: PrimeBudget::default(),
+            standing_hash: None,
         },
-        budget: PrimeBudget::default(),
-        standing_hash: None,
-    }, None, None)
+        None,
+        None,
+    )
     .await
     .unwrap();
     assert!(matches!(deg, PrimeOutcome::Degraded { .. }));
 
-    let doc_err = doc_gateway_call(
-        None,
-        EngramRequest::MountList,
-        None,
-    )
-    .await
-    .unwrap_err();
+    let doc_err = doc_gateway_call(None, EngramRequest::MountList, None)
+        .await
+        .unwrap_err();
     match doc_err {
         ClientError::Server(ef) => assert_eq!(ef.code, ErrorCode::EngramUnavailable),
         other => panic!("expected EngramUnavailable, got {other:?}"),
@@ -317,7 +320,9 @@ async fn unix_standing_cache_degradation_and_security_propagation() {
         let (stream, _) = forb_listener.accept().await.unwrap();
         run_mock_engram(stream, host_id, log_id, Duration::ZERO, true).await;
     });
-    let forb_client = EngramClient::connect(ClientConfig::unix(&forb_sock)).await.unwrap();
+    let forb_client = EngramClient::connect(ClientConfig::unix(&forb_sock))
+        .await
+        .unwrap();
     let err = prime_or_degrade(
         Some(&forb_client),
         PrimeRequest {
@@ -413,9 +418,8 @@ async fn tls13_pin_match_and_fail_closed_mismatch() {
         auth: None,
         deadlines: DeadlineConfig::default(),
     };
-    let err = match EngramClient::connect(bad_cfg).await {
-        Ok(_) => panic!("expected TLS pin mismatch error"),
-        Err(e) => e,
+    let Err(err) = EngramClient::connect(bad_cfg).await else {
+        panic!("expected TLS pin mismatch error");
     };
     assert!(
         matches!(err, ClientError::Tls(_)),

@@ -1518,6 +1518,19 @@ dependencies = [
 [[package]]
 name = "engram-client"
 version = "0.1.0"
+dependencies = [
+ "rcgen",
+ "rustix 1.1.7",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "synapse",
+ "tokio",
+ "tokio-rustls",
+ "uuid",
+]
 
 [[package]]
 name = "enumflags2"

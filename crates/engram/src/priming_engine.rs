@@ -83,7 +83,6 @@ pub fn append_priming_audit(
     let mut line = serde_json::to_vec(&entry).map_err(std::io::Error::other)?;
     line.push(b'\n');
     let mut file = OpenOptions::new()
-        .write(true)
         .create(true)
         .append(true)
         .mode(0o600)
@@ -101,10 +100,7 @@ pub fn assign_unique_refs(ids: &[MemoryId]) -> BTreeMap<MemoryId, String> {
     hexes.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
     let lcp = |a: &str, b: &str| -> usize {
-        a.bytes()
-            .zip(b.bytes())
-            .take_while(|(x, y)| x == y)
-            .count()
+        a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count()
     };
 
     let mut out = BTreeMap::new();
@@ -116,7 +112,11 @@ pub fn assign_unique_refs(ids: &[MemoryId]) -> BTreeMap<MemoryId, String> {
         } else {
             0
         };
-        let min_len = prev_lcp.max(next_lcp).saturating_add(1).max(8).min(full.len());
+        let min_len = prev_lcp
+            .max(next_lcp)
+            .saturating_add(1)
+            .max(8)
+            .min(full.len());
         out.insert(*id, full[..min_len].to_owned());
     }
     out
@@ -129,7 +129,7 @@ pub fn assign_unique_refs(ids: &[MemoryId]) -> BTreeMap<MemoryId, String> {
 /// - Pre-retrieval `admit_record` check before scoring or `left_out` accounting.
 /// - `standing_hash` omission (`unchanged: true`).
 /// - Hash-chained `primings.jsonl` audit log without `event.text`.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn run_prime(
     cfg: &EngramConfig,
     state_dir: &Path,
@@ -285,8 +285,12 @@ pub fn run_prime(
         &readers,
         request.budget.standing,
     );
-    let (cued, cued_left_out) =
-        pack_layer(PrimeLayer::Cued, &cued_sorted, &readers, request.budget.cued);
+    let (cued, cued_left_out) = pack_layer(
+        PrimeLayer::Cued,
+        &cued_sorted,
+        &readers,
+        request.budget.cued,
+    );
     let (recent, recent_left_out) = pack_layer(
         PrimeLayer::Recent,
         &recent_sorted,

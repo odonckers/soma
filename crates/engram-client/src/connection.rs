@@ -14,7 +14,9 @@ use synapse::engram::{
 use synapse::envelopes::{PingFrame, RequestEnvelope, ResyncFrame, SubscribedAck};
 use synapse::error::{ErrorCode, ErrorFrame};
 use synapse::framing::{FrameDecoder, MAX_FRAME_BYTES, MAX_HELLO_BYTES};
-use synapse::handshake::{Capability, ClientHello, ClientInfo, ServerHello, ServiceKind, WIRE_MAJOR};
+use synapse::handshake::{
+    Capability, ClientHello, ClientInfo, ServerHello, ServiceKind, WIRE_MAJOR,
+};
 use synapse::ids::{CertFingerprint, RequestId, SubscriptionId};
 use synapse::replay::{ClientResumeDecision, CursorBinding, validate_client_resume};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -31,7 +33,10 @@ pub enum ClientError {
     /// Connection failed or timed out before a response arrived.
     Transport(String),
     /// Operation exceeded its configured monotonic deadline.
-    Timeout { operation: &'static str, elapsed_ms: u64 },
+    Timeout {
+        operation: &'static str,
+        elapsed_ms: u64,
+    },
     /// Server rejected TLS pin or peer identity.
     Tls(String),
     /// Server returned a typed Synapse `ErrorFrame`.
@@ -100,8 +105,10 @@ pub enum SubscriptionItem {
     Resync(ResyncFrame),
 }
 
-type PendingMap = Arc<Mutex<BTreeMap<RequestId, oneshot::Sender<Result<EngramServerFrame, ClientError>>>>>;
+type PendingMap =
+    Arc<Mutex<BTreeMap<RequestId, oneshot::Sender<Result<EngramServerFrame, ClientError>>>>>;
 type SubMap = Arc<Mutex<BTreeMap<SubscriptionId, mpsc::UnboundedSender<SubscriptionItem>>>>;
+type StandingCache = Arc<Mutex<BTreeMap<(String, String, Option<String>, String), String>>>;
 
 /// Connected, multiplexed Synapse client handle for `engramd`.
 #[derive(Clone)]
@@ -113,7 +120,7 @@ pub struct EngramClient {
     pending: PendingMap,
     subs: SubMap,
     next_id: Arc<AtomicU64>,
-    standing_cache: Arc<Mutex<BTreeMap<(String, String, Option<String>, String), String>>>,
+    standing_cache: StandingCache,
 }
 
 impl EngramClient {
@@ -190,6 +197,7 @@ impl EngramClient {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn handshake_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         config: ClientConfig,
         stream: S,
@@ -225,7 +233,11 @@ impl EngramClient {
 
         tokio::time::timeout(
             config.deadlines.handshake,
-            write_client_frame(&mut writer, &EngramClientFrame::Hello(hello), MAX_HELLO_BYTES),
+            write_client_frame(
+                &mut writer,
+                &EngramClientFrame::Hello(hello),
+                MAX_HELLO_BYTES,
+            ),
         )
         .await
         .map_err(|_| ClientError::Timeout {
@@ -281,22 +293,24 @@ impl EngramClient {
         let outbound_pong = outbound_tx.downgrade();
         tokio::spawn(async move {
             loop {
-                let frame = match read_server_frame(&mut reader, &mut decoder, &mut scratch, false).await {
-                    Ok(f) => f,
-                    Err(msg) => {
-                        let mut p = pending_reader.lock().await;
-                        for (_, tx) in std::mem::take(&mut *p) {
-                            let _ = tx.send(Err(ClientError::Transport(msg.clone())));
+                let frame =
+                    match read_server_frame(&mut reader, &mut decoder, &mut scratch, false).await {
+                        Ok(f) => f,
+                        Err(msg) => {
+                            let mut p = pending_reader.lock().await;
+                            for (_, tx) in std::mem::take(&mut *p) {
+                                let _ = tx.send(Err(ClientError::Transport(msg.clone())));
+                            }
+                            break;
                         }
-                        break;
-                    }
-                };
+                    };
                 match frame {
                     EngramServerFrame::Ping(p) => {
                         if let Some(tx) = outbound_pong.upgrade() {
-                            let _ = tx.send(EngramClientFrame::Pong(synapse::envelopes::PongFrame {
-                                nonce: p.nonce,
-                            }));
+                            let _ =
+                                tx.send(EngramClientFrame::Pong(synapse::envelopes::PongFrame {
+                                    nonce: p.nonce,
+                                }));
                         }
                     }
                     EngramServerFrame::Response(ref resp) => {
@@ -380,7 +394,11 @@ impl EngramClient {
 
     /// Validates a saved [`CursorBinding`] against this connection's `ServerHello`.
     pub fn validate_cursor(&self, cursor: &CursorBinding) -> ClientResumeDecision {
-        validate_client_resume(cursor, &self.server_hello, self.peer_tls_fingerprint.as_ref())
+        validate_client_resume(
+            cursor,
+            &self.server_hello,
+            self.peer_tls_fingerprint.as_ref(),
+        )
     }
 
     /// Sends a keepalive ping frame.
@@ -391,9 +409,7 @@ impl EngramClient {
     }
 
     /// Accesses the internal standing-layer text cache map.
-    pub(crate) fn standing_cache(
-        &self,
-    ) -> &Arc<Mutex<BTreeMap<(String, String, Option<String>, String), String>>> {
+    pub(crate) fn standing_cache(&self) -> &StandingCache {
         &self.standing_cache
     }
 
@@ -434,7 +450,9 @@ impl EngramClient {
                     elapsed_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
                 })
             }
-            Ok(Err(_)) => Err(ClientError::Transport("response channel dropped".to_owned())),
+            Ok(Err(_)) => Err(ClientError::Transport(
+                "response channel dropped".to_owned(),
+            )),
             Ok(Ok(Err(e))) => Err(e),
             Ok(Ok(Ok(EngramServerFrame::Response(resp)))) => Ok(resp.body),
             Ok(Ok(Ok(other))) => Err(ClientError::Protocol(format!(
@@ -476,11 +494,15 @@ impl EngramClient {
                         .unwrap_or(u64::MAX),
                 });
             }
-            _ => return Err(ClientError::Protocol("unexpected subscribe reply".to_owned())),
+            _ => {
+                return Err(ClientError::Protocol(
+                    "unexpected subscribe reply".to_owned(),
+                ));
+            }
         };
 
         let (sub_tx, sub_rx) = mpsc::unbounded_channel();
-        let _ = sub_tx.send(SubscriptionItem::Subscribed(ack.clone()));
+        let _ = sub_tx.send(SubscriptionItem::Subscribed(ack));
         self.subs.lock().await.insert(ack.subscription_id, sub_tx);
         Ok((ack.subscription_id, sub_rx))
     }

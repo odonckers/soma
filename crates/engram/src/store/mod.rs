@@ -274,7 +274,6 @@ impl EventLog {
         line.push(b'\n');
 
         let mut f = OpenOptions::new()
-            .write(true)
             .create(true)
             .append(true)
             .mode(0o600)
@@ -282,7 +281,9 @@ impl EventLog {
             .map_err(|e| StoreError::new(ErrorCode::Internal, format!("open events.jsonl: {e}")))?;
         f.write_all(&line)
             .and_then(|()| f.sync_all())
-            .map_err(|e| StoreError::new(ErrorCode::Internal, format!("append events.jsonl: {e}")))?;
+            .map_err(|e| {
+                StoreError::new(ErrorCode::Internal, format!("append events.jsonl: {e}"))
+            })?;
 
         self.events.push(stored.clone());
         Ok(stored)

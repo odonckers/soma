@@ -87,10 +87,7 @@ pub enum VaultPerm {
 ///
 /// 1. `prime ∈ P => read ∈ P` (strips `prime` when `read` is absent).
 /// 2. `read_only => P ⊆ {read, prime}`.
-pub fn normalize_vault_perms(
-    perms: &BTreeSet<VaultPerm>,
-    read_only: bool,
-) -> BTreeSet<VaultPerm> {
+pub fn normalize_vault_perms(perms: &BTreeSet<VaultPerm>, read_only: bool) -> BTreeSet<VaultPerm> {
     let mut out = perms.clone();
     if !out.contains(&VaultPerm::Read) {
         out.remove(&VaultPerm::Prime);
@@ -216,6 +213,10 @@ struct UnsignedApprovalAttestation<'a> {
 
 impl ApprovalAttestation {
     /// Returns the deterministic bytes signed by `ed25519_sig`.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if `serde_json` fails to serialize the unsigned payload.
     pub fn canonical_signing_bytes(&self) -> Vec<u8> {
         const PREFIX: &[u8] = b"soma-approval-attestation-v1:";
         let unsigned = UnsignedApprovalAttestation {
@@ -293,6 +294,10 @@ struct UnsignedScopeAssertion<'a> {
 
 impl ScopeAssertion {
     /// Returns the deterministic bytes signed by `ed25519_sig`.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if `serde_json` fails to serialize the unsigned payload.
     pub fn canonical_signing_bytes(&self) -> Vec<u8> {
         const PREFIX: &[u8] = b"soma-scope-assertion-v1:";
         let unsigned = UnsignedScopeAssertion {
@@ -326,11 +331,7 @@ impl ScopeAssertion {
 pub struct MemoryCues {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub who: Vec<String>,
-    #[serde(
-        default,
-        rename = "where",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(default, rename = "where", skip_serializing_if = "Vec::is_empty")]
     pub where_ctx: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub task: Vec<String>,
@@ -352,13 +353,19 @@ impl MemoryCues {
 }
 
 /// Reference to a source document or memory record for live revocation checks.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 pub struct SourceRef {
     pub vault_id: VaultId,
     pub record_id: MemoryId,
 }
 
 /// Returns the canonical bytes signed for `InvalidatePolicyGeneration`.
+///
+/// # Panics
+///
+/// Panics only if `serde_json` fails to serialize the payload.
 pub fn policy_invalidation_signing_bytes(
     issuer_host_id: &HostId,
     issuer_pubkey: &str,
@@ -387,6 +394,10 @@ pub fn policy_invalidation_signing_bytes(
 }
 
 /// Returns the canonical bytes signed for `IssuerHeartbeat`.
+///
+/// # Panics
+///
+/// Panics only if `serde_json` fails to serialize the payload.
 pub fn issuer_heartbeat_signing_bytes(
     issuer_host_id: &HostId,
     issuer_pubkey: &str,

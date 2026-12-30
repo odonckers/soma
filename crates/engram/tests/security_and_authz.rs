@@ -176,6 +176,7 @@ kind = "workspace_docs"
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn family_obo_and_policy_invalidation_fail_closed() {
     let dir = tmp_dir("obo-revocation");
     let (key, pub_hex, pub_pin) = make_signing_key(7);
@@ -225,7 +226,9 @@ workspace_id = "{ws_id}"
             issuer_pubkey: pub_hex.clone(),
             turn_id: TurnId::new_v4(),
             actor: Principal {
-                subject: PrincipalSubject::Bot { id: BotId::new_v4() },
+                subject: PrincipalSubject::Bot {
+                    id: BotId::new_v4(),
+                },
                 display_name: Some("hearth".to_owned()),
             },
             delegators: vec![Principal {
@@ -278,7 +281,8 @@ workspace_id = "{ws_id}"
 
     // Family channel {maya, leo} denies restricted finance record via audience check.
     let mut scope_family = scope_maya.clone();
-    scope_family.channel_viewers = BTreeSet::from(["person:maya".to_owned(), "person:leo".to_owned()]);
+    scope_family.channel_viewers =
+        BTreeSet::from(["person:maya".to_owned(), "person:leo".to_owned()]);
     let parent_rec = RecordAuthMeta {
         vault_id: finance_vault,
         record_id: MemoryId::new_v4(),
@@ -420,6 +424,7 @@ fn mounted_dir_confinement_blocks_symlinks_and_read_only_writes() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn writeback_gate_secret_scanner_t4_and_approval_attestation() {
     let (key, pub_hex, pub_pin) = make_signing_key(9);
     let issuer_id = HostId::new_v4();
@@ -464,8 +469,14 @@ write_policy = "auto_within_audience"
         channel_viewers: BTreeSet::from(["person:maya".to_owned()]),
         workspace_id: None,
         vault_perms: BTreeMap::from([
-            (shared_vault, BTreeSet::from([VaultPerm::Read, VaultPerm::Write])),
-            (agent_vault, BTreeSet::from([VaultPerm::Read, VaultPerm::Write])),
+            (
+                shared_vault,
+                BTreeSet::from([VaultPerm::Read, VaultPerm::Write]),
+            ),
+            (
+                agent_vault,
+                BTreeSet::from([VaultPerm::Read, VaultPerm::Write]),
+            ),
         ]),
         max_classification: DataClassification::Internal,
         taint: TaintLabel {
@@ -483,13 +494,28 @@ write_policy = "auto_within_audience"
 
     // Secret refused.
     assert!(matches!(
-        evaluate_writeback_gate(&cfg, &scope, agent_vault, "use sk-secret", "fact", &aud, &[], "x"),
-        WritebackDecision::Deny { code: ErrorCode::Forbidden, .. }
+        evaluate_writeback_gate(
+            &cfg,
+            &scope,
+            agent_vault,
+            "use sk-secret",
+            "fact",
+            &aud,
+            &[],
+            "x"
+        ),
+        WritebackDecision::Deny {
+            code: ErrorCode::Forbidden,
+            ..
+        }
     ));
     // RequireApproval without attestation denied.
     assert!(matches!(
         evaluate_writeback_gate(&cfg, &scope, shared_vault, content, "fact", &aud, &[], &sha),
-        WritebackDecision::Deny { code: ErrorCode::Forbidden, .. }
+        WritebackDecision::Deny {
+            code: ErrorCode::Forbidden,
+            ..
+        }
     ));
     // Valid payload-bound ApprovalAttestation allowed with declassified_by.
     scope.approval = Some(sign_approval(
@@ -508,27 +534,54 @@ write_policy = "auto_within_audience"
     ));
     assert!(matches!(
         evaluate_writeback_gate(&cfg, &scope, shared_vault, content, "fact", &aud, &[], &sha),
-        WritebackDecision::Allow { declassified_by: Some(_), .. }
+        WritebackDecision::Allow {
+            declassified_by: Some(_),
+            ..
+        }
     ));
 
     // peer_tainted hard refusal.
     scope.approval = None;
     scope.taint.sensitive_tags.insert(SensitiveTag::PeerTainted);
     assert!(matches!(
-        evaluate_writeback_gate(&cfg, &scope, agent_vault, content, "episode", &aud, &[], &sha),
-        WritebackDecision::Deny { code: ErrorCode::Forbidden, .. }
+        evaluate_writeback_gate(
+            &cfg,
+            &scope,
+            agent_vault,
+            content,
+            "episode",
+            &aud,
+            &[],
+            &sha
+        ),
+        WritebackDecision::Deny {
+            code: ErrorCode::Forbidden,
+            ..
+        }
     ));
 
     // T4 quarantined as candidate on agent_mind episode, denied on skill.
     scope.taint.sensitive_tags.clear();
     scope.taint.integrity_tier = IntegrityTier::T4UntrustedExternal;
     assert_eq!(
-        evaluate_writeback_gate(&cfg, &scope, agent_vault, content, "episode", &aud, &[], &sha),
+        evaluate_writeback_gate(
+            &cfg,
+            &scope,
+            agent_vault,
+            content,
+            "episode",
+            &aud,
+            &[],
+            &sha
+        ),
         WritebackDecision::QuarantineCandidate
     );
     assert!(matches!(
         evaluate_writeback_gate(&cfg, &scope, agent_vault, content, "skill", &aud, &[], &sha),
-        WritebackDecision::Deny { code: ErrorCode::Forbidden, .. }
+        WritebackDecision::Deny {
+            code: ErrorCode::Forbidden,
+            ..
+        }
     ));
 }
 
@@ -543,10 +596,38 @@ fn dreaming_isolates_strictly_by_vault_and_audience_hash() {
         ids: BTreeSet::from(["person:maya".to_owned(), "person:leo".to_owned()]),
     };
 
-    let e1 = sample_memory(v1, MemoryKind::Episode, "ep1", aud_maya.clone(), DataClassification::Internal, IntegrityTier::T1VerifiedHuman);
-    let e2 = sample_memory(v1, MemoryKind::Episode, "ep2", aud_maya.clone(), DataClassification::Confidential, IntegrityTier::T3ToolOrDoc);
-    let e3 = sample_memory(v1, MemoryKind::Episode, "ep3", aud_family, DataClassification::Public, IntegrityTier::T1VerifiedHuman);
-    let e4 = sample_memory(v2, MemoryKind::Episode, "ep4", aud_maya, DataClassification::Public, IntegrityTier::T1VerifiedHuman);
+    let e1 = sample_memory(
+        v1,
+        MemoryKind::Episode,
+        "ep1",
+        aud_maya.clone(),
+        DataClassification::Internal,
+        IntegrityTier::T1VerifiedHuman,
+    );
+    let e2 = sample_memory(
+        v1,
+        MemoryKind::Episode,
+        "ep2",
+        aud_maya.clone(),
+        DataClassification::Confidential,
+        IntegrityTier::T3ToolOrDoc,
+    );
+    let e3 = sample_memory(
+        v1,
+        MemoryKind::Episode,
+        "ep3",
+        aud_family,
+        DataClassification::Public,
+        IntegrityTier::T1VerifiedHuman,
+    );
+    let e4 = sample_memory(
+        v2,
+        MemoryKind::Episode,
+        "ep4",
+        aud_maya,
+        DataClassification::Public,
+        IntegrityTier::T1VerifiedHuman,
+    );
 
     let refs = vec![&e1, &e2, &e3, &e4];
     let beliefs = run_dream_consolidation(&refs);
@@ -627,7 +708,11 @@ kind = "agent_mind"
     for i in 0..1_000 {
         let mut m = sample_memory(
             vault_id,
-            if i == 0 { MemoryKind::Trait } else { MemoryKind::Fact },
+            if i == 0 {
+                MemoryKind::Trait
+            } else {
+                MemoryKind::Fact
+            },
             &format!("memory record {i} about project schedule and meeting alpha"),
             RecordAudience::VaultDefault,
             DataClassification::Internal,
@@ -676,7 +761,10 @@ async fn cli_banner_reindex_and_unix_socket_round_trip() {
     let bin = env!("CARGO_BIN_EXE_engram");
     let out = Command::new(bin).output().unwrap();
     assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "engram 0.1.0 (Engram)");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "engram 0.1.0 (Engram)"
+    );
 
     let dir = tmp_dir("cli-serve");
     let sock = dir.join("engramd.sock");
@@ -769,15 +857,16 @@ kind = "agent_mind"
 
     let cfg = EngramConfig::load_file(&cfg_path).unwrap();
     let mut core = EngramCore::open(cfg, state).unwrap();
-    let _ = core.dispatch(
-        &EffectiveScope::local_personal_owner(&core.config, core.owner.as_ref().unwrap()),
-        EngramRequest::SetWorkingSelf {
-            command_id: CommandId::new_v7(),
-            mind: MindScope::Person,
-            goals: vec!["ship oos-8".to_owned()],
-        },
-    )
-    .unwrap();
+    let _ = core
+        .dispatch(
+            &EffectiveScope::local_personal_owner(&core.config, core.owner.as_ref().unwrap()),
+            EngramRequest::SetWorkingSelf {
+                command_id: CommandId::new_v7(),
+                mind: MindScope::Person,
+                goals: vec!["ship oos-8".to_owned()],
+            },
+        )
+        .unwrap();
     drop(core);
 
     let _ = fs::remove_dir_all(&dir);

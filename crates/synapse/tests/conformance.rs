@@ -1395,6 +1395,7 @@ fn remaining_top_level_frame_variants_round_trip() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn engram_authz_scoped_request_and_ops_round_trip() {
     use synapse::engram::{
         ApprovalAttestation, DataClassification, EngramRequest, EngramResponse,
@@ -1430,7 +1431,9 @@ fn engram_authz_scoped_request_and_ops_round_trip() {
         issuer_pubkey: "a".repeat(64),
         turn_id: synapse::ids::TurnId::new_v4(),
         actor: Principal {
-            subject: PrincipalSubject::Bot { id: BotId::new_v4() },
+            subject: PrincipalSubject::Bot {
+                id: BotId::new_v4(),
+            },
             display_name: Some("hearth".to_owned()),
         },
         delegators: vec![Principal {
@@ -1531,7 +1534,10 @@ fn engram_authz_scoped_request_and_ops_round_trip() {
         scope_assertion: Some(Box::new(assertion)),
     });
     let json = serde_json::to_string(&sub).unwrap();
-    assert_eq!(serde_json::from_str::<EngramClientFrame>(&json).unwrap(), sub);
+    assert_eq!(
+        serde_json::from_str::<EngramClientFrame>(&json).unwrap(),
+        sub
+    );
 
     let health = EngramResponse::Health {
         status: "ok".to_owned(),
@@ -1542,7 +1548,10 @@ fn engram_authz_scoped_request_and_ops_round_trip() {
         min_policy_generations: BTreeMap::from([(host_id, 3)]),
     };
     let h_json = serde_json::to_string(&health).unwrap();
-    assert_eq!(serde_json::from_str::<EngramResponse>(&h_json).unwrap(), health);
+    assert_eq!(
+        serde_json::from_str::<EngramResponse>(&h_json).unwrap(),
+        health
+    );
 
     for req in [
         EngramRequest::Health,

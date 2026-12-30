@@ -130,8 +130,9 @@ impl EffectiveScope {
         now_secs: i64,
     ) -> Result<Self, AuthzError> {
         if let Some(exp) = &grant.expires_at {
-            let exp_secs = timestamp_to_unix_secs(exp)
-                .ok_or_else(|| AuthzError::new(ErrorCode::Unauthenticated, "invalid token expiry"))?;
+            let exp_secs = timestamp_to_unix_secs(exp).ok_or_else(|| {
+                AuthzError::new(ErrorCode::Unauthenticated, "invalid token expiry")
+            })?;
             if now_secs >= exp_secs {
                 return Err(AuthzError::new(
                     ErrorCode::Unauthenticated,
@@ -353,9 +354,8 @@ pub fn verify_issuer_ed25519(
         ));
     }
     let sig_bytes = decode_hex::<64>(sig_hex)?;
-    let vk = VerifyingKey::from_bytes(&pubkey_bytes).map_err(|_| {
-        AuthzError::new(ErrorCode::Unauthenticated, "invalid Ed25519 public key")
-    })?;
+    let vk = VerifyingKey::from_bytes(&pubkey_bytes)
+        .map_err(|_| AuthzError::new(ErrorCode::Unauthenticated, "invalid Ed25519 public key"))?;
     let sig = Signature::from_bytes(&sig_bytes);
     vk.verify(signing_bytes, &sig).map_err(|_| {
         AuthzError::new(
@@ -392,17 +392,17 @@ pub fn intersect_vault_scope(
         &assertion.canonical_signing_bytes(),
     )?;
 
-    let issued = timestamp_to_unix_secs(&assertion.issued_at)
+    let issued_secs = timestamp_to_unix_secs(&assertion.issued_at)
         .ok_or_else(|| AuthzError::new(ErrorCode::Malformed, "invalid assertion issued_at"))?;
-    let expires = timestamp_to_unix_secs(&assertion.expires_at)
+    let expires_secs = timestamp_to_unix_secs(&assertion.expires_at)
         .ok_or_else(|| AuthzError::new(ErrorCode::Malformed, "invalid assertion expires_at"))?;
-    if expires <= issued {
+    if expires_secs <= issued_secs {
         return Err(AuthzError::new(
             ErrorCode::Unauthenticated,
             "assertion expires_at must be after issued_at",
         ));
     }
-    let ttl = u64::try_from(expires - issued).unwrap_or(u64::MAX);
+    let ttl = u64::try_from(expires_secs - issued_secs).unwrap_or(u64::MAX);
     if ttl > issuer.max_assertion_ttl_secs {
         return Err(AuthzError::new(
             ErrorCode::Unauthenticated,
@@ -412,7 +412,7 @@ pub fn intersect_vault_scope(
             ),
         ));
     }
-    if now_secs >= expires {
+    if now_secs >= expires_secs {
         return Err(AuthzError::new(
             ErrorCode::Unauthenticated,
             "assertion has expired",
@@ -626,7 +626,10 @@ pub enum WritebackDecision {
     /// Quarantine as `candidate` (`T4UntrustedExternal`).
     QuarantineCandidate,
     /// Hard refusal (`ErrorCode::Forbidden` or `ErrorCode::MountReadOnly`).
-    Deny { code: ErrorCode, reason: &'static str },
+    Deny {
+        code: ErrorCode,
+        reason: &'static str,
+    },
 }
 
 /// Recorded attribution when a write passed human approval attestation.
@@ -642,6 +645,7 @@ pub struct DeclassificationRecord {
 /// **AEL verifier (`INV-AUTH-05`):** Evaluates secret scanner, `peer_tainted` hard refusal,
 /// `T4` candidate quarantine, and the 4-rule top-to-bottom Shared-Vault Promotion &
 /// Declassification Gate (`docs/architecture/authorization.md` §4.4).
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_writeback_gate(
     cfg: &EngramConfig,
     scope: &EffectiveScope,
@@ -677,7 +681,11 @@ pub fn evaluate_writeback_gate(
             reason: "missing write permission on target vault",
         };
     }
-    if scope.taint.sensitive_tags.contains(&SensitiveTag::PeerTainted) {
+    if scope
+        .taint
+        .sensitive_tags
+        .contains(&SensitiveTag::PeerTainted)
+    {
         return WritebackDecision::Deny {
             code: ErrorCode::Forbidden,
             reason: "peer_tainted turn cannot write to memory vault",
@@ -788,6 +796,7 @@ fn verify_approval_attestation(
 /// **AEL verifier (`INV-AUTH-10`):** Verifies Ed25519 signature, monotonically persists
 /// `min_policy_generation` floor for `issuer_host_id` (`fsync` file + parent dir),
 /// and refreshes issuer epoch freshness.
+#[allow(clippy::too_many_arguments)]
 pub fn invalidate_policy_generation(
     cfg: &EngramConfig,
     state_dir: &Path,
@@ -802,8 +811,12 @@ pub fn invalidate_policy_generation(
     let (_, issuer) = cfg
         .issuer_by_host_id(issuer_host_id)
         .ok_or_else(|| AuthzError::new(ErrorCode::Unauthenticated, "unknown issuer_host_id"))?;
-    let bytes =
-        policy_invalidation_signing_bytes(&issuer_host_id, issuer_pubkey, min_generation, issued_at);
+    let bytes = policy_invalidation_signing_bytes(
+        &issuer_host_id,
+        issuer_pubkey,
+        min_generation,
+        issued_at,
+    );
     verify_issuer_ed25519(issuer, issuer_pubkey, ed25519_sig, &bytes)?;
     let persisted = gen_store.persist_floor(state_dir, issuer_host_id, min_generation)?;
     gen_store.mark_fresh(issuer_host_id, now_secs, issuer.max_assertion_ttl_secs);
@@ -811,6 +824,7 @@ pub fn invalidate_policy_generation(
 }
 
 /// Verifies an `IssuerHeartbeat` signature, advances floor if higher, and refreshes issuer epoch.
+#[allow(clippy::too_many_arguments)]
 pub fn record_issuer_heartbeat(
     cfg: &EngramConfig,
     state_dir: &Path,

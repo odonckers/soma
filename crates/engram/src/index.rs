@@ -107,7 +107,11 @@ impl VaultIndex {
     /// Computes BM25 + cue relevance scores ONLY over `admitted_ids`.
     ///
     /// Unauthorized records are never scored or returned.
-    pub fn score_admitted(&self, query: &str, admitted_ids: &BTreeSet<MemoryId>) -> BTreeMap<MemoryId, (f64, Vec<String>)> {
+    pub fn score_admitted(
+        &self,
+        query: &str,
+        admitted_ids: &BTreeSet<MemoryId>,
+    ) -> BTreeMap<MemoryId, (f64, Vec<String>)> {
         let q_tokens = tokenize(query);
         if q_tokens.is_empty() || admitted_ids.is_empty() {
             return BTreeMap::new();
@@ -159,6 +163,7 @@ impl VaultIndex {
         }
 
         // Normalize scores into roughly [0.0, 1.0+] for threshold comparisons.
+        #[allow(clippy::cast_precision_loss)]
         let denom = (q_tokens.len() as f64).max(1.0);
         for (score, _) in scores.values_mut() {
             *score = (*score / denom).min(2.0);
@@ -192,7 +197,12 @@ impl VaultIndex {
         expected_fingerprint: &str,
     ) -> Option<Self> {
         let path = index_path(state_dir, vault_id);
-        let fd = rustix::fs::open(&path, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()).ok()?;
+        let fd = rustix::fs::open(
+            &path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?;
         let mut file = File::from(fd);
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).ok()?;
@@ -223,19 +233,21 @@ pub fn vault_dir_fingerprint(state_dir: &Path, vault_id: VaultId) -> String {
     entries.sort_by_key(std::fs::DirEntry::file_name);
     let mut acc = String::new();
     for entry in entries {
+        use std::fmt::Write;
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if !name_str.ends_with(".md") {
             continue;
         }
         if let Ok(m) = entry.metadata() {
-            acc.push_str(&format!(
+            let _ = write!(
+                acc,
                 "{name_str}:{}:{}:{}:{};",
                 m.mtime(),
                 m.ctime(),
                 m.len(),
                 m.ino()
-            ));
+            );
         }
     }
     sha256_hex(acc.as_bytes())
@@ -264,6 +276,10 @@ pub struct IndexManager {
 
 impl IndexManager {
     /// Loads valid `.idx` caches or rebuilds from `memories`.
+    ///
+    /// # Panics
+    ///
+    /// Never panics in practice; the entry is inserted immediately before lookup.
     pub fn ensure_vault_index(
         &mut self,
         state_dir: &Path,

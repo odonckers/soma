@@ -214,7 +214,8 @@ fn is_lower_hex_64(s: &str) -> bool {
 impl EngramConfig {
     /// Parses and validates an `engram.toml` document from a string.
     pub fn parse_toml(raw: &str) -> Result<Self, ConfigError> {
-        let cfg: Self = toml::from_str(raw).map_err(|e| ConfigError(format!("invalid TOML: {e}")))?;
+        let cfg: Self =
+            toml::from_str(raw).map_err(|e| ConfigError(format!("invalid TOML: {e}")))?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -392,7 +393,7 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-/// Loads or initializes `<state_dir>/owner.json` (`0600`, UUIDv7 bound to effective UID).
+/// Loads or initializes `<state_dir>/owner.json` (`0600`, `UUIDv7` bound to effective UID).
 pub fn load_or_create_owner_identity(state_dir: &Path) -> Result<OwnerIdentity, ConfigError> {
     fs::create_dir_all(state_dir)
         .map_err(|e| ConfigError(format!("failed to create state_dir: {e}")))?;

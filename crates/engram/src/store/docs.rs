@@ -16,9 +16,7 @@ use synapse::engram::{
     MountDescriptor,
 };
 use synapse::error::ErrorCode;
-use synapse::ids::{
-    DocId, FolderId, ItemId, MountId, RelativeDocPath, WorkspaceId,
-};
+use synapse::ids::{DocId, FolderId, ItemId, MountId, RelativeDocPath, WorkspaceId};
 use synapse::visibility::{DocumentScope, Origin, WorkspaceDocVisibility};
 use uuid::Uuid;
 
@@ -31,7 +29,7 @@ const MOUNTED_DOC_NAMESPACE: Uuid = Uuid::from_bytes([
     0x7c, 0x1a, 0x42, 0x90, 0x5d, 0x13, 0x4b, 0x6f, 0x9f, 0x2c, 0x8e, 0x3b, 0x4a, 0x1f, 0x0d, 0x88,
 ]);
 
-/// Derives a deterministic UUIDv5 [`DocId`] for a mounted file so external edits keep identity.
+/// Derives a deterministic `UUIDv5` [`DocId`] for a mounted file so external edits keep identity.
 pub fn mounted_doc_id(mount_id: MountId, relative_path: &RelativeDocPath) -> DocId {
     let key = format!("engram:mounted:{mount_id}:{}", relative_path.as_str());
     DocId::from_uuid(Uuid::new_v5(&MOUNTED_DOC_NAMESPACE, key.as_bytes()))
@@ -47,6 +45,7 @@ pub fn mounted_doc_id(mount_id: MountId, relative_path: &RelativeDocPath) -> Doc
 /// - Non-regular files (FIFOs, sockets, devices, directories)
 /// - Multi-linked files (`nlink != 1`) when `for_write == true`
 /// - Writes when `read_only == true` (`ErrorCode::MountReadOnly`)
+#[allow(clippy::too_many_lines)]
 pub fn open_confined_mount_path(
     root: &Path,
     relative_path: &RelativeDocPath,
@@ -281,10 +280,10 @@ impl DocStore {
         out
     }
 
-    fn find_mount_vault<'a>(
-        cfg: &'a EngramConfig,
+    fn find_mount_vault(
+        cfg: &EngramConfig,
         mount_id: MountId,
-    ) -> Option<(&'a str, &'a VaultConfig, &'a Path)> {
+    ) -> Option<(&str, &VaultConfig, &Path)> {
         cfg.vaults.iter().find_map(|(slug, v)| {
             if v.kind == synapse::engram::VaultKind::MountedDir
                 && v.id.as_uuid() == mount_id.as_uuid()
@@ -310,7 +309,10 @@ impl DocStore {
         walk_dir_no_symlinks(root, "", &mut rel_paths);
         let mut out = Vec::new();
         for rel_str in rel_paths {
-            if !rel_str.ends_with(".md") {
+            if !Path::new(&rel_str)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+            {
                 continue;
             }
             if let Some(pfx) = prefix
@@ -416,7 +418,8 @@ impl DocStore {
                         {
                             continue;
                         }
-                        if Self::is_workspace_doc_visible(&d.visibility, caller_principal, viewers) {
+                        if Self::is_workspace_doc_visible(&d.visibility, caller_principal, viewers)
+                        {
                             out.push(doc_to_summary(&d.record));
                         }
                     }
@@ -449,6 +452,7 @@ impl DocStore {
     }
 
     /// Searches accessible documents by case-insensitive substring/term matching.
+    #[allow(clippy::too_many_arguments, clippy::similar_names)]
     pub fn search_docs(
         &self,
         cfg: &EngramConfig,
@@ -544,6 +548,7 @@ impl DocStore {
     }
 
     /// Creates a new document in either a writable `mounted_dir` or `workspace_docs`.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn create_doc(
         &mut self,
         cfg: &EngramConfig,
@@ -668,6 +673,7 @@ impl DocStore {
     }
 
     /// Replaces the full body/title of an existing document with optimistic `base_revision`.
+    #[allow(clippy::too_many_arguments)]
     pub fn update_doc(
         &mut self,
         cfg: &EngramConfig,
@@ -806,7 +812,7 @@ impl DocStore {
         updated.record.scope = target_scope;
         updated.record.revision = updated.record.revision.saturating_add(1);
         updated.record.updated_at = now_timestamp();
-        updated.record.updated_by = caller_principal.to_owned();
+        caller_principal.clone_into(&mut updated.record.updated_by);
         let rec = updated.record.clone();
         self.db.docs.insert(doc_id, updated);
         self.save_db()?;
@@ -814,6 +820,7 @@ impl DocStore {
     }
 
     /// Returns revision history for a document.
+    #[allow(clippy::too_many_arguments)]
     pub fn doc_history(
         &self,
         cfg: &EngramConfig,
@@ -841,6 +848,7 @@ impl DocStore {
     }
 
     /// Restores a document to `target_revision` as a new forward revision.
+    #[allow(clippy::too_many_arguments)]
     pub fn restore_doc(
         &mut self,
         cfg: &EngramConfig,
@@ -1006,6 +1014,7 @@ impl DocStore {
     }
 
     /// Adds a threaded comment to a document (validating `parent_comment_id` within `doc_id`).
+    #[allow(clippy::too_many_arguments)]
     pub fn add_comment(
         &mut self,
         cfg: &EngramConfig,
@@ -1052,6 +1061,7 @@ impl DocStore {
     }
 
     /// Resolves or unresolves a document comment.
+    #[allow(clippy::too_many_arguments)]
     pub fn resolve_comment(
         &mut self,
         cfg: &EngramConfig,
@@ -1151,13 +1161,15 @@ fn mount_root_fingerprint(root: &Path) -> String {
     let mut entries: Vec<_> = rd.flatten().collect();
     entries.sort_by_key(std::fs::DirEntry::file_name);
     for e in entries {
+        use std::fmt::Write;
         if let Ok(m) = e.metadata() {
-            acc.push_str(&format!(
+            let _ = write!(
+                acc,
                 "{}:{}:{};",
                 e.file_name().to_string_lossy(),
                 m.len(),
                 m.ino()
-            ));
+            );
         }
     }
     sha256_hex(acc.as_bytes())

@@ -34,9 +34,7 @@ pub async fn read_server_frame<R: AsyncRead + Unpin>(
             return Err("connection closed by engramd".to_owned());
         }
         if single_frame_limit {
-            let _ = decoder
-                .push_one(&scratch[..n])
-                .map_err(|e| e.to_string())?;
+            let _ = decoder.push_one(&scratch[..n]).map_err(|e| e.to_string())?;
         } else {
             decoder.push(&scratch[..n]).map_err(|e| e.to_string())?;
         }

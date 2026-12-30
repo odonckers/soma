@@ -25,7 +25,7 @@ use crate::config::sha256_hex;
 use crate::store::{StoreError, write_atomic_0600};
 use crate::time::{now_timestamp, today_utc_day};
 
-/// Namespace UUID for deterministic UUIDv5 IDs assigned to minimal imported Markdown notes.
+/// Namespace UUID for deterministic `UUIDv5` IDs assigned to minimal imported Markdown notes.
 const IMPORT_NOTE_NAMESPACE: Uuid = Uuid::from_bytes([
     0x3a, 0x84, 0x11, 0x6c, 0x2b, 0x9e, 0x45, 0xa7, 0x80, 0x19, 0x4c, 0xd2, 0xe7, 0xf1, 0x22, 0x50,
 ]);
@@ -196,7 +196,10 @@ impl StoredMemory {
         };
         let meta: MemoryFrontMatter = toml::from_str(fm_str)
             .map_err(|e| StoreError::new(ErrorCode::Malformed, format!("invalid TOML fm: {e}")))?;
-        let content = rest.trim_start_matches('\n').trim_end_matches('\n').to_owned();
+        let content = rest
+            .trim_start_matches('\n')
+            .trim_end_matches('\n')
+            .to_owned();
         Ok(Self { meta, content })
     }
 }
@@ -334,9 +337,7 @@ impl MindStore {
 
     /// Finds a memory by `memory_id` across all vaults.
     pub fn find_by_id(&self, memory_id: MemoryId) -> Option<&StoredMemory> {
-        self.memories
-            .values()
-            .find(|m| m.meta.id == memory_id)
+        self.memories.values().find(|m| m.meta.id == memory_id)
     }
 
     /// Iterates over all stored active/candidate/superseded memories.
@@ -362,7 +363,8 @@ impl MindStore {
             }
             for (idx, cue) in m.meta.triggers.iter().enumerate() {
                 let id_key = format!("trigger:{}:{idx}", m.meta.id);
-                let tid = ItemId::from_uuid(Uuid::new_v5(&IMPORT_NOTE_NAMESPACE, id_key.as_bytes()));
+                let tid =
+                    ItemId::from_uuid(Uuid::new_v5(&IMPORT_NOTE_NAMESPACE, id_key.as_bytes()));
                 out.push(TriggerRecord {
                     trigger_id: tid,
                     mind: mind.clone(),
@@ -404,8 +406,8 @@ impl MindStore {
     ) -> Result<ActiveClockState, StoreError> {
         let mut state = self.get_active_clock(mind);
         if state.last_calendar_day != calendar_day {
-            state.active_day = calendar_day.to_owned();
-            state.last_calendar_day = calendar_day.to_owned();
+            calendar_day.clone_into(&mut state.active_day);
+            calendar_day.clone_into(&mut state.last_calendar_day);
             state.active_day_index = state.active_day_index.saturating_add(1);
             let path = self
                 .state_dir
@@ -475,7 +477,8 @@ impl MindStore {
         Ok((out, count))
     }
 
-    /// Imports a bundle of `+++` Markdown notes (or minimal plain notes assigned deterministic UUIDv5 IDs).
+    /// Imports a bundle of `+++` Markdown notes (or minimal plain notes assigned deterministic `UUIDv5` IDs).
+    #[allow(clippy::needless_pass_by_value)]
     pub fn import_bundle(
         &mut self,
         vault_id: VaultId,
@@ -495,7 +498,8 @@ impl MindStore {
                 StoredMemory::parse_markdown(trimmed)?
             } else {
                 let id_key = format!("import:{vault_id}:{trimmed}");
-                let id = MemoryId::from_uuid(Uuid::new_v5(&IMPORT_NOTE_NAMESPACE, id_key.as_bytes()));
+                let id =
+                    MemoryId::from_uuid(Uuid::new_v5(&IMPORT_NOTE_NAMESPACE, id_key.as_bytes()));
                 StoredMemory {
                     meta: MemoryFrontMatter {
                         id,

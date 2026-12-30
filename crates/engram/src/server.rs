@@ -40,7 +40,9 @@ use crate::authz::{
     admit_record, evaluate_writeback_gate, intersect_vault_scope, invalidate_policy_generation,
     record_issuer_heartbeat,
 };
-use crate::config::{EngramConfig, EngramMode, OwnerIdentity, load_or_create_owner_identity, sha256_hex};
+use crate::config::{
+    EngramConfig, EngramMode, OwnerIdentity, load_or_create_owner_identity, sha256_hex,
+};
 use crate::index::IndexManager;
 use crate::memory_model::{
     format_supersession_change, initial_stability, rank_score, retrievability,
@@ -55,7 +57,7 @@ use crate::time::{now_timestamp, now_unix_secs};
 /// Broadcast item emitted to live subscriptions.
 #[derive(Debug, Clone)]
 enum BroadcastItem {
-    Event(StoredEvent),
+    Event(Box<StoredEvent>),
     VisibilityRevoked,
 }
 
@@ -129,11 +131,7 @@ impl EngramCore {
 
     /// Runs per-audience dreaming consolidation across all mind vaults.
     pub fn dream_all(&mut self) -> Result<usize, StoreError> {
-        let all: Vec<StoredMemory> = self
-            .mind_store
-            .all_memories()
-            .cloned()
-            .collect();
+        let all: Vec<StoredMemory> = self.mind_store.all_memories().cloned().collect();
         let refs: Vec<&StoredMemory> = all.iter().collect();
         let synthesized = run_dream_consolidation(&refs);
         let count = synthesized.len();
@@ -150,7 +148,9 @@ impl EngramCore {
 
     fn emit_event(&mut self, event: EngramEvent) -> Result<StoredEvent, StoreError> {
         let stored = self.event_log.append(event)?;
-        let _ = self.events_tx.send(BroadcastItem::Event(stored.clone()));
+        let _ = self
+            .events_tx
+            .send(BroadcastItem::Event(Box::new(stored.clone())));
         Ok(stored)
     }
 
@@ -178,8 +178,7 @@ impl EngramCore {
             .vaults
             .values()
             .filter(|v| {
-                v.kind == VaultKind::MountedDir
-                    && scope.has_vault_perms(v.id, &[VaultPerm::Read])
+                v.kind == VaultKind::MountedDir && scope.has_vault_perms(v.id, &[VaultPerm::Read])
             })
             .map(|v| MountId::from_uuid(v.id.as_uuid()))
             .collect()
@@ -198,7 +197,11 @@ impl EngramCore {
             .collect()
     }
 
-    fn default_vault_for_write(&self, explicit: Option<VaultId>, scope: &EffectiveScope) -> Option<VaultId> {
+    fn default_vault_for_write(
+        &self,
+        explicit: Option<VaultId>,
+        scope: &EffectiveScope,
+    ) -> Option<VaultId> {
         if let Some(vid) = explicit {
             return Some(vid);
         }
@@ -265,8 +268,13 @@ impl EngramCore {
                 issued_at,
                 ed25519_sig,
             } => {
-                let p_hash = CommandLedger::hash_params(&(&issuer_host_id, min_generation, &issued_at));
-                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                let p_hash =
+                    CommandLedger::hash_params(&(&issuer_host_id, min_generation, &issued_at));
+                if let Some(cached) = self
+                    .ledger
+                    .lookup(command_id, &p_hash)
+                    .map_err(|e| (e.code, e.message))?
+                {
                     return Ok(cached);
                 }
                 let persisted = invalidate_policy_generation(
@@ -383,7 +391,11 @@ impl EngramCore {
                 front_matter,
             } => {
                 let p_hash = CommandLedger::hash_params(&(&doc_scope, &title, &markdown_body));
-                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                if let Some(cached) = self
+                    .ledger
+                    .lookup(command_id, &p_hash)
+                    .map_err(|e| (e.code, e.message))?
+                {
                     return Ok(cached);
                 }
                 let allowed = self.allowed_mounts_for(scope);
@@ -436,8 +448,13 @@ impl EngramCore {
                 old_text,
                 new_text,
             } => {
-                let p_hash = CommandLedger::hash_params(&(&doc_id, base_revision, &old_text, &new_text));
-                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                let p_hash =
+                    CommandLedger::hash_params(&(&doc_id, base_revision, &old_text, &new_text));
+                if let Some(cached) = self
+                    .ledger
+                    .lookup(command_id, &p_hash)
+                    .map_err(|e| (e.code, e.message))?
+                {
                     return Ok(cached);
                 }
                 let allowed = self.allowed_mounts_for(scope);
@@ -454,7 +471,10 @@ impl EngramCore {
                     )
                     .map_err(|e| (e.code, e.message))?;
                 if !existing.markdown_body.contains(&old_text) {
-                    return Err((ErrorCode::Malformed, "old_text not found in document".to_owned()));
+                    return Err((
+                        ErrorCode::Malformed,
+                        "old_text not found in document".to_owned(),
+                    ));
                 }
                 let updated_body = existing.markdown_body.replacen(&old_text, &new_text, 1);
                 let doc = self
@@ -489,8 +509,13 @@ impl EngramCore {
                 markdown_body,
                 front_matter,
             } => {
-                let p_hash = CommandLedger::hash_params(&(&doc_id, base_revision, &title, &markdown_body));
-                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                let p_hash =
+                    CommandLedger::hash_params(&(&doc_id, base_revision, &title, &markdown_body));
+                if let Some(cached) = self
+                    .ledger
+                    .lookup(command_id, &p_hash)
+                    .map_err(|e| (e.code, e.message))?
+                {
                     return Ok(cached);
                 }
                 let allowed = self.allowed_mounts_for(scope);
@@ -526,7 +551,11 @@ impl EngramCore {
                 target_scope,
             } => {
                 let p_hash = CommandLedger::hash_params(&(&doc_id, base_revision, &target_scope));
-                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                if let Some(cached) = self
+                    .ledger
+                    .lookup(command_id, &p_hash)
+                    .map_err(|e| (e.code, e.message))?
+                {
                     return Ok(cached);
                 }
                 let doc = self
@@ -571,7 +600,11 @@ impl EngramCore {
                 target_revision,
             } => {
                 let p_hash = CommandLedger::hash_params(&(&doc_id, base_revision, target_revision));
-                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                if let Some(cached) = self
+                    .ledger
+                    .lookup(command_id, &p_hash)
+                    .map_err(|e| (e.code, e.message))?
+                {
                     return Ok(cached);
                 }
                 let allowed = self.allowed_mounts_for(scope);
@@ -598,7 +631,9 @@ impl EngramCore {
             }
 
             EngramRequest::FolderList { workspace_id } => Ok(EngramResponse::Folders {
-                folders: self.doc_store.list_folders(workspace_id, scope.workspace_id),
+                folders: self
+                    .doc_store
+                    .list_folders(workspace_id, scope.workspace_id),
             }),
 
             EngramRequest::FolderCreate {
@@ -609,12 +644,22 @@ impl EngramCore {
                 visibility,
             } => {
                 let p_hash = CommandLedger::hash_params(&(&workspace_id, &parent_folder_id, &name));
-                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                if let Some(cached) = self
+                    .ledger
+                    .lookup(command_id, &p_hash)
+                    .map_err(|e| (e.code, e.message))?
+                {
                     return Ok(cached);
                 }
                 let folder = self
                     .doc_store
-                    .create_folder(workspace_id, parent_folder_id, name, visibility, scope.workspace_id)
+                    .create_folder(
+                        workspace_id,
+                        parent_folder_id,
+                        name,
+                        visibility,
+                        scope.workspace_id,
+                    )
                     .map_err(|e| (e.code, e.message))?;
                 let _ = self.emit_event(EngramEvent::FolderUpdated {
                     folder: folder.clone(),
@@ -633,7 +678,11 @@ impl EngramCore {
                 name,
             } => {
                 let p_hash = CommandLedger::hash_params(&(&folder_id, base_revision, &name));
-                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                if let Some(cached) = self
+                    .ledger
+                    .lookup(command_id, &p_hash)
+                    .map_err(|e| (e.code, e.message))?
+                {
                     return Ok(cached);
                 }
                 let folder = self
@@ -656,7 +705,11 @@ impl EngramCore {
                 base_revision,
             } => {
                 let p_hash = CommandLedger::hash_params(&(&folder_id, base_revision));
-                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                if let Some(cached) = self
+                    .ledger
+                    .lookup(command_id, &p_hash)
+                    .map_err(|e| (e.code, e.message))?
+                {
                     return Ok(cached);
                 }
                 let workspace_id = self
@@ -697,8 +750,13 @@ impl EngramCore {
                 anchor,
                 body,
             } => {
-                let p_hash = CommandLedger::hash_params(&(&doc_id, &parent_comment_id, &anchor, &body));
-                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                let p_hash =
+                    CommandLedger::hash_params(&(&doc_id, &parent_comment_id, &anchor, &body));
+                if let Some(cached) = self
+                    .ledger
+                    .lookup(command_id, &p_hash)
+                    .map_err(|e| (e.code, e.message))?
+                {
                     return Ok(cached);
                 }
                 let allowed = self.allowed_mounts_for(scope);
@@ -735,7 +793,11 @@ impl EngramCore {
                 resolved,
             } => {
                 let p_hash = CommandLedger::hash_params(&(&doc_id, &comment_id, resolved));
-                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                if let Some(cached) = self
+                    .ledger
+                    .lookup(command_id, &p_hash)
+                    .map_err(|e| (e.code, e.message))?
+                {
                     return Ok(cached);
                 }
                 let allowed = self.allowed_mounts_for(scope);
@@ -778,12 +840,21 @@ impl EngramCore {
                 classification,
             } => {
                 let p_hash = CommandLedger::hash_params(&(&kind, &mind, &content, &vault_id));
-                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                if let Some(cached) = self
+                    .ledger
+                    .lookup(command_id, &p_hash)
+                    .map_err(|e| (e.code, e.message))?
+                {
                     return Ok(cached);
                 }
-                let target_vault = self
-                    .default_vault_for_write(vault_id, scope)
-                    .ok_or_else(|| (ErrorCode::Forbidden, "no writable vault available".to_owned()))?;
+                let target_vault =
+                    self.default_vault_for_write(vault_id, scope)
+                        .ok_or_else(|| {
+                            (
+                                ErrorCode::Forbidden,
+                                "no writable vault available".to_owned(),
+                            )
+                        })?;
                 let payload_sha = sha256_hex(content.as_bytes());
                 let audience_ids = if scope.taint.conf_audience.is_empty() {
                     scope.channel_viewers.clone()
@@ -905,7 +976,8 @@ impl EngramCore {
                     let mut admitted_ids = BTreeSet::new();
                     let mut admitted_map = BTreeMap::new();
                     for rec in &recs {
-                        if admit_record(scope, &rec.auth_meta(), &[VaultPerm::Read], vmax, &lookup) {
+                        if admit_record(scope, &rec.auth_meta(), &[VaultPerm::Read], vmax, &lookup)
+                        {
                             admitted_ids.insert(rec.meta.id);
                             admitted_map.insert(rec.meta.id, *rec);
                         }
@@ -913,14 +985,16 @@ impl EngramCore {
                     if admitted_ids.is_empty() {
                         continue;
                     }
-                    let idx = self.index_mgr.ensure_vault_index(&self.state_dir, vid, &recs);
+                    let idx = self
+                        .index_mgr
+                        .ensure_vault_index(&self.state_dir, vid, &recs);
                     let scored = idx.score_admitted(&query, &admitted_ids);
                     for (id, (rel, cues)) in scored {
                         if let Some(rec) = admitted_map.get(&id) {
                             let r = retrievability(1.0, rec.meta.stability_days);
-                            let score = rank_score(rel, r, rec.meta.salience, 1.0);
+                            let rank = rank_score(rel, r, rec.meta.salience, 1.0);
                             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                            let score_micro = (score * 500_000.0).clamp(0.0, 1_000_000.0) as u32;
+                            let score_micro = (rank * 500_000.0).clamp(0.0, 1_000_000.0) as u32;
                             hits.push(MemoryRecallHit {
                                 memory: rec.to_wire(),
                                 score_micro,
@@ -998,7 +1072,11 @@ impl EngramCore {
                 content,
             } => {
                 let p_hash = CommandLedger::hash_params(&(&id, base_revision, &content));
-                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                if let Some(cached) = self
+                    .ledger
+                    .lookup(command_id, &p_hash)
+                    .map_err(|e| (e.code, e.message))?
+                {
                     return Ok(cached);
                 }
                 let Some(mut mem) = self.mind_store.find_by_id(id).cloned() else {
@@ -1008,7 +1086,10 @@ impl EngramCore {
                     return Err((ErrorCode::NotFound, "memory not found".to_owned()));
                 }
                 if mem.meta.revision != base_revision {
-                    return Err((ErrorCode::RevisionConflict, "memory revision conflict".to_owned()));
+                    return Err((
+                        ErrorCode::RevisionConflict,
+                        "memory revision conflict".to_owned(),
+                    ));
                 }
                 mem.content = content;
                 mem.meta.revision = mem.meta.revision.saturating_add(1);
@@ -1030,7 +1111,11 @@ impl EngramCore {
                 reason,
             } => {
                 let p_hash = CommandLedger::hash_params(&(&old_id, &new_content, &reason));
-                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                if let Some(cached) = self
+                    .ledger
+                    .lookup(command_id, &p_hash)
+                    .map_err(|e| (e.code, e.message))?
+                {
                     return Ok(cached);
                 }
                 let Some(mut old_mem) = self.mind_store.find_by_id(old_id).cloned() else {
@@ -1058,8 +1143,14 @@ impl EngramCore {
                     },
                     content: new_content,
                 };
-                let _ = self.mind_store.put(old_mem).map_err(|e| (e.code, e.message))?;
-                let saved = self.mind_store.put(new_mem).map_err(|e| (e.code, e.message))?;
+                let _ = self
+                    .mind_store
+                    .put(old_mem)
+                    .map_err(|e| (e.code, e.message))?;
+                let saved = self
+                    .mind_store
+                    .put(new_mem)
+                    .map_err(|e| (e.code, e.message))?;
                 self.index_mgr.invalidate(saved.meta.vault_id);
                 let resp = EngramResponse::Memory {
                     memory: saved.to_wire(),
@@ -1076,7 +1167,11 @@ impl EngramCore {
                 pinned,
             } => {
                 let p_hash = CommandLedger::hash_params(&(&id, pinned));
-                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                if let Some(cached) = self
+                    .ledger
+                    .lookup(command_id, &p_hash)
+                    .map_err(|e| (e.code, e.message))?
+                {
                     return Ok(cached);
                 }
                 let Some(mut mem) = self.mind_store.find_by_id(id).cloned() else {
@@ -1099,7 +1194,11 @@ impl EngramCore {
 
             EngramRequest::ForgetMemory { command_id, id } => {
                 let p_hash = CommandLedger::hash_params(&id);
-                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                if let Some(cached) = self
+                    .ledger
+                    .lookup(command_id, &p_hash)
+                    .map_err(|e| (e.code, e.message))?
+                {
                     return Ok(cached);
                 }
                 let Some(mem) = self.mind_store.find_by_id(id).cloned() else {
@@ -1125,7 +1224,11 @@ impl EngramCore {
 
             EngramRequest::RecordSpacedUse { command_id, ids } => {
                 let p_hash = CommandLedger::hash_params(&ids);
-                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                if let Some(cached) = self
+                    .ledger
+                    .lookup(command_id, &p_hash)
+                    .map_err(|e| (e.code, e.message))?
+                {
                     return Ok(cached);
                 }
                 let mut count = 0u32;
@@ -1193,7 +1296,13 @@ impl EngramCore {
                             .vault_by_id(m.meta.vault_id)
                             .map_or(DataClassification::Internal, |(_, v)| v.max_classification);
                         m.meta.mind == mind
-                            && admit_record(scope, &m.auth_meta(), &[VaultPerm::Read], vmax, &lookup)
+                            && admit_record(
+                                scope,
+                                &m.auth_meta(),
+                                &[VaultPerm::Read],
+                                vmax,
+                                &lookup,
+                            )
                     })
                     .collect();
                 let (bundle, record_count) = self
@@ -1212,12 +1321,19 @@ impl EngramCore {
                 toml_markdown_bundle,
             } => {
                 let p_hash = CommandLedger::hash_params(&(&mind, &toml_markdown_bundle));
-                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                if let Some(cached) = self
+                    .ledger
+                    .lookup(command_id, &p_hash)
+                    .map_err(|e| (e.code, e.message))?
+                {
                     return Ok(cached);
                 }
-                let vid = self
-                    .default_vault_for_write(None, scope)
-                    .ok_or_else(|| (ErrorCode::Forbidden, "no writable vault available".to_owned()))?;
+                let vid = self.default_vault_for_write(None, scope).ok_or_else(|| {
+                    (
+                        ErrorCode::Forbidden,
+                        "no writable vault available".to_owned(),
+                    )
+                })?;
                 let audience = if scope.channel_viewers.is_empty() {
                     RecordAudience::VaultDefault
                 } else {
@@ -1254,7 +1370,11 @@ impl EngramCore {
 
             EngramRequest::RunDream { command_id, mind } => {
                 let p_hash = CommandLedger::hash_params(&mind);
-                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                if let Some(cached) = self
+                    .ledger
+                    .lookup(command_id, &p_hash)
+                    .map_err(|e| (e.code, e.message))?
+                {
                     return Ok(cached);
                 }
                 let _ = self.dream_all().map_err(|e| (e.code, e.message))?;
@@ -1278,7 +1398,11 @@ impl EngramCore {
                 goals,
             } => {
                 let p_hash = CommandLedger::hash_params(&(&mind, &goals));
-                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                if let Some(cached) = self
+                    .ledger
+                    .lookup(command_id, &p_hash)
+                    .map_err(|e| (e.code, e.message))?
+                {
                     return Ok(cached);
                 }
                 let state = self
@@ -1308,7 +1432,11 @@ impl EngramCore {
                 calendar_day,
             } => {
                 let p_hash = CommandLedger::hash_params(&(&mind, &calendar_day));
-                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                if let Some(cached) = self
+                    .ledger
+                    .lookup(command_id, &p_hash)
+                    .map_err(|e| (e.code, e.message))?
+                {
                     return Ok(cached);
                 }
                 let clock = self
@@ -1327,7 +1455,11 @@ impl EngramCore {
         }
     }
 
-    fn build_snapshot(&self, scope: &EffectiveScope, target: &EngramSubscriptionTarget) -> EngramSnapshot {
+    fn build_snapshot(
+        &self,
+        scope: &EffectiveScope,
+        target: &EngramSubscriptionTarget,
+    ) -> EngramSnapshot {
         match target {
             EngramSubscriptionTarget::Docs { scope: qscope } => {
                 let allowed = self.allowed_mounts_for(scope);
@@ -1371,7 +1503,13 @@ impl EngramCore {
                             .vault_by_id(m.meta.vault_id)
                             .map_or(DataClassification::Internal, |(_, v)| v.max_classification);
                         &m.meta.mind == mind
-                            && admit_record(scope, &m.auth_meta(), &[VaultPerm::Read], vmax, &lookup)
+                            && admit_record(
+                                scope,
+                                &m.auth_meta(),
+                                &[VaultPerm::Read],
+                                vmax,
+                                &lookup,
+                            )
                     })
                     .map(StoredMemory::to_wire)
                     .collect();
@@ -1435,9 +1573,9 @@ pub async fn serve(
     if !config.server.listen_tcp.is_empty() {
         let acceptor = build_tls_acceptor(&config)?;
         for addr in &config.server.listen_tcp {
-            let listener = TcpListener::bind(addr)
-                .await
-                .map_err(|e| StoreError::new(ErrorCode::Internal, format!("bind tcp {addr}: {e}")))?;
+            let listener = TcpListener::bind(addr).await.map_err(|e| {
+                StoreError::new(ErrorCode::Internal, format!("bind tcp {addr}: {e}"))
+            })?;
             let core_tcp = Arc::clone(&core);
             let acc = acceptor.clone();
             let mut rx = shutdown.clone();
@@ -1569,8 +1707,12 @@ fn build_tls_acceptor(config: &EngramConfig) -> Result<TlsAcceptor, StoreError> 
 }
 
 fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, StoreError> {
-    let bytes = fs::read(path)
-        .map_err(|e| StoreError::new(ErrorCode::Internal, format!("read cert {}: {e}", path.display())))?;
+    let bytes = fs::read(path).map_err(|e| {
+        StoreError::new(
+            ErrorCode::Internal,
+            format!("read cert {}: {e}", path.display()),
+        )
+    })?;
     if path.extension().and_then(|s| s.to_str()) == Some("der") {
         return Ok(vec![CertificateDer::from(bytes)]);
     }
@@ -1581,11 +1723,15 @@ fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, StoreError> {
 }
 
 fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>, StoreError> {
-    let bytes = fs::read(path)
-        .map_err(|e| StoreError::new(ErrorCode::Internal, format!("read key {}: {e}", path.display())))?;
+    let bytes = fs::read(path).map_err(|e| {
+        StoreError::new(
+            ErrorCode::Internal,
+            format!("read key {}: {e}", path.display()),
+        )
+    })?;
     if path.extension().and_then(|s| s.to_str()) == Some("pk8") {
-        return Ok(PrivateKeyDer::try_from(bytes)
-            .map_err(|e| StoreError::new(ErrorCode::Internal, format!("parse pk8 key: {e}")))?);
+        return PrivateKeyDer::try_from(bytes)
+            .map_err(|e| StoreError::new(ErrorCode::Internal, format!("parse pk8 key: {e}")));
     }
     PrivateKeyDer::from_pem_slice(&bytes)
         .map_err(|e| StoreError::new(ErrorCode::Internal, format!("parse key PEM: {e}")))
@@ -1600,6 +1746,7 @@ async fn write_frame_async<W: AsyncWrite + Unpin>(
     writer.flush().await.map_err(|e| e.to_string())
 }
 
+#[allow(clippy::too_many_lines)]
 async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     core: Arc<Mutex<EngramCore>>,
     stream: S,
@@ -1876,6 +2023,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines, clippy::similar_names)]
 async fn handle_client_frame<W: AsyncWrite + Unpin>(
     core: &Arc<Mutex<EngramCore>>,
     base_scope: &EffectiveScope,
@@ -1924,7 +2072,12 @@ async fn handle_client_frame<W: AsyncWrite + Unpin>(
         } => {
             let result = {
                 let mut guard = core.lock().await;
-                match intersect_vault_scope(&guard.config, &assertion, &guard.gen_store, now_unix_secs()) {
+                match intersect_vault_scope(
+                    &guard.config,
+                    &assertion,
+                    &guard.gen_store,
+                    now_unix_secs(),
+                ) {
                     Ok(scoped) => guard.dispatch(&scoped, *body),
                     Err(e) => Err((e.code, e.message)),
                 }
@@ -1941,7 +2094,12 @@ async fn handle_client_frame<W: AsyncWrite + Unpin>(
         EngramClientFrame::Subscribe(sub) => {
             let guard = core.lock().await;
             let scope = if let Some(assertion) = &sub.scope_assertion {
-                match intersect_vault_scope(&guard.config, assertion, &guard.gen_store, now_unix_secs()) {
+                match intersect_vault_scope(
+                    &guard.config,
+                    assertion,
+                    &guard.gen_store,
+                    now_unix_secs(),
+                ) {
                     Ok(s) => s,
                     Err(e) => {
                         drop(guard);
@@ -1949,10 +2107,7 @@ async fn handle_client_frame<W: AsyncWrite + Unpin>(
                         return write_frame_async(
                             writer,
                             &EngramServerFrame::Error(ErrorFrame::request(
-                                sub.id,
-                                e.code,
-                                e.message,
-                                retryable,
+                                sub.id, e.code, e.message, retryable,
                             )),
                         )
                         .await;

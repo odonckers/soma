@@ -42,6 +42,7 @@ use crate::visibility::{DocumentScope, MindScope, Origin, WorkspaceDocVisibility
 use self::priming::{PrimeAnswer, PrimeRequest};
 
 /// Top-level frame sent by a client connected to `engramd`.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "frame", rename_all = "snake_case")]
 pub enum EngramClientFrame {
@@ -284,6 +285,7 @@ pub struct WorkingSelfRecord {
 }
 
 /// Typed RPC requests accepted by `engramd`.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "method", rename_all = "snake_case")]
 pub enum EngramRequest {

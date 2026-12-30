@@ -7,7 +7,10 @@ use std::sync::Arc;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
-use rustls::{ClientConfig as RustlsClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore, SignatureScheme};
+use rustls::{
+    ClientConfig as RustlsClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore,
+    SignatureScheme,
+};
 use sha2::{Digest, Sha256};
 use synapse::ids::CertFingerprint;
 use tokio_rustls::TlsConnector;
@@ -61,7 +64,11 @@ pub fn build_tls_connector(cfg: &TlsClientConfig) -> Result<TlsConnector, String
                 .map_err(|e| format!("client mTLS cert/key: {e}"))?
         }
         (None, None) => with_verifier.with_no_client_auth(),
-        _ => return Err("both client_cert_path and client_key_path must be set together".to_owned()),
+        _ => {
+            return Err(
+                "both client_cert_path and client_key_path must be set together".to_owned(),
+            );
+        }
     };
 
     Ok(TlsConnector::from(Arc::new(client_cfg)))
@@ -99,7 +106,9 @@ impl ServerCertVerifier for PinnedCertVerifier {
         _cert: &CertificateDer<'_>,
         _dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        Err(TlsError::General("TLS 1.2 is disabled; TLS 1.3 required".to_owned()))
+        Err(TlsError::General(
+            "TLS 1.2 is disabled; TLS 1.3 required".to_owned(),
+        ))
     }
 
     fn verify_tls13_signature(

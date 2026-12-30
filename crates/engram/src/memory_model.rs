@@ -22,7 +22,7 @@ pub const ABSTENTION_MIN_CORPUS: usize = 5;
 /// Maximum length in characters for faded gist summaries (zero deletion).
 pub const MAX_GIST_CHARS: usize = 240;
 
-/// Initial stability $S_0 = 10^\sigma$ in active days.
+/// Initial stability `S_0 = 10^sigma` in active days.
 pub fn initial_stability(salience: f64) -> f64 {
     10.0_f64.powf(salience.clamp(0.0, 1.0))
 }
@@ -56,11 +56,17 @@ pub fn should_demote_skill(successes: u32, failures: u32) -> bool {
 }
 
 /// Formats a supersession `<change>` note (`Was: ... / Now: ... / Because: ...`).
-pub fn format_supersession_change(old_content: &str, new_content: &str, reason: Option<&str>) -> String {
+pub fn format_supersession_change(
+    old_content: &str,
+    new_content: &str,
+    reason: Option<&str>,
+) -> String {
     let old_gist = fade_to_gist(old_content);
     let new_gist = fade_to_gist(new_content);
     match reason {
-        Some(r) if !r.trim().is_empty() => format!("Was: {old_gist} | Now: {new_gist} | Because: {r}"),
+        Some(r) if !r.trim().is_empty() => {
+            format!("Was: {old_gist} | Now: {new_gist} | Because: {r}")
+        }
         _ => format!("Was: {old_gist} | Now: {new_gist}"),
     }
 }
@@ -117,10 +123,7 @@ pub fn run_dream_consolidation(records: &[&StoredMemory]) -> Vec<StoredMemory> {
                 .collect::<Vec<_>>()
                 .join(",")
         );
-        let id = MemoryId::from_uuid(Uuid::new_v5(
-            &Uuid::NAMESPACE_OID,
-            id_key.as_bytes(),
-        ));
+        let id = MemoryId::from_uuid(Uuid::new_v5(&Uuid::NAMESPACE_OID, id_key.as_bytes()));
 
         synthesized.push(StoredMemory {
             meta: MemoryFrontMatter {

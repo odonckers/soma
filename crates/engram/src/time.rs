@@ -48,6 +48,10 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 }
 
 /// Formats Unix seconds as an RFC 3339 UTC [`Timestamp`].
+///
+/// # Panics
+///
+/// Never panics for valid calendar dates produced by `civil_from_days`.
 pub fn unix_secs_to_timestamp(secs: i64) -> Timestamp {
     let days = secs.div_euclid(86_400);
     let sod = secs.rem_euclid(86_400);
