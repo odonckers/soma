@@ -1256,3 +1256,170 @@ workspace_id = "{ws}"
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn regression_sidecar_isolation_and_strict_mutation_guards() {
+    let dir = tmp_dir("sidecar-strict");
+    let mount_root = dir.join("mount");
+    let state = dir.join("state");
+    fs::create_dir_all(&mount_root).unwrap();
+    let mount_id = synapse::ids::MountId::new_v4();
+    let ws = WorkspaceId::new_v4();
+    let ws_vault = VaultId::new_v4();
+    let cfg = EngramConfig::parse_toml(&format!(
+        r#"
+schema_version = 1
+mode = "personal"
+
+[server]
+id = "019412a0-0000-7000-8000-000000000010"
+name = "sidecar-engram"
+
+[vaults.docs]
+id = "{mount_id}"
+kind = "mounted_dir"
+path = "{}"
+read_only = false
+
+[vaults.workspace]
+id = "{ws_vault}"
+kind = "workspace_docs"
+workspace_id = "{ws}"
+"#,
+        mount_root.display()
+    ))
+    .unwrap();
+    let mut core = EngramCore::open(cfg.clone(), state.clone()).unwrap();
+    let owner = core.owner.as_ref().unwrap().clone();
+    let scope = EffectiveScope::local_personal_owner(&cfg, &owner);
+    let meta = state.join("doc_meta");
+
+    let EngramResponse::Doc { doc: good } = core
+        .dispatch(
+            &scope,
+            EngramRequest::DocCreate {
+                command_id: CommandId::new_v7(),
+                scope: synapse::visibility::DocumentScope::Mounted {
+                    mount_id,
+                    relative_path: RelativeDocPath::parse("note.md").unwrap(),
+                },
+                title: "note".to_owned(),
+                markdown_body: "body".to_owned(),
+                front_matter: BTreeMap::new(),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected Doc");
+    };
+    let EngramResponse::Doc { doc: other } = core
+        .dispatch(
+            &scope,
+            EngramRequest::DocCreate {
+                command_id: CommandId::new_v7(),
+                scope: synapse::visibility::DocumentScope::Mounted {
+                    mount_id,
+                    relative_path: RelativeDocPath::parse("other.md").unwrap(),
+                },
+                title: "other".to_owned(),
+                markdown_body: "body".to_owned(),
+                front_matter: BTreeMap::new(),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected Doc");
+    };
+
+    let other_sidecar = meta.join(format!("{}.json", other.doc_id));
+    let mut corrupt = fs::read(&other_sidecar).unwrap();
+    corrupt.push(b'!');
+    fs::write(&other_sidecar, &corrupt).unwrap();
+
+    let query = synapse::engram::DocScopeQuery::Mounted {
+        mount_id,
+        prefix: None,
+    };
+    let EngramResponse::DocSummaries { docs } = core
+        .dispatch(
+            &scope,
+            EngramRequest::DocList {
+                query: query.clone(),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected DocSummaries");
+    };
+    assert_eq!(docs.len(), 1);
+    assert_eq!(docs[0].doc_id, good.doc_id);
+
+    let EngramResponse::DocSearchHits { hits } = core
+        .dispatch(
+            &scope,
+            EngramRequest::DocSearch {
+                scope: query,
+                query: "body".to_owned(),
+                limit: 10,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected DocSearchHits");
+    };
+    assert_eq!(hits.len(), 1);
+    assert!(
+        core.dispatch(
+            &scope,
+            EngramRequest::DocGet {
+                doc_id: good.doc_id,
+                active_workspace: None,
+            },
+        )
+        .is_ok()
+    );
+
+    let EngramResponse::Doc { doc: ws_doc } = core
+        .dispatch(
+            &scope,
+            EngramRequest::DocCreate {
+                command_id: CommandId::new_v7(),
+                scope: synapse::visibility::DocumentScope::Workspace {
+                    workspace_id: ws,
+                    folder_id: None,
+                    visibility: synapse::visibility::WorkspaceDocVisibility::Workspace,
+                },
+                title: "ws".to_owned(),
+                markdown_body: "body".to_owned(),
+                front_matter: BTreeMap::new(),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected Doc");
+    };
+    let ws_sidecar = meta.join(format!("{}.json", ws_doc.doc_id));
+    let mut ws_corrupt = fs::read(&ws_sidecar).unwrap();
+    ws_corrupt.push(b'!');
+    fs::write(&ws_sidecar, &ws_corrupt).unwrap();
+    assert_eq!(
+        core.dispatch(
+            &scope,
+            EngramRequest::DocCommentAdd {
+                command_id: CommandId::new_v7(),
+                doc_id: ws_doc.doc_id,
+                parent_comment_id: None,
+                anchor: None,
+                body: "second".to_owned(),
+            },
+        )
+        .unwrap_err()
+        .0,
+        ErrorCode::Malformed
+    );
+    assert_eq!(fs::read(&ws_sidecar).unwrap(), ws_corrupt);
+
+    drop(core);
+    let _ = fs::remove_dir_all(&dir);
+}

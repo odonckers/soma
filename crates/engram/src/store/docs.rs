@@ -362,10 +362,6 @@ impl DocStore {
             .join(format!("{doc_id}.json"))
     }
 
-    fn load_sidecar(&self, doc_id: DocId) -> DocMetaSidecar {
-        self.load_sidecar_strict(doc_id).unwrap_or_default()
-    }
-
     fn load_sidecar_strict(&self, doc_id: DocId) -> Result<DocMetaSidecar, StoreError> {
         let path = self.sidecar_path(doc_id);
         let raw = match fs::read_to_string(&path) {
@@ -443,12 +439,15 @@ impl DocStore {
     }
 
     /// Walks a mounted directory safely (skipping symlinks) and returns `(RelativeDocPath, DocRecord)`.
-    /// Propagates sidecar read/parse/write failures instead of discarding history or publishing unpersisted revisions.
+    /// When `target_doc_id` is `Some`, only that document is read and its errors propagate directly.
+    /// When `target_doc_id` is `None`, per-document sidecar errors are isolated so healthy docs remain visible.
+    #[allow(clippy::too_many_lines)]
     fn read_mounted_docs(
         &self,
         cfg: &EngramConfig,
         mount_id: MountId,
         prefix: Option<&RelativeDocPath>,
+        target_doc_id: Option<DocId>,
     ) -> Result<Vec<(RelativeDocPath, DocRecord)>, StoreError> {
         let Some((_, vcfg, root)) = Self::find_mount_vault(cfg, mount_id) else {
             return Ok(Vec::new());
@@ -471,6 +470,12 @@ impl DocStore {
             let Ok(rel) = RelativeDocPath::parse(&rel_str) else {
                 continue;
             };
+            let doc_id = mounted_doc_id(mount_id, &rel);
+            if let Some(tid) = target_doc_id
+                && doc_id != tid
+            {
+                continue;
+            }
             let Ok(mut file) = open_confined_mount_path(root, &rel, vcfg.read_only, false, false)
             else {
                 continue;
@@ -483,10 +488,13 @@ impl DocStore {
             let updated_at = meta
                 .and_then(|m| m.modified().ok())
                 .map_or_else(now_timestamp, system_time_to_timestamp);
-            let doc_id = mounted_doc_id(mount_id, &rel);
             let title = extract_title(&body, rel.as_str());
             let sha = sha256_hex(body.as_bytes());
-            let mut sidecar = self.load_sidecar_strict(doc_id)?;
+            let mut sidecar = match self.load_sidecar_strict(doc_id) {
+                Ok(s) => s,
+                Err(e) if target_doc_id.is_some() => return Err(e),
+                Err(_) => continue,
+            };
             let rev = match sidecar.revisions.last() {
                 Some(last) if last.entry.content_sha256 == sha => last.entry.revision,
                 Some(last) => {
@@ -503,8 +511,11 @@ impl DocStore {
                         markdown_body: body.clone(),
                         front_matter: BTreeMap::new(),
                     });
-                    self.save_sidecar(doc_id, &sidecar)?;
-                    next_rev
+                    match self.save_sidecar(doc_id, &sidecar) {
+                        Ok(()) => next_rev,
+                        Err(e) if target_doc_id.is_some() => return Err(e),
+                        Err(_) => continue,
+                    }
                 }
                 None => {
                     sidecar.revisions.push(StoredDocRevision {
@@ -519,8 +530,11 @@ impl DocStore {
                         markdown_body: body.clone(),
                         front_matter: BTreeMap::new(),
                     });
-                    self.save_sidecar(doc_id, &sidecar)?;
-                    1
+                    match self.save_sidecar(doc_id, &sidecar) {
+                        Ok(()) => 1,
+                        Err(e) if target_doc_id.is_some() => return Err(e),
+                        Err(_) => continue,
+                    }
                 }
             };
             out.push((
@@ -737,7 +751,7 @@ impl DocStore {
         match query {
             DocScopeQuery::Mounted { mount_id, prefix } => {
                 if allowed_mounts.contains(mount_id)
-                    && let Ok(docs) = self.read_mounted_docs(cfg, *mount_id, prefix.as_ref())
+                    && let Ok(docs) = self.read_mounted_docs(cfg, *mount_id, prefix.as_ref(), None)
                 {
                     for (_, doc) in docs {
                         out.push(doc_to_summary(&doc));
@@ -767,7 +781,7 @@ impl DocStore {
             }
             DocScopeQuery::AllAccessible { workspace_id } => {
                 for mount_id in allowed_mounts {
-                    if let Ok(docs) = self.read_mounted_docs(cfg, *mount_id, None) {
+                    if let Ok(docs) = self.read_mounted_docs(cfg, *mount_id, None, None) {
                         for (_, doc) in docs {
                             out.push(doc_to_summary(&doc));
                         }
@@ -880,7 +894,7 @@ impl DocStore {
             return Ok(d.record.clone());
         }
         for mount_id in allowed_mounts {
-            for (_, doc) in self.read_mounted_docs(cfg, *mount_id, None)? {
+            for (_, doc) in self.read_mounted_docs(cfg, *mount_id, None, Some(doc_id))? {
                 if doc.doc_id == doc_id {
                     return Ok(doc);
                 }
@@ -1145,8 +1159,16 @@ impl DocStore {
 
         let prev_sidecar = self.snapshot_sidecar(doc_id)?;
         let mut sidecar = self.load_sidecar_strict(doc_id)?;
-        let mut mounted_write_target: Option<(&Path, &RelativeDocPath, File, u64, u64, String)> =
-            None;
+        #[allow(clippy::type_complexity)]
+        let mut mounted_write_target: Option<(
+            &Path,
+            &RelativeDocPath,
+            File,
+            u64,
+            u64,
+            String,
+            Vec<u8>,
+        )> = None;
 
         if let DocumentScope::Mounted {
             mount_id,
@@ -1181,7 +1203,15 @@ impl DocStore {
                     "mounted document was modified externally since last revision",
                 ));
             }
-            mounted_write_target = Some((root, relative_path, f, meta.dev(), meta.ino(), disk_sha));
+            mounted_write_target = Some((
+                root,
+                relative_path,
+                f,
+                meta.dev(),
+                meta.ino(),
+                disk_sha,
+                on_disk.into_bytes(),
+            ));
         }
 
         let updated = DocRecord {
@@ -1212,11 +1242,11 @@ impl DocStore {
         // write failure leaves the document completely untouched.
         self.save_sidecar(doc_id, &sidecar)?;
 
-        if let Some((root, relative_path, mut f, orig_dev, orig_ino, disk_sha)) =
+        if let Some((root, relative_path, mut f, orig_dev, orig_ino, disk_sha, orig_bytes)) =
             mounted_write_target
         {
             // Recheck BOTH path identity (catches atomic rename replacement) AND content
-            // SHA-256 on the open descriptor (catches in-place edits) before truncating.
+            // SHA-256 on the open descriptor (catches in-place edits) before writing.
             let still_same_path =
                 open_confined_mount_path(root, relative_path, false, false, false)
                     .and_then(|cf| {
@@ -1244,12 +1274,19 @@ impl DocStore {
                     "mounted document was modified concurrently",
                 ));
             }
+            let new_len = u64::try_from(markdown_body.len())
+                .map_err(|e| StoreError::new(ErrorCode::Internal, e.to_string()))?;
             if let Err(e) = f
                 .seek(std::io::SeekFrom::Start(0))
-                .and_then(|_| f.set_len(0))
-                .and_then(|()| f.write_all(markdown_body.as_bytes()))
+                .and_then(|_| f.write_all(markdown_body.as_bytes()))
+                .and_then(|()| f.set_len(new_len))
                 .and_then(|()| f.sync_all())
             {
+                let _ = f
+                    .seek(std::io::SeekFrom::Start(0))
+                    .and_then(|_| f.write_all(&orig_bytes))
+                    .and_then(|()| f.set_len(u64::try_from(orig_bytes.len()).unwrap_or(0)))
+                    .and_then(|()| f.sync_all());
                 self.restore_sidecar(doc_id, prev_sidecar);
                 return Err(StoreError::new(ErrorCode::Internal, e.to_string()));
             }
@@ -1328,7 +1365,7 @@ impl DocStore {
         caller_principal.clone_into(&mut updated.record.updated_by);
         let rec = updated.record.clone();
         let prev_sidecar = self.snapshot_sidecar(doc_id)?;
-        let mut sidecar = self.load_sidecar(doc_id);
+        let mut sidecar = self.load_sidecar_strict(doc_id)?;
         sidecar.revisions.push(StoredDocRevision {
             entry: DocRevisionEntry {
                 revision: rec.revision,
@@ -1375,7 +1412,7 @@ impl DocStore {
             active_workspace,
             allowed_mounts,
         )?;
-        let sidecar = self.load_sidecar(doc_id);
+        let sidecar = self.load_sidecar_strict(doc_id)?;
         let mut entries: Vec<DocRevisionEntry> =
             sidecar.revisions.into_iter().map(|r| r.entry).collect();
         entries.reverse();
@@ -1397,7 +1434,7 @@ impl DocStore {
         writable_mounts: &BTreeSet<MountId>,
         allowed_mounts: &BTreeSet<MountId>,
     ) -> Result<DocRecord, StoreError> {
-        let sidecar = self.load_sidecar(doc_id);
+        let sidecar = self.load_sidecar_strict(doc_id)?;
         let target = sidecar
             .revisions
             .iter()
@@ -1573,7 +1610,7 @@ impl DocStore {
             active_workspace,
             allowed_mounts,
         )?;
-        Ok(self.load_sidecar(doc_id).comments)
+        Ok(self.load_sidecar_strict(doc_id)?.comments)
     }
 
     /// Adds a threaded comment to a document (validating `parent_comment_id` within `doc_id`).
@@ -1599,7 +1636,7 @@ impl DocStore {
             active_workspace,
             allowed_mounts,
         )?;
-        let mut sidecar = self.load_sidecar(doc_id);
+        let mut sidecar = self.load_sidecar_strict(doc_id)?;
         if let Some(pid) = parent_comment_id
             && !sidecar.comments.iter().any(|c| c.comment_id == pid)
         {
@@ -1644,7 +1681,7 @@ impl DocStore {
             active_workspace,
             allowed_mounts,
         )?;
-        let mut sidecar = self.load_sidecar(doc_id);
+        let mut sidecar = self.load_sidecar_strict(doc_id)?;
         let Some(comment) = sidecar
             .comments
             .iter_mut()
