@@ -495,6 +495,8 @@ pub struct ProjectBootstrapConfig {
     pub saved_views: Vec<SavedViewBootstrap>,
     #[serde(default)]
     pub workflow: Vec<WorkflowColumnBootstrap>,
+    #[serde(default)]
+    pub lead_bot: Option<String>,
 }
 
 fn default_execution_mode() -> ExecutionMode {
@@ -930,6 +932,16 @@ pub fn validate_and_expand(
         }
         for approver in &bot.policy.approvers {
             validate_subject_ref(&cfg, approver, &pinned_remote_principals, &ctx)?;
+        }
+    }
+
+    for (slug, proj) in &cfg.projects {
+        if let Some(bot_slug) = proj.lead_bot.as_deref()
+            && !cfg.bots.contains_key(bot_slug)
+        {
+            return Err(ConfigError::Validation(format!(
+                "projects.{slug}.lead_bot: unresolved bot '{bot_slug}'"
+            )));
         }
     }
 

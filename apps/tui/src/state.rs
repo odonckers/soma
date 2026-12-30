@@ -1377,6 +1377,12 @@ impl App {
                 }
                 self.active_workspace_id
                     .get_or_insert(workspace.workspace_id);
+                self.project_threads.clear();
+                for proj in &projects {
+                    if let Some(tid) = proj.lead_thread_id {
+                        self.project_threads.insert(proj.project_id, tid);
+                    }
+                }
                 self.projects = projects;
                 if self.active_project_id.is_none()
                     && let Some(first) = self.projects.first()
@@ -1394,11 +1400,18 @@ impl App {
                 for issue in issues {
                     self.issues.insert(issue.issue_id, issue);
                 }
-                if !self
+                if let Some(tid) = project.lead_thread_id {
+                    self.project_threads.insert(project.project_id, tid);
+                } else {
+                    self.project_threads.remove(&project.project_id);
+                }
+                if let Some(existing) = self
                     .projects
-                    .iter()
-                    .any(|p| p.project_id == project.project_id)
+                    .iter_mut()
+                    .find(|p| p.project_id == project.project_id)
                 {
+                    *existing = project.clone();
+                } else {
                     self.projects.push(project.clone());
                 }
                 self.active_project_id.get_or_insert(project.project_id);

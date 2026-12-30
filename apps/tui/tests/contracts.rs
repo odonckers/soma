@@ -103,6 +103,7 @@ fn seeded_app() -> (
         execution_mode: ExecutionMode::Worktree,
         resources: vec![],
         saved_views: vec![],
+        lead_thread_id: None,
         revision: 1,
     };
     let workflow = WorkflowDefinition {
@@ -1364,4 +1365,73 @@ fn pass11_mismatched_workspace_snapshot_rejected_and_missing_project_blocks_writ
             .as_ref()
             .is_some_and(|(msg, is_err)| *is_err && msg.contains("No active project"))
     );
+}
+
+#[test]
+fn pass12_project_lead_thread_binding_requires_authorized_session() {
+    let (mut app, _, ws_id, proj_id, _, _, tid_a, _) = seeded_app();
+    let tid_b = ThreadId::new_v4();
+    let mut sess_b = app.sessions[0].clone();
+    sess_b.session_id = SessionId::new_v4();
+    sess_b.thread_id = tid_b;
+    sess_b.title = "LeadBot".to_owned();
+    app.sessions.push(sess_b);
+
+    // 1. No lead_thread_id -> unmapped fallback blocks Project Chat compose.
+    app.main_view = MainView::ProjectChat;
+    assert!(app.active_session().is_none());
+    assert!(handle_key(&mut app, key(KeyCode::Char('e'))).is_empty());
+    assert!(!app.compose_active);
+
+    // 2. lead_thread_id pointing to an unauthorized/absent thread stays blocked.
+    let mut proj = app.projects[0].clone();
+    proj.workspace_id = ws_id;
+    proj.project_id = proj_id;
+    proj.lead_thread_id = Some(ThreadId::new_v4());
+    let epoch = app.reset_epoch;
+    let ws = app.workspaces[0].clone();
+    apply_backend_msg(
+        &mut app,
+        BackendMsg::WorkspaceListed {
+            epoch,
+            workspace: ws.clone(),
+            projects: vec![proj.clone()],
+        },
+    );
+    assert!(app.active_session().is_none());
+    assert!(handle_key(&mut app, key(KeyCode::Char('e'))).is_empty());
+    assert!(!app.compose_active);
+
+    // 3. Authorized lead_thread_id (second bot, NOT first) binds strictly to tid_b.
+    proj.lead_thread_id = Some(tid_b);
+    apply_backend_msg(
+        &mut app,
+        BackendMsg::WorkspaceListed {
+            epoch,
+            workspace: ws,
+            projects: vec![proj],
+        },
+    );
+    assert_eq!(app.active_session().map(|s| s.thread_id), Some(tid_b));
+    assert_ne!(app.active_session().map(|s| s.thread_id), Some(tid_a));
+
+    // Pressing Enter in AllProjects selects both the project and its lead thread.
+    app.main_view = MainView::Projects;
+    app.projects_cursor = 0;
+    let enter_cmds = handle_key(&mut app, key(KeyCode::Enter));
+    assert!(enter_cmds.iter().any(|c| matches!(
+        c,
+        BackendCmd::SelectThread { thread_id } if *thread_id == tid_b
+    )));
+
+    // Composing and sending targets tid_b specifically.
+    assert!(handle_key(&mut app, key(KeyCode::Char('e'))).is_empty());
+    assert!(app.compose_active);
+    handle_paste(&mut app, "hello lead");
+    let send_cmds = handle_key(&mut app, ctrl('g'));
+    assert!(matches!(
+        send_cmds.as_slice(),
+        [BackendCmd::SendChat { thread_id, text, .. }]
+            if *thread_id == tid_b && text == "hello lead"
+    ));
 }

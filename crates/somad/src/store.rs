@@ -697,6 +697,7 @@ impl EventStore {
                     execution_mode: ExecutionMode::InPlace,
                     resources: Vec::new(),
                     saved_views: Vec::new(),
+                    lead_thread_id: None,
                     revision: 1,
                 }))?;
                 self.append(StoredEvent::WorkflowUpserted(default_workflow(proj_id)))?;
@@ -735,6 +736,12 @@ impl EventStore {
                     .unwrap_or_else(|| Uuid::new_v5(&host_id, format!("proj:{slug}").as_bytes())),
             );
             if !self.state.projects.contains_key(&proj_id) {
+                let lead_thread_id = proj.lead_bot.as_deref().map(|bot_slug| {
+                    ThreadId::from_uuid(Uuid::new_v5(
+                        &host_id,
+                        format!("thread:{bot_slug}").as_bytes(),
+                    ))
+                });
                 self.append(StoredEvent::ProjectUpserted(ProjectRecord {
                     project_id: proj_id,
                     workspace_id: ws_id,
@@ -759,6 +766,7 @@ impl EventStore {
                             filter_expr: v.filter_expr.clone(),
                         })
                         .collect(),
+                    lead_thread_id,
                     revision: 1,
                 }))?;
                 let wf = if proj.workflow.is_empty() {

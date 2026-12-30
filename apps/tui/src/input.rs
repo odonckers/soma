@@ -1085,9 +1085,15 @@ fn handle_projects_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
                 app.inspector = InspectorView::IssuesCompanion;
                 app.inspector_open = true;
                 app.record_recency(proj.project_id.to_string());
-                return vec![BackendCmd::SelectProject {
+                let mut cmds = vec![BackendCmd::SelectProject {
                     project_id: proj.project_id,
                 }];
+                if let Some(session) = app.active_session() {
+                    cmds.push(BackendCmd::SelectThread {
+                        thread_id: session.thread_id,
+                    });
+                }
+                return cmds;
             }
         }
         _ => {}
