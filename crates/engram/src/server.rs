@@ -1,0 +1,2060 @@
+//! `engramd` RPC dispatcher, subscription hub, Unix/mTLS TCP listeners, and `stdio` transport.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, Permissions};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::WebPkiClientVerifier;
+use rustls::{RootCertStore, ServerConfig};
+use synapse::engram::{
+    DataClassification, DocScopeQuery, EngramClientFrame, EngramEvent, EngramRequest,
+    EngramResponse, EngramServerFrame, EngramSnapshot, EngramSubscriptionTarget, MemoryKind,
+    MemoryRecallHit, VaultId, VaultKind, VaultPerm,
+};
+use synapse::envelopes::{
+    EventEnvelope, PongFrame, ResponseEnvelope, ResyncFrame, SnapshotEnvelope, SubscribedAck,
+    UnsubscribedAck,
+};
+use synapse::error::{ErrorCode, ErrorFrame};
+use synapse::framing::{FrameDecoder, MAX_FRAME_BYTES, MAX_HELLO_BYTES, encode_frame};
+use synapse::handshake::{
+    Capability, ClientAuth, ClientHello, DEFAULT_HEARTBEAT_MS, FrameLimits, ServerHello,
+    ServerIdentity, ServiceKind, VisibilityGrantSummary, WIRE_MAJOR, negotiate_capabilities,
+    validate_handshake,
+};
+use synapse::ids::{HostId, MemoryId, MountId, RequestId, Sequence, SubscriptionId};
+use synapse::replay::{ResyncReason, ServerResumePlan, evaluate_server_resume};
+use synapse::visibility::{ConnectionRole, Origin, Principal, PrincipalSubject};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, UnixListener};
+use tokio::sync::{Mutex, broadcast, watch};
+use tokio_rustls::TlsAcceptor;
+use uuid::Uuid;
+
+use crate::authz::{
+    EffectiveScope, PolicyGenerationStore, RecordAudience, RecordStatus, WritebackDecision,
+    admit_record, evaluate_writeback_gate, intersect_vault_scope, invalidate_policy_generation,
+    record_issuer_heartbeat,
+};
+use crate::config::{EngramConfig, EngramMode, OwnerIdentity, load_or_create_owner_identity, sha256_hex};
+use crate::index::IndexManager;
+use crate::memory_model::{
+    format_supersession_change, initial_stability, rank_score, retrievability,
+    run_dream_consolidation, should_demote_skill,
+};
+use crate::priming_engine::run_prime;
+use crate::store::docs::DocStore;
+use crate::store::minds::{MemoryFrontMatter, MindStore, StoredMemory};
+use crate::store::{CommandLedger, EventLog, StoreError, StoreLock, StoredEvent};
+use crate::time::{now_timestamp, now_unix_secs};
+
+/// Broadcast item emitted to live subscriptions.
+#[derive(Debug, Clone)]
+enum BroadcastItem {
+    Event(StoredEvent),
+    VisibilityRevoked,
+}
+
+/// Core mutable daemon state guarded by a single async mutex.
+pub struct EngramCore {
+    pub config: EngramConfig,
+    pub state_dir: PathBuf,
+    pub instance_id: String,
+    pub owner: Option<OwnerIdentity>,
+    pub gen_store: PolicyGenerationStore,
+    pub ledger: CommandLedger,
+    pub event_log: EventLog,
+    pub doc_store: DocStore,
+    pub mind_store: MindStore,
+    pub index_mgr: IndexManager,
+    _lock: StoreLock,
+    events_tx: broadcast::Sender<BroadcastItem>,
+}
+
+/// Shared handle to a running `engramd` core.
+#[derive(Clone)]
+pub struct EngramHandle {
+    pub core: Arc<Mutex<EngramCore>>,
+}
+
+impl EngramCore {
+    /// Opens an `engramd` state directory, acquires `store.lock`, and loads durable stores.
+    pub fn open(config: EngramConfig, state_dir: PathBuf) -> Result<Self, StoreError> {
+        let lock = StoreLock::acquire(&state_dir)?;
+        let owner = if config.mode == EngramMode::Personal {
+            Some(
+                load_or_create_owner_identity(&state_dir)
+                    .map_err(|e| StoreError::new(ErrorCode::Internal, e.0))?,
+            )
+        } else {
+            None
+        };
+        let gen_store = PolicyGenerationStore::load(&state_dir)
+            .map_err(|e| StoreError::new(e.code, e.message))?;
+        let ledger = CommandLedger::load(&state_dir)?;
+        let event_log = EventLog::load(&state_dir)?;
+        let doc_store = DocStore::load(&state_dir)?;
+        let mind_store = MindStore::load(&state_dir)?;
+        let (events_tx, _) = broadcast::channel(1024);
+
+        Ok(Self {
+            config,
+            state_dir,
+            instance_id: Uuid::now_v7().to_string(),
+            owner,
+            gen_store,
+            ledger,
+            event_log,
+            doc_store,
+            mind_store,
+            index_mgr: IndexManager::default(),
+            _lock: lock,
+            events_tx,
+        })
+    }
+
+    /// Rebuilds all disposable `.idx` caches from on-disk Markdown files.
+    pub fn reindex_all(&mut self) -> usize {
+        let vault_ids: Vec<VaultId> = self.config.vaults.values().map(|v| v.id).collect();
+        for vid in &vault_ids {
+            let recs: Vec<&StoredMemory> = self.mind_store.vault_memories(*vid);
+            self.index_mgr.rebuild_vault(&self.state_dir, *vid, &recs);
+        }
+        vault_ids.len()
+    }
+
+    /// Runs per-audience dreaming consolidation across all mind vaults.
+    pub fn dream_all(&mut self) -> Result<usize, StoreError> {
+        let all: Vec<StoredMemory> = self
+            .mind_store
+            .all_memories()
+            .cloned()
+            .collect();
+        let refs: Vec<&StoredMemory> = all.iter().collect();
+        let synthesized = run_dream_consolidation(&refs);
+        let count = synthesized.len();
+        for mem in synthesized {
+            let vid = mem.meta.vault_id;
+            let saved = self.mind_store.put(mem)?;
+            self.index_mgr.invalidate(vid);
+            let _ = self.emit_event(EngramEvent::MemoryUpdated {
+                memory: saved.to_wire(),
+            });
+        }
+        Ok(count)
+    }
+
+    fn emit_event(&mut self, event: EngramEvent) -> Result<StoredEvent, StoreError> {
+        let stored = self.event_log.append(event)?;
+        let _ = self.events_tx.send(BroadcastItem::Event(stored.clone()));
+        Ok(stored)
+    }
+
+    fn offered_capabilities() -> BTreeSet<Capability> {
+        BTreeSet::from([
+            Capability::EngramDocGateway,
+            Capability::EngramMountedDocs,
+            Capability::EngramWorkspaceDocs,
+            Capability::EngramMemories,
+            Capability::EngramRecall,
+            Capability::EngramPriming,
+            Capability::EngramImportExport,
+            Capability::EngramSupersede,
+            Capability::EngramSpacedUse,
+            Capability::EngramTriggers,
+            Capability::EngramDream,
+            Capability::EngramWorkingSelf,
+            Capability::EngramActiveClock,
+            Capability::EngramCursorReplay,
+        ])
+    }
+
+    fn allowed_mounts_for(&self, scope: &EffectiveScope) -> BTreeSet<MountId> {
+        self.config
+            .vaults
+            .values()
+            .filter(|v| {
+                v.kind == VaultKind::MountedDir
+                    && scope.has_vault_perms(v.id, &[VaultPerm::Read])
+            })
+            .map(|v| MountId::from_uuid(v.id.as_uuid()))
+            .collect()
+    }
+
+    fn writable_mounts_for(&self, scope: &EffectiveScope) -> BTreeSet<MountId> {
+        self.config
+            .vaults
+            .values()
+            .filter(|v| {
+                v.kind == VaultKind::MountedDir
+                    && !v.read_only
+                    && scope.has_vault_perms(v.id, &[VaultPerm::Write])
+            })
+            .map(|v| MountId::from_uuid(v.id.as_uuid()))
+            .collect()
+    }
+
+    fn default_vault_for_write(&self, explicit: Option<VaultId>, scope: &EffectiveScope) -> Option<VaultId> {
+        if let Some(vid) = explicit {
+            return Some(vid);
+        }
+        self.config
+            .vaults
+            .values()
+            .find(|v| {
+                matches!(v.kind, VaultKind::AgentMind | VaultKind::SharedMind)
+                    && !v.read_only
+                    && scope.has_vault_perms(v.id, &[VaultPerm::Write])
+            })
+            .map(|v| v.id)
+    }
+
+    fn origin_for(&self, scope: &EffectiveScope) -> Origin {
+        let daemon = self.config.server.name.clone();
+        let principal = if scope.principal_id.starts_with("person:") {
+            let id = self
+                .owner
+                .as_ref()
+                .map_or_else(synapse::ids::PersonId::new_v4, |o| o.owner_id);
+            Principal {
+                subject: PrincipalSubject::Person { id },
+                display_name: Some(scope.principal_id.clone()),
+            }
+        } else {
+            Principal {
+                subject: PrincipalSubject::Bot {
+                    id: synapse::ids::BotId::new_v4(),
+                },
+                display_name: Some(scope.principal_id.clone()),
+            }
+        };
+        Origin::new(scope.principal_id.clone(), principal, daemon, Vec::new())
+    }
+
+    /// Dispatches a single typed [`EngramRequest`] under `scope`.
+    #[allow(clippy::too_many_lines)]
+    pub fn dispatch(
+        &mut self,
+        scope: &EffectiveScope,
+        request: EngramRequest,
+    ) -> Result<EngramResponse, (ErrorCode, String)> {
+        let now_secs = now_unix_secs();
+        match request {
+            EngramRequest::Health => Ok(EngramResponse::Health {
+                status: if self.gen_store.is_offline_fail_closed() {
+                    "degraded_fail_closed".to_owned()
+                } else {
+                    "ok".to_owned()
+                },
+                server_name: self.config.server.name.clone(),
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+                policy_version: "1".to_owned(),
+                vault_count: u32::try_from(self.config.vaults.len()).unwrap_or(u32::MAX),
+                min_policy_generations: self.gen_store.floors(),
+            }),
+
+            EngramRequest::InvalidatePolicyGeneration {
+                command_id,
+                issuer_host_id,
+                issuer_pubkey,
+                min_generation,
+                issued_at,
+                ed25519_sig,
+            } => {
+                let p_hash = CommandLedger::hash_params(&(&issuer_host_id, min_generation, &issued_at));
+                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                    return Ok(cached);
+                }
+                let persisted = invalidate_policy_generation(
+                    &self.config,
+                    &self.state_dir,
+                    &mut self.gen_store,
+                    issuer_host_id,
+                    &issuer_pubkey,
+                    min_generation,
+                    &issued_at,
+                    &ed25519_sig,
+                    now_secs,
+                )
+                .map_err(|e| (e.code, e.message))?;
+                let _ = self.events_tx.send(BroadcastItem::VisibilityRevoked);
+                let resp = EngramResponse::PolicyGenerationInvalidated {
+                    issuer_host_id,
+                    min_generation: persisted,
+                };
+                self.ledger
+                    .record(&self.state_dir, command_id, p_hash, resp.clone())
+                    .map_err(|e| (e.code, e.message))?;
+                Ok(resp)
+            }
+
+            EngramRequest::IssuerHeartbeat {
+                issuer_host_id,
+                issuer_pubkey,
+                policy_generation,
+                issued_at,
+                ed25519_sig,
+            } => {
+                let floor = record_issuer_heartbeat(
+                    &self.config,
+                    &self.state_dir,
+                    &mut self.gen_store,
+                    issuer_host_id,
+                    &issuer_pubkey,
+                    policy_generation,
+                    &issued_at,
+                    &ed25519_sig,
+                    now_secs,
+                )
+                .map_err(|e| (e.code, e.message))?;
+                Ok(EngramResponse::IssuerHeartbeatAck {
+                    issuer_host_id,
+                    min_policy_generation: floor,
+                })
+            }
+
+            EngramRequest::MountList => {
+                let allowed = self.allowed_mounts_for(scope);
+                let mounts = self.doc_store.list_mounts(&self.config, Some(&allowed));
+                Ok(EngramResponse::Mounts { mounts })
+            }
+
+            EngramRequest::DocList { query } => {
+                let allowed = self.allowed_mounts_for(scope);
+                let docs = self.doc_store.list_docs(
+                    &self.config,
+                    &query,
+                    &scope.principal_id,
+                    &scope.channel_viewers,
+                    scope.workspace_id,
+                    &allowed,
+                );
+                Ok(EngramResponse::DocSummaries { docs })
+            }
+
+            EngramRequest::DocGet {
+                doc_id,
+                active_workspace,
+            } => {
+                let allowed = self.allowed_mounts_for(scope);
+                let ws = active_workspace.or(scope.workspace_id);
+                let doc = self
+                    .doc_store
+                    .get_doc(
+                        &self.config,
+                        doc_id,
+                        &scope.principal_id,
+                        &scope.channel_viewers,
+                        ws,
+                        &allowed,
+                    )
+                    .map_err(|e| (e.code, e.message))?;
+                Ok(EngramResponse::Doc { doc })
+            }
+
+            EngramRequest::DocSearch {
+                scope: qscope,
+                query,
+                limit,
+            } => {
+                let allowed = self.allowed_mounts_for(scope);
+                let hits = self.doc_store.search_docs(
+                    &self.config,
+                    &qscope,
+                    &query,
+                    limit,
+                    &scope.principal_id,
+                    &scope.channel_viewers,
+                    scope.workspace_id,
+                    &allowed,
+                );
+                Ok(EngramResponse::DocSearchHits { hits })
+            }
+
+            EngramRequest::DocCreate {
+                command_id,
+                scope: doc_scope,
+                title,
+                markdown_body,
+                front_matter,
+            } => {
+                let p_hash = CommandLedger::hash_params(&(&doc_scope, &title, &markdown_body));
+                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                    return Ok(cached);
+                }
+                let allowed = self.allowed_mounts_for(scope);
+                let writable = self.writable_mounts_for(scope);
+                let active_ws = match &doc_scope {
+                    synapse::visibility::DocumentScope::Workspace { workspace_id, .. } => {
+                        scope.workspace_id.or(if scope.is_local_owner {
+                            Some(*workspace_id)
+                        } else {
+                            None
+                        })
+                    }
+                    synapse::visibility::DocumentScope::Mounted { .. } => scope.workspace_id,
+                };
+                let doc = self
+                    .doc_store
+                    .create_doc(
+                        &self.config,
+                        doc_scope,
+                        title,
+                        markdown_body,
+                        front_matter,
+                        &scope.principal_id,
+                        active_ws,
+                        &writable,
+                        &allowed,
+                    )
+                    .map_err(|e| (e.code, e.message))?;
+                let summary = synapse::engram::DocSummary {
+                    doc_id: doc.doc_id,
+                    scope: doc.scope.clone(),
+                    title: doc.title.clone(),
+                    revision: doc.revision,
+                    content_sha256: doc.content_sha256.clone(),
+                    updated_at: doc.updated_at.clone(),
+                    updated_by: doc.updated_by.clone(),
+                };
+                let _ = self.emit_event(EngramEvent::DocUpdated { summary });
+                let resp = EngramResponse::Doc { doc };
+                self.ledger
+                    .record(&self.state_dir, command_id, p_hash, resp.clone())
+                    .map_err(|e| (e.code, e.message))?;
+                Ok(resp)
+            }
+
+            EngramRequest::DocEdit {
+                command_id,
+                doc_id,
+                base_revision,
+                old_text,
+                new_text,
+            } => {
+                let p_hash = CommandLedger::hash_params(&(&doc_id, base_revision, &old_text, &new_text));
+                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                    return Ok(cached);
+                }
+                let allowed = self.allowed_mounts_for(scope);
+                let writable = self.writable_mounts_for(scope);
+                let existing = self
+                    .doc_store
+                    .get_doc(
+                        &self.config,
+                        doc_id,
+                        &scope.principal_id,
+                        &scope.channel_viewers,
+                        scope.workspace_id,
+                        &allowed,
+                    )
+                    .map_err(|e| (e.code, e.message))?;
+                if !existing.markdown_body.contains(&old_text) {
+                    return Err((ErrorCode::Malformed, "old_text not found in document".to_owned()));
+                }
+                let updated_body = existing.markdown_body.replacen(&old_text, &new_text, 1);
+                let doc = self
+                    .doc_store
+                    .update_doc(
+                        &self.config,
+                        doc_id,
+                        base_revision,
+                        None,
+                        updated_body,
+                        existing.front_matter,
+                        &scope.principal_id,
+                        &scope.channel_viewers,
+                        scope.workspace_id,
+                        &writable,
+                        &allowed,
+                        "edited",
+                    )
+                    .map_err(|e| (e.code, e.message))?;
+                let resp = EngramResponse::Doc { doc };
+                self.ledger
+                    .record(&self.state_dir, command_id, p_hash, resp.clone())
+                    .map_err(|e| (e.code, e.message))?;
+                Ok(resp)
+            }
+
+            EngramRequest::DocUpdate {
+                command_id,
+                doc_id,
+                base_revision,
+                title,
+                markdown_body,
+                front_matter,
+            } => {
+                let p_hash = CommandLedger::hash_params(&(&doc_id, base_revision, &title, &markdown_body));
+                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                    return Ok(cached);
+                }
+                let allowed = self.allowed_mounts_for(scope);
+                let writable = self.writable_mounts_for(scope);
+                let doc = self
+                    .doc_store
+                    .update_doc(
+                        &self.config,
+                        doc_id,
+                        base_revision,
+                        title,
+                        markdown_body,
+                        front_matter,
+                        &scope.principal_id,
+                        &scope.channel_viewers,
+                        scope.workspace_id,
+                        &writable,
+                        &allowed,
+                        "updated",
+                    )
+                    .map_err(|e| (e.code, e.message))?;
+                let resp = EngramResponse::Doc { doc };
+                self.ledger
+                    .record(&self.state_dir, command_id, p_hash, resp.clone())
+                    .map_err(|e| (e.code, e.message))?;
+                Ok(resp)
+            }
+
+            EngramRequest::DocMove {
+                command_id,
+                doc_id,
+                base_revision,
+                target_scope,
+            } => {
+                let p_hash = CommandLedger::hash_params(&(&doc_id, base_revision, &target_scope));
+                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                    return Ok(cached);
+                }
+                let doc = self
+                    .doc_store
+                    .move_doc(
+                        doc_id,
+                        base_revision,
+                        target_scope,
+                        &scope.principal_id,
+                        &scope.channel_viewers,
+                        scope.workspace_id,
+                    )
+                    .map_err(|e| (e.code, e.message))?;
+                let resp = EngramResponse::Doc { doc };
+                self.ledger
+                    .record(&self.state_dir, command_id, p_hash, resp.clone())
+                    .map_err(|e| (e.code, e.message))?;
+                Ok(resp)
+            }
+
+            EngramRequest::DocHistory { doc_id, limit } => {
+                let allowed = self.allowed_mounts_for(scope);
+                let entries = self
+                    .doc_store
+                    .doc_history(
+                        &self.config,
+                        doc_id,
+                        limit,
+                        &scope.principal_id,
+                        &scope.channel_viewers,
+                        scope.workspace_id,
+                        &allowed,
+                    )
+                    .map_err(|e| (e.code, e.message))?;
+                Ok(EngramResponse::DocHistory { entries })
+            }
+
+            EngramRequest::DocRestore {
+                command_id,
+                doc_id,
+                base_revision,
+                target_revision,
+            } => {
+                let p_hash = CommandLedger::hash_params(&(&doc_id, base_revision, target_revision));
+                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                    return Ok(cached);
+                }
+                let allowed = self.allowed_mounts_for(scope);
+                let writable = self.writable_mounts_for(scope);
+                let doc = self
+                    .doc_store
+                    .restore_doc(
+                        &self.config,
+                        doc_id,
+                        base_revision,
+                        target_revision,
+                        &scope.principal_id,
+                        &scope.channel_viewers,
+                        scope.workspace_id,
+                        &writable,
+                        &allowed,
+                    )
+                    .map_err(|e| (e.code, e.message))?;
+                let resp = EngramResponse::Doc { doc };
+                self.ledger
+                    .record(&self.state_dir, command_id, p_hash, resp.clone())
+                    .map_err(|e| (e.code, e.message))?;
+                Ok(resp)
+            }
+
+            EngramRequest::FolderList { workspace_id } => Ok(EngramResponse::Folders {
+                folders: self.doc_store.list_folders(workspace_id, scope.workspace_id),
+            }),
+
+            EngramRequest::FolderCreate {
+                command_id,
+                workspace_id,
+                parent_folder_id,
+                name,
+                visibility,
+            } => {
+                let p_hash = CommandLedger::hash_params(&(&workspace_id, &parent_folder_id, &name));
+                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                    return Ok(cached);
+                }
+                let folder = self
+                    .doc_store
+                    .create_folder(workspace_id, parent_folder_id, name, visibility, scope.workspace_id)
+                    .map_err(|e| (e.code, e.message))?;
+                let _ = self.emit_event(EngramEvent::FolderUpdated {
+                    folder: folder.clone(),
+                });
+                let resp = EngramResponse::Folder { folder };
+                self.ledger
+                    .record(&self.state_dir, command_id, p_hash, resp.clone())
+                    .map_err(|e| (e.code, e.message))?;
+                Ok(resp)
+            }
+
+            EngramRequest::FolderRename {
+                command_id,
+                folder_id,
+                base_revision,
+                name,
+            } => {
+                let p_hash = CommandLedger::hash_params(&(&folder_id, base_revision, &name));
+                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                    return Ok(cached);
+                }
+                let folder = self
+                    .doc_store
+                    .rename_folder(folder_id, base_revision, name, scope.workspace_id)
+                    .map_err(|e| (e.code, e.message))?;
+                let _ = self.emit_event(EngramEvent::FolderUpdated {
+                    folder: folder.clone(),
+                });
+                let resp = EngramResponse::Folder { folder };
+                self.ledger
+                    .record(&self.state_dir, command_id, p_hash, resp.clone())
+                    .map_err(|e| (e.code, e.message))?;
+                Ok(resp)
+            }
+
+            EngramRequest::FolderDelete {
+                command_id,
+                folder_id,
+                base_revision,
+            } => {
+                let p_hash = CommandLedger::hash_params(&(&folder_id, base_revision));
+                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                    return Ok(cached);
+                }
+                let workspace_id = self
+                    .doc_store
+                    .delete_folder(folder_id, base_revision, scope.workspace_id)
+                    .map_err(|e| (e.code, e.message))?;
+                let _ = self.emit_event(EngramEvent::FolderDeleted {
+                    folder_id,
+                    workspace_id,
+                });
+                let resp = EngramResponse::FolderDeleted { folder_id };
+                self.ledger
+                    .record(&self.state_dir, command_id, p_hash, resp.clone())
+                    .map_err(|e| (e.code, e.message))?;
+                Ok(resp)
+            }
+
+            EngramRequest::DocCommentList { doc_id } => {
+                let allowed = self.allowed_mounts_for(scope);
+                let comments = self
+                    .doc_store
+                    .list_comments(
+                        &self.config,
+                        doc_id,
+                        &scope.principal_id,
+                        &scope.channel_viewers,
+                        scope.workspace_id,
+                        &allowed,
+                    )
+                    .map_err(|e| (e.code, e.message))?;
+                Ok(EngramResponse::DocComments { comments })
+            }
+
+            EngramRequest::DocCommentAdd {
+                command_id,
+                doc_id,
+                parent_comment_id,
+                anchor,
+                body,
+            } => {
+                let p_hash = CommandLedger::hash_params(&(&doc_id, &parent_comment_id, &anchor, &body));
+                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                    return Ok(cached);
+                }
+                let allowed = self.allowed_mounts_for(scope);
+                let origin = self.origin_for(scope);
+                let comment = self
+                    .doc_store
+                    .add_comment(
+                        &self.config,
+                        doc_id,
+                        parent_comment_id,
+                        anchor,
+                        origin,
+                        body,
+                        &scope.principal_id,
+                        &scope.channel_viewers,
+                        scope.workspace_id,
+                        &allowed,
+                    )
+                    .map_err(|e| (e.code, e.message))?;
+                let _ = self.emit_event(EngramEvent::DocCommentAdded {
+                    comment: comment.clone(),
+                });
+                let resp = EngramResponse::DocComment { comment };
+                self.ledger
+                    .record(&self.state_dir, command_id, p_hash, resp.clone())
+                    .map_err(|e| (e.code, e.message))?;
+                Ok(resp)
+            }
+
+            EngramRequest::DocCommentResolve {
+                command_id,
+                doc_id,
+                comment_id,
+                resolved,
+            } => {
+                let p_hash = CommandLedger::hash_params(&(&doc_id, &comment_id, resolved));
+                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                    return Ok(cached);
+                }
+                let allowed = self.allowed_mounts_for(scope);
+                let comment = self
+                    .doc_store
+                    .resolve_comment(
+                        &self.config,
+                        doc_id,
+                        comment_id,
+                        resolved,
+                        &scope.principal_id,
+                        &scope.channel_viewers,
+                        scope.workspace_id,
+                        &allowed,
+                    )
+                    .map_err(|e| (e.code, e.message))?;
+                let resp = EngramResponse::DocComment { comment };
+                self.ledger
+                    .record(&self.state_dir, command_id, p_hash, resp.clone())
+                    .map_err(|e| (e.code, e.message))?;
+                Ok(resp)
+            }
+
+            EngramRequest::Remember {
+                command_id,
+                kind,
+                mind,
+                content,
+                source_type,
+                source_trust,
+                valid_to,
+                payload,
+                vault_id,
+                channel_id,
+                subject_ids,
+                cues,
+                outcome_signals,
+                triggers,
+                derived_from,
+                classification,
+            } => {
+                let p_hash = CommandLedger::hash_params(&(&kind, &mind, &content, &vault_id));
+                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                    return Ok(cached);
+                }
+                let target_vault = self
+                    .default_vault_for_write(vault_id, scope)
+                    .ok_or_else(|| (ErrorCode::Forbidden, "no writable vault available".to_owned()))?;
+                let payload_sha = sha256_hex(content.as_bytes());
+                let audience_ids = if scope.taint.conf_audience.is_empty() {
+                    scope.channel_viewers.clone()
+                } else {
+                    scope.taint.conf_audience.clone()
+                };
+                let kind_str = format!("{kind:?}").to_ascii_lowercase();
+                let (status, declassified_by) = match evaluate_writeback_gate(
+                    &self.config,
+                    scope,
+                    target_vault,
+                    &content,
+                    &kind_str,
+                    &audience_ids,
+                    &subject_ids,
+                    &payload_sha,
+                ) {
+                    WritebackDecision::Allow {
+                        status,
+                        declassified_by,
+                    } => (status, declassified_by),
+                    WritebackDecision::QuarantineCandidate => (RecordStatus::Candidate, None),
+                    WritebackDecision::Deny { code, reason } => {
+                        return Err((code, reason.to_owned()));
+                    }
+                };
+
+                let audience = if audience_ids.is_empty() {
+                    RecordAudience::VaultDefault
+                } else {
+                    RecordAudience::Principals { ids: audience_ids }
+                };
+                let class = classification.unwrap_or(DataClassification::Internal);
+                let mem = StoredMemory {
+                    meta: MemoryFrontMatter {
+                        id: MemoryId::from_uuid(Uuid::now_v7()),
+                        vault_id: target_vault,
+                        kind,
+                        mind,
+                        source_type,
+                        source_trust,
+                        written_by: scope.principal_id.clone(),
+                        pinned: false,
+                        superseded_by: None,
+                        supersedes: None,
+                        change_note: None,
+                        valid_to,
+                        use_count: 0,
+                        last_used_day: None,
+                        successes: 0,
+                        failures: 0,
+                        salience: 0.5,
+                        stability_days: initial_stability(0.5),
+                        outcome_salience_set: !outcome_signals.is_empty(),
+                        gist: None,
+                        recorded_at: now_timestamp(),
+                        revision: 1,
+                        status: Some(status),
+                        audience: Some(audience),
+                        classification: class,
+                        integrity_tier: scope.taint.integrity_tier,
+                        sensitive_tags: scope.taint.sensitive_tags.clone(),
+                        channel_id,
+                        subject_ids,
+                        cues,
+                        outcome_signals,
+                        triggers,
+                        source_refs: Vec::new(),
+                        derived_from,
+                        declassified_by,
+                        payload,
+                    },
+                    content,
+                };
+                let saved = self.mind_store.put(mem).map_err(|e| (e.code, e.message))?;
+                self.index_mgr.invalidate(target_vault);
+                let wire = saved.to_wire();
+                let _ = self.emit_event(EngramEvent::MemoryUpdated {
+                    memory: wire.clone(),
+                });
+                let resp = EngramResponse::Memory { memory: wire };
+                self.ledger
+                    .record(&self.state_dir, command_id, p_hash, resp.clone())
+                    .map_err(|e| (e.code, e.message))?;
+                Ok(resp)
+            }
+
+            EngramRequest::Recall {
+                query,
+                mind,
+                kinds,
+                limit,
+            } => {
+                let all_snapshot: Vec<StoredMemory> =
+                    self.mind_store.all_memories().cloned().collect();
+                let lookup_map: BTreeMap<(VaultId, MemoryId), crate::authz::RecordAuthMeta> =
+                    all_snapshot
+                        .iter()
+                        .map(|m| ((m.meta.vault_id, m.meta.id), m.auth_meta()))
+                        .collect();
+                let lookup = |vid: VaultId, mid: MemoryId| lookup_map.get(&(vid, mid)).cloned();
+
+                let mut by_vault: BTreeMap<VaultId, Vec<&StoredMemory>> = BTreeMap::new();
+                for m in &all_snapshot {
+                    if m.meta.mind == mind && (kinds.is_empty() || kinds.contains(&m.meta.kind)) {
+                        by_vault.entry(m.meta.vault_id).or_default().push(m);
+                    }
+                }
+
+                let mut hits = Vec::new();
+                for (vid, recs) in by_vault {
+                    if !scope.has_vault_perms(vid, &[VaultPerm::Read]) {
+                        continue;
+                    }
+                    let vmax = self
+                        .config
+                        .vault_by_id(vid)
+                        .map_or(DataClassification::Internal, |(_, v)| v.max_classification);
+                    let mut admitted_ids = BTreeSet::new();
+                    let mut admitted_map = BTreeMap::new();
+                    for rec in &recs {
+                        if admit_record(scope, &rec.auth_meta(), &[VaultPerm::Read], vmax, &lookup) {
+                            admitted_ids.insert(rec.meta.id);
+                            admitted_map.insert(rec.meta.id, *rec);
+                        }
+                    }
+                    if admitted_ids.is_empty() {
+                        continue;
+                    }
+                    let idx = self.index_mgr.ensure_vault_index(&self.state_dir, vid, &recs);
+                    let scored = idx.score_admitted(&query, &admitted_ids);
+                    for (id, (rel, cues)) in scored {
+                        if let Some(rec) = admitted_map.get(&id) {
+                            let r = retrievability(1.0, rec.meta.stability_days);
+                            let score = rank_score(rel, r, rec.meta.salience, 1.0);
+                            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                            let score_micro = (score * 500_000.0).clamp(0.0, 1_000_000.0) as u32;
+                            hits.push(MemoryRecallHit {
+                                memory: rec.to_wire(),
+                                score_micro,
+                                matched_cues: cues,
+                            });
+                        }
+                    }
+                }
+                hits.sort_by(|a, b| {
+                    b.score_micro
+                        .cmp(&a.score_micro)
+                        .then_with(|| a.memory.id.cmp(&b.memory.id))
+                });
+                hits.truncate(limit as usize);
+                Ok(EngramResponse::RecallHits { hits })
+            }
+
+            EngramRequest::GetMemory { id } => {
+                let Some(mem) = self.mind_store.find_by_id(id).cloned() else {
+                    return Err((ErrorCode::NotFound, "memory not found".to_owned()));
+                };
+                let vmax = self
+                    .config
+                    .vault_by_id(mem.meta.vault_id)
+                    .map_or(DataClassification::Internal, |(_, v)| v.max_classification);
+                let all_snapshot: Vec<StoredMemory> =
+                    self.mind_store.all_memories().cloned().collect();
+                let lookup_map: BTreeMap<(VaultId, MemoryId), crate::authz::RecordAuthMeta> =
+                    all_snapshot
+                        .iter()
+                        .map(|m| ((m.meta.vault_id, m.meta.id), m.auth_meta()))
+                        .collect();
+                let lookup = |vid: VaultId, mid: MemoryId| lookup_map.get(&(vid, mid)).cloned();
+                if !admit_record(scope, &mem.auth_meta(), &[VaultPerm::Read], vmax, &lookup) {
+                    return Err((ErrorCode::NotFound, "memory not found".to_owned()));
+                }
+                Ok(EngramResponse::Memory {
+                    memory: mem.to_wire(),
+                })
+            }
+
+            EngramRequest::ListMemories { mind, kinds, limit } => {
+                let all_snapshot: Vec<StoredMemory> =
+                    self.mind_store.all_memories().cloned().collect();
+                let lookup_map: BTreeMap<(VaultId, MemoryId), crate::authz::RecordAuthMeta> =
+                    all_snapshot
+                        .iter()
+                        .map(|m| ((m.meta.vault_id, m.meta.id), m.auth_meta()))
+                        .collect();
+                let lookup = |vid: VaultId, mid: MemoryId| lookup_map.get(&(vid, mid)).cloned();
+                let mut memories = Vec::new();
+                for m in &all_snapshot {
+                    if m.meta.mind != mind {
+                        continue;
+                    }
+                    if !kinds.is_empty() && !kinds.contains(&m.meta.kind) {
+                        continue;
+                    }
+                    let vmax = self
+                        .config
+                        .vault_by_id(m.meta.vault_id)
+                        .map_or(DataClassification::Internal, |(_, v)| v.max_classification);
+                    if admit_record(scope, &m.auth_meta(), &[VaultPerm::Read], vmax, &lookup) {
+                        memories.push(m.to_wire());
+                    }
+                }
+                memories.truncate(limit as usize);
+                Ok(EngramResponse::Memories { memories })
+            }
+
+            EngramRequest::PatchMemory {
+                command_id,
+                id,
+                base_revision,
+                content,
+            } => {
+                let p_hash = CommandLedger::hash_params(&(&id, base_revision, &content));
+                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                    return Ok(cached);
+                }
+                let Some(mut mem) = self.mind_store.find_by_id(id).cloned() else {
+                    return Err((ErrorCode::NotFound, "memory not found".to_owned()));
+                };
+                if !scope.has_vault_perms(mem.meta.vault_id, &[VaultPerm::Write]) {
+                    return Err((ErrorCode::NotFound, "memory not found".to_owned()));
+                }
+                if mem.meta.revision != base_revision {
+                    return Err((ErrorCode::RevisionConflict, "memory revision conflict".to_owned()));
+                }
+                mem.content = content;
+                mem.meta.revision = mem.meta.revision.saturating_add(1);
+                let saved = self.mind_store.put(mem).map_err(|e| (e.code, e.message))?;
+                self.index_mgr.invalidate(saved.meta.vault_id);
+                let resp = EngramResponse::Memory {
+                    memory: saved.to_wire(),
+                };
+                self.ledger
+                    .record(&self.state_dir, command_id, p_hash, resp.clone())
+                    .map_err(|e| (e.code, e.message))?;
+                Ok(resp)
+            }
+
+            EngramRequest::SupersedeMemory {
+                command_id,
+                old_id,
+                new_content,
+                reason,
+            } => {
+                let p_hash = CommandLedger::hash_params(&(&old_id, &new_content, &reason));
+                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                    return Ok(cached);
+                }
+                let Some(mut old_mem) = self.mind_store.find_by_id(old_id).cloned() else {
+                    return Err((ErrorCode::NotFound, "memory not found".to_owned()));
+                };
+                if !scope.has_vault_perms(old_mem.meta.vault_id, &[VaultPerm::Write]) {
+                    return Err((ErrorCode::NotFound, "memory not found".to_owned()));
+                }
+                let new_id = MemoryId::from_uuid(Uuid::now_v7());
+                let change_note =
+                    format_supersession_change(&old_mem.content, &new_content, reason.as_deref());
+                old_mem.meta.superseded_by = Some(new_id);
+                old_mem.meta.status = Some(RecordStatus::Superseded);
+                old_mem.meta.revision = old_mem.meta.revision.saturating_add(1);
+                let new_mem = StoredMemory {
+                    meta: MemoryFrontMatter {
+                        id: new_id,
+                        supersedes: Some(old_id),
+                        superseded_by: None,
+                        change_note: Some(change_note),
+                        status: Some(RecordStatus::Active),
+                        recorded_at: now_timestamp(),
+                        revision: 1,
+                        ..old_mem.meta.clone()
+                    },
+                    content: new_content,
+                };
+                let _ = self.mind_store.put(old_mem).map_err(|e| (e.code, e.message))?;
+                let saved = self.mind_store.put(new_mem).map_err(|e| (e.code, e.message))?;
+                self.index_mgr.invalidate(saved.meta.vault_id);
+                let resp = EngramResponse::Memory {
+                    memory: saved.to_wire(),
+                };
+                self.ledger
+                    .record(&self.state_dir, command_id, p_hash, resp.clone())
+                    .map_err(|e| (e.code, e.message))?;
+                Ok(resp)
+            }
+
+            EngramRequest::SetMemoryPinned {
+                command_id,
+                id,
+                pinned,
+            } => {
+                let p_hash = CommandLedger::hash_params(&(&id, pinned));
+                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                    return Ok(cached);
+                }
+                let Some(mut mem) = self.mind_store.find_by_id(id).cloned() else {
+                    return Err((ErrorCode::NotFound, "memory not found".to_owned()));
+                };
+                if !scope.has_vault_perms(mem.meta.vault_id, &[VaultPerm::Write]) {
+                    return Err((ErrorCode::NotFound, "memory not found".to_owned()));
+                }
+                mem.meta.pinned = pinned;
+                mem.meta.revision = mem.meta.revision.saturating_add(1);
+                let saved = self.mind_store.put(mem).map_err(|e| (e.code, e.message))?;
+                let resp = EngramResponse::Memory {
+                    memory: saved.to_wire(),
+                };
+                self.ledger
+                    .record(&self.state_dir, command_id, p_hash, resp.clone())
+                    .map_err(|e| (e.code, e.message))?;
+                Ok(resp)
+            }
+
+            EngramRequest::ForgetMemory { command_id, id } => {
+                let p_hash = CommandLedger::hash_params(&id);
+                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                    return Ok(cached);
+                }
+                let Some(mem) = self.mind_store.find_by_id(id).cloned() else {
+                    return Err((ErrorCode::NotFound, "memory not found".to_owned()));
+                };
+                if !scope.has_vault_perms(mem.meta.vault_id, &[VaultPerm::Write]) {
+                    return Err((ErrorCode::NotFound, "memory not found".to_owned()));
+                }
+                self.mind_store
+                    .forget(mem.meta.vault_id, id)
+                    .map_err(|e| (e.code, e.message))?;
+                self.index_mgr.invalidate(mem.meta.vault_id);
+                let _ = self.emit_event(EngramEvent::MemoryForgotten {
+                    id,
+                    mind: mem.meta.mind,
+                });
+                let resp = EngramResponse::Forgotten { id };
+                self.ledger
+                    .record(&self.state_dir, command_id, p_hash, resp.clone())
+                    .map_err(|e| (e.code, e.message))?;
+                Ok(resp)
+            }
+
+            EngramRequest::RecordSpacedUse { command_id, ids } => {
+                let p_hash = CommandLedger::hash_params(&ids);
+                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                    return Ok(cached);
+                }
+                let mut count = 0u32;
+                for id in ids {
+                    let Some(mut mem) = self.mind_store.find_by_id(id).cloned() else {
+                        continue;
+                    };
+                    if !scope.has_vault_perms(mem.meta.vault_id, &[VaultPerm::Write]) {
+                        continue;
+                    }
+                    mem.meta.use_count = mem.meta.use_count.saturating_add(1);
+                    mem.meta.stability_days *= 1.5;
+                    if mem.meta.kind == MemoryKind::Skill
+                        && should_demote_skill(mem.meta.successes, mem.meta.failures)
+                    {
+                        mem.meta.status = Some(RecordStatus::Candidate);
+                    }
+                    mem.meta.revision = mem.meta.revision.saturating_add(1);
+                    let _ = self.mind_store.put(mem);
+                    count = count.saturating_add(1);
+                }
+                let resp = EngramResponse::SpacedUseRecorded { count };
+                self.ledger
+                    .record(&self.state_dir, command_id, p_hash, resp.clone())
+                    .map_err(|e| (e.code, e.message))?;
+                Ok(resp)
+            }
+
+            EngramRequest::Prime(prime_req) => {
+                let all_snapshot: Vec<StoredMemory> =
+                    self.mind_store.all_memories().cloned().collect();
+                let lookup_map: BTreeMap<(VaultId, MemoryId), crate::authz::RecordAuthMeta> =
+                    all_snapshot
+                        .iter()
+                        .map(|m| ((m.meta.vault_id, m.meta.id), m.auth_meta()))
+                        .collect();
+                let lookup = |vid: VaultId, mid: MemoryId| lookup_map.get(&(vid, mid)).cloned();
+                let refs: Vec<&StoredMemory> = all_snapshot.iter().collect();
+                let answer = run_prime(
+                    &self.config,
+                    &self.state_dir,
+                    scope,
+                    &prime_req,
+                    &refs,
+                    &lookup,
+                    &mut self.index_mgr,
+                )?;
+                Ok(EngramResponse::Prime(answer))
+            }
+
+            EngramRequest::ExportMarkdown { mind } => {
+                let all_snapshot: Vec<StoredMemory> =
+                    self.mind_store.all_memories().cloned().collect();
+                let lookup_map: BTreeMap<(VaultId, MemoryId), crate::authz::RecordAuthMeta> =
+                    all_snapshot
+                        .iter()
+                        .map(|m| ((m.meta.vault_id, m.meta.id), m.auth_meta()))
+                        .collect();
+                let lookup = |vid: VaultId, mid: MemoryId| lookup_map.get(&(vid, mid)).cloned();
+                let recs: Vec<&StoredMemory> = all_snapshot
+                    .iter()
+                    .filter(|m| {
+                        let vmax = self
+                            .config
+                            .vault_by_id(m.meta.vault_id)
+                            .map_or(DataClassification::Internal, |(_, v)| v.max_classification);
+                        m.meta.mind == mind
+                            && admit_record(scope, &m.auth_meta(), &[VaultPerm::Read], vmax, &lookup)
+                    })
+                    .collect();
+                let (bundle, record_count) = self
+                    .mind_store
+                    .export_bundle(&recs)
+                    .map_err(|e| (e.code, e.message))?;
+                Ok(EngramResponse::MarkdownBundle {
+                    bundle,
+                    record_count,
+                })
+            }
+
+            EngramRequest::ImportMarkdown {
+                command_id,
+                mind,
+                toml_markdown_bundle,
+            } => {
+                let p_hash = CommandLedger::hash_params(&(&mind, &toml_markdown_bundle));
+                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                    return Ok(cached);
+                }
+                let vid = self
+                    .default_vault_for_write(None, scope)
+                    .ok_or_else(|| (ErrorCode::Forbidden, "no writable vault available".to_owned()))?;
+                let audience = if scope.channel_viewers.is_empty() {
+                    RecordAudience::VaultDefault
+                } else {
+                    RecordAudience::Principals {
+                        ids: scope.channel_viewers.clone(),
+                    }
+                };
+                let imported = self
+                    .mind_store
+                    .import_bundle(
+                        vid,
+                        &mind,
+                        &toml_markdown_bundle,
+                        &scope.principal_id,
+                        audience,
+                        DataClassification::Internal,
+                    )
+                    .map_err(|e| (e.code, e.message))?;
+                self.index_mgr.invalidate(vid);
+                let mut memories = Vec::with_capacity(imported.len());
+                for m in imported {
+                    memories.push(m.to_wire());
+                }
+                let resp = EngramResponse::Memories { memories };
+                self.ledger
+                    .record(&self.state_dir, command_id, p_hash, resp.clone())
+                    .map_err(|e| (e.code, e.message))?;
+                Ok(resp)
+            }
+
+            EngramRequest::ListTriggers { mind } => Ok(EngramResponse::Triggers {
+                triggers: self.mind_store.list_triggers(&mind),
+            }),
+
+            EngramRequest::RunDream { command_id, mind } => {
+                let p_hash = CommandLedger::hash_params(&mind);
+                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                    return Ok(cached);
+                }
+                let _ = self.dream_all().map_err(|e| (e.code, e.message))?;
+                let resp = EngramResponse::DreamScheduled {
+                    mind,
+                    completed_at: now_timestamp(),
+                };
+                self.ledger
+                    .record(&self.state_dir, command_id, p_hash, resp.clone())
+                    .map_err(|e| (e.code, e.message))?;
+                Ok(resp)
+            }
+
+            EngramRequest::GetWorkingSelf { mind } => Ok(EngramResponse::WorkingSelf {
+                working_self: self.mind_store.get_working_self(&mind).to_wire(),
+            }),
+
+            EngramRequest::SetWorkingSelf {
+                command_id,
+                mind,
+                goals,
+            } => {
+                let p_hash = CommandLedger::hash_params(&(&mind, &goals));
+                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                    return Ok(cached);
+                }
+                let state = self
+                    .mind_store
+                    .set_working_self(&mind, goals)
+                    .map_err(|e| (e.code, e.message))?;
+                let resp = EngramResponse::WorkingSelf {
+                    working_self: state.to_wire(),
+                };
+                self.ledger
+                    .record(&self.state_dir, command_id, p_hash, resp.clone())
+                    .map_err(|e| (e.code, e.message))?;
+                Ok(resp)
+            }
+
+            EngramRequest::GetActiveClock { mind } => {
+                let clock = self.mind_store.get_active_clock(&mind);
+                Ok(EngramResponse::ActiveClock {
+                    mind,
+                    active_day: clock.active_day,
+                })
+            }
+
+            EngramRequest::AdvanceActiveClock {
+                command_id,
+                mind,
+                calendar_day,
+            } => {
+                let p_hash = CommandLedger::hash_params(&(&mind, &calendar_day));
+                if let Some(cached) = self.ledger.lookup(command_id, &p_hash).map_err(|e| (e.code, e.message))? {
+                    return Ok(cached);
+                }
+                let clock = self
+                    .mind_store
+                    .advance_active_clock(&mind, &calendar_day)
+                    .map_err(|e| (e.code, e.message))?;
+                let resp = EngramResponse::ActiveClock {
+                    mind,
+                    active_day: clock.active_day,
+                };
+                self.ledger
+                    .record(&self.state_dir, command_id, p_hash, resp.clone())
+                    .map_err(|e| (e.code, e.message))?;
+                Ok(resp)
+            }
+        }
+    }
+
+    fn build_snapshot(&self, scope: &EffectiveScope, target: &EngramSubscriptionTarget) -> EngramSnapshot {
+        match target {
+            EngramSubscriptionTarget::Docs { scope: qscope } => {
+                let allowed = self.allowed_mounts_for(scope);
+                let mounts = self.doc_store.list_mounts(&self.config, Some(&allowed));
+                let ws_opt = match qscope {
+                    DocScopeQuery::Workspace { workspace_id, .. } => Some(*workspace_id),
+                    DocScopeQuery::AllAccessible { workspace_id } => *workspace_id,
+                    DocScopeQuery::Mounted { .. } => None,
+                };
+                let folders = ws_opt.map_or_else(Vec::new, |ws| {
+                    self.doc_store.list_folders(ws, scope.workspace_id)
+                });
+                let docs = self.doc_store.list_docs(
+                    &self.config,
+                    qscope,
+                    &scope.principal_id,
+                    &scope.channel_viewers,
+                    scope.workspace_id,
+                    &allowed,
+                );
+                EngramSnapshot::Docs {
+                    mounts,
+                    folders,
+                    docs,
+                }
+            }
+            EngramSubscriptionTarget::Memories { mind } => {
+                let all_snapshot: Vec<StoredMemory> =
+                    self.mind_store.all_memories().cloned().collect();
+                let lookup_map: BTreeMap<(VaultId, MemoryId), crate::authz::RecordAuthMeta> =
+                    all_snapshot
+                        .iter()
+                        .map(|m| ((m.meta.vault_id, m.meta.id), m.auth_meta()))
+                        .collect();
+                let lookup = |vid: VaultId, mid: MemoryId| lookup_map.get(&(vid, mid)).cloned();
+                let memories = all_snapshot
+                    .iter()
+                    .filter(|m| {
+                        let vmax = self
+                            .config
+                            .vault_by_id(m.meta.vault_id)
+                            .map_or(DataClassification::Internal, |(_, v)| v.max_classification);
+                        &m.meta.mind == mind
+                            && admit_record(scope, &m.auth_meta(), &[VaultPerm::Read], vmax, &lookup)
+                    })
+                    .map(StoredMemory::to_wire)
+                    .collect();
+                EngramSnapshot::Memories {
+                    mind: mind.clone(),
+                    memories,
+                }
+            }
+        }
+    }
+}
+
+/// Starts `engramd` on the configured Unix socket (and optional TLS 1.3 TCP listeners)
+/// until `shutdown` transitions to `true`.
+pub async fn serve(
+    config: EngramConfig,
+    state_dir: PathBuf,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<(), StoreError> {
+    let core = Arc::new(Mutex::new(EngramCore::open(config.clone(), state_dir)?));
+    let mut handles = Vec::new();
+
+    if let Some(unix_path) = config.server.listen_unix.clone() {
+        if let Some(parent) = unix_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| StoreError::new(ErrorCode::Internal, e.to_string()))?;
+        }
+        if unix_path.exists() {
+            let _ = fs::remove_file(&unix_path);
+        }
+        let listener = UnixListener::bind(&unix_path)
+            .map_err(|e| StoreError::new(ErrorCode::Internal, format!("bind unix: {e}")))?;
+        fs::set_permissions(&unix_path, Permissions::from_mode(0o600))
+            .map_err(|e| StoreError::new(ErrorCode::Internal, format!("chmod 0600 unix: {e}")))?;
+
+        let core_unix = Arc::clone(&core);
+        let mut rx = shutdown.clone();
+        handles.push(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = rx.changed() => break,
+                    accept_res = listener.accept() => {
+                        let Ok((stream, _)) = accept_res else { break; };
+                        // Pre-read Unix peer UID verification (zero unsafe).
+                        let euid = rustix::process::geteuid().as_raw();
+                        let Ok(cred) = stream.peer_cred() else { continue; };
+                        if cred.uid() != euid {
+                            continue;
+                        }
+                        let c = Arc::clone(&core_unix);
+                        tokio::spawn(async move {
+                            let _ = handle_connection(c, stream, true).await;
+                        });
+                    }
+                }
+            }
+            let _ = fs::remove_file(&unix_path);
+        }));
+    }
+
+    if !config.server.listen_tcp.is_empty() {
+        let acceptor = build_tls_acceptor(&config)?;
+        for addr in &config.server.listen_tcp {
+            let listener = TcpListener::bind(addr)
+                .await
+                .map_err(|e| StoreError::new(ErrorCode::Internal, format!("bind tcp {addr}: {e}")))?;
+            let core_tcp = Arc::clone(&core);
+            let acc = acceptor.clone();
+            let mut rx = shutdown.clone();
+            handles.push(tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = rx.changed() => break,
+                        accept_res = listener.accept() => {
+                            let Ok((tcp, _)) = accept_res else { break; };
+                            let a = acc.clone();
+                            let c = Arc::clone(&core_tcp);
+                            tokio::spawn(async move {
+                                if let Ok(tls) = a.accept(tcp).await {
+                                    let _ = handle_connection(c, tls, false).await;
+                                }
+                            });
+                        }
+                    }
+                }
+            }));
+        }
+    }
+
+    let _ = shutdown.changed().await;
+    for h in handles {
+        let _ = h.await;
+    }
+    Ok(())
+}
+
+/// Runs a single framed Synapse connection over stdin/stdout (`engram stdio`).
+pub async fn serve_stdio(config: EngramConfig, state_dir: PathBuf) -> Result<(), StoreError> {
+    let core = Arc::new(Mutex::new(EngramCore::open(config, state_dir)?));
+    let stdin = tokio::io::stdin();
+    let stdout = tokio::io::stdout();
+    let stream = StdioStream { stdin, stdout };
+    handle_connection(core, stream, true)
+        .await
+        .map_err(|e| StoreError::new(ErrorCode::Internal, e))
+}
+
+struct StdioStream {
+    stdin: tokio::io::Stdin,
+    stdout: tokio::io::Stdout,
+}
+
+impl AsyncRead for StdioStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stdin).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for StdioStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.stdout).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stdout).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stdout).poll_shutdown(cx)
+    }
+}
+
+fn build_tls_acceptor(config: &EngramConfig) -> Result<TlsAcceptor, StoreError> {
+    let cert_path = config
+        .server
+        .tls_cert
+        .as_deref()
+        .ok_or_else(|| StoreError::new(ErrorCode::Internal, "missing tls_cert"))?;
+    let key_path = config
+        .server
+        .tls_key
+        .as_deref()
+        .ok_or_else(|| StoreError::new(ErrorCode::Internal, "missing tls_key"))?;
+
+    let certs = load_certs(cert_path)?;
+    let key = load_private_key(key_path)?;
+
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| StoreError::new(ErrorCode::Internal, format!("tls versions: {e}")))?;
+    let server_cfg = if let Some(ca_path) = &config.server.tls_client_ca {
+        let ca_certs = load_certs(ca_path)?;
+        let mut roots = RootCertStore::empty();
+        for c in ca_certs {
+            roots
+                .add(c)
+                .map_err(|e| StoreError::new(ErrorCode::Internal, format!("add CA cert: {e}")))?;
+        }
+        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+            .build()
+            .map_err(|e| StoreError::new(ErrorCode::Internal, format!("client verifier: {e}")))?;
+        builder
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(certs, key)
+            .map_err(|e| StoreError::new(ErrorCode::Internal, format!("tls config: {e}")))?
+    } else if config.server.require_client_mtls_on_tcp {
+        return Err(StoreError::new(
+            ErrorCode::Internal,
+            "require_client_mtls_on_tcp = true requires tls_client_ca",
+        ));
+    } else {
+        builder
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|e| StoreError::new(ErrorCode::Internal, format!("tls config: {e}")))?
+    };
+
+    Ok(TlsAcceptor::from(Arc::new(server_cfg)))
+}
+
+fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, StoreError> {
+    let bytes = fs::read(path)
+        .map_err(|e| StoreError::new(ErrorCode::Internal, format!("read cert {}: {e}", path.display())))?;
+    if path.extension().and_then(|s| s.to_str()) == Some("der") {
+        return Ok(vec![CertificateDer::from(bytes)]);
+    }
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&bytes)
+        .collect::<Result<_, _>>()
+        .map_err(|e| StoreError::new(ErrorCode::Internal, format!("parse cert PEM: {e}")))?;
+    Ok(certs)
+}
+
+fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>, StoreError> {
+    let bytes = fs::read(path)
+        .map_err(|e| StoreError::new(ErrorCode::Internal, format!("read key {}: {e}", path.display())))?;
+    if path.extension().and_then(|s| s.to_str()) == Some("pk8") {
+        return Ok(PrivateKeyDer::try_from(bytes)
+            .map_err(|e| StoreError::new(ErrorCode::Internal, format!("parse pk8 key: {e}")))?);
+    }
+    PrivateKeyDer::from_pem_slice(&bytes)
+        .map_err(|e| StoreError::new(ErrorCode::Internal, format!("parse key PEM: {e}")))
+}
+
+async fn write_frame_async<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    frame: &EngramServerFrame,
+) -> Result<(), String> {
+    let bytes = encode_frame(frame, MAX_FRAME_BYTES).map_err(|e| e.to_string())?;
+    writer.write_all(&bytes).await.map_err(|e| e.to_string())?;
+    writer.flush().await.map_err(|e| e.to_string())
+}
+
+async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    core: Arc<Mutex<EngramCore>>,
+    stream: S,
+    is_local_unix_owner: bool,
+) -> Result<(), String> {
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let mut decoder = FrameDecoder::new(MAX_HELLO_BYTES);
+    let mut scratch = vec![0u8; 8_192];
+
+    // Phase 1: Handshake (MAX_HELLO_BYTES limit).
+    let hello: ClientHello = loop {
+        match decoder.try_next::<EngramClientFrame>() {
+            Ok(Some(EngramClientFrame::Hello(h))) => break h,
+            Ok(Some(_)) => {
+                let _ = write_frame_async(
+                    &mut writer,
+                    &EngramServerFrame::Error(ErrorFrame::connection(
+                        ErrorCode::HelloRequired,
+                        "Hello frame must be sent first",
+                    )),
+                )
+                .await;
+                return Ok(());
+            }
+            Ok(None) => {
+                let n = reader.read(&mut scratch).await.map_err(|e| e.to_string())?;
+                if n == 0 {
+                    return Ok(());
+                }
+                if let Err(e) = decoder.push_one(&scratch[..n]) {
+                    let _ = write_frame_async(
+                        &mut writer,
+                        &EngramServerFrame::Error(ErrorFrame::connection(
+                            ErrorCode::FrameTooLarge,
+                            e.to_string(),
+                        )),
+                    )
+                    .await;
+                    return Ok(());
+                }
+            }
+            Err(e) => {
+                let _ = write_frame_async(
+                    &mut writer,
+                    &EngramServerFrame::Error(ErrorFrame::connection(
+                        ErrorCode::Malformed,
+                        e.to_string(),
+                    )),
+                )
+                .await;
+                return Ok(());
+            }
+        }
+    };
+
+    if let Err(err) = validate_handshake(&hello, ServiceKind::Engramd) {
+        let _ = write_frame_async(
+            &mut writer,
+            &EngramServerFrame::Error(ErrorFrame::connection(err.code, err.message)),
+        )
+        .await;
+        return Ok(());
+    }
+
+    let (base_scope, role, server_hello, mut sub_rx) = {
+        let guard = core.lock().await;
+        let now_secs = now_unix_secs();
+        let (scope, role) = match &hello.auth {
+            Some(ClientAuth::Bearer { token } | ClientAuth::ScopedBearer { token, .. }) => {
+                let Some((_, grant)) = guard.config.verify_bearer_token(token) else {
+                    drop(guard);
+                    let _ = write_frame_async(
+                        &mut writer,
+                        &EngramServerFrame::Error(ErrorFrame::connection(
+                            ErrorCode::Unauthenticated,
+                            "invalid bearer token",
+                        )),
+                    )
+                    .await;
+                    return Ok(());
+                };
+                match EffectiveScope::from_token_grant(&guard.config, grant, now_secs) {
+                    Ok(s) => (s, ConnectionRole::Agent),
+                    Err(e) => {
+                        drop(guard);
+                        let _ = write_frame_async(
+                            &mut writer,
+                            &EngramServerFrame::Error(ErrorFrame::connection(e.code, e.message)),
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                }
+            }
+            Some(ClientAuth::Pair { .. }) => {
+                drop(guard);
+                let _ = write_frame_async(
+                    &mut writer,
+                    &EngramServerFrame::Error(ErrorFrame::connection(
+                        ErrorCode::Unauthenticated,
+                        "pairing not supported on engramd",
+                    )),
+                )
+                .await;
+                return Ok(());
+            }
+            None if is_local_unix_owner => {
+                if let Some(owner) = &guard.owner {
+                    (
+                        EffectiveScope::local_personal_owner(&guard.config, owner),
+                        ConnectionRole::Operator,
+                    )
+                } else {
+                    // Non-personal mode on Unix socket: allow ScopedRequest / signed ops only.
+                    (
+                        EffectiveScope {
+                            principal_id: "unix-issuer".to_owned(),
+                            is_direct_person: false,
+                            is_local_owner: false,
+                            channel_viewers: BTreeSet::new(),
+                            workspace_id: None,
+                            vault_perms: BTreeMap::new(),
+                            max_classification: DataClassification::Public,
+                            taint: synapse::engram::TaintLabel::default(),
+                            approval: None,
+                            issuer_host_id: None,
+                        },
+                        ConnectionRole::Agent,
+                    )
+                }
+            }
+            None => {
+                drop(guard);
+                let _ = write_frame_async(
+                    &mut writer,
+                    &EngramServerFrame::Error(ErrorFrame::connection(
+                        ErrorCode::Unauthenticated,
+                        "authentication credential required",
+                    )),
+                )
+                .await;
+                return Ok(());
+            }
+        };
+
+        let offered = EngramCore::offered_capabilities();
+        let caps = negotiate_capabilities(&hello.requested_capabilities, &offered);
+        let sh = ServerHello {
+            wire_version: WIRE_MAJOR,
+            protocol_version: synapse::PROTOCOL_VERSION.to_owned(),
+            service: ServiceKind::Engramd,
+            server: ServerIdentity {
+                host_id: HostId::from_uuid(guard.config.server.id),
+                server_name: guard.config.server.name.clone(),
+                instance_id: guard.instance_id.clone(),
+            },
+            log_id: guard.event_log.log_id(),
+            high_water: guard.event_log.high_water(),
+            role: role.clone(),
+            visibility: VisibilityGrantSummary {
+                principal_id: scope.principal_id.clone(),
+                mounted_docs: !guard.allowed_mounts_for(&scope).is_empty(),
+                allowed_minds: BTreeSet::new(),
+            },
+            capabilities: caps,
+            limits: FrameLimits {
+                max_frame_bytes: u32::try_from(MAX_FRAME_BYTES).unwrap_or(u32::MAX),
+                heartbeat_ms: DEFAULT_HEARTBEAT_MS,
+            },
+            paired: None,
+        };
+        let rx = guard.events_tx.subscribe();
+        (scope, role, sh, rx)
+    };
+    let _ = role;
+
+    write_frame_async(&mut writer, &EngramServerFrame::Hello(server_hello)).await?;
+    decoder.set_max_len(MAX_FRAME_BYTES);
+
+    // Phase 2: Authenticated RPC & subscription loop.
+    let mut active_subs: BTreeMap<SubscriptionId, (EngramSubscriptionTarget, Option<Sequence>)> =
+        BTreeMap::new();
+    let mut next_sub_id: u64 = 1;
+
+    loop {
+        tokio::select! {
+            item = sub_rx.recv() => {
+                match item {
+                    Ok(BroadcastItem::VisibilityRevoked) => {
+                        let ids: Vec<SubscriptionId> = active_subs.keys().copied().collect();
+                        for sub_id in ids {
+                            let _ = write_frame_async(
+                                &mut writer,
+                                &EngramServerFrame::Resync(ResyncFrame {
+                                    subscription_id: sub_id,
+                                    reason: ResyncReason::VisibilityRevoked,
+                                    high_water: None,
+                                }),
+                            ).await;
+                        }
+                        active_subs.clear();
+                    }
+                    Ok(BroadcastItem::Event(ev)) => {
+                        for (sub_id, (_, last_seq)) in &mut active_subs {
+                            let env = EventEnvelope {
+                                subscription_id: *sub_id,
+                                sequence: ev.sequence,
+                                previous: ev.previous,
+                                body: ev.event.clone(),
+                            };
+                            let _ = write_frame_async(&mut writer, &EngramServerFrame::Event(env)).await;
+                            *last_seq = Some(ev.sequence);
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        for sub_id in active_subs.keys().copied() {
+                            let _ = write_frame_async(
+                                &mut writer,
+                                &EngramServerFrame::Resync(ResyncFrame {
+                                    subscription_id: sub_id,
+                                    reason: ResyncReason::Behind,
+                                    high_water: None,
+                                }),
+                            ).await;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            read_res = reader.read(&mut scratch) => {
+                let n = read_res.map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                if let Err(e) = decoder.push(&scratch[..n]) {
+                    let _ = write_frame_async(
+                        &mut writer,
+                        &EngramServerFrame::Error(ErrorFrame::connection(
+                            ErrorCode::FrameTooLarge,
+                            e.to_string(),
+                        )),
+                    ).await;
+                    break;
+                }
+                loop {
+                    match decoder.try_next::<EngramClientFrame>() {
+                        Ok(None) => break,
+                        Err(e) => {
+                            let _ = write_frame_async(
+                                &mut writer,
+                                &EngramServerFrame::Error(ErrorFrame::request(
+                                    RequestId(0),
+                                    ErrorCode::Malformed,
+                                    e.to_string(),
+                                    false,
+                                )),
+                            ).await;
+                        }
+                        Ok(Some(frame)) => {
+                            handle_client_frame(
+                                &core,
+                                &base_scope,
+                                frame,
+                                &mut writer,
+                                &mut active_subs,
+                                &mut next_sub_id,
+                            ).await?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn handle_client_frame<W: AsyncWrite + Unpin>(
+    core: &Arc<Mutex<EngramCore>>,
+    base_scope: &EffectiveScope,
+    frame: EngramClientFrame,
+    writer: &mut W,
+    active_subs: &mut BTreeMap<SubscriptionId, (EngramSubscriptionTarget, Option<Sequence>)>,
+    next_sub_id: &mut u64,
+) -> Result<(), String> {
+    match frame {
+        EngramClientFrame::Hello(_) => {
+            write_frame_async(
+                writer,
+                &EngramServerFrame::Error(ErrorFrame::connection(
+                    ErrorCode::Malformed,
+                    "duplicate Hello frame",
+                )),
+            )
+            .await
+        }
+        EngramClientFrame::Ping(ping) => {
+            write_frame_async(
+                writer,
+                &EngramServerFrame::Pong(PongFrame { nonce: ping.nonce }),
+            )
+            .await
+        }
+        EngramClientFrame::Pong(_) => Ok(()),
+        EngramClientFrame::Request(req) => {
+            let result = {
+                let mut guard = core.lock().await;
+                guard.dispatch(base_scope, req.body)
+            };
+            let reply = match result {
+                Ok(body) => EngramServerFrame::Response(ResponseEnvelope { id: req.id, body }),
+                Err((code, msg)) => {
+                    let retryable = matches!(code, ErrorCode::Unavailable | ErrorCode::TimedOut);
+                    EngramServerFrame::Error(ErrorFrame::request(req.id, code, msg, retryable))
+                }
+            };
+            write_frame_async(writer, &reply).await
+        }
+        EngramClientFrame::ScopedRequest {
+            id,
+            assertion,
+            body,
+        } => {
+            let result = {
+                let mut guard = core.lock().await;
+                match intersect_vault_scope(&guard.config, &assertion, &guard.gen_store, now_unix_secs()) {
+                    Ok(scoped) => guard.dispatch(&scoped, *body),
+                    Err(e) => Err((e.code, e.message)),
+                }
+            };
+            let reply = match result {
+                Ok(resp) => EngramServerFrame::Response(ResponseEnvelope { id, body: resp }),
+                Err((code, msg)) => {
+                    let retryable = matches!(code, ErrorCode::Unavailable | ErrorCode::TimedOut);
+                    EngramServerFrame::Error(ErrorFrame::request(id, code, msg, retryable))
+                }
+            };
+            write_frame_async(writer, &reply).await
+        }
+        EngramClientFrame::Subscribe(sub) => {
+            let guard = core.lock().await;
+            let scope = if let Some(assertion) = &sub.scope_assertion {
+                match intersect_vault_scope(&guard.config, assertion, &guard.gen_store, now_unix_secs()) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        drop(guard);
+                        let retryable = matches!(e.code, ErrorCode::Unavailable);
+                        return write_frame_async(
+                            writer,
+                            &EngramServerFrame::Error(ErrorFrame::request(
+                                sub.id,
+                                e.code,
+                                e.message,
+                                retryable,
+                            )),
+                        )
+                        .await;
+                    }
+                }
+            } else {
+                base_scope.clone()
+            };
+            let plan = evaluate_server_resume(
+                sub.after,
+                guard.event_log.min_retained(),
+                guard.event_log.high_water(),
+                true,
+            );
+            let sub_id = SubscriptionId(*next_sub_id);
+            *next_sub_id += 1;
+            match plan {
+                ServerResumePlan::NotFound => {
+                    drop(guard);
+                    write_frame_async(
+                        writer,
+                        &EngramServerFrame::Error(ErrorFrame::request(
+                            sub.id,
+                            ErrorCode::NotFound,
+                            "subscription target not found",
+                            false,
+                        )),
+                    )
+                    .await
+                }
+                ServerResumePlan::ReplayAfter(cursor) => {
+                    let events = guard.event_log.events_after(cursor);
+                    drop(guard);
+                    write_frame_async(
+                        writer,
+                        &EngramServerFrame::Subscribed {
+                            id: sub.id,
+                            ack: SubscribedAck {
+                                subscription_id: sub_id,
+                                resumed: true,
+                            },
+                        },
+                    )
+                    .await?;
+                    let mut last = Some(cursor);
+                    for ev in events {
+                        last = Some(ev.sequence);
+                        write_frame_async(
+                            writer,
+                            &EngramServerFrame::Event(EventEnvelope {
+                                subscription_id: sub_id,
+                                sequence: ev.sequence,
+                                previous: ev.previous,
+                                body: ev.event,
+                            }),
+                        )
+                        .await?;
+                    }
+                    active_subs.insert(sub_id, (sub.target, last));
+                    Ok(())
+                }
+                ServerResumePlan::SnapshotAt { snapshot_at, .. } => {
+                    let snapshot = guard.build_snapshot(&scope, &sub.target);
+                    drop(guard);
+                    write_frame_async(
+                        writer,
+                        &EngramServerFrame::Subscribed {
+                            id: sub.id,
+                            ack: SubscribedAck {
+                                subscription_id: sub_id,
+                                resumed: false,
+                            },
+                        },
+                    )
+                    .await?;
+                    write_frame_async(
+                        writer,
+                        &EngramServerFrame::Snapshot(SnapshotEnvelope {
+                            subscription_id: sub_id,
+                            at_sequence: snapshot_at,
+                            body: snapshot,
+                        }),
+                    )
+                    .await?;
+                    active_subs.insert(sub_id, (sub.target, snapshot_at));
+                    Ok(())
+                }
+            }
+        }
+        EngramClientFrame::Unsubscribe {
+            id,
+            subscription_id,
+        } => {
+            active_subs.remove(&subscription_id);
+            write_frame_async(
+                writer,
+                &EngramServerFrame::Unsubscribed {
+                    id,
+                    ack: UnsubscribedAck { subscription_id },
+                },
+            )
+            .await
+        }
+    }
+}

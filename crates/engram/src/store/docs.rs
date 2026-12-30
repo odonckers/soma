@@ -1,0 +1,1164 @@
+//! Dual-scope Markdown document store (`mounted_dir` + `workspace_docs`).
+//!
+//! Concrete AEL verifier symbol exported from this module:
+//! - [`open_confined_mount_path`] (`INV-AUTH-04`)
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+use rustix::fs::{Mode, OFlags, openat};
+use serde::{Deserialize, Serialize};
+use synapse::engram::{
+    DocComment, DocFolder, DocRecord, DocRevisionEntry, DocScopeQuery, DocSearchHit, DocSummary,
+    MountDescriptor,
+};
+use synapse::error::ErrorCode;
+use synapse::ids::{
+    DocId, FolderId, ItemId, MountId, RelativeDocPath, WorkspaceId,
+};
+use synapse::visibility::{DocumentScope, Origin, WorkspaceDocVisibility};
+use uuid::Uuid;
+
+use crate::config::{EngramConfig, VaultConfig, sha256_hex};
+use crate::store::{StoreError, write_atomic_0600};
+use crate::time::{now_timestamp, system_time_to_timestamp};
+
+/// Namespace UUID for deterministic `mounted_dir` document IDs (`UUIDv5`).
+const MOUNTED_DOC_NAMESPACE: Uuid = Uuid::from_bytes([
+    0x7c, 0x1a, 0x42, 0x90, 0x5d, 0x13, 0x4b, 0x6f, 0x9f, 0x2c, 0x8e, 0x3b, 0x4a, 0x1f, 0x0d, 0x88,
+]);
+
+/// Derives a deterministic UUIDv5 [`DocId`] for a mounted file so external edits keep identity.
+pub fn mounted_doc_id(mount_id: MountId, relative_path: &RelativeDocPath) -> DocId {
+    let key = format!("engram:mounted:{mount_id}:{}", relative_path.as_str());
+    DocId::from_uuid(Uuid::new_v5(&MOUNTED_DOC_NAMESPACE, key.as_bytes()))
+}
+
+/// **AEL verifier (`INV-AUTH-04`):** Opens a file inside `root` component-by-component
+/// using `rustix::fs::openat` with `OFlags::NOFOLLOW`.
+///
+/// Rejects:
+/// - Root symlinks (`OFlags::NOFOLLOW | OFlags::DIRECTORY` on `root`)
+/// - Any intermediate directory symlink
+/// - Leaf symlinks
+/// - Non-regular files (FIFOs, sockets, devices, directories)
+/// - Multi-linked files (`nlink != 1`) when `for_write == true`
+/// - Writes when `read_only == true` (`ErrorCode::MountReadOnly`)
+pub fn open_confined_mount_path(
+    root: &Path,
+    relative_path: &RelativeDocPath,
+    read_only: bool,
+    for_write: bool,
+    create_parents: bool,
+) -> Result<File, StoreError> {
+    if for_write && read_only {
+        return Err(StoreError::new(
+            ErrorCode::MountReadOnly,
+            "mounted directory is read-only",
+        ));
+    }
+
+    // Open mount root with NOFOLLOW + DIRECTORY so a symlinked mount root is rejected.
+    let root_fd = rustix::fs::open(
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        StoreError::new(
+            ErrorCode::NotFound,
+            format!("mount root unavailable or symlink: {e}"),
+        )
+    })?;
+
+    let segments: Vec<&str> = relative_path.as_str().split('/').collect();
+    if segments.is_empty() {
+        return Err(StoreError::new(ErrorCode::Malformed, "empty relative path"));
+    }
+
+    let mut cur_dir = root_fd;
+    for dir_seg in &segments[..segments.len() - 1] {
+        if *dir_seg == "." || *dir_seg == ".." || dir_seg.is_empty() {
+            return Err(StoreError::new(
+                ErrorCode::Malformed,
+                "invalid path segment",
+            ));
+        }
+        let opened = openat(
+            &cur_dir,
+            *dir_seg,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        );
+        cur_dir = match opened {
+            Ok(fd) => fd,
+            Err(e) if create_parents && e == rustix::io::Errno::NOENT => {
+                rustix::fs::mkdirat(&cur_dir, *dir_seg, Mode::from_raw_mode(0o700)).map_err(
+                    |me| {
+                        StoreError::new(
+                            ErrorCode::Internal,
+                            format!("failed to create directory segment: {me}"),
+                        )
+                    },
+                )?;
+                openat(
+                    &cur_dir,
+                    *dir_seg,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|oe| {
+                    StoreError::new(
+                        ErrorCode::NotFound,
+                        format!("directory segment escaped or symlink: {oe}"),
+                    )
+                })?
+            }
+            Err(e) => {
+                return Err(StoreError::new(
+                    ErrorCode::NotFound,
+                    format!("path segment missing or symlink rejected: {e}"),
+                ));
+            }
+        };
+    }
+
+    let leaf = segments[segments.len() - 1];
+    let flags = if for_write {
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC
+    } else {
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+    };
+    let mode = if for_write {
+        Mode::from_raw_mode(0o600)
+    } else {
+        Mode::empty()
+    };
+    let leaf_fd = openat(&cur_dir, leaf, flags, mode).map_err(|e| {
+        StoreError::new(
+            ErrorCode::NotFound,
+            format!("document missing or symlink rejected: {e}"),
+        )
+    })?;
+    let file = File::from(leaf_fd);
+    let meta = file
+        .metadata()
+        .map_err(|e| StoreError::new(ErrorCode::Internal, format!("stat failed: {e}")))?;
+    if !meta.is_file() {
+        return Err(StoreError::new(
+            ErrorCode::NotFound,
+            "target is not a regular file",
+        ));
+    }
+    if for_write && meta.nlink() != 1 {
+        return Err(StoreError::new(
+            ErrorCode::Forbidden,
+            "refusing to write through hard-linked file",
+        ));
+    }
+    Ok(file)
+}
+
+/// Persisted revision snapshot stored in `<state_dir>/doc_meta/`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredDocRevision {
+    pub entry: DocRevisionEntry,
+    pub title: String,
+    pub markdown_body: String,
+    #[serde(default)]
+    pub front_matter: BTreeMap<String, String>,
+}
+
+/// Sidecar metadata for a mounted or workspace document.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DocMetaSidecar {
+    pub revisions: Vec<StoredDocRevision>,
+    pub comments: Vec<DocComment>,
+}
+
+/// Persisted workspace document record.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredWorkspaceDoc {
+    pub record: DocRecord,
+    pub workspace_id: WorkspaceId,
+    pub folder_id: Option<FolderId>,
+    pub visibility: WorkspaceDocVisibility,
+}
+
+/// In-memory + on-disk dual-scope document manager.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct WorkspaceDocDb {
+    folders: BTreeMap<FolderId, DocFolder>,
+    docs: BTreeMap<DocId, StoredWorkspaceDoc>,
+}
+
+/// Manages mounted Markdown directories and workspace-specific documents.
+#[derive(Debug)]
+pub struct DocStore {
+    state_dir: PathBuf,
+    db: WorkspaceDocDb,
+}
+
+impl DocStore {
+    /// Loads workspace document metadata from `<state_dir>/workspace_docs.json`.
+    pub fn load(state_dir: &Path) -> Result<Self, StoreError> {
+        fs::create_dir_all(state_dir.join("doc_meta"))
+            .map_err(|e| StoreError::new(ErrorCode::Internal, e.to_string()))?;
+        let db_path = state_dir.join("workspace_docs.json");
+        let db = if db_path.exists() {
+            let raw = fs::read_to_string(&db_path)
+                .map_err(|e| StoreError::new(ErrorCode::Internal, e.to_string()))?;
+            serde_json::from_str(&raw)
+                .map_err(|e| StoreError::new(ErrorCode::Internal, e.to_string()))?
+        } else {
+            WorkspaceDocDb::default()
+        };
+        Ok(Self {
+            state_dir: state_dir.to_path_buf(),
+            db,
+        })
+    }
+
+    fn save_db(&self) -> Result<(), StoreError> {
+        let bytes = serde_json::to_vec_pretty(&self.db)
+            .map_err(|e| StoreError::new(ErrorCode::Internal, e.to_string()))?;
+        write_atomic_0600(&self.state_dir.join("workspace_docs.json"), &bytes)
+    }
+
+    fn sidecar_path(&self, doc_id: DocId) -> PathBuf {
+        self.state_dir
+            .join("doc_meta")
+            .join(format!("{doc_id}.json"))
+    }
+
+    fn load_sidecar(&self, doc_id: DocId) -> DocMetaSidecar {
+        let path = self.sidecar_path(doc_id);
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_sidecar(&self, doc_id: DocId, sidecar: &DocMetaSidecar) -> Result<(), StoreError> {
+        let bytes = serde_json::to_vec_pretty(sidecar)
+            .map_err(|e| StoreError::new(ErrorCode::Internal, e.to_string()))?;
+        write_atomic_0600(&self.sidecar_path(doc_id), &bytes)
+    }
+
+    /// Lists configured mounted directories as [`MountDescriptor`]s.
+    pub fn list_mounts(
+        &self,
+        cfg: &EngramConfig,
+        allowed_mounts: Option<&BTreeSet<MountId>>,
+    ) -> Vec<MountDescriptor> {
+        let mut out = Vec::new();
+        for (slug, vcfg) in &cfg.vaults {
+            if vcfg.kind != synapse::engram::VaultKind::MountedDir {
+                continue;
+            }
+            let mount_id = MountId::from_uuid(vcfg.id.as_uuid());
+            if let Some(allowed) = allowed_mounts
+                && !allowed.contains(&mount_id)
+            {
+                continue;
+            }
+            let fp = vcfg
+                .path
+                .as_deref()
+                .map_or_else(String::new, mount_root_fingerprint);
+            out.push(MountDescriptor {
+                mount_id,
+                slug: slug.clone(),
+                display_name: slug.clone(),
+                read_only: vcfg.read_only,
+                indexed: vcfg.indexed,
+                root_fingerprint: fp,
+            });
+        }
+        out
+    }
+
+    fn find_mount_vault<'a>(
+        cfg: &'a EngramConfig,
+        mount_id: MountId,
+    ) -> Option<(&'a str, &'a VaultConfig, &'a Path)> {
+        cfg.vaults.iter().find_map(|(slug, v)| {
+            if v.kind == synapse::engram::VaultKind::MountedDir
+                && v.id.as_uuid() == mount_id.as_uuid()
+            {
+                v.path.as_deref().map(|p| (slug.as_str(), v, p))
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Walks a mounted directory safely (skipping symlinks) and returns `(RelativeDocPath, DocRecord)`.
+    fn read_mounted_docs(
+        &self,
+        cfg: &EngramConfig,
+        mount_id: MountId,
+        prefix: Option<&RelativeDocPath>,
+    ) -> Vec<(RelativeDocPath, DocRecord)> {
+        let Some((_, vcfg, root)) = Self::find_mount_vault(cfg, mount_id) else {
+            return Vec::new();
+        };
+        let mut rel_paths = Vec::new();
+        walk_dir_no_symlinks(root, "", &mut rel_paths);
+        let mut out = Vec::new();
+        for rel_str in rel_paths {
+            if !rel_str.ends_with(".md") {
+                continue;
+            }
+            if let Some(pfx) = prefix
+                && !rel_str.starts_with(pfx.as_str())
+            {
+                continue;
+            }
+            let Ok(rel) = RelativeDocPath::parse(&rel_str) else {
+                continue;
+            };
+            let Ok(mut file) = open_confined_mount_path(root, &rel, vcfg.read_only, false, false)
+            else {
+                continue;
+            };
+            let mut body = String::new();
+            if file.read_to_string(&mut body).is_err() {
+                continue;
+            }
+            let meta = file.metadata().ok();
+            let updated_at = meta
+                .and_then(|m| m.modified().ok())
+                .map_or_else(now_timestamp, system_time_to_timestamp);
+            let doc_id = mounted_doc_id(mount_id, &rel);
+            let title = extract_title(&body, rel.as_str());
+            let sidecar = self.load_sidecar(doc_id);
+            let rev = sidecar.revisions.last().map_or(1, |r| r.entry.revision);
+            let sha = sha256_hex(body.as_bytes());
+            out.push((
+                rel.clone(),
+                DocRecord {
+                    doc_id,
+                    scope: DocumentScope::Mounted {
+                        mount_id,
+                        relative_path: rel,
+                    },
+                    title,
+                    markdown_body: body,
+                    front_matter: BTreeMap::new(),
+                    revision: rev,
+                    content_sha256: sha,
+                    updated_at,
+                    updated_by: "mount".to_owned(),
+                },
+            ));
+        }
+        out
+    }
+
+    fn is_workspace_doc_visible(
+        visibility: &WorkspaceDocVisibility,
+        caller_principal: &str,
+        viewers: &BTreeSet<String>,
+    ) -> bool {
+        match visibility {
+            WorkspaceDocVisibility::Workspace => true,
+            WorkspaceDocVisibility::Restricted { allowed_principals } => {
+                if viewers.is_empty() {
+                    allowed_principals.contains(caller_principal)
+                } else {
+                    viewers.is_subset(allowed_principals)
+                }
+            }
+            WorkspaceDocVisibility::Private { owner } => {
+                if viewers.is_empty() {
+                    owner == caller_principal
+                } else {
+                    viewers.iter().all(|v| v == owner)
+                }
+            }
+        }
+    }
+
+    /// Lists document summaries matching `query` under caller workspace/mount visibility.
+    pub fn list_docs(
+        &self,
+        cfg: &EngramConfig,
+        query: &DocScopeQuery,
+        caller_principal: &str,
+        viewers: &BTreeSet<String>,
+        active_workspace: Option<WorkspaceId>,
+        allowed_mounts: &BTreeSet<MountId>,
+    ) -> Vec<DocSummary> {
+        let mut out = Vec::new();
+        match query {
+            DocScopeQuery::Mounted { mount_id, prefix } => {
+                if allowed_mounts.contains(mount_id) {
+                    for (_, doc) in self.read_mounted_docs(cfg, *mount_id, prefix.as_ref()) {
+                        out.push(doc_to_summary(&doc));
+                    }
+                }
+            }
+            DocScopeQuery::Workspace {
+                workspace_id,
+                folder_id,
+            } => {
+                if active_workspace == Some(*workspace_id) {
+                    for d in self.db.docs.values() {
+                        if d.workspace_id != *workspace_id {
+                            continue;
+                        }
+                        if let Some(fid) = folder_id
+                            && d.folder_id.as_ref() != Some(fid)
+                        {
+                            continue;
+                        }
+                        if Self::is_workspace_doc_visible(&d.visibility, caller_principal, viewers) {
+                            out.push(doc_to_summary(&d.record));
+                        }
+                    }
+                }
+            }
+            DocScopeQuery::AllAccessible { workspace_id } => {
+                for mount_id in allowed_mounts {
+                    for (_, doc) in self.read_mounted_docs(cfg, *mount_id, None) {
+                        out.push(doc_to_summary(&doc));
+                    }
+                }
+                if let Some(ws) = workspace_id
+                    && active_workspace == Some(*ws)
+                {
+                    for d in self.db.docs.values() {
+                        if d.workspace_id == *ws
+                            && Self::is_workspace_doc_visible(
+                                &d.visibility,
+                                caller_principal,
+                                viewers,
+                            )
+                        {
+                            out.push(doc_to_summary(&d.record));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Searches accessible documents by case-insensitive substring/term matching.
+    pub fn search_docs(
+        &self,
+        cfg: &EngramConfig,
+        scope: &DocScopeQuery,
+        query: &str,
+        limit: u32,
+        caller_principal: &str,
+        viewers: &BTreeSet<String>,
+        active_workspace: Option<WorkspaceId>,
+        allowed_mounts: &BTreeSet<MountId>,
+    ) -> Vec<DocSearchHit> {
+        let q = query.trim().to_ascii_lowercase();
+        let terms: Vec<&str> = q.split_whitespace().collect();
+        if terms.is_empty() {
+            return Vec::new();
+        }
+        let summaries = self.list_docs(
+            cfg,
+            scope,
+            caller_principal,
+            viewers,
+            active_workspace,
+            allowed_mounts,
+        );
+        let mut hits = Vec::new();
+        for summary in summaries {
+            let Ok(doc) = self.get_doc(
+                cfg,
+                summary.doc_id,
+                caller_principal,
+                viewers,
+                active_workspace,
+                allowed_mounts,
+            ) else {
+                continue;
+            };
+            let title_lc = doc.title.to_ascii_lowercase();
+            let body_lc = doc.markdown_body.to_ascii_lowercase();
+            let mut score = 0u32;
+            for term in &terms {
+                if title_lc.contains(term) {
+                    score = score.saturating_add(500_000);
+                }
+                if body_lc.contains(term) {
+                    score = score.saturating_add(250_000);
+                }
+            }
+            if score == 0 {
+                continue;
+            }
+            let snippet: String = doc.markdown_body.chars().take(160).collect();
+            hits.push(DocSearchHit {
+                summary,
+                snippet,
+                score_micro: score.min(1_000_000),
+            });
+        }
+        hits.sort_by(|a, b| {
+            b.score_micro
+                .cmp(&a.score_micro)
+                .then_with(|| a.summary.doc_id.cmp(&b.summary.doc_id))
+        });
+        hits.truncate(limit as usize);
+        hits
+    }
+
+    /// Retrieves a full document record, returning `ErrorCode::NotFound` for missing or unauthorized docs.
+    pub fn get_doc(
+        &self,
+        cfg: &EngramConfig,
+        doc_id: DocId,
+        caller_principal: &str,
+        viewers: &BTreeSet<String>,
+        active_workspace: Option<WorkspaceId>,
+        allowed_mounts: &BTreeSet<MountId>,
+    ) -> Result<DocRecord, StoreError> {
+        if let Some(d) = self.db.docs.get(&doc_id) {
+            if active_workspace != Some(d.workspace_id)
+                || !Self::is_workspace_doc_visible(&d.visibility, caller_principal, viewers)
+            {
+                return Err(StoreError::new(ErrorCode::NotFound, "document not found"));
+            }
+            return Ok(d.record.clone());
+        }
+        for mount_id in allowed_mounts {
+            for (_, doc) in self.read_mounted_docs(cfg, *mount_id, None) {
+                if doc.doc_id == doc_id {
+                    return Ok(doc);
+                }
+            }
+        }
+        Err(StoreError::new(ErrorCode::NotFound, "document not found"))
+    }
+
+    /// Creates a new document in either a writable `mounted_dir` or `workspace_docs`.
+    pub fn create_doc(
+        &mut self,
+        cfg: &EngramConfig,
+        scope: DocumentScope,
+        title: String,
+        markdown_body: String,
+        front_matter: BTreeMap<String, String>,
+        caller_principal: &str,
+        active_workspace: Option<WorkspaceId>,
+        writable_mounts: &BTreeSet<MountId>,
+        allowed_mounts: &BTreeSet<MountId>,
+    ) -> Result<DocRecord, StoreError> {
+        let now = now_timestamp();
+        let sha = sha256_hex(markdown_body.as_bytes());
+        match scope {
+            DocumentScope::Mounted {
+                mount_id,
+                ref relative_path,
+            } => {
+                if !allowed_mounts.contains(&mount_id) {
+                    return Err(StoreError::new(ErrorCode::NotFound, "mount not found"));
+                }
+                let (_, vcfg, root) = Self::find_mount_vault(cfg, mount_id)
+                    .ok_or_else(|| StoreError::new(ErrorCode::NotFound, "mount not found"))?;
+                if vcfg.read_only || !writable_mounts.contains(&mount_id) {
+                    return Err(StoreError::new(
+                        ErrorCode::MountReadOnly,
+                        "mounted directory is read-only",
+                    ));
+                }
+                let mut f = open_confined_mount_path(root, relative_path, false, true, true)?;
+                f.set_len(0)
+                    .and_then(|()| f.write_all(markdown_body.as_bytes()))
+                    .and_then(|()| f.sync_all())
+                    .map_err(|e| StoreError::new(ErrorCode::Internal, e.to_string()))?;
+                let doc_id = mounted_doc_id(mount_id, relative_path);
+                let record = DocRecord {
+                    doc_id,
+                    scope,
+                    title: title.clone(),
+                    markdown_body: markdown_body.clone(),
+                    front_matter: front_matter.clone(),
+                    revision: 1,
+                    content_sha256: sha.clone(),
+                    updated_at: now.clone(),
+                    updated_by: caller_principal.to_owned(),
+                };
+                let mut sidecar = self.load_sidecar(doc_id);
+                sidecar.revisions.push(StoredDocRevision {
+                    entry: DocRevisionEntry {
+                        revision: 1,
+                        content_sha256: sha,
+                        updated_at: now,
+                        updated_by: caller_principal.to_owned(),
+                        summary: "created".to_owned(),
+                    },
+                    title,
+                    markdown_body,
+                    front_matter,
+                });
+                self.save_sidecar(doc_id, &sidecar)?;
+                Ok(record)
+            }
+            DocumentScope::Workspace {
+                workspace_id,
+                folder_id,
+                ref visibility,
+            } => {
+                if active_workspace != Some(workspace_id) {
+                    return Err(StoreError::new(ErrorCode::NotFound, "workspace not found"));
+                }
+                if let Some(fid) = folder_id
+                    && self
+                        .db
+                        .folders
+                        .get(&fid)
+                        .is_none_or(|f| f.workspace_id != workspace_id)
+                {
+                    return Err(StoreError::new(ErrorCode::NotFound, "folder not found"));
+                }
+                let doc_id = DocId::from_uuid(Uuid::now_v7());
+                let record = DocRecord {
+                    doc_id,
+                    scope: scope.clone(),
+                    title: title.clone(),
+                    markdown_body: markdown_body.clone(),
+                    front_matter: front_matter.clone(),
+                    revision: 1,
+                    content_sha256: sha.clone(),
+                    updated_at: now.clone(),
+                    updated_by: caller_principal.to_owned(),
+                };
+                self.db.docs.insert(
+                    doc_id,
+                    StoredWorkspaceDoc {
+                        record: record.clone(),
+                        workspace_id,
+                        folder_id,
+                        visibility: visibility.clone(),
+                    },
+                );
+                self.save_db()?;
+                let sidecar = DocMetaSidecar {
+                    revisions: vec![StoredDocRevision {
+                        entry: DocRevisionEntry {
+                            revision: 1,
+                            content_sha256: sha,
+                            updated_at: now,
+                            updated_by: caller_principal.to_owned(),
+                            summary: "created".to_owned(),
+                        },
+                        title,
+                        markdown_body,
+                        front_matter,
+                    }],
+                    comments: Vec::new(),
+                };
+                self.save_sidecar(doc_id, &sidecar)?;
+                Ok(record)
+            }
+        }
+    }
+
+    /// Replaces the full body/title of an existing document with optimistic `base_revision`.
+    pub fn update_doc(
+        &mut self,
+        cfg: &EngramConfig,
+        doc_id: DocId,
+        base_revision: u64,
+        new_title: Option<String>,
+        markdown_body: String,
+        front_matter: BTreeMap<String, String>,
+        caller_principal: &str,
+        viewers: &BTreeSet<String>,
+        active_workspace: Option<WorkspaceId>,
+        writable_mounts: &BTreeSet<MountId>,
+        allowed_mounts: &BTreeSet<MountId>,
+        summary: &str,
+    ) -> Result<DocRecord, StoreError> {
+        let existing = self.get_doc(
+            cfg,
+            doc_id,
+            caller_principal,
+            viewers,
+            active_workspace,
+            allowed_mounts,
+        )?;
+        if existing.revision != base_revision {
+            return Err(StoreError::new(
+                ErrorCode::RevisionConflict,
+                format!(
+                    "base_revision {base_revision} does not match current {}",
+                    existing.revision
+                ),
+            ));
+        }
+        let now = now_timestamp();
+        let next_rev = existing.revision.saturating_add(1);
+        let sha = sha256_hex(markdown_body.as_bytes());
+        let title = new_title.unwrap_or(existing.title);
+
+        if let DocumentScope::Mounted {
+            mount_id,
+            relative_path,
+        } = &existing.scope
+        {
+            let (_, vcfg, root) = Self::find_mount_vault(cfg, *mount_id)
+                .ok_or_else(|| StoreError::new(ErrorCode::NotFound, "mount not found"))?;
+            if vcfg.read_only || !writable_mounts.contains(mount_id) {
+                return Err(StoreError::new(
+                    ErrorCode::MountReadOnly,
+                    "mounted directory is read-only",
+                ));
+            }
+            let mut f = open_confined_mount_path(root, relative_path, false, true, false)?;
+            f.set_len(0)
+                .and_then(|()| f.write_all(markdown_body.as_bytes()))
+                .and_then(|()| f.sync_all())
+                .map_err(|e| StoreError::new(ErrorCode::Internal, e.to_string()))?;
+        }
+
+        let updated = DocRecord {
+            doc_id,
+            scope: existing.scope.clone(),
+            title: title.clone(),
+            markdown_body: markdown_body.clone(),
+            front_matter: front_matter.clone(),
+            revision: next_rev,
+            content_sha256: sha.clone(),
+            updated_at: now.clone(),
+            updated_by: caller_principal.to_owned(),
+        };
+
+        if let Some(ws_doc) = self.db.docs.get_mut(&doc_id) {
+            ws_doc.record = updated.clone();
+            self.save_db()?;
+        }
+
+        let mut sidecar = self.load_sidecar(doc_id);
+        sidecar.revisions.push(StoredDocRevision {
+            entry: DocRevisionEntry {
+                revision: next_rev,
+                content_sha256: sha,
+                updated_at: now,
+                updated_by: caller_principal.to_owned(),
+                summary: summary.to_owned(),
+            },
+            title,
+            markdown_body,
+            front_matter,
+        });
+        self.save_sidecar(doc_id, &sidecar)?;
+        Ok(updated)
+    }
+
+    /// Moves a workspace document to another folder/visibility scope (or errors on scope mismatch).
+    pub fn move_doc(
+        &mut self,
+        doc_id: DocId,
+        base_revision: u64,
+        target_scope: DocumentScope,
+        caller_principal: &str,
+        viewers: &BTreeSet<String>,
+        active_workspace: Option<WorkspaceId>,
+    ) -> Result<DocRecord, StoreError> {
+        let Some(ws_doc) = self.db.docs.get(&doc_id).cloned() else {
+            return Err(StoreError::new(ErrorCode::NotFound, "document not found"));
+        };
+        if active_workspace != Some(ws_doc.workspace_id)
+            || !Self::is_workspace_doc_visible(&ws_doc.visibility, caller_principal, viewers)
+        {
+            return Err(StoreError::new(ErrorCode::NotFound, "document not found"));
+        }
+        if ws_doc.record.revision != base_revision {
+            return Err(StoreError::new(
+                ErrorCode::RevisionConflict,
+                "revision conflict on DocMove",
+            ));
+        }
+        let DocumentScope::Workspace {
+            workspace_id,
+            folder_id,
+            visibility,
+        } = target_scope.clone()
+        else {
+            return Err(StoreError::new(
+                ErrorCode::ScopeMismatch,
+                "cannot move workspace document into a mounted directory",
+            ));
+        };
+        if workspace_id != ws_doc.workspace_id {
+            return Err(StoreError::new(
+                ErrorCode::ScopeMismatch,
+                "cannot move document across workspaces",
+            ));
+        }
+        let mut updated = ws_doc;
+        updated.folder_id = folder_id;
+        updated.visibility = visibility;
+        updated.record.scope = target_scope;
+        updated.record.revision = updated.record.revision.saturating_add(1);
+        updated.record.updated_at = now_timestamp();
+        updated.record.updated_by = caller_principal.to_owned();
+        let rec = updated.record.clone();
+        self.db.docs.insert(doc_id, updated);
+        self.save_db()?;
+        Ok(rec)
+    }
+
+    /// Returns revision history for a document.
+    pub fn doc_history(
+        &self,
+        cfg: &EngramConfig,
+        doc_id: DocId,
+        limit: u32,
+        caller_principal: &str,
+        viewers: &BTreeSet<String>,
+        active_workspace: Option<WorkspaceId>,
+        allowed_mounts: &BTreeSet<MountId>,
+    ) -> Result<Vec<DocRevisionEntry>, StoreError> {
+        let _ = self.get_doc(
+            cfg,
+            doc_id,
+            caller_principal,
+            viewers,
+            active_workspace,
+            allowed_mounts,
+        )?;
+        let sidecar = self.load_sidecar(doc_id);
+        let mut entries: Vec<DocRevisionEntry> =
+            sidecar.revisions.into_iter().map(|r| r.entry).collect();
+        entries.reverse();
+        entries.truncate(limit as usize);
+        Ok(entries)
+    }
+
+    /// Restores a document to `target_revision` as a new forward revision.
+    pub fn restore_doc(
+        &mut self,
+        cfg: &EngramConfig,
+        doc_id: DocId,
+        base_revision: u64,
+        target_revision: u64,
+        caller_principal: &str,
+        viewers: &BTreeSet<String>,
+        active_workspace: Option<WorkspaceId>,
+        writable_mounts: &BTreeSet<MountId>,
+        allowed_mounts: &BTreeSet<MountId>,
+    ) -> Result<DocRecord, StoreError> {
+        let sidecar = self.load_sidecar(doc_id);
+        let target = sidecar
+            .revisions
+            .iter()
+            .find(|r| r.entry.revision == target_revision)
+            .cloned()
+            .ok_or_else(|| StoreError::new(ErrorCode::NotFound, "target revision not found"))?;
+        self.update_doc(
+            cfg,
+            doc_id,
+            base_revision,
+            Some(target.title),
+            target.markdown_body,
+            target.front_matter,
+            caller_principal,
+            viewers,
+            active_workspace,
+            writable_mounts,
+            allowed_mounts,
+            &format!("restored from rev {target_revision}"),
+        )
+    }
+
+    /// Lists folders inside `workspace_id`.
+    pub fn list_folders(
+        &self,
+        workspace_id: WorkspaceId,
+        active_workspace: Option<WorkspaceId>,
+    ) -> Vec<DocFolder> {
+        if active_workspace != Some(workspace_id) {
+            return Vec::new();
+        }
+        self.db
+            .folders
+            .values()
+            .filter(|f| f.workspace_id == workspace_id)
+            .cloned()
+            .collect()
+    }
+
+    /// Creates a cycle-free folder in `workspace_id`.
+    pub fn create_folder(
+        &mut self,
+        workspace_id: WorkspaceId,
+        parent_folder_id: Option<FolderId>,
+        name: String,
+        visibility: WorkspaceDocVisibility,
+        active_workspace: Option<WorkspaceId>,
+    ) -> Result<DocFolder, StoreError> {
+        if active_workspace != Some(workspace_id) {
+            return Err(StoreError::new(ErrorCode::NotFound, "workspace not found"));
+        }
+        if let Some(pid) = parent_folder_id {
+            let Some(parent) = self.db.folders.get(&pid) else {
+                return Err(StoreError::new(
+                    ErrorCode::NotFound,
+                    "parent folder not found",
+                ));
+            };
+            if parent.workspace_id != workspace_id {
+                return Err(StoreError::new(
+                    ErrorCode::ScopeMismatch,
+                    "parent folder belongs to another workspace",
+                ));
+            }
+        }
+        let folder = DocFolder {
+            folder_id: FolderId::from_uuid(Uuid::now_v7()),
+            workspace_id,
+            parent_folder_id,
+            name,
+            visibility,
+            revision: 1,
+        };
+        self.db.folders.insert(folder.folder_id, folder.clone());
+        self.save_db()?;
+        Ok(folder)
+    }
+
+    /// Renames a folder with optimistic `base_revision`.
+    pub fn rename_folder(
+        &mut self,
+        folder_id: FolderId,
+        base_revision: u64,
+        name: String,
+        active_workspace: Option<WorkspaceId>,
+    ) -> Result<DocFolder, StoreError> {
+        let Some(existing) = self.db.folders.get(&folder_id).cloned() else {
+            return Err(StoreError::new(ErrorCode::NotFound, "folder not found"));
+        };
+        if active_workspace != Some(existing.workspace_id) {
+            return Err(StoreError::new(ErrorCode::NotFound, "folder not found"));
+        }
+        if existing.revision != base_revision {
+            return Err(StoreError::new(
+                ErrorCode::RevisionConflict,
+                "folder revision conflict",
+            ));
+        }
+        let mut updated = existing;
+        updated.name = name;
+        updated.revision = updated.revision.saturating_add(1);
+        self.db.folders.insert(folder_id, updated.clone());
+        self.save_db()?;
+        Ok(updated)
+    }
+
+    /// Deletes a folder with optimistic `base_revision`.
+    pub fn delete_folder(
+        &mut self,
+        folder_id: FolderId,
+        base_revision: u64,
+        active_workspace: Option<WorkspaceId>,
+    ) -> Result<WorkspaceId, StoreError> {
+        let Some(existing) = self.db.folders.get(&folder_id).cloned() else {
+            return Err(StoreError::new(ErrorCode::NotFound, "folder not found"));
+        };
+        if active_workspace != Some(existing.workspace_id) {
+            return Err(StoreError::new(ErrorCode::NotFound, "folder not found"));
+        }
+        if existing.revision != base_revision {
+            return Err(StoreError::new(
+                ErrorCode::RevisionConflict,
+                "folder revision conflict",
+            ));
+        }
+        self.db.folders.remove(&folder_id);
+        self.save_db()?;
+        Ok(existing.workspace_id)
+    }
+
+    /// Lists threaded comments on a document.
+    pub fn list_comments(
+        &self,
+        cfg: &EngramConfig,
+        doc_id: DocId,
+        caller_principal: &str,
+        viewers: &BTreeSet<String>,
+        active_workspace: Option<WorkspaceId>,
+        allowed_mounts: &BTreeSet<MountId>,
+    ) -> Result<Vec<DocComment>, StoreError> {
+        let _ = self.get_doc(
+            cfg,
+            doc_id,
+            caller_principal,
+            viewers,
+            active_workspace,
+            allowed_mounts,
+        )?;
+        Ok(self.load_sidecar(doc_id).comments)
+    }
+
+    /// Adds a threaded comment to a document (validating `parent_comment_id` within `doc_id`).
+    pub fn add_comment(
+        &mut self,
+        cfg: &EngramConfig,
+        doc_id: DocId,
+        parent_comment_id: Option<ItemId>,
+        anchor: Option<String>,
+        origin: Origin,
+        body: String,
+        caller_principal: &str,
+        viewers: &BTreeSet<String>,
+        active_workspace: Option<WorkspaceId>,
+        allowed_mounts: &BTreeSet<MountId>,
+    ) -> Result<DocComment, StoreError> {
+        let _ = self.get_doc(
+            cfg,
+            doc_id,
+            caller_principal,
+            viewers,
+            active_workspace,
+            allowed_mounts,
+        )?;
+        let mut sidecar = self.load_sidecar(doc_id);
+        if let Some(pid) = parent_comment_id
+            && !sidecar.comments.iter().any(|c| c.comment_id == pid)
+        {
+            return Err(StoreError::new(
+                ErrorCode::NotFound,
+                "parent comment not found in document",
+            ));
+        }
+        let comment = DocComment {
+            comment_id: ItemId::from_uuid(Uuid::now_v7()),
+            doc_id,
+            parent_comment_id,
+            anchor,
+            origin,
+            body,
+            resolved: false,
+            created_at: now_timestamp(),
+        };
+        sidecar.comments.push(comment.clone());
+        self.save_sidecar(doc_id, &sidecar)?;
+        Ok(comment)
+    }
+
+    /// Resolves or unresolves a document comment.
+    pub fn resolve_comment(
+        &mut self,
+        cfg: &EngramConfig,
+        doc_id: DocId,
+        comment_id: ItemId,
+        resolved: bool,
+        caller_principal: &str,
+        viewers: &BTreeSet<String>,
+        active_workspace: Option<WorkspaceId>,
+        allowed_mounts: &BTreeSet<MountId>,
+    ) -> Result<DocComment, StoreError> {
+        let _ = self.get_doc(
+            cfg,
+            doc_id,
+            caller_principal,
+            viewers,
+            active_workspace,
+            allowed_mounts,
+        )?;
+        let mut sidecar = self.load_sidecar(doc_id);
+        let Some(comment) = sidecar
+            .comments
+            .iter_mut()
+            .find(|c| c.comment_id == comment_id)
+        else {
+            return Err(StoreError::new(ErrorCode::NotFound, "comment not found"));
+        };
+        comment.resolved = resolved;
+        let out = comment.clone();
+        self.save_sidecar(doc_id, &sidecar)?;
+        Ok(out)
+    }
+}
+
+fn doc_to_summary(doc: &DocRecord) -> DocSummary {
+    DocSummary {
+        doc_id: doc.doc_id,
+        scope: doc.scope.clone(),
+        title: doc.title.clone(),
+        revision: doc.revision,
+        content_sha256: doc.content_sha256.clone(),
+        updated_at: doc.updated_at.clone(),
+        updated_by: doc.updated_by.clone(),
+    }
+}
+
+fn extract_title(body: &str, fallback: &str) -> String {
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("# ") {
+            let t = rest.trim();
+            if !t.is_empty() {
+                return t.to_owned();
+            }
+        }
+    }
+    fallback.to_owned()
+}
+
+fn walk_dir_no_symlinks(root: &Path, prefix: &str, out: &mut Vec<String>) {
+    let dir = if prefix.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(prefix)
+    };
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    for entry in entries {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let rel = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if ft.is_dir() {
+            walk_dir_no_symlinks(root, &rel, out);
+        } else if ft.is_file() {
+            out.push(rel);
+        }
+    }
+}
+
+fn mount_root_fingerprint(root: &Path) -> String {
+    let mut acc = String::new();
+    let Ok(rd) = fs::read_dir(root) else {
+        return sha256_hex(b"missing");
+    };
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    for e in entries {
+        if let Ok(m) = e.metadata() {
+            acc.push_str(&format!(
+                "{}:{}:{};",
+                e.file_name().to_string_lossy(),
+                m.len(),
+                m.ino()
+            ));
+        }
+    }
+    sha256_hex(acc.as_bytes())
+}
