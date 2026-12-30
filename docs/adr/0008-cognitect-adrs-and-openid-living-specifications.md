@@ -11,6 +11,7 @@ affects:
   - docs/protocol/synapse.md
   - docs/architecture/authorization.md
   - docs/architecture/onboarding-discovery.md
+  - docs/architecture/terminology.md
   - docs/design/soma-clients.md
   - .ael/system.k
   - scripts/check_docs.py

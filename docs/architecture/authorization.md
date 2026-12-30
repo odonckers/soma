@@ -5,8 +5,8 @@
 | **Spec ID** | `SOMA-SPEC-AUTHZ` |
 | **Version** | `1.0.0` |
 | **Status** | Living Specification |
-| **Governing ADRs** | [ADR-0005](../adr/0005-engram-dual-scope-documents-and-vaults.md), [ADR-0006](../adr/0006-circles-vaults-obo-federated-authorization.md), [ADR-0008](../adr/0008-cognitect-adrs-and-openid-living-specifications.md), [ADR-0009](../adr/0009-glass-box-xdg-and-zero-friction-ux.md), [ADR-0010](../adr/0010-interoperable-task-backends.md) |
-| **Normative References** | RFC 2119, RFC 8174, [`.ael/system.k`](../../.ael/system.k), [synapse.md](../protocol/synapse.md), [onboarding-discovery.md](onboarding-discovery.md) |
+| **Governing ADRs** | [ADR-0005](../adr/0005-engram-dual-scope-documents-and-vaults.md), [ADR-0006](../adr/0006-circles-vaults-obo-federated-authorization.md), [ADR-0008](../adr/0008-cognitect-adrs-and-openid-living-specifications.md), [ADR-0009](../adr/0009-glass-box-xdg-and-zero-friction-ux.md), [ADR-0010](../adr/0010-interoperable-task-backends.md), [ADR-0011](../adr/0011-shared-terminology-and-context-aware-glossaries.md) |
+| **Normative References** | RFC 2119, RFC 8174, [`.ael/system.k`](../../.ael/system.k), [synapse.md](../protocol/synapse.md), [onboarding-discovery.md](onboarding-discovery.md), [terminology.md](terminology.md) |
 
 This document defines Soma's unified authorization, memory-scoping, and cross-stack federation model. It enables a single self-hostable stack—**Soma Node** (`soma` / `somad`) and **Engram** (`engram` / `engramd`)—to scale from **personal** workstations to **families** and **organizations** with deny-by-default security and zero runtime backdoors.
 
@@ -189,6 +189,8 @@ Every `engramd` storage unit is a named **Vault** (`vault:<slug>`, backed by an 
 | `shared_mind` | `MemoryScope::Shared` | Vault-scoped | Unmerged durable Markdown memory store for an owner (`vault:owner-mind`), family/group (`vault:family-calendar`), project (`vault:payments-project-mind`, optionally synced to repo `.memory/` via PR gate), or organization. |
 
 Minds are **never merged on disk**; priming slices each authorized vault within the turn's token budget and tags every `<memory>` block with `mind` and `mind_name`.
+
+Typed Vault collections such as **Terminology** (`kind = "terminology"`, [terminology.md](terminology.md)) reuse these existing `VaultKind`s (`mounted_dir`, `workspace_docs`, `shared_mind`; excluding `agent_mind`) and add an optional per-Vault `glossary_tier ∈ { workspace, circle_org, family, personal }` for deterministic precedence without replicating `[circles]` in `engramd`.
 
 #### Vault Permissions (`VaultPerm`)
 
@@ -932,7 +934,7 @@ On every `engram-client` request, `somad` transmits an Ed25519-signed `ScopeAsse
 1. **Partition prune (`O(1)` per vault):** Skip Vault `v`'s `.idx` postings entirely unless required `VaultPerm` (`{read}` or `{read, prime}`) `⊆ EffVaultPerms(v)`.
 2. **Posting-scan audience subset check:** Skip record `r` unless `r.status == Active` and (`r.audience == VaultDefault` or (`!V.is_empty()` and `V ⊆ r.audience_principals`)). Empty or unknown channel viewers admit only `classification == public` records.
 3. **Live `source_refs` & classification check:** Require `r.classification <= effective_max_classification` and live `read` admission on every `(vault_id, record_id)` in `r.source_refs`. Revoking access to a source document or episode immediately hides derived summaries on the very next query.
-4. **Zero post-filter & indistinguishable refusal (`Priming M1–M3, M7, M9`):** Only admitted records enter BM25/cue scoring, top-`k` ranking, and Priming token-budget packing. `left_out` counts **only** admitted records dropped for budget. Missing and unauthorized IDs return identical `ErrorCode::NotFound`. The decision audit log records `decision_id` and `context_hash` without raw `event.text`.
+4. **Zero post-filter & indistinguishable refusal (`Priming M1–M3, M7, M9`):** Only admitted records enter BM25/cue scoring, top-`k` ranking, and Priming token-budget packing. `left_out` counts **only** admitted records dropped for budget. Missing and unauthorized IDs return identical `ErrorCode::NotFound`. The decision audit log records `decision_id` and `context_hash` without raw `event.text`. For **Terminology** (`terminology.md` §3), `admit_record` MUST execute strictly before `glossary_tier` precedence ranking or `shadowed` assembly.
 
 ### 3.6 Cross-Stack OBO Priming & Promotion Sequence
 
@@ -1013,7 +1015,7 @@ Promoting or writing from `vault_a` to `vault_b` evaluates the rules below **str
 | 3 | **Auto-admit** | Rules 1 and 2 did not match **and** `vault_b.write_policy == "auto_within_audience"`, `Readers(vault_b) ⊆ A_turn`, `integrity_tier >= T2_Agent`, `!peer_tainted`, and no outside `subject_ids`. | Written directly to `vault_b` with joined taint label and `derived_from`. |
 | 4 | **Default fallback (`HeldForPromotionApproval`)** | Any remaining combination (fail safe). | Held for human review using the same single-flight approval gate as Rule 2; never auto-admitted. |
 
-Sign-off must be given by a local `human` holding `read` on `vault_a` and `write` on `vault_b` who satisfies **both** the initiating bot's `approvers` Circle **and** `vault_b.required_approver_circles` (when configured). Upon approval, `somad` attaches `ApprovalAttestation` (`payload_sha256`-bound), and `engramd` records `declassified_by = { principal_id, approval_id, approved_at, reason }` (omitting private back-pointers into `vault_a`).
+Sign-off must be given by a local `human` holding `read` on `vault_a` and `write` on `vault_b` who satisfies **both** the initiating bot's `approvers` Circle **and** `vault_b.required_approver_circles` (when configured). Upon approval, `somad` attaches `ApprovalAttestation` (`payload_sha256`-bound), and `engramd` records `declassified_by = { principal_id, approval_id, approved_at, reason }` (omitting private back-pointers into `vault_a`). Terminology writes (`upsert_term`, [terminology.md](terminology.md) §5.4) apply this same human-approval gate whenever `integrity_tier < T2_Agent` (including `T4_UntrustedExternal`, even in `mode = "personal"`) because definitions auto-inject into early-turn prompts.
 
 ### 4.5 External Tracker Secret Hygiene, Env Scrubbing, & Log Redaction (`INV-TRACKER-SECRET-HYGIENE`)
 

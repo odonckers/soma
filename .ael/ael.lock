@@ -244,7 +244,7 @@
           "content_hash": "79104b85a8529614beb2aeb2a6c4158ba654a558faa077d13425aa835124e8be"
         },
         "scripts/test_check_docs.py": {
-          "content_hash": "ee9c45c7a576f9813db16f4ca3a4c336cb34e5c417d3b0da286c08d5819bf6c7"
+          "content_hash": "dfd9d9efabfea4bf2f842607216d70c8d6d3d7489c624d3567e0aaedca721df0"
         }
       }
     },
