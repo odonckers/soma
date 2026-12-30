@@ -547,8 +547,17 @@ impl DocStore {
     }
 
     /// Captures the raw bytes of a document's sidecar JSON, if present.
-    pub fn snapshot_sidecar(&self, doc_id: DocId) -> Option<Vec<u8>> {
-        fs::read(self.sidecar_path(doc_id)).ok()
+    /// Fails closed on any read error other than `NotFound`.
+    pub fn snapshot_sidecar(&self, doc_id: DocId) -> Result<Option<Vec<u8>>, StoreError> {
+        let path = self.sidecar_path(doc_id);
+        match fs::read(&path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(StoreError::new(
+                ErrorCode::Internal,
+                format!("read sidecar {}: {e}", path.display()),
+            )),
+        }
     }
 
     /// Restores a document's sidecar JSON from prior raw bytes (or removes it if `None`).
@@ -566,12 +575,12 @@ impl DocStore {
         }
     }
 
-    /// Reads the raw bytes of a mounted document file (if `scope` is mounted).
+    /// Reads the raw bytes and `(dev, ino)` of a mounted document file (if `scope` is mounted).
     pub fn snapshot_mounted_file(
         &self,
         cfg: &EngramConfig,
         scope: &DocumentScope,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<(Vec<u8>, u64, u64)> {
         let DocumentScope::Mounted {
             mount_id,
             relative_path,
@@ -582,20 +591,23 @@ impl DocStore {
         let (_, vcfg, root) = Self::find_mount_vault(cfg, *mount_id)?;
         let mut f =
             open_confined_mount_path(root, relative_path, vcfg.read_only, false, false).ok()?;
+        let meta = f.metadata().ok()?;
         let mut bytes = Vec::new();
         f.read_to_end(&mut bytes).ok()?;
-        Some(bytes)
+        Some((bytes, meta.dev(), meta.ino()))
     }
 
-    /// Restores the raw bytes of a mounted document file during rollback.
+    /// Restores the raw bytes of a mounted document file during rollback, but only if the
+    /// file's `(dev, ino)` and current content SHA-256 still match the write we attempted.
     pub fn restore_mounted_file(
         &self,
         cfg: &EngramConfig,
         scope: &DocumentScope,
-        prev: Option<Vec<u8>>,
+        prev: Option<(Vec<u8>, u64, u64)>,
+        expected_sha256: &str,
     ) {
         let (
-            Some(bytes),
+            Some((bytes, expected_dev, expected_ino)),
             DocumentScope::Mounted {
                 mount_id,
                 relative_path,
@@ -607,13 +619,27 @@ impl DocStore {
         let Some((_, _, root)) = Self::find_mount_vault(cfg, *mount_id) else {
             return;
         };
-        if let Ok(mut f) = open_confined_mount_path(root, relative_path, false, true, false) {
-            let _ = f
-                .seek(std::io::SeekFrom::Start(0))
-                .and_then(|_| f.set_len(0))
-                .and_then(|()| f.write_all(&bytes))
-                .and_then(|()| f.sync_all());
+        let Ok(mut f) = open_confined_mount_path(root, relative_path, false, true, false) else {
+            return;
+        };
+        let Ok(meta) = f.metadata() else {
+            return;
+        };
+        if !meta.is_file() || meta.dev() != expected_dev || meta.ino() != expected_ino {
+            return;
         }
+        let mut current = Vec::new();
+        if f.read_to_end(&mut current).is_err() {
+            return;
+        }
+        if sha256_hex(&current) != expected_sha256 {
+            return;
+        }
+        let _ = f
+            .seek(std::io::SeekFrom::Start(0))
+            .and_then(|_| f.set_len(0))
+            .and_then(|()| f.write_all(&bytes))
+            .and_then(|()| f.sync_all());
     }
 
     /// Removes a newly created mounted or workspace document and restores its prior sidecar.
@@ -898,7 +924,7 @@ impl DocStore {
                     return Err(StoreError::new(ErrorCode::Internal, e.to_string()));
                 }
                 let doc_id = mounted_doc_id(mount_id, relative_path);
-                let prev_sidecar = self.snapshot_sidecar(doc_id);
+                let prev_sidecar = self.snapshot_sidecar(doc_id)?;
                 let mut sidecar = self.load_sidecar(doc_id);
                 let next_rev = sidecar
                     .revisions
@@ -967,7 +993,7 @@ impl DocStore {
                     return Err(StoreError::new(ErrorCode::NotFound, "folder not found"));
                 }
                 let doc_id = DocId::from_uuid(Uuid::now_v7());
-                let prev_sidecar = self.snapshot_sidecar(doc_id);
+                let prev_sidecar = self.snapshot_sidecar(doc_id)?;
                 let record = DocRecord {
                     doc_id,
                     scope: scope.clone(),
@@ -1052,7 +1078,11 @@ impl DocStore {
     }
 
     /// Replaces the full body/title of an existing document with optimistic `base_revision`.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::needless_pass_by_value
+    )]
     pub fn update_doc(
         &mut self,
         cfg: &EngramConfig,
@@ -1090,6 +1120,10 @@ impl DocStore {
         let sha = sha256_hex(markdown_body.as_bytes());
         let title = new_title.unwrap_or(existing.title);
 
+        let prev_sidecar = self.snapshot_sidecar(doc_id)?;
+        let mut sidecar = self.load_sidecar(doc_id);
+        let mut mounted_write_target: Option<(&Path, &RelativeDocPath, Vec<u8>)> = None;
+
         if let DocumentScope::Mounted {
             mount_id,
             relative_path,
@@ -1108,8 +1142,7 @@ impl DocStore {
             f.read_to_string(&mut on_disk)
                 .map_err(|e| StoreError::new(ErrorCode::Internal, e.to_string()))?;
             let disk_sha = sha256_hex(on_disk.as_bytes());
-            let sidecar_check = self.load_sidecar(doc_id);
-            let Some(last_rev) = sidecar_check.revisions.last() else {
+            let Some(last_rev) = sidecar.revisions.last() else {
                 return Err(StoreError::new(
                     ErrorCode::RevisionConflict,
                     "mounted document has no revision baseline; reload before updating",
@@ -1121,11 +1154,7 @@ impl DocStore {
                     "mounted document was modified externally since last revision",
                 ));
             }
-            f.seek(std::io::SeekFrom::Start(0))
-                .and_then(|_| f.set_len(0))
-                .and_then(|()| f.write_all(markdown_body.as_bytes()))
-                .and_then(|()| f.sync_all())
-                .map_err(|e| StoreError::new(ErrorCode::Internal, e.to_string()))?;
+            mounted_write_target = Some((root, relative_path, on_disk.into_bytes()));
         }
 
         let updated = DocRecord {
@@ -1140,8 +1169,6 @@ impl DocStore {
             updated_by: caller_principal.to_owned(),
         };
 
-        let prev_sidecar = self.snapshot_sidecar(doc_id);
-        let mut sidecar = self.load_sidecar(doc_id);
         sidecar.revisions.push(StoredDocRevision {
             entry: DocRevisionEntry {
                 revision: next_rev,
@@ -1151,10 +1178,36 @@ impl DocStore {
                 summary: summary.to_owned(),
             },
             title,
-            markdown_body,
+            markdown_body: markdown_body.clone(),
             front_matter,
         });
+        // Persist sidecar BEFORE modifying the mounted file or workspace db so a sidecar
+        // write failure leaves the document completely untouched.
         self.save_sidecar(doc_id, &sidecar)?;
+
+        if let Some((root, relative_path, prev_bytes)) = mounted_write_target {
+            let write_res = open_confined_mount_path(root, relative_path, false, true, false)
+                .and_then(|mut f| {
+                    f.seek(std::io::SeekFrom::Start(0))
+                        .and_then(|_| f.set_len(0))
+                        .and_then(|()| f.write_all(markdown_body.as_bytes()))
+                        .and_then(|()| f.sync_all())
+                        .map_err(|e| StoreError::new(ErrorCode::Internal, e.to_string()))
+                });
+            if let Err(e) = write_res {
+                let _ = open_confined_mount_path(root, relative_path, false, true, false).map(
+                    |mut f| {
+                        let _ = f
+                            .seek(std::io::SeekFrom::Start(0))
+                            .and_then(|_| f.set_len(0))
+                            .and_then(|()| f.write_all(&prev_bytes))
+                            .and_then(|()| f.sync_all());
+                    },
+                );
+                self.restore_sidecar(doc_id, prev_sidecar);
+                return Err(e);
+            }
+        }
 
         if let Some(ws_doc) = self.db.docs.get_mut(&doc_id) {
             let prev_record = ws_doc.record.clone();
@@ -1228,7 +1281,7 @@ impl DocStore {
         updated.record.updated_at = now_timestamp();
         caller_principal.clone_into(&mut updated.record.updated_by);
         let rec = updated.record.clone();
-        let prev_sidecar = self.snapshot_sidecar(doc_id);
+        let prev_sidecar = self.snapshot_sidecar(doc_id)?;
         let mut sidecar = self.load_sidecar(doc_id);
         sidecar.revisions.push(StoredDocRevision {
             entry: DocRevisionEntry {
@@ -1400,11 +1453,15 @@ impl DocStore {
                 "folder revision conflict",
             ));
         }
+        let prev_folder = existing.clone();
         let mut updated = existing;
         updated.name = name;
         updated.revision = updated.revision.saturating_add(1);
         self.db.folders.insert(folder_id, updated.clone());
-        self.save_db()?;
+        if let Err(e) = self.save_db() {
+            self.db.folders.insert(folder_id, prev_folder);
+            return Err(e);
+        }
         Ok(updated)
     }
 
@@ -1443,8 +1500,12 @@ impl DocStore {
                 "cannot delete non-empty folder",
             ));
         }
+        let prev_folder = existing.clone();
         self.db.folders.remove(&folder_id);
-        self.save_db()?;
+        if let Err(e) = self.save_db() {
+            self.db.folders.insert(folder_id, prev_folder);
+            return Err(e);
+        }
         Ok(existing.workspace_id)
     }
 

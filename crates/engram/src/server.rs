@@ -909,7 +909,10 @@ impl EngramCore {
                 }
                 let updated_body = existing.markdown_body.replacen(&old_text, &new_text, 1);
                 let prev_db = self.doc_store.snapshot_db();
-                let prev_sidecar = self.doc_store.snapshot_sidecar(doc_id);
+                let prev_sidecar = self
+                    .doc_store
+                    .snapshot_sidecar(doc_id)
+                    .map_err(|e| (e.code, e.message))?;
                 let prev_mounted = self
                     .doc_store
                     .snapshot_mounted_file(&self.config, &existing.scope);
@@ -931,6 +934,7 @@ impl EngramCore {
                     )
                     .map_err(|e| (e.code, e.message))?;
                 let doc_scope = doc.scope.clone();
+                let attempted_sha = doc.content_sha256.clone();
                 let summary = synapse::engram::DocSummary {
                     doc_id: doc.doc_id,
                     scope: doc.scope.clone(),
@@ -951,8 +955,12 @@ impl EngramCore {
                     Err(e) => {
                         self.doc_store.restore_db(prev_db);
                         self.doc_store.restore_sidecar(doc_id, prev_sidecar);
-                        self.doc_store
-                            .restore_mounted_file(&self.config, &doc_scope, prev_mounted);
+                        self.doc_store.restore_mounted_file(
+                            &self.config,
+                            &doc_scope,
+                            prev_mounted,
+                            &attempted_sha,
+                        );
                         Err(e)
                     }
                 }
@@ -991,7 +999,10 @@ impl EngramCore {
                     &[VaultPerm::Read, VaultPerm::Write],
                 )?;
                 let prev_db = self.doc_store.snapshot_db();
-                let prev_sidecar = self.doc_store.snapshot_sidecar(doc_id);
+                let prev_sidecar = self
+                    .doc_store
+                    .snapshot_sidecar(doc_id)
+                    .map_err(|e| (e.code, e.message))?;
                 let prev_mounted = self
                     .doc_store
                     .get_doc(
@@ -1022,6 +1033,7 @@ impl EngramCore {
                     )
                     .map_err(|e| (e.code, e.message))?;
                 let doc_scope = doc.scope.clone();
+                let attempted_sha = doc.content_sha256.clone();
                 let summary = synapse::engram::DocSummary {
                     doc_id: doc.doc_id,
                     scope: doc.scope.clone(),
@@ -1042,8 +1054,12 @@ impl EngramCore {
                     Err(e) => {
                         self.doc_store.restore_db(prev_db);
                         self.doc_store.restore_sidecar(doc_id, prev_sidecar);
-                        self.doc_store
-                            .restore_mounted_file(&self.config, &doc_scope, prev_mounted);
+                        self.doc_store.restore_mounted_file(
+                            &self.config,
+                            &doc_scope,
+                            prev_mounted,
+                            &attempted_sha,
+                        );
                         Err(e)
                     }
                 }
@@ -1070,7 +1086,10 @@ impl EngramCore {
                     &[VaultPerm::Read, VaultPerm::Write],
                 )?;
                 let prev_db = self.doc_store.snapshot_db();
-                let prev_sidecar = self.doc_store.snapshot_sidecar(doc_id);
+                let prev_sidecar = self
+                    .doc_store
+                    .snapshot_sidecar(doc_id)
+                    .map_err(|e| (e.code, e.message))?;
                 let doc = self
                     .doc_store
                     .move_doc(
@@ -1151,7 +1170,22 @@ impl EngramCore {
                     &[VaultPerm::Read, VaultPerm::Write],
                 )?;
                 let prev_db = self.doc_store.snapshot_db();
-                let prev_sidecar = self.doc_store.snapshot_sidecar(doc_id);
+                let prev_sidecar = self
+                    .doc_store
+                    .snapshot_sidecar(doc_id)
+                    .map_err(|e| (e.code, e.message))?;
+                let prev_mounted = self
+                    .doc_store
+                    .get_doc(
+                        &self.config,
+                        doc_id,
+                        &scope.principal_id,
+                        &scope.channel_viewers,
+                        active_ws,
+                        &allowed,
+                    )
+                    .ok()
+                    .and_then(|d| self.doc_store.snapshot_mounted_file(&self.config, &d.scope));
                 let doc = self
                     .doc_store
                     .restore_doc(
@@ -1166,6 +1200,8 @@ impl EngramCore {
                         &allowed,
                     )
                     .map_err(|e| (e.code, e.message))?;
+                let doc_scope = doc.scope.clone();
+                let attempted_sha = doc.content_sha256.clone();
                 let summary = synapse::engram::DocSummary {
                     doc_id: doc.doc_id,
                     scope: doc.scope.clone(),
@@ -1186,6 +1222,12 @@ impl EngramCore {
                     Err(e) => {
                         self.doc_store.restore_db(prev_db);
                         self.doc_store.restore_sidecar(doc_id, prev_sidecar);
+                        self.doc_store.restore_mounted_file(
+                            &self.config,
+                            &doc_scope,
+                            prev_mounted,
+                            &attempted_sha,
+                        );
                         Err(e)
                     }
                 }
@@ -1378,7 +1420,10 @@ impl EngramCore {
                     &[VaultPerm::Read, VaultPerm::Write],
                 )?;
                 let origin = self.origin_for(scope);
-                let prev_sidecar = self.doc_store.snapshot_sidecar(doc_id);
+                let prev_sidecar = self
+                    .doc_store
+                    .snapshot_sidecar(doc_id)
+                    .map_err(|e| (e.code, e.message))?;
                 let comment = self
                     .doc_store
                     .add_comment(
@@ -1434,7 +1479,10 @@ impl EngramCore {
                     doc_id,
                     &[VaultPerm::Read, VaultPerm::Write],
                 )?;
-                let prev_sidecar = self.doc_store.snapshot_sidecar(doc_id);
+                let prev_sidecar = self
+                    .doc_store
+                    .snapshot_sidecar(doc_id)
+                    .map_err(|e| (e.code, e.message))?;
                 let comment = self
                     .doc_store
                     .resolve_comment(
@@ -2269,7 +2317,10 @@ impl EngramCore {
                 {
                     return Ok(cached);
                 }
-                let prev_ws = self.mind_store.snapshot_working_self(&mind);
+                let prev_ws = self
+                    .mind_store
+                    .snapshot_working_self(&mind)
+                    .map_err(|e| (e.code, e.message))?;
                 let state = self
                     .mind_store
                     .set_working_self(&mind, goals)
@@ -2309,7 +2360,10 @@ impl EngramCore {
                 {
                     return Ok(cached);
                 }
-                let prev_clock = self.mind_store.snapshot_clock(&mind);
+                let prev_clock = self
+                    .mind_store
+                    .snapshot_clock(&mind)
+                    .map_err(|e| (e.code, e.message))?;
                 let clock = self
                     .mind_store
                     .advance_active_clock(&mind, &calendar_day)

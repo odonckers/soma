@@ -536,12 +536,20 @@ impl MindStore {
     }
 
     /// Snapshots raw bytes of a mind's clock JSON file (if present).
-    pub fn snapshot_clock(&self, mind: &MindScope) -> Option<Vec<u8>> {
+    /// Fails closed on any read error other than `NotFound`.
+    pub fn snapshot_clock(&self, mind: &MindScope) -> Result<Option<Vec<u8>>, StoreError> {
         let path = self
             .state_dir
             .join("clocks")
             .join(format!("{}.json", mind_hash(mind)));
-        fs::read(path).ok()
+        match fs::read(&path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(StoreError::new(
+                ErrorCode::Internal,
+                format!("read clock {}: {e}", path.display()),
+            )),
+        }
     }
 
     /// Restores raw bytes of a mind's clock JSON file (or removes it if `None`).
@@ -563,12 +571,20 @@ impl MindStore {
     }
 
     /// Snapshots raw bytes of a mind's working-self JSON file (if present).
-    pub fn snapshot_working_self(&self, mind: &MindScope) -> Option<Vec<u8>> {
+    /// Fails closed on any read error other than `NotFound`.
+    pub fn snapshot_working_self(&self, mind: &MindScope) -> Result<Option<Vec<u8>>, StoreError> {
         let path = self
             .state_dir
             .join("working_self")
             .join(format!("{}.json", mind_hash(mind)));
-        fs::read(path).ok()
+        match fs::read(&path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(StoreError::new(
+                ErrorCode::Internal,
+                format!("read working_self {}: {e}", path.display()),
+            )),
+        }
     }
 
     /// Restores raw bytes of a mind's working-self JSON file (or removes it if `None`).
