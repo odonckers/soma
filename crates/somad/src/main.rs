@@ -453,8 +453,18 @@ async fn handle_peer_action(
                         .into()),
                 };
             }
+            // Serialize offline registry + epoch + WAL mutations across concurrent CLI processes.
+            let state_lock_path = state_dir.join("state.lock");
+            let state_lock = std::fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&state_lock_path)?;
+            state_lock.lock()?;
             let registry = PeerRegistry::open(&state_dir)?;
             let Some(peer) = registry.get(&alias).await else {
+                let _ = state_lock.unlock();
                 return Err(format!("peer '{alias}' not found").into());
             };
             let epoch = Mutex::new(somad::authz::PolicyEpochStore::open_and_bump(&state_dir)?);
@@ -501,6 +511,7 @@ async fn handle_peer_action(
             // Step 2: remove peer enrollment from peers.json.
             if registry.remove_and_persist(&alias).await.is_err() {
                 registry.mark_offline_fail_closed();
+                let _ = state_lock.unlock();
                 return Err("revocation failed fsync; peer subsystem offline fail-closed".into());
             }
             // Step 3: durably cancel pending cross-server handoffs targeting this peer daemon.
@@ -513,11 +524,14 @@ async fn handle_peer_action(
                     .is_err()
                 {
                     registry.mark_offline_fail_closed();
+                    let _ = state_lock.unlock();
                     return Err(
                         "revocation failed fsync; peer subsystem offline fail-closed".into(),
                     );
                 }
             }
+            // Release cross-process state lock BEFORE waiting on Engram (Step 4).
+            let _ = state_lock.unlock();
             // Step 4: notify Engram and wait for durable ack.
             let acked = engram_connector
                 .invalidate_policy_generation(local_host_id, new_gen)
@@ -525,13 +539,15 @@ async fn handle_peer_action(
             if !acked {
                 return Err(format!("revocation pending engram ack (generation={new_gen})").into());
             }
-            // Step 5: clear pending_invalidation with fsync.
-            if epoch
+            // Step 5: clear pending_invalidation with fsync (PolicyEpochStore locks internally).
+            state_lock.lock()?;
+            let completed = epoch
                 .lock()
                 .await
                 .complete_revocation(peer.enrollment_id)
-                .is_err()
-            {
+                .is_ok();
+            let _ = state_lock.unlock();
+            if !completed {
                 registry.mark_offline_fail_closed();
                 return Err("revocation failed fsync; peer subsystem offline fail-closed".into());
             }
