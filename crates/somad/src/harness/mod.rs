@@ -118,22 +118,68 @@ pub struct HarnessSessionBinding {
     pub cwd: PathBuf,
     pub audience_principals: BTreeSet<String>,
     pub policy_generation: u64,
+    #[serde(default)]
+    pub provider_fingerprint: String,
+}
+
+/// Computes a deterministic SHA-256 fingerprint of a bot's effective provider invocation.
+///
+/// Changing `command`/`bin`/`acp_bin`, prepended `args`, `extra_args`, or any `env` entry
+/// changes the fingerprint so `--resume` session IDs never leak across account profiles.
+pub fn compute_provider_fingerprint(
+    adapter_kind: HarnessKind,
+    profile: &HarnessProfileConfig,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    let feed = |h: &mut Sha256, tag: &[u8], val: &[u8]| {
+        h.update(tag);
+        h.update((val.len() as u64).to_le_bytes());
+        h.update(val);
+    };
+    feed(&mut hasher, b"kind:", adapter_kind.as_str().as_bytes());
+    let eff_cmd = profile
+        .command
+        .as_deref()
+        .or_else(|| profile.acp_bin.as_deref().and_then(|p| p.to_str()))
+        .or_else(|| profile.bin.as_deref().and_then(|p| p.to_str()))
+        .unwrap_or("");
+    feed(&mut hasher, b"cmd:", eff_cmd.as_bytes());
+    if let Some(ref args) = profile.args {
+        feed(&mut hasher, b"args_present:", b"1");
+        for a in args {
+            feed(&mut hasher, b"arg:", a.as_bytes());
+        }
+    } else {
+        feed(&mut hasher, b"args_present:", b"0");
+    }
+    for a in &profile.extra_args {
+        feed(&mut hasher, b"extra:", a.as_bytes());
+    }
+    for (k, v) in &profile.env {
+        feed(&mut hasher, b"envk:", k.as_bytes());
+        feed(&mut hasher, b"envv:", v.as_bytes());
+    }
+    crate::fs_util::hex_encode(&hasher.finalize())
 }
 
 impl HarnessSessionBinding {
     /// Returns true only when resuming this harness session cannot leak context across
-    /// narrowed audiences, mismatched working directories, different adapters, or revoked epochs.
+    /// narrowed audiences, mismatched working directories, different adapters, changed
+    /// provider overrides, or revoked epochs.
     pub fn can_resume(
         &self,
         adapter_kind: HarnessKind,
         cwd: &Path,
         current_audience: &BTreeSet<String>,
         min_policy_generation: u64,
+        provider_fingerprint: &str,
     ) -> bool {
         self.adapter_kind == adapter_kind
             && self.cwd == cwd
             && self.policy_generation >= min_policy_generation
             && self.audience_principals.is_subset(current_audience)
+            && self.provider_fingerprint == provider_fingerprint
     }
 }
 
@@ -392,8 +438,7 @@ pub fn build_harness_command(
         }
     }
     for (k, v) in profile_env {
-        let upper = k.to_ascii_uppercase();
-        if upper.starts_with("LD_") || upper.starts_with("DYLD_") || upper.starts_with("SOMA_") {
+        if crate::config::is_forbidden_env_key(k) {
             continue;
         }
         cmd.env(k, v);
@@ -431,24 +476,101 @@ pub async fn terminate_process_group(child: &mut Child) {
     let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
 }
 
-/// Redacts `sdt_`, `sbt_`, and `spt_` token prefixes before persisting log lines.
+fn is_sensitive_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    [
+        "KEY",
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "CREDENTIAL",
+        "AUTH",
+        "BEARER",
+        "COOKIE",
+        "PRIVATE",
+    ]
+    .iter()
+    .any(|needle| upper.contains(needle))
+}
+
+/// Redacts known secret prefixes (`sdt_`, `sbt_`, `spt_`, `sk-ant-`, `sk-`) before persisting
+/// log lines or diagnostics.
 pub fn redact_secrets(input: &str) -> String {
-    const PREFIXES: &[&str] = &["sdt_", "sbt_", "spt_"];
+    const PREFIXES: &[&str] = &["sdt_", "sbt_", "spt_", "sk-ant-", "sk-"];
     let mut out = input.to_owned();
     for prefix in PREFIXES {
-        while let Some(pos) = out.find(prefix) {
-            let start = pos;
-            let end = out[start..]
-                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
-                .map_or(out.len(), |off| start + off);
-            out.replace_range(start..end, &format!("{prefix}[REDACTED]"));
-            if out[pos..].starts_with(&format!("{prefix}[REDACTED]")) {
-                // Avoid infinite loop by masking the prefix temporarily via break when only redacted remain.
-                break;
+        let mut search_from = 0;
+        while let Some(rel) = out[search_from..].find(prefix) {
+            let start = search_from + rel;
+            let rest = &out[start + prefix.len()..];
+            if rest.starts_with("[REDACTED]") {
+                search_from = start + prefix.len() + "[REDACTED]".len();
+                continue;
             }
+            let end_rel = rest
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+                .unwrap_or(rest.len());
+            if end_rel == 0 {
+                search_from = start + prefix.len();
+                continue;
+            }
+            let replacement = format!("{prefix}[REDACTED]");
+            out.replace_range(start..start + prefix.len() + end_rel, &replacement);
+            search_from = start + replacement.len();
         }
     }
     out
+}
+
+/// Redacts known secret prefixes plus any sensitive `profile.env` value (`len >= 4`).
+pub fn redact_secrets_with_env(input: &str, env: &BTreeMap<String, String>) -> String {
+    let mut out = redact_secrets(input);
+    let mut secrets: Vec<&str> = env
+        .iter()
+        .filter(|(k, v)| is_sensitive_env_key(k) && v.len() >= 4)
+        .map(|(_, v)| v.as_str())
+        .collect();
+    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    for secret in secrets {
+        if out.contains(secret) {
+            out = out.replace(secret, "[REDACTED]");
+        }
+    }
+    out
+}
+
+/// Formats an actionable, secret-redacted [`HarnessError::Spawn`] diagnostic.
+pub fn format_spawn_error(
+    bin: &Path,
+    bot_slug: &str,
+    err: &std::io::Error,
+    env: &BTreeMap<String, String>,
+) -> HarnessError {
+    let cmd_str = bin.display().to_string();
+    let reason = match err.kind() {
+        std::io::ErrorKind::NotFound => {
+            if bin.is_absolute() {
+                format!(
+                    "executable '{cmd_str}' does not exist; update bots.{bot_slug}.provider.command"
+                )
+            } else {
+                format!(
+                    "command '{cmd_str}' was not found on PATH; install it or set an absolute path in bots.{bot_slug}.provider.command"
+                )
+            }
+        }
+        std::io::ErrorKind::PermissionDenied => {
+            format!(
+                "executable '{cmd_str}' is not executable (permission denied); check chmod +x or update bots.{bot_slug}.provider.command"
+            )
+        }
+        _ => err.to_string(),
+    };
+    HarnessError::Spawn {
+        bin: redact_secrets_with_env(&cmd_str, env),
+        reason: redact_secrets_with_env(&reason, env),
+    }
 }
 
 /// Writes a temporary `0600` prompt file inside `TMPDIR` (used by `mistral_vibe --prompt-file`).
@@ -485,6 +607,21 @@ pub async fn emit_log(sink: &mpsc::Sender<HarnessEvent>, stream: &str, text: &st
         .send(HarnessEvent::LogLine {
             stream: stream.to_owned(),
             text: redact_secrets(text),
+        })
+        .await;
+}
+
+/// Emits a log line redacted against both known token prefixes and sensitive `profile.env` values.
+pub async fn emit_log_with_env(
+    sink: &mpsc::Sender<HarnessEvent>,
+    stream: &str,
+    text: &str,
+    env: &BTreeMap<String, String>,
+) {
+    let _ = sink
+        .send(HarnessEvent::LogLine {
+            stream: stream.to_owned(),
+            text: redact_secrets_with_env(text, env),
         })
         .await;
 }

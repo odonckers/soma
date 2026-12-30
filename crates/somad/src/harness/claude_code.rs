@@ -1,7 +1,6 @@
 //! `Claude Code` (`claude`) headless stream-JSON harness adapter.
 
 use std::future::Future;
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -33,11 +32,7 @@ impl HarnessAdapter for ClaudeCodeAdapter {
         Box::pin(async move {
             let eff_mode =
                 effective_permission_mode(req.profile.permission_mode, req.effective_tier);
-            let bin = req
-                .profile
-                .bin
-                .clone()
-                .unwrap_or_else(|| PathBuf::from("claude"));
+            let bin = req.profile.effective_bin("claude");
             let mut args = vec![
                 "-p".to_owned(),
                 "--output-format".to_owned(),

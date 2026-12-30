@@ -16,7 +16,8 @@ use tokio::sync::mpsc;
 use super::{
     CancellationToken, HarnessError, HarnessEvent, HarnessPermissionMediator, HarnessTurnOutcome,
     HarnessTurnRequest, HarnessUsage, PermissionDecision, PermissionOption, PermissionRequest,
-    build_harness_command, emit_log, terminate_process_group,
+    build_harness_command, emit_log, emit_log_with_env, format_spawn_error,
+    terminate_process_group,
 };
 
 /// Executes a single turn against an ACP stdio subprocess.
@@ -31,15 +32,17 @@ pub async fn run_acp_turn(
 ) -> Result<HarnessTurnOutcome, HarnessError> {
     let started = Instant::now();
     let mut cmd = build_harness_command(bin, &req.cwd, &req.profile.env);
+    if let Some(ref prepend_args) = req.profile.args {
+        cmd.args(prepend_args);
+    }
     cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = cmd.spawn().map_err(|e| HarnessError::Spawn {
-        bin: bin.display().to_string(),
-        reason: e.to_string(),
-    })?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format_spawn_error(bin, &req.bot_slug, &e, &req.profile.env))?;
 
     let mut stdin = child
         .stdin
@@ -53,11 +56,12 @@ pub async fn run_acp_turn(
 
     let stderr_task = stderr.map(|err_pipe| {
         let sink_err = sink.clone();
+        let env_for_err = req.profile.env.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(err_pipe).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 if !line.trim().is_empty() {
-                    emit_log(&sink_err, "stderr", &line).await;
+                    emit_log_with_env(&sink_err, "stderr", &line, &env_for_err).await;
                 }
             }
         })

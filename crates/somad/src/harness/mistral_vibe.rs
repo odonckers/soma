@@ -1,7 +1,6 @@
 //! `Mistral Vibe` (`vibe` / `vibe-acp`) harness adapter supporting ACP stdio and `--prompt-file`.
 
 use std::future::Future;
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -37,21 +36,12 @@ impl HarnessAdapter for MistralVibeAdapter {
                 effective_permission_mode(req.profile.permission_mode, req.effective_tier);
             match req.profile.transport {
                 HarnessTransportConfig::Auto | HarnessTransportConfig::Acp => {
-                    let bin = req
-                        .profile
-                        .acp_bin
-                        .clone()
-                        .or_else(|| req.profile.bin.clone())
-                        .unwrap_or_else(|| PathBuf::from("vibe-acp"));
+                    let bin = req.profile.effective_acp_bin("vibe-acp");
                     let args = req.profile.extra_args.clone();
                     run_acp_turn(&bin, &args, req, sink, mediator, cancel).await
                 }
                 HarnessTransportConfig::StreamJson => {
-                    let bin = req
-                        .profile
-                        .bin
-                        .clone()
-                        .unwrap_or_else(|| PathBuf::from("vibe"));
+                    let bin = req.profile.effective_bin("vibe");
                     let prompt_file = write_private_prompt_file(&req.prompt)?;
                     let mut args = vec![
                         "--prompt-file".to_owned(),

@@ -1,7 +1,7 @@
 //! `Codex` (`codex`) headless JSONL adapter and shared JSONL subprocess runner.
 
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -16,7 +16,8 @@ use crate::config::HarnessPermissionMode;
 use super::{
     CancellationToken, HarnessAdapter, HarnessError, HarnessEvent, HarnessKind,
     HarnessPermissionMediator, HarnessTurnOutcome, HarnessTurnRequest, HarnessUsage,
-    build_harness_command, effective_permission_mode, emit_log, terminate_process_group,
+    build_harness_command, effective_permission_mode, emit_log_with_env, format_spawn_error,
+    terminate_process_group,
 };
 
 #[derive(Debug, Default)]
@@ -37,11 +38,7 @@ impl HarnessAdapter for CodexAdapter {
         Box::pin(async move {
             let eff_mode =
                 effective_permission_mode(req.profile.permission_mode, req.effective_tier);
-            let bin = req
-                .profile
-                .bin
-                .clone()
-                .unwrap_or_else(|| PathBuf::from("codex"));
+            let bin = req.profile.effective_bin("codex");
             let mut args = vec![
                 "exec".to_owned(),
                 "--json".to_owned(),
@@ -95,6 +92,9 @@ pub(crate) async fn run_jsonl_subprocess(
 ) -> Result<HarnessTurnOutcome, HarnessError> {
     let started = Instant::now();
     let mut cmd = build_harness_command(bin, &req.cwd, &req.profile.env);
+    if let Some(ref prepend_args) = req.profile.args {
+        cmd.args(prepend_args);
+    }
     cmd.args(args)
         .stdin(if stdin_prompt.is_some() {
             Stdio::piped()
@@ -104,10 +104,9 @@ pub(crate) async fn run_jsonl_subprocess(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = cmd.spawn().map_err(|e| HarnessError::Spawn {
-        bin: bin.display().to_string(),
-        reason: e.to_string(),
-    })?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format_spawn_error(bin, &req.bot_slug, &e, &req.profile.env))?;
 
     if let Some(prompt) = stdin_prompt
         && let Some(mut stdin) = child.stdin.take()
@@ -125,11 +124,12 @@ pub(crate) async fn run_jsonl_subprocess(
         .ok_or_else(|| HarnessError::Protocol("missing child stdout".to_owned()))?;
     let stderr_task = child.stderr.take().map(|stderr| {
         let sink_err = sink.clone();
+        let env_for_err = req.profile.env.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 if !line.trim().is_empty() {
-                    emit_log(&sink_err, "stderr", &line).await;
+                    emit_log_with_env(&sink_err, "stderr", &line, &env_for_err).await;
                 }
             }
         })

@@ -31,6 +31,8 @@ pub enum ConfigError {
     },
     #[error("TOML parse error: {0}")]
     Parse(#[from] toml::de::Error),
+    #[error("TOML serialize error: {0}")]
+    Serialize(String),
     #[error("validation error: {0}")]
     Validation(String),
 }
@@ -122,6 +124,9 @@ pub struct SomadConfig {
     pub worktrees: WorktreesConfig,
     #[serde(default)]
     pub harnesses: HarnessesConfig,
+    /// Optional `[profiles.<slug>]` defaults (forward-compatible with `OOS-24`).
+    #[serde(default)]
+    pub profiles: BTreeMap<String, ProfileDefaultsConfig>,
     #[serde(default)]
     pub audit: AuditConfig,
     #[serde(default)]
@@ -350,43 +355,147 @@ pub enum HarnessPermissionMode {
     Auto,
 }
 
+/// Provider command, prepended args, and environment variable override table.
+///
+/// Custom `Debug` masks all `env` values as `"[REDACTED]"`.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderOverrideConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for ProviderOverrideConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_env: BTreeMap<&str, &str> = self
+            .env
+            .keys()
+            .map(|k| (k.as_str(), "[REDACTED]"))
+            .collect();
+        f.debug_struct("ProviderOverrideConfig")
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("env", &redacted_env)
+            .finish()
+    }
+}
+
+/// `[profiles.<slug>]` middle-layer defaults (forward-compatible with `OOS-24`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileDefaultsConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderOverrideConfig>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub providers: BTreeMap<HarnessKindConfig, ProviderOverrideConfig>,
+}
+
 /// `[harnesses]` top-level section.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HarnessesConfig {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderOverrideConfig>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub providers: BTreeMap<HarnessKindConfig, ProviderOverrideConfig>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub profiles: BTreeMap<String, HarnessProfileConfig>,
 }
 
 /// Reusable named profile (`[harnesses.profiles.<name>]`) or inline `bots.<slug>.harness` table.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HarnessProfileConfig {
     pub kind: HarnessKindConfig,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bin: Option<PathBuf>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_bin: Option<PathBuf>,
     #[serde(default)]
     pub transport: HarnessTransportConfig,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     #[serde(default)]
     pub permission_mode: HarnessPermissionMode,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_turns: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_budget_usd: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_args: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for HarnessProfileConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_env: BTreeMap<&str, &str> = self
+            .env
+            .keys()
+            .map(|k| (k.as_str(), "[REDACTED]"))
+            .collect();
+        f.debug_struct("HarnessProfileConfig")
+            .field("kind", &self.kind)
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("bin", &self.bin)
+            .field("acp_bin", &self.acp_bin)
+            .field("transport", &self.transport)
+            .field("model", &self.model)
+            .field("effort", &self.effort)
+            .field("permission_mode", &self.permission_mode)
+            .field("timeout_secs", &self.timeout_secs)
+            .field("max_turns", &self.max_turns)
+            .field("max_budget_usd", &self.max_budget_usd)
+            .field("extra_args", &self.extra_args)
+            .field("env", &redacted_env)
+            .finish()
+    }
+}
+
+impl HarnessProfileConfig {
+    /// Returns the effective executable for headless/stream-JSON runs.
+    /// `command` overrides `bin`.
+    pub fn effective_bin(&self, default_bin: &str) -> PathBuf {
+        if let Some(ref cmd) = self.command {
+            return PathBuf::from(cmd);
+        }
+        self.bin
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(default_bin))
+    }
+
+    /// Returns the effective executable for ACP stdio runs.
+    /// `command` overrides both `acp_bin` and `bin`.
+    pub fn effective_acp_bin(&self, default_bin: &str) -> PathBuf {
+        if let Some(ref cmd) = self.command {
+            return PathBuf::from(cmd);
+        }
+        self.acp_bin
+            .clone()
+            .or_else(|| self.bin.clone())
+            .unwrap_or_else(|| PathBuf::from(default_bin))
+    }
 }
 
 /// `bots.<slug>.harness` selector accepting either a kind/profile name string or an inline profile table.
@@ -511,9 +620,13 @@ pub struct BotConfig {
     pub vaults: BTreeMap<String, Vec<VaultPerm>>,
     #[serde(default)]
     pub policy: BotPolicyConfig,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness: Option<BotHarnessSelection>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderOverrideConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
 }
 
@@ -879,10 +992,40 @@ pub fn validate_and_expand(
             "harnesses.default",
         )?;
     }
+    if let Some(ref ov) = raw.harnesses.provider {
+        validate_provider_override(ov, "harnesses.provider")?;
+    }
+    for (kind, ov) in &raw.harnesses.providers {
+        validate_provider_override(ov, &format!("harnesses.providers.{kind:?}"))?;
+    }
     for (name, profile) in &raw.harnesses.profiles {
         validate_harness_profile(profile, &format!("harnesses.profiles.{name}"))?;
     }
+    for (slug, prof) in &raw.profiles {
+        AgentSlug::parse(slug)
+            .map_err(|e| ConfigError::Validation(format!("invalid profile slug '{slug}': {e}")))?;
+        if let Some(ref h) = prof.harness {
+            validate_harness_name(
+                h,
+                &raw.harnesses.profiles,
+                &format!("profiles.{slug}.harness"),
+            )?;
+        }
+        if let Some(ref ov) = prof.provider {
+            validate_provider_override(ov, &format!("profiles.{slug}.provider"))?;
+        }
+        for (kind, ov) in &prof.providers {
+            validate_provider_override(ov, &format!("profiles.{slug}.providers.{kind:?}"))?;
+        }
+    }
     for (slug, bot) in &raw.bots {
+        if let Some(ref prof_slug) = bot.profile
+            && !raw.profiles.contains_key(prof_slug)
+        {
+            return Err(ConfigError::Validation(format!(
+                "bots.{slug}.profile references unknown profile '{prof_slug}'"
+            )));
+        }
         if let Some(ref sel) = bot.harness {
             match sel {
                 BotHarnessSelection::Name(name) => {
@@ -896,6 +1039,17 @@ pub fn validate_and_expand(
                     validate_harness_profile(profile, &format!("bots.{slug}.harness"))?;
                 }
             }
+        }
+        if let Some(ref ov) = bot.provider {
+            validate_provider_override(ov, &format!("bots.{slug}.provider"))?;
+        }
+        let eff = resolve_bot_harness_profile(raw, slug);
+        if eff.kind == HarnessKindConfig::Deterministic
+            && (eff.command.is_some() || eff.bin.is_some() || eff.acp_bin.is_some())
+        {
+            return Err(ConfigError::Validation(format!(
+                "bots.{slug}: cannot set provider command/bin/acp_bin override on 'deterministic' harness"
+            )));
         }
     }
 
@@ -1381,34 +1535,239 @@ pub fn resolve_builtin_harness_kind(name: &str) -> Option<HarnessKindConfig> {
     }
 }
 
-/// Resolves the effective [`HarnessProfileConfig`] for `bot_slug`.
-pub fn resolve_bot_harness_profile(cfg: &SomadConfig, bot_slug: &str) -> HarnessProfileConfig {
-    let selection = cfg.bots.get(bot_slug).and_then(|b| b.harness.as_ref());
-    if let Some(sel) = selection {
-        return match sel {
-            BotHarnessSelection::Inline(p) => (**p).clone(),
-            BotHarnessSelection::Name(name) => {
-                if let Some(p) = cfg.harnesses.profiles.get(name) {
-                    p.clone()
-                } else {
-                    HarnessProfileConfig {
-                        kind: resolve_builtin_harness_kind(name).unwrap_or_default(),
-                        ..HarnessProfileConfig::default()
-                    }
-                }
+/// Returns the default XDG config path for `somad.toml` (`ADR-0009`).
+///
+/// Prefers `$XDG_CONFIG_HOME/soma/somad.toml`, then `$HOME/.config/soma/somad.toml`,
+/// falling back to legacy `$HOME/.soma/somad.toml` only when the legacy file already
+/// exists and the XDG file does not.
+pub fn default_xdg_config_path() -> PathBuf {
+    let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
+    let xdg_base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| home.join(".config"), PathBuf::from);
+    let xdg_path = xdg_base.join("soma").join("somad.toml");
+    if xdg_path.exists() {
+        return xdg_path;
+    }
+    let legacy_path = home.join(".soma").join("somad.toml");
+    if legacy_path.exists() {
+        return legacy_path;
+    }
+    xdg_path
+}
+
+/// Serializes a `SomadConfig` to pretty TOML via `toml::Value` so sub-tables before scalars
+/// (such as `BotConfig`) never trigger `ValueAfterTable`.
+pub fn serialize_config_toml(cfg: &SomadConfig) -> Result<String, ConfigError> {
+    let value = toml::Value::try_from(cfg).map_err(|e| ConfigError::Serialize(e.to_string()))?;
+    toml::to_string_pretty(&value).map_err(|e| ConfigError::Serialize(e.to_string()))
+}
+
+/// Returns `true` when `key` is forbidden in provider override `env` maps.
+pub fn is_forbidden_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || upper.starts_with("SOMA_")
+        || upper.starts_with("ENGRAM_")
+        || matches!(
+            upper.as_str(),
+            "BASH_ENV" | "ENV" | "CDPATH" | "IFS" | "PROMPT_COMMAND"
+        )
+}
+
+/// Validates a provider command override (`command` or `bin`/`acp_bin`).
+///
+/// Enforces fail-closed path policy: command must be either an absolute path or a bare
+/// executable name containing zero path separators (no `./`, `../`, or `dir/bin`), preventing
+/// worktree-relative hijacking (`TB-2`).
+pub fn validate_provider_command(cmd: &str, ctx: &str) -> Result<(), ConfigError> {
+    if cmd.is_empty() {
+        return Err(ConfigError::Validation(format!("{ctx} must not be empty")));
+    }
+    if cmd.trim() != cmd {
+        return Err(ConfigError::Validation(format!(
+            "{ctx} must not have leading or trailing whitespace"
+        )));
+    }
+    if cmd.chars().any(|c| c == '\0' || c.is_ascii_control()) {
+        return Err(ConfigError::Validation(format!(
+            "{ctx} must not contain NUL or control characters"
+        )));
+    }
+    if cmd == "." || cmd == ".." {
+        return Err(ConfigError::Validation(format!(
+            "{ctx} must not be '.' or '..'"
+        )));
+    }
+    let path = Path::new(cmd);
+    if !path.is_absolute() && (cmd.contains('/') || cmd.contains('\\')) {
+        return Err(ConfigError::Validation(format!(
+            "{ctx} '{cmd}' must be an absolute path or a bare executable name (relative paths with separators are forbidden)"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates a [`ProviderOverrideConfig`] table (command, args, env).
+pub fn validate_provider_override(
+    ov: &ProviderOverrideConfig,
+    ctx: &str,
+) -> Result<(), ConfigError> {
+    if let Some(ref cmd) = ov.command {
+        validate_provider_command(cmd, &format!("{ctx}.command"))?;
+    }
+    if let Some(ref args) = ov.args {
+        for (idx, arg) in args.iter().enumerate() {
+            if arg.contains('\0') {
+                return Err(ConfigError::Validation(format!(
+                    "{ctx}.args[{idx}] must not contain NUL bytes"
+                )));
             }
-        };
-    }
-    if let Some(ref default_name) = cfg.harnesses.default {
-        if let Some(p) = cfg.harnesses.profiles.get(default_name) {
-            return p.clone();
         }
-        return HarnessProfileConfig {
-            kind: resolve_builtin_harness_kind(default_name).unwrap_or_default(),
-            ..HarnessProfileConfig::default()
-        };
     }
-    HarnessProfileConfig::default()
+    for (key, val) in &ov.env {
+        if key.is_empty() || key.contains('=') || key.contains('\0') {
+            return Err(ConfigError::Validation(format!(
+                "{ctx}.env contains invalid key '{key}'"
+            )));
+        }
+        if val.contains('\0') {
+            return Err(ConfigError::Validation(format!(
+                "{ctx}.env.{key} must not contain NUL bytes"
+            )));
+        }
+        if is_forbidden_env_key(key) {
+            return Err(ConfigError::Validation(format!(
+                "{ctx}.env forbids key '{key}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn apply_provider_override(target: &mut HarnessProfileConfig, ov: &ProviderOverrideConfig) {
+    if let Some(ref cmd) = ov.command {
+        target.command = Some(cmd.clone());
+        target.bin = None;
+        target.acp_bin = None;
+    }
+    if let Some(ref args) = ov.args {
+        target.args = Some(args.clone());
+    }
+    for (k, v) in &ov.env {
+        target.env.insert(k.clone(), v.clone());
+    }
+}
+
+fn split_profile_override(
+    p: &HarnessProfileConfig,
+) -> (HarnessProfileConfig, ProviderOverrideConfig) {
+    let ov = ProviderOverrideConfig {
+        command: p.command.clone(),
+        args: p.args.clone(),
+        env: p.env.clone(),
+    };
+    let mut base = p.clone();
+    base.command = None;
+    base.args = None;
+    base.env.clear();
+    (base, ov)
+}
+
+fn resolve_named_base_profile(
+    cfg: &SomadConfig,
+    name: &str,
+) -> (HarnessProfileConfig, Option<ProviderOverrideConfig>) {
+    if let Some(p) = cfg.harnesses.profiles.get(name) {
+        let (base, ov) = split_profile_override(p);
+        (base, Some(ov))
+    } else {
+        (
+            HarnessProfileConfig {
+                kind: resolve_builtin_harness_kind(name).unwrap_or_default(),
+                ..HarnessProfileConfig::default()
+            },
+            None,
+        )
+    }
+}
+
+/// Resolves the effective [`HarnessProfileConfig`] for `bot_slug` using deterministic
+/// 3-layer inheritance:
+///
+/// Harness selector precedence:
+/// `bot.harness` → `bot.profile` (`profiles.<p>.harness`) → `harnesses.default` → `deterministic`.
+///
+/// Provider override fold order (higher layer wins):
+/// 1. `harnesses.provider`
+/// 2. `harnesses.providers.<kind>`
+/// 3. named base `[harnesses.profiles.<name>]` (`command`, `args`, `env`)
+/// 4. `profiles.<p>.provider`
+/// 5. `profiles.<p>.providers.<kind>`
+/// 6. inline `bot.harness` (`command`, `args`, `env`)
+/// 7. `bot.provider`
+pub fn resolve_bot_harness_profile(cfg: &SomadConfig, bot_slug: &str) -> HarnessProfileConfig {
+    let bot = cfg.bots.get(bot_slug);
+    let profile_defaults = bot
+        .and_then(|b| b.profile.as_deref())
+        .and_then(|p| cfg.profiles.get(p));
+
+    let mut named_base_override: Option<ProviderOverrideConfig> = None;
+    let mut inline_override: Option<ProviderOverrideConfig> = None;
+
+    let mut effective = if let Some(sel) = bot.and_then(|b| b.harness.as_ref()) {
+        match sel {
+            BotHarnessSelection::Inline(p) => {
+                let (base, ov) = split_profile_override(p);
+                inline_override = Some(ov);
+                base
+            }
+            BotHarnessSelection::Name(name) => {
+                let (base, ov) = resolve_named_base_profile(cfg, name);
+                named_base_override = ov;
+                base
+            }
+        }
+    } else if let Some(prof_harness) = profile_defaults.and_then(|p| p.harness.as_deref()) {
+        let (base, ov) = resolve_named_base_profile(cfg, prof_harness);
+        named_base_override = ov;
+        base
+    } else if let Some(ref default_name) = cfg.harnesses.default {
+        let (base, ov) = resolve_named_base_profile(cfg, default_name);
+        named_base_override = ov;
+        base
+    } else {
+        HarnessProfileConfig::default()
+    };
+
+    let kind = effective.kind;
+
+    if let Some(ref ov) = cfg.harnesses.provider {
+        apply_provider_override(&mut effective, ov);
+    }
+    if let Some(ov) = cfg.harnesses.providers.get(&kind) {
+        apply_provider_override(&mut effective, ov);
+    }
+    if let Some(ref ov) = named_base_override {
+        apply_provider_override(&mut effective, ov);
+    }
+    if let Some(prof) = profile_defaults {
+        if let Some(ref ov) = prof.provider {
+            apply_provider_override(&mut effective, ov);
+        }
+        if let Some(ov) = prof.providers.get(&kind) {
+            apply_provider_override(&mut effective, ov);
+        }
+    }
+    if let Some(ref ov) = inline_override {
+        apply_provider_override(&mut effective, ov);
+    }
+    if let Some(ov) = bot.and_then(|b| b.provider.as_ref()) {
+        apply_provider_override(&mut effective, ov);
+    }
+
+    effective
 }
 
 fn validate_harness_name(
@@ -1425,6 +1784,31 @@ fn validate_harness_name(
 }
 
 fn validate_harness_profile(profile: &HarnessProfileConfig, ctx: &str) -> Result<(), ConfigError> {
+    if let Some(ref cmd) = profile.command {
+        validate_provider_command(cmd, &format!("{ctx}.command"))?;
+    }
+    if let Some(ref bin) = profile.bin {
+        validate_provider_command(&bin.to_string_lossy(), &format!("{ctx}.bin"))?;
+    }
+    if let Some(ref acp_bin) = profile.acp_bin {
+        validate_provider_command(&acp_bin.to_string_lossy(), &format!("{ctx}.acp_bin"))?;
+    }
+    if let Some(ref args) = profile.args {
+        for (idx, arg) in args.iter().enumerate() {
+            if arg.contains('\0') {
+                return Err(ConfigError::Validation(format!(
+                    "{ctx}.args[{idx}] must not contain NUL bytes"
+                )));
+            }
+        }
+    }
+    for (idx, arg) in profile.extra_args.iter().enumerate() {
+        if arg.contains('\0') {
+            return Err(ConfigError::Validation(format!(
+                "{ctx}.extra_args[{idx}] must not contain NUL bytes"
+            )));
+        }
+    }
     if let Some(secs) = profile.timeout_secs
         && secs == 0
     {
@@ -1446,13 +1830,18 @@ fn validate_harness_profile(profile: &HarnessProfileConfig, ctx: &str) -> Result
             "{ctx}.max_budget_usd must be finite and >= 0.0"
         )));
     }
-    for key in profile.env.keys() {
-        let upper = key.to_ascii_uppercase();
-        if upper == "LD_PRELOAD"
-            || upper.starts_with("LD_")
-            || upper.starts_with("DYLD_")
-            || upper.starts_with("SOMA_")
-        {
+    for (key, val) in &profile.env {
+        if key.is_empty() || key.contains('=') || key.contains('\0') {
+            return Err(ConfigError::Validation(format!(
+                "{ctx}.env contains invalid key '{key}'"
+            )));
+        }
+        if val.contains('\0') {
+            return Err(ConfigError::Validation(format!(
+                "{ctx}.env.{key} must not contain NUL bytes"
+            )));
+        }
+        if is_forbidden_env_key(key) {
             return Err(ConfigError::Validation(format!(
                 "{ctx}.env forbids key '{key}'"
             )));

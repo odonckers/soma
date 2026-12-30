@@ -1,7 +1,6 @@
 //! `OpenCode` (`opencode`) harness adapter supporting ACP stdio and headless JSONL.
 
 use std::future::Future;
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -36,22 +35,13 @@ impl HarnessAdapter for OpenCodeAdapter {
                 effective_permission_mode(req.profile.permission_mode, req.effective_tier);
             match req.profile.transport {
                 HarnessTransportConfig::Auto | HarnessTransportConfig::Acp => {
-                    let bin = req
-                        .profile
-                        .acp_bin
-                        .clone()
-                        .or_else(|| req.profile.bin.clone())
-                        .unwrap_or_else(|| PathBuf::from("opencode"));
+                    let bin = req.profile.effective_acp_bin("opencode");
                     let mut args = vec!["acp".to_owned(), "--standalone".to_owned()];
                     args.extend(req.profile.extra_args.clone());
                     run_acp_turn(&bin, &args, req, sink, mediator, cancel).await
                 }
                 HarnessTransportConfig::StreamJson => {
-                    let bin = req
-                        .profile
-                        .bin
-                        .clone()
-                        .unwrap_or_else(|| PathBuf::from("opencode"));
+                    let bin = req.profile.effective_bin("opencode");
                     let mut args = vec![
                         "run".to_owned(),
                         "--standalone".to_owned(),
