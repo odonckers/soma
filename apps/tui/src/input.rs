@@ -18,11 +18,11 @@ use crate::state::{
 /// Handles a single terminal key event, returning any backend commands to dispatch.
 #[allow(clippy::too_many_lines)]
 pub fn handle_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
-    // Ctrl-C always exits cleanly.
+    // Ctrl-C exits cleanly, flushing any deferred inbox archive so it is never silently dropped.
     if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c' | 'C'))
     {
         app.running = false;
-        return Vec::new();
+        return app.force_flush_pending_archive().into_iter().collect();
     }
 
     // 1. Modal overlay has highest precedence.
@@ -54,7 +54,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
     match key.code {
         KeyCode::Char('q') => {
             app.running = false;
-            return Vec::new();
+            return app.force_flush_pending_archive().into_iter().collect();
         }
         KeyCode::Char(':') => {
             app.modal = Some(ModalOverlay::Palette {
@@ -137,8 +137,9 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
             return Vec::new();
         }
         KeyCode::Char('R') => {
-            app.pending_refresh_epoch = Some(app.reset_epoch);
-            return vec![BackendCmd::RefreshAll];
+            let epoch = app.reset_epoch;
+            app.pending_refresh_epoch = Some(epoch);
+            return vec![BackendCmd::RefreshAll { epoch }];
         }
         _ => {}
     }
@@ -401,25 +402,14 @@ fn handle_inbox_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
             if let Some(item) = items.get(app.inbox_cursor) {
                 let mut cmds = Vec::new();
                 // Flush any previously deferred archive before starting a new 10s undo window.
-                if let Some(prev_undo) = app.inbox_undo.take()
-                    && prev_undo.deferred
-                {
-                    let cmd_id = fresh_cmd_id();
-                    app.pending_inbox.insert(cmd_id);
-                    cmds.push(BackendCmd::ApplyInboxMutation {
-                        command_id: cmd_id,
-                        mutation: InboxMutation::Archive {
-                            issue_id: prev_undo.issue_id,
-                        },
-                    });
+                if let Some(cmd) = app.force_flush_pending_archive() {
+                    cmds.push(cmd);
                 }
-                let prev = item.clone();
-                if let Some(entry) = app.inbox.get_mut(&item.issue_id) {
-                    entry.archived = true;
-                }
+                // Keep `app.inbox` strictly reflecting authoritative server state;
+                // `filtered_inbox_items` hides the deferred item during the 10s undo window.
                 app.inbox_undo = Some(InboxUndo {
                     issue_id: item.issue_id,
-                    previous: prev,
+                    previous: item.clone(),
                     at: Instant::now(),
                     deferred: true,
                 });
@@ -430,7 +420,7 @@ fn handle_inbox_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
         KeyCode::Char('z') => {
             if let Some(undo) = app.inbox_undo.take() {
                 if undo.deferred && undo.at.elapsed() <= Duration::from_secs(10) {
-                    app.inbox.insert(undo.issue_id, undo.previous);
+                    // Cancel deferred archive without overwriting newer server `unread`/fields.
                     app.set_banner("Archive cancelled — item restored", false);
                 } else {
                     app.set_banner("Cannot undo: archive already persisted on server", true);

@@ -1110,7 +1110,8 @@ fn vex_second_pass_regressions_all_fixed() {
         },
     );
     let sessions = app.sessions.clone();
-    apply_backend_msg(&mut app, BackendMsg::SessionsListed(sessions));
+    let epoch = app.reset_epoch;
+    apply_backend_msg(&mut app, BackendMsg::SessionsListed { epoch, sessions });
     assert_eq!(app.turns_by_thread[&tid].len(), 1);
 
     // 6. Board lane windowing at 60x16 keeps focused card OOS-25 visible.

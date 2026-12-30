@@ -24,7 +24,9 @@ use crate::state::DraftKey;
 /// Commands sent from the UI loop to the background `soma-client` worker.
 #[derive(Debug, Clone)]
 pub enum BackendCmd {
-    RefreshAll,
+    RefreshAll {
+        epoch: u64,
+    },
     SelectWorkspace {
         workspace_id: WorkspaceId,
     },
@@ -127,7 +129,10 @@ pub enum BackendMsg {
     },
     Snapshot(SomadSnapshot),
     /// Session list metadata update (does NOT wipe cached thread history, #5).
-    SessionsListed(Vec<synapse::somad::SessionRecord>),
+    SessionsListed {
+        epoch: u64,
+        sessions: Vec<synapse::somad::SessionRecord>,
+    },
     Event {
         sequence: Sequence,
         event: SomadEvent,
@@ -313,7 +318,14 @@ pub fn spawn_backend(
         });
 
         let mut active_subs = ActiveSubs::default();
-        bootstrap_initial(&conn, &tx, preferred_workspace.as_deref(), &mut active_subs).await;
+        bootstrap_initial(
+            &conn,
+            &tx,
+            preferred_workspace.as_deref(),
+            0,
+            &mut active_subs,
+        )
+        .await;
 
         while let Some(cmd) = cmd_rx.recv().await {
             handle_cmd(&conn, &tx, cmd, &mut active_subs).await;
@@ -353,6 +365,7 @@ async fn bootstrap_initial(
     conn: &HostConnection,
     tx: &mpsc::UnboundedSender<BackendMsg>,
     preferred_ws: Option<&str>,
+    epoch: u64,
     subs: &mut ActiveSubs,
 ) {
     let _ = conn
@@ -424,8 +437,11 @@ async fn bootstrap_initial(
         }
 
         if let Ok(sessions) = conn.list_sessions(Some(ws_id), 50).await {
-            // Send metadata only so refresh never erases loaded history (#5).
-            let _ = tx.send(BackendMsg::SessionsListed(sessions.clone()));
+            // Send metadata only with request epoch so stale refreshes never leak after reset.
+            let _ = tx.send(BackendMsg::SessionsListed {
+                epoch,
+                sessions: sessions.clone(),
+            });
             if let Some(first) = sessions.first()
                 && subs.thread.is_none()
             {
@@ -453,8 +469,11 @@ async fn handle_cmd(
     subs: &mut ActiveSubs,
 ) {
     match cmd {
-        BackendCmd::RefreshAll | BackendCmd::Reconnect => {
-            bootstrap_initial(conn, tx, None, subs).await;
+        BackendCmd::RefreshAll { epoch } => {
+            bootstrap_initial(conn, tx, None, epoch, subs).await;
+        }
+        BackendCmd::Reconnect => {
+            bootstrap_initial(conn, tx, None, 0, subs).await;
         }
         BackendCmd::SelectWorkspace { workspace_id } => {
             let _ = replace_sub(

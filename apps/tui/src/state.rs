@@ -718,6 +718,8 @@ pub struct App {
     pub create_issue_drafts: BTreeMap<ProjectId, CreateIssueModal>,
     /// In-flight `ApplyInboxMutation` operations keyed by `CommandId` (cleared on reset, #1).
     pub pending_inbox: BTreeSet<CommandId>,
+    /// In-flight `Archive` mutations mapping `CommandId -> IssueId` so denial restores visibility.
+    pub pending_archive_ids: BTreeMap<CommandId, IssueId>,
     /// In-flight `TransitionIssue` operations keyed by `CommandId` (cleared on reset).
     pub pending_transitions: BTreeSet<CommandId>,
     /// In-flight `SendChat` operations keyed by `CommandId` (cleared on reset).
@@ -822,6 +824,7 @@ impl App {
             comment_cmd_ids: BTreeMap::new(),
             create_issue_drafts: BTreeMap::new(),
             pending_inbox: BTreeSet::new(),
+            pending_archive_ids: BTreeMap::new(),
             pending_transitions: BTreeSet::new(),
             pending_chats: BTreeSet::new(),
             pending_handoffs: BTreeSet::new(),
@@ -982,13 +985,29 @@ impl App {
 
     pub fn filtered_inbox_items(&self) -> Vec<&InboxItem> {
         let q = self.filter_query.to_ascii_lowercase();
+        let deferred_id = self
+            .inbox_undo
+            .as_ref()
+            .filter(|u| u.deferred)
+            .map(|u| u.issue_id);
         let mut items: Vec<&InboxItem> = self
             .inbox
             .values()
-            .filter(|item| match self.inbox_tab {
-                InboxTab::Inbox => !item.archived && item.snoozed_until.is_none(),
-                InboxTab::Snoozed => !item.archived && item.snoozed_until.is_some(),
-                InboxTab::Archived => item.archived,
+            .filter(|item| {
+                let pending_arch = deferred_id == Some(item.issue_id)
+                    || self
+                        .pending_archive_ids
+                        .values()
+                        .any(|id| *id == item.issue_id);
+                match self.inbox_tab {
+                    InboxTab::Inbox => {
+                        !item.archived && !pending_arch && item.snoozed_until.is_none()
+                    }
+                    InboxTab::Snoozed => {
+                        !item.archived && !pending_arch && item.snoozed_until.is_some()
+                    }
+                    InboxTab::Archived => item.archived || pending_arch,
+                }
             })
             .filter(|item| {
                 q.is_empty()
@@ -1615,6 +1634,7 @@ impl App {
         self.comment_cmd_ids.clear();
         self.create_issue_drafts.clear();
         self.pending_inbox.clear();
+        self.pending_archive_ids.clear();
         self.pending_transitions.clear();
         self.pending_chats.clear();
         self.pending_handoffs.clear();
@@ -1659,9 +1679,18 @@ impl App {
         if !should_flush {
             return None;
         }
+        self.force_flush_pending_archive()
+    }
+
+    /// Immediately dispatches any deferred inbox archive (e.g., on quit or new archive).
+    pub fn force_flush_pending_archive(&mut self) -> Option<crate::client::BackendCmd> {
+        if !self.inbox_undo.as_ref().is_some_and(|u| u.deferred) {
+            return None;
+        }
         let undo = self.inbox_undo.take()?;
         let cmd_id = crate::client::fresh_cmd_id();
         self.pending_inbox.insert(cmd_id);
+        self.pending_archive_ids.insert(cmd_id, undo.issue_id);
         Some(crate::client::BackendCmd::ApplyInboxMutation {
             command_id: cmd_id,
             mutation: synapse::somad::InboxMutation::Archive {

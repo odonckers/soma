@@ -63,9 +63,9 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
         BackendMsg::Snapshot(snap) => {
             app.apply_snapshot(snap);
         }
-        BackendMsg::SessionsListed(sessions) => {
-            // Discard stale session list replies from before StateReset / VisibilityRevoked.
-            if app.pending_refresh_epoch == Some(app.reset_epoch) {
+        BackendMsg::SessionsListed { epoch, sessions } => {
+            // Discard stale session list replies from a prior reset epoch (even after a second R).
+            if epoch == app.reset_epoch {
                 app.upsert_sessions(sessions);
             }
         }
@@ -205,6 +205,7 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
             command_id,
             result: Ok(item),
         } => {
+            app.pending_archive_ids.remove(&command_id);
             // Discard stale inbox completions arriving after StateReset / VisibilityRevoked (#1).
             if app.pending_inbox.remove(&command_id) {
                 app.inbox.insert(item.issue_id, item);
@@ -214,6 +215,7 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
             command_id,
             result: Err(err),
         } => {
+            app.pending_archive_ids.remove(&command_id);
             if app.pending_inbox.remove(&command_id) {
                 app.set_banner(format!("Inbox update failed: {err}"), true);
             }
