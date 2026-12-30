@@ -142,7 +142,7 @@ Servers validate `wire_version == 1` (`version_mismatch` on failure) and exact `
 
 - Every request carries a client-assigned `RequestId(u64)`.
 - Mutating commands carry a `CommandId(Uuid)`. Clients MUST generate UUIDv4 or UUIDv7 values; UUIDv5 is reserved for deterministic server derivation and rejected with `reserved_command_id` if sent by a client. Reusing a `CommandId` with different parameters returns `command_id_taken`.
-- Editable resources carry a monotonic `revision: u64`. Updates supply `base_revision` and fail with `revision_conflict` on mismatch. For externally backed projects ([Section 8.2](#82-additive-external-trackers-capability-external_trackers)), if an outbound `write_through` mutation or `offline_outbox` flush encounters concurrent upstream divergence (e.g., Redmine `409` `lock_version` mismatch or pre-write `ETag`/`updated_at` drift), `somad` MUST refresh its projected `IssueRecord` from upstream, reject the stale mutation with `revision_conflict`, and withhold `starts_run_on_enter` dispatch.
+- Editable resources carry a monotonic `revision: u64`. Updates supply `base_revision` and fail with `revision_conflict` on mismatch. For externally backed projects ([Section 8.2](#82-additive-external-trackers-capability-external_trackers)), if an outbound `write_through` mutation or `offline_outbox` flush encounters concurrent upstream divergence (e.g., serialized pre-write `ETag`/`updated_at`/`updated_on` drift, or `409` `lock_version` mismatch on Redmine deployments explicitly configured with `optimistic_lock = true`), `somad` MUST refresh its projected `IssueRecord` from upstream, reject the stale mutation with `revision_conflict`, and withhold `starts_run_on_enter` dispatch.
 - `ErrorFrame` uses `id: None` for connection-fatal errors (`hello_required`, `version_mismatch`, `wrong_service`, `unauthenticated`, `invalid_pairing_code`, `frame_too_large`) and `id: Some(req_id)` for request-scoped errors (`unknown_method`, `unsupported_capability`, `forbidden`, `not_found`, `revision_conflict`, `command_id_taken`, `reserved_command_id`, `approval_expired`, `scope_mismatch`, `mount_read_only`, `engram_unavailable`, `unavailable`, `timed_out`, `malformed`, `internal`, plus forward-compatible unknown codes).
 
 ---
@@ -280,12 +280,13 @@ All fields below use backward-compatible defaults (`None` / `"native"` / empty) 
 
 1. **`IssueRecord` Extensions:**
    - `external_ref: Option<ExternalIssueRef>` — `{ provider: "github" | "gitlab" | "redmine" | "plugin", tracker_alias: String, external_id: String, display: String, url: Option<String> }`.
-     - `issue_id` MUST remain an immutable Soma UUID (`UUIDv7` for `kind = "soma"`; deterministic `UUIDv5(NAMESPACE_SOMA_TRACKER, "<tracker_uuid>:issue:<immutable_upstream_id>")` anchored to upstream immutable IDs—GitHub GraphQL `node_id` / repo database ID, GitLab global `issue.id` surviving cross-project moves where `iid` changes, Redmine `issue.id`, or plugin `external_id`—plus an alias table for moved/transferred issues).
+     - Newly seen external issues derive their initial genesis `issue_id` deterministically as `UUIDv5(NAMESPACE_SOMA_TRACKER, "<tracker_uuid>:issue:<upstream_id>")` (GitHub GraphQL `node_id` / repo database ID, GitLab `issue.id`, Redmine `issue.id`, or plugin `external_id`). Thereafter, a **durable, WAL-backed external-ID alias table** in `~/.local/state/soma/` (never disposable `~/.cache/soma/`) is authoritative for mapping upstream IDs to Soma `IssueId`s.
+     - **Order-independent GitLab move reconciliation:** GitLab closes the original issue (e.g., `id: 101`, `moved_to_id: 202`) and creates a **new copy** (`id: 202`) in the destination project. If the source poll sees `101 -> moved_to_id: 202` first, `somad` records `(tracker_uuid, "202") -> canonical_id(101)` and updates the existing `IssueRecord` in place when the destination poll fetches `202`. If the destination poll sees `202` first (materializing a provisional ID), observing `101 -> moved_to_id: 202` triggers an atomic **alias-merge WAL batch** recording `(tracker_uuid, "202") -> canonical_id(101)`, reparenting overlay records (`TaskRunRecord`, `ApprovalRecord`, `IssueWakeup`, comments, `InboxItem`s) onto `canonical_id(101)`, and retaining the provisional ID as a forwarding tombstone alias.
      - `key` MUST remain a standard Soma `IssueKey` (`[A-Z0-9]+-[0-9]+`, e.g., `GH-42`, `GL-42`, `OPS-1084`) while `external_ref.display` carries the native tracker reference (`odonckers/soma#42`, `group/project#42`, `#1084`).
      - When `external_ref.url` is present, `somad` MUST validate that its scheme is `https://` (or `http://` solely when the administrator explicitly configured an `http://` `base_url` for that tracker in `somad.toml`), stripping or rejecting `javascript:`, `data:`, `file:`, or other URI schemes with `malformed`.
    - `human_assignees: Vec<PersonId>` — local `human` principals mapped bidirectionally to upstream tracker user accounts via `[principals.<slug>.external]`.
    - `bot_assignee: Option<BotId>` — **Soma-overlay authoritative** agent assignment (`somad` WAL only; never requires paid per-bot seats on GitHub, GitLab, or Redmine).
-   - `sync_state: IssueSyncState` — `"native" | "synced" | "pending_push" | "conflict"`. Under default `write_mode = "write_through"`, `CreateIssue` and `TransitionIssue` confirm upstream (`<= 5s` deadline) before committing `somad`'s WAL batch and dispatching `starts_run_on_enter`. Under opt-in `write_mode = "offline_outbox"`, queued local comment/description edits project `sync_state: "pending_push"` (or `"conflict"` on upstream divergence) and MUST hold `starts_run_on_enter` until upstream confirmation succeeds.
+   - `sync_state: IssueSyncState` — `"native" | "synced" | "pending_push" | "conflict"`. Under default `write_mode = "write_through"`, `CreateIssue` and `TransitionIssue` confirm upstream (`<= 5s` deadline) before committing `somad`'s final WAL batch and dispatching `starts_run_on_enter`. To handle lost `CreateIssue` acknowledgements on trackers without create idempotency keys (e.g., GitHub) or daemon restarts before the final batch commits `StoredEvent::CommandRecorded`, `somad` writes a pre-flight `ExternalCreateIntent { principal, command_id, request_digest, correlation_marker, state: "in_flight" }` to the WAL **before** calling `create_task`, embedding `<!-- soma-cmd:<command_id> -->` (or a provider-native correlation field). On confirmation, commit `IssueCreated` + `CommandRecorded` + `state: "committed"`; on explicit rejection (`400`/`403`/`404`/`422`), mark `state: "rejected"`; on timeout, drop, or restart while `in_flight`, transition to `state: "unknown_outcome"`. Retries or `sync_project` MUST NOT blindly repost `create_task`; they scan upstream for `correlation_marker` and otherwise surface `unknown_outcome` for explicit operator resolution. Under opt-in `write_mode = "offline_outbox"`, queued local comment/description edits project `sync_state: "pending_push"` (or `"conflict"` on upstream divergence) and MUST hold `starts_run_on_enter` until upstream confirmation succeeds.
    - `source_integrity: IntegrityTier` — `"t0_operator" | "t1_verified_human" | "t2_agent" | "t3_tool_or_doc" | "t4_untrusted_external"` ([authorization.md](../architecture/authorization.md) §4.6).
 2. **`IssueComment` Extensions:**
    - `external_comment_id: Option<String>` — upstream comment/note/journal identifier.
@@ -348,12 +349,12 @@ During `describe`, every provider declares an explicit `TrackerCapabilities` bit
 | Capability / Mapping | Built-in (`soma`) | GitHub Issues (`github`) | GitLab Issues (`gitlab`) | Redmine (`redmine`) | Stdio Plugin (`plugin`) | Fallback When `false` |
 | --- | --- | --- | --- | --- | --- | --- |
 | `native_threads` | `true` | `false` (flat `/issues/{n}/comments`) | `true` (`discussions` + `notes`) | `false` (flat `journals[]`) | Declared by plugin | Prepend concise quote + `<!-- soma-parent: <ext_id> -->` HTML marker |
-| `scoped_labels` | `true` (`properties`) | `true` (atomic `status:*`, `priority:*`) | `true` (native `status::*`, `priority::*`) | `false` | Declared by plugin | Use `custom_statuses` or binary open/closed projection |
+| `scoped_labels` | `true` (`properties`) | `false` (emulated targeted add/remove on `status:*`, `priority:*`) | `true` on Premium/Ultimate (`status::*`); `false` on Free/CE (emulated add/remove) | `false` | Declared by plugin | Targeted per-label add/remove (never full-list replacement); multiple conflicting status labels set `sync_state = "conflict"` and withhold `starts_run_on_enter` |
 | `custom_statuses` | `true` (`WorkflowColumn`) | `false` Tier A (`true` Tier B Projects v2) | `false` Tier A (`true` Tier B Board lists / Work Items) | `true` (`/issue_statuses.json` `status_id`) | Declared by plugin | Project workflow columns via `scoped_labels` while open |
 | `sub_issues` | `true` (`parent_id`) | `true` (Sub-Issues API; tasklist fallback) | `true` (Work Items parent / Epic parent) | `true` (`parent_issue_id`) | Declared by plugin | Store `parent_id` in `somad` local overlay; keep `stage` barriers local |
 | `blocking_relations` | `true` (`blocked_by`) | `true` (issue dependencies + overlay) | `true` (`blocks` / `is_blocked_by`; CE/Free falls back to overlay) | `true` (`relations.json` `blocks` / `precedes`) | Declared by plugin | Store `blocked_by: Vec<IssueId>` in `somad` local overlay |
 | `private_notes` | `true` (Circle visibility) | `false` | `true` (`internal = true` confidential notes) | `true` (`private_notes = true` journals) | Declared by plugin | **Fail closed** (`unsupported_capability`) on outbound `"internal"` comments |
-| `optimistic_lock` | `true` (`base_revision`) | `false` (serialized `ETag` / `updated_at` check) | `false` (serialized `ETag` / `updated_at` check) | `true` (`lock_version` `409 Conflict`) | Declared by plugin | Serialized per-issue pre-write freshness check in `somad` (`revision_conflict` on drift) |
+| `optimistic_lock` | `true` (`base_revision`) | `false` (serialized `ETag` / `updated_at` check) | `false` (serialized `ETag` / `updated_at` check) | `false` by default (stock REST omits `lock_version`; `true` only if deployment exposes & enforces `lock_version`) | Declared by plugin | Serialized per-issue pre-write freshness check in `somad` (`revision_conflict` on drift) |
 | `webhooks` | N/A (local WAL) | `true` (`X-Hub-Signature-256` HMAC poke) | `true` (`X-Gitlab-Token` constant-time poke) | `true` (shared-token poke) | Declared by plugin | Adaptive conditional polling (`If-None-Match` / `updated_after` / `updated_on`) |
 
 #### Common Provider Operations (`TrackerProviderRequest` / `TrackerProviderResponse`)
@@ -365,12 +366,160 @@ Every stdio request frame carries `{ "frame": "tracker_request", "id": <u64>, "o
 | `describe` | `protocol_version` (`"0.1.0"`), `tracker_alias`, `config` (non-secret TOML table), `auth` (in-memory credential payload) | `ProviderDescriptor { provider_kind, display_target, capabilities, rate_limit_policy }` | Mandatory first frame (`<= 4 KiB` pre-handshake response check; stdin carries `auth` once). |
 | `pull_delta` | `cursor: Option<String>`, `if_none_match: Option<String>`, `limit: u32` | `SyncDeltaPage { not_modified, tasks, comments, relations, tombstones, next_cursor, etag, has_more, rate_limit }` | Incremental conditional fetch (`304` → `not_modified: true`). Never trusts raw webhook payloads. |
 | `get_task` | `external_id: String`, `if_none_match: Option<String>` | `TaskFetchResult { not_modified, task: Option<NormalizedTask>, rate_limit }` | Point refresh before `optimistic_lock == false` mutations or after `409`/`422` conflicts. |
-| `create_task` | `idempotency_key: Uuid`, `draft: NormalizedTaskDraft`, `obo: OboProvenance` | `MutationReceipt { task: NormalizedTask, upstream_version: String, rate_limit }` | Executed synchronously under `write_through` before `somad` WAL commit. |
-| `update_task` | `idempotency_key: Uuid`, `external_id: String`, `expected_version: Option<String>`, `patch: NormalizedTaskPatch`, `obo: OboProvenance` | `MutationReceipt { task: NormalizedTask, upstream_version: String, rate_limit }` | Partial PATCH/PUT mutating **only** mapped fields so custom upstream fields/labels stay intact. |
-| `transition_task` | `idempotency_key: Uuid`, `external_id: String`, `expected_version: Option<String>`, `target_status: NormalizedStatusTarget`, `obo: OboProvenance` | `MutationReceipt { task: NormalizedTask, upstream_version: String, rate_limit }` | Commits status/label/board transition upstream before `starts_run_on_enter` fires. |
+| `create_task` | `idempotency_key: Uuid`, `correlation_marker: String`, `draft: NormalizedTaskDraft`, `obo: OboProvenance` | `MutationReceipt { task: NormalizedTask, upstream_version: String, rate_limit }` | Executed synchronously under `write_through` after persisting `ExternalCreateIntent`. Embeds `correlation_marker` (`<!-- soma-cmd:<command_id> -->` or native field) to reconcile lost acknowledgements without blind reposts. |
+| `update_task` | `idempotency_key: Uuid`, `external_id: String`, `expected_version: Option<String>`, `patch: NormalizedTaskPatch`, `obo: OboProvenance` | `MutationReceipt { task: NormalizedTask, upstream_version: String, rate_limit }` | Partial PATCH/PUT mutating **only** mapped fields so custom upstream fields/labels stay intact. Never replaces all labels on GitHub/GitLab. |
+| `transition_task` | `idempotency_key: Uuid`, `external_id: String`, `expected_version: Option<String>`, `target_status: NormalizedStatusTarget`, `obo: OboProvenance` | `MutationReceipt { task: NormalizedTask, upstream_version: String, rate_limit }` | Commits status/label/board transition upstream using targeted label add/remove (preserving unrelated labels) before `starts_run_on_enter` fires. |
 | `add_comment` | `idempotency_key: Uuid`, `external_id: String`, `parent_external_comment_id: Option<String>`, `body: String`, `visibility: "public" \| "internal"`, `obo: OboProvenance` | `CommentReceipt { comment: NormalizedComment, rate_limit }` | Rejects `visibility == "internal"` with `unsupported_capability` if `private_notes == false`. |
 | `set_relations` | `idempotency_key: Uuid`, `external_id: String`, `parent_external_id: Option<String>`, `blocked_by_external_ids: Vec<String>` | `RelationReceipt { relations: Vec<NormalizedRelation>, rate_limit }` | Syncs upstream hierarchy/dependencies where supported; unmapped cross-tracker links stay in Soma overlay. |
 | `verify_webhook` | `headers: BTreeMap<String, String>`, `body_sha256: String`, `raw_body: String` | `WebhookPoke { verified: bool, dirty_external_ids: Vec<String> }` | Constant-time signature/token check producing **dirty-ID wakeup hints only** (`somad` always pulls state via `pull_delta` / `get_task`). |
+
+#### Normalized Payload Field Reference
+
+Independent Stage 2 plugins MUST encode and decode these canonical shapes (all timestamps RFC 3339 UTC strings; unknown fields ignored by readers for forward compatibility):
+
+| Type | Required Fields (`name: type`) | Optional / Nullable Fields | Semantics & Invariants |
+| --- | --- | --- | --- |
+| `NormalizedTask` | `external_id: String`, `display: String`, `title: String`, `state: "open" \| "closed"`, `status_key: String`, `labels: Vec<String>`, `author: ExternalAuthor`, `assignee_ids: Vec<String>`, `updated_at: String`, `upstream_version: String` | `body: String \| null`, `url: String \| null`, `moved_to_external_id: String \| null`, `status_conflict: Vec<String> \| null`, `priority: String \| null`, `correlation_marker: String \| null` | `external_id` is the tracker's canonical ID (e.g., GitLab `issue.id` as string). `moved_to_external_id` triggers `somad`'s order-independent alias-merge reconciliation. Non-empty `status_conflict` lists conflicting status labels and forces `sync_state = "conflict"`. |
+| `ExternalAuthor` | `external_user_id: String`, `username: String` | `display_name: String \| null`, `is_bot: bool` | Matched against `[principals.<slug>.external]` by immutable `external_user_id` (never display name). Unmapped authors receive `t4_untrusted_external` taint. |
+| `NormalizedComment` | `external_comment_id: String`, `task_external_id: String`, `body: String`, `visibility: "public" \| "internal"`, `author: ExternalAuthor`, `created_at: String` | `parent_external_comment_id: String \| null`, `updated_at: String \| null`, `thread_id: String \| null` | `visibility: "internal"` is gated by `TrackerCapabilities.private_notes`. When `native_threads == false`, `parent_external_comment_id` may be parsed from `<!-- soma-parent: <ext_id> -->`. |
+| `NormalizedRelation` | `source_external_id: String`, `target_external_id: String`, `kind: "parent" \| "blocks" \| "blocked_by"` | `note: String \| null` | Directed edge between upstream IDs. Cross-tracker links remain in `somad`'s local overlay. |
+| `NormalizedStatusTarget` | `state: "open" \| "closed"`, `status_key: String` | `state_reason: "completed" \| "not_planned" \| "duplicate" \| null`, `remove_status_labels: Vec<String>` | `remove_status_labels` names only status labels to remove during emulated targeted transitions, preserving all unrelated labels. |
+| `OboProvenance` | `actor_principal_id: Uuid`, `effective_perms: Vec<"read" \| "comment" \| "write" \| "admin">` | `delegators: Vec<Uuid>`, `on_behalf_of_external_user_id: String \| null` | Passed on mutations for audit attribution (e.g., `X-Redmine-Switch-User`) without granting credentials beyond `CredentialCeiling(t)`. |
+| `NormalizedTaskDraft` | `title: String`, `status: NormalizedStatusTarget` | `body: String \| null`, `labels: Vec<String>`, `assignee_ids: Vec<String>`, `priority: String \| null` | Outbound payload for `create_task`. `somad` appends `correlation_marker` when required. |
+| `NormalizedTaskPatch` | *(all fields optional)* | `title: String \| null`, `body: String \| null`, `add_labels: Vec<String>`, `remove_labels: Vec<String>`, `assignee_ids: Vec<String> \| null`, `priority: String \| null` | Sparse patch: omitted/null fields MUST remain untouched upstream; labels use explicit `add_labels`/`remove_labels`. |
+| `SyncDeltaPage` | `not_modified: bool`, `tasks: Vec<NormalizedTask>`, `comments: Vec<NormalizedComment>`, `relations: Vec<NormalizedRelation>`, `tombstones: Vec<String>`, `has_more: bool`, `rate_limit: RateLimitSnapshot` | `next_cursor: String \| null`, `etag: String \| null` | `rate_limit` carries `{ remaining: u32 \| null, reset_at: String \| null }`. When `not_modified == true`, collection arrays are empty. |
+| `MutationReceipt` | `task: NormalizedTask`, `upstream_version: String`, `rate_limit: RateLimitSnapshot` | — | Returned by `create_task`, `update_task`, and `transition_task` once upstream commits. |
+
+```json
+{
+  "frame": "tracker_response",
+  "id": 2,
+  "ok": true,
+  "result": {
+    "not_modified": false,
+    "tasks": [
+      {
+        "external_id": "101",
+        "display": "platform/core#42",
+        "title": "Fix token refresh race",
+        "body": "Repro steps...\n<!-- soma-cmd:01950000-0000-7000-8000-000000000301 -->",
+        "state": "closed",
+        "status_key": "done",
+        "labels": ["bug", "status::done"],
+        "author": {
+          "external_user_id": "4821",
+          "username": "owen",
+          "display_name": "Owen Donckers",
+          "is_bot": false
+        },
+        "assignee_ids": ["4821"],
+        "url": "https://gitlab.acme.example/platform/core/-/issues/42",
+        "moved_to_external_id": "202",
+        "status_conflict": null,
+        "priority": "high",
+        "correlation_marker": "01950000-0000-7000-8000-000000000301",
+        "updated_at": "2026-12-30T15:55:00Z",
+        "upstream_version": "2026-12-30T15:55:00Z"
+      }
+    ],
+    "comments": [
+      {
+        "external_comment_id": "9001",
+        "task_external_id": "101",
+        "parent_external_comment_id": null,
+        "thread_id": "disc-77",
+        "body": "Internal triage note for platform team.",
+        "visibility": "internal",
+        "author": {
+          "external_user_id": "4821",
+          "username": "owen",
+          "display_name": "Owen Donckers",
+          "is_bot": false
+        },
+        "created_at": "2026-12-30T15:56:00Z",
+        "updated_at": null
+      }
+    ],
+    "relations": [
+      {
+        "source_external_id": "101",
+        "target_external_id": "88",
+        "kind": "blocks",
+        "note": null
+      }
+    ],
+    "tombstones": [],
+    "next_cursor": "2026-12-30T15:56:00Z",
+    "etag": "\"abc123\"",
+    "has_more": false,
+    "rate_limit": {
+      "remaining": 1998,
+      "reset_at": "2026-12-30T16:00:00Z"
+    }
+  }
+}
+```
+
+```json
+{
+  "frame": "tracker_request",
+  "id": 3,
+  "op": "transition_task",
+  "idempotency_key": "01950000-0000-7000-8000-000000000302",
+  "external_id": "202",
+  "expected_version": "2026-12-30T15:55:00Z",
+  "target_status": {
+    "state": "open",
+    "status_key": "in_review",
+    "state_reason": null,
+    "remove_status_labels": ["status::in-progress"]
+  },
+  "obo": {
+    "actor_principal_id": "01950000-0000-7000-8000-000000000001",
+    "delegators": [],
+    "on_behalf_of_external_user_id": "4821",
+    "effective_perms": ["read", "comment", "write"]
+  }
+}
+```
+
+```json
+{
+  "frame": "tracker_response",
+  "id": 3,
+  "ok": true,
+  "result": {
+    "task": {
+      "external_id": "202",
+      "display": "platform/core#42",
+      "title": "Fix token refresh race",
+      "body": "Repro steps...\n<!-- soma-cmd:01950000-0000-7000-8000-000000000301 -->",
+      "state": "open",
+      "status_key": "in_review",
+      "labels": ["bug", "status::in-review"],
+      "author": {
+        "external_user_id": "4821",
+        "username": "owen",
+        "display_name": "Owen Donckers",
+        "is_bot": false
+      },
+      "assignee_ids": ["4821"],
+      "url": "https://gitlab.acme.example/platform/core/-/issues/42",
+      "moved_to_external_id": null,
+      "status_conflict": null,
+      "priority": "high",
+      "correlation_marker": "01950000-0000-7000-8000-000000000301",
+      "updated_at": "2026-12-30T15:57:00Z",
+      "upstream_version": "2026-12-30T15:57:00Z"
+    },
+    "upstream_version": "2026-12-30T15:57:00Z",
+    "rate_limit": {
+      "remaining": 1997,
+      "reset_at": "2026-12-30T16:00:00Z"
+    }
+  }
+}
+```
 
 ```json
 {

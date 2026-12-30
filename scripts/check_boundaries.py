@@ -68,12 +68,14 @@ def load_metadata() -> dict[str, Any]:
 
 
 def main() -> int:
-    violations = check_metadata(load_metadata())
+    metadata = load_metadata()
+    violations = check_metadata(metadata)
     if violations:
         for violation in violations:
             print(f"boundary violation: {violation}", file=sys.stderr)
         return 1
-    print(f"cargo boundaries ok ({len(ALLOWED_DEPS)} crates checked)")
+    checked_count = len(metadata["workspace_members"])
+    print(f"cargo boundaries ok ({checked_count} crates checked)")
     return 0
 
 
