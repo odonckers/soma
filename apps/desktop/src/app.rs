@@ -299,6 +299,7 @@ impl SomaDesktopApp {
                         reason.unwrap_or_else(|| "transition rejected by server".to_owned())
                     ));
                 } else if starts_run {
+                    self.state.status_banner = None;
                     let key_label = self
                         .state
                         .issues
@@ -315,6 +316,7 @@ impl SomaDesktopApp {
                         ),
                     });
                 } else {
+                    self.state.status_banner = None;
                     self.state.pending_move_warning = None;
                     let _ = self.send_command(BridgeCommand::TransitionIssue {
                         command_id: soma_client::new_command_id(),
@@ -495,18 +497,23 @@ impl SomaDesktopApp {
                 command_id,
                 error,
                 unknown_outcome,
+                not_sent,
             } => {
                 if let Some(pending) = self.state.create_issue_pending.as_mut()
                     && pending.command_id == command_id
                 {
                     if unknown_outcome {
                         pending.unknown_outcome = true;
+                    } else if not_sent && pending.unknown_outcome {
+                        // Preserve unresolved ID from an earlier attempt that may have committed.
                     } else {
                         self.state.create_issue_pending = None;
                     }
                 }
                 let kind = if unknown_outcome {
                     "outcome unknown — verify before retrying"
+                } else if not_sent {
+                    "not sent while resyncing"
                 } else {
                     "rejected by server"
                 };
@@ -1685,6 +1692,7 @@ impl SomaDesktopApp {
                                             .as_ref()
                                             .is_some_and(|w| w.epoch == current_epoch);
                                         if matches_epoch {
+                                            this.state.status_banner = None;
                                             let _ =
                                                 this.send_command(BridgeCommand::TransitionIssue {
                                                     command_id: soma_client::new_command_id(),

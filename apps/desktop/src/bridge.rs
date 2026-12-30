@@ -151,6 +151,7 @@ pub enum BridgeEvent {
         command_id: CommandId,
         error: String,
         unknown_outcome: bool,
+        not_sent: bool,
     },
     Reconnecting {
         attempt: usize,
@@ -544,7 +545,8 @@ async fn sync_and_stream(
                                 command_id,
                                 error: "Reconnect sync in progress — issue creation blocked until synced."
                                     .to_owned(),
-                                unknown_outcome: true,
+                                unknown_outcome: false,
+                                not_sent: true,
                             });
                             continue;
                         }
@@ -565,6 +567,7 @@ async fn sync_and_stream(
                                     command_id,
                                     error: err.to_string(),
                                     unknown_outcome,
+                                    not_sent: false,
                                 });
                             }
                         }
