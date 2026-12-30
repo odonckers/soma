@@ -908,6 +908,19 @@ impl SomadNode {
         }
     }
 
+    /// Dispatches a single authenticated `SomadRequest` under an explicit `ConnectionContext`
+    /// (used to exercise delegated `actor ∩ delegator` request paths directly).
+    pub async fn request_with_context(
+        &self,
+        ctx: &ConnectionContext,
+        id: RequestId,
+        req: SomadRequest,
+    ) -> Result<SomadResponse, ErrorFrame> {
+        self.handle_request(ctx, id, req)
+            .await
+            .map(|(resp, _)| resp)
+    }
+
     #[allow(clippy::too_many_lines)]
     async fn handle_request(
         &self,

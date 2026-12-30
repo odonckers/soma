@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
     App, AppContext, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
@@ -464,6 +465,7 @@ impl SomaDesktopApp {
                     }
                 }
                 SomadEvent::ProjectUpdated { project } => {
+                    self.state.sync_project_chat_from_record(&project);
                     if let Some(slot) = self
                         .state
                         .projects
@@ -681,6 +683,7 @@ impl SomaDesktopApp {
                 workflow,
                 issues,
             } => {
+                self.state.sync_project_chat_from_record(&project);
                 if let Some(slot) = self
                     .state
                     .projects
@@ -3157,6 +3160,23 @@ impl SomaDesktopApp {
                                 cx.notify();
                             })),
                         )
+                        .when(self.state.layout() != PaneLayout::ThreePane, |row| {
+                            row.child(
+                                tab_chip(
+                                    "proj-chat",
+                                    "Chat",
+                                    self.state.project_companion == ProjectCompanionView::Chat,
+                                    p,
+                                    scale,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.state.project_companion = ProjectCompanionView::Chat;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                        })
                         .child(
                             tab_chip(
                                 "proj-issues",
@@ -3188,7 +3208,7 @@ impl SomaDesktopApp {
 
         if !self.state.focused_board_list
             && (self.state.layout() == PaneLayout::ThreePane
-                || self.state.project_companion == ProjectCompanionView::Overview)
+                || self.state.project_companion == ProjectCompanionView::Chat)
         {
             if let Some((binding, _)) = self.state.verified_project_chat(pid) {
                 let audience = if binding.peer_tainted {
@@ -4500,8 +4520,104 @@ impl SomaDesktopApp {
                     p,
                     scale,
                 ));
+            } else if mode == IssueViewMode::Board {
+                let lanes: Vec<(String, String)> = self
+                    .state
+                    .workflows
+                    .get(&pid)
+                    .map(|wf| {
+                        let mut cols = wf.columns.clone();
+                        cols.sort_by_key(|c| c.position);
+                        cols.into_iter().map(|c| (c.key, c.label)).collect()
+                    })
+                    .filter(|v: &Vec<(String, String)>| !v.is_empty())
+                    .unwrap_or_else(|| {
+                        let mut seen = std::collections::BTreeSet::new();
+                        all_issues
+                            .iter()
+                            .filter(|i| seen.insert(i.status.clone()))
+                            .map(|i| (i.status.clone(), i.status.clone()))
+                            .collect()
+                    });
+                let lane_idx = self
+                    .state
+                    .companion_lane_idx
+                    .min(lanes.len().saturating_sub(1));
+                let mut lane_bar = div().flex().flex_wrap().gap(px(SPACE_4));
+                for (idx, (key, label)) in lanes.iter().enumerate() {
+                    let count = all_issues.iter().filter(|i| i.status == *key).count();
+                    lane_bar = lane_bar.child(
+                        tab_chip(
+                            format!("comp-lane-{idx}"),
+                            &format!("{label} ({count})"),
+                            idx == lane_idx,
+                            p,
+                            scale,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.companion_lane_idx = idx;
+                            cx.notify();
+                        })),
+                    );
+                }
+                insp = insp.child(lane_bar);
+                let active_key = lanes.get(lane_idx).map(|(k, _)| k.as_str());
+                let lane_issues: Vec<_> = all_issues
+                    .into_iter()
+                    .filter(|i| active_key.is_none_or(|k| i.status == k))
+                    .collect();
+                if lane_issues.is_empty() {
+                    insp = insp.child(info_card("Lane", "No issues in this lane.", p, scale));
+                } else {
+                    for issue in lane_issues {
+                        let iid = issue.issue_id;
+                        let key_label = issue.key.to_string();
+                        let status_label = issue.status.clone();
+                        let title = issue.title.clone();
+                        insp = insp.child(
+                            div()
+                                .id(SharedString::from(format!("comp-issue-{iid}")))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .p(px(SPACE_8))
+                                .rounded(px(6.0))
+                                .bg(color(p.elevated))
+                                .border_1()
+                                .border_color(color(p.border))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_issue_and_subscribe(iid, true);
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(px(scaled_pt(TYPE_META_PT, scale)))
+                                                .text_color(color(p.secondary))
+                                                .child(key_label),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(scaled_pt(TYPE_META_PT, scale)))
+                                                .text_color(color(p.secondary))
+                                                .child(status_label),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
+                                        .text_color(color(p.text))
+                                        .child(title),
+                                ),
+                        );
+                    }
+                }
             } else {
-                for issue in all_issues.into_iter().take(20) {
+                for issue in all_issues {
                     let iid = issue.issue_id;
                     let key_label = issue.key.to_string();
                     let status_label = issue.status.clone();
@@ -4518,7 +4634,7 @@ impl SomaDesktopApp {
                             .border_1()
                             .border_color(color(p.border))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.state.open_issue_detail(iid, true);
+                                this.open_issue_and_subscribe(iid, true);
                                 cx.notify();
                             }))
                             .child(

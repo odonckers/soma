@@ -1393,6 +1393,18 @@ impl App {
                     if let Some(binding) = &proj.private_chat {
                         self.project_threads
                             .insert(proj.project_id, binding.thread_id);
+                        let stale =
+                            self.project_chats
+                                .get(&proj.project_id)
+                                .is_some_and(|(old_b, _)| {
+                                    old_b.session_id != binding.session_id
+                                        || old_b.thread_id != binding.thread_id
+                                        || old_b.lead_bot_id != binding.lead_bot_id
+                                        || old_b.policy_generation != binding.policy_generation
+                                });
+                        if stale {
+                            self.project_chats.remove(&proj.project_id);
+                        }
                     } else {
                         self.project_chats.remove(&proj.project_id);
                     }
@@ -1419,6 +1431,18 @@ impl App {
                 if let Some(binding) = &project.private_chat {
                     self.project_threads
                         .insert(project.project_id, binding.thread_id);
+                    let stale =
+                        self.project_chats
+                            .get(&project.project_id)
+                            .is_some_and(|(old_b, _)| {
+                                old_b.session_id != binding.session_id
+                                    || old_b.thread_id != binding.thread_id
+                                    || old_b.lead_bot_id != binding.lead_bot_id
+                                    || old_b.policy_generation != binding.policy_generation
+                            });
+                    if stale {
+                        self.project_chats.remove(&project.project_id);
+                    }
                 } else {
                     self.project_threads.remove(&project.project_id);
                     self.project_chats.remove(&project.project_id);
@@ -1525,6 +1549,18 @@ impl App {
                 if let Some(binding) = &project.private_chat {
                     self.project_threads
                         .insert(project.project_id, binding.thread_id);
+                    let stale =
+                        self.project_chats
+                            .get(&project.project_id)
+                            .is_some_and(|(old_b, _)| {
+                                old_b.session_id != binding.session_id
+                                    || old_b.thread_id != binding.thread_id
+                                    || old_b.lead_bot_id != binding.lead_bot_id
+                                    || old_b.policy_generation != binding.policy_generation
+                            });
+                    if stale {
+                        self.project_chats.remove(&project.project_id);
+                    }
                 } else {
                     self.project_threads.remove(&project.project_id);
                     self.project_chats.remove(&project.project_id);

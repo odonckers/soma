@@ -64,6 +64,7 @@ pub enum InboxTab {
 /// Project companion content (`docs/design/soma-clients.md` §6.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProjectCompanionView {
+    Chat,
     #[default]
     Issues,
     Overview,
@@ -744,6 +745,7 @@ pub struct DesktopState {
     pub active_session_id: Option<SessionId>,
     pub project_chats: BTreeMap<ProjectId, (ProjectChatBinding, SessionRecord)>,
     pub compose_focused: bool,
+    pub companion_lane_idx: usize,
     pub thread_turns: BTreeMap<ThreadId, Vec<synapse::somad::TurnRecord>>,
     pub docs: Vec<GatewayDocSummary>,
     pub mounts: Vec<String>,
@@ -845,6 +847,7 @@ impl Default for DesktopState {
             active_session_id: None,
             project_chats: BTreeMap::new(),
             compose_focused: false,
+            companion_lane_idx: 0,
             thread_turns: BTreeMap::new(),
             docs: Vec::new(),
             mounts: Vec::new(),
@@ -996,6 +999,30 @@ impl DesktopState {
         self.project_chats.get(&project_id)
     }
 
+    /// Immediately drops any cached `project_chats` entry whose binding was removed or changed
+    /// by an updated `ProjectRecord`, requiring fresh `ResolveProjectChat` before composing.
+    pub fn sync_project_chat_from_record(&mut self, project: &ProjectRecord) {
+        let stale = match (
+            &project.private_chat,
+            self.project_chats.get(&project.project_id),
+        ) {
+            (None, Some(_)) => true,
+            (Some(new_b), Some((old_b, _))) => {
+                old_b.session_id != new_b.session_id
+                    || old_b.thread_id != new_b.thread_id
+                    || old_b.lead_bot_id != new_b.lead_bot_id
+                    || old_b.policy_generation != new_b.policy_generation
+            }
+            _ => false,
+        };
+        if stale {
+            self.project_chats.remove(&project.project_id);
+            if matches!(self.destination, Destination::Project(pid) if pid == project.project_id) {
+                self.compose_focused = false;
+            }
+        }
+    }
+
     /// Returns true when the verified private project chat composer is visibly rendered
     /// and no blocking modal/overlay covers it.
     pub fn project_chat_composer_visible(&self, project_id: ProjectId) -> bool {
@@ -1010,7 +1037,9 @@ impl DesktopState {
             && self.pending_move_warning.is_none()
             && self.approval_review.open_approval_id.is_none()
             && !self.log_search_focused
-            && (self.layout() == PaneLayout::ThreePane || self.inspector_issue_id.is_none())
+            && (self.layout() == PaneLayout::ThreePane
+                || (self.inspector_issue_id.is_none()
+                    && self.project_companion == ProjectCompanionView::Chat))
     }
 
     /// Returns the `(DraftKey, ThreadId)` for the currently visible chat composer:
