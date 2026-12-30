@@ -599,19 +599,64 @@ async fn sync_and_stream(
                         synced_flag.store(false, Ordering::Release);
                         epoch.fetch_add(1, Ordering::AcqRel);
                         let _ = tx.send(BridgeEvent::Reconnected(Box::new(hello)));
-                        for (_, sub) in std::mem::take(&mut issue_subs) {
-                            let _ = sub.unsubscribe().await;
+                        // Keep existing SubscriptionHandles alive so the SDK's automatic
+                        // resubscription owns each target exactly once (no duplicate streams).
+                        let hosts = conn.list_hosts().await.unwrap_or_default();
+                        let bots = conn.list_bots().await.unwrap_or_default();
+                        let workspaces = conn.list_workspaces().await.unwrap_or_default();
+                        let mut projects = Vec::new();
+                        let mut workflows = Vec::new();
+                        let mut squads = Vec::new();
+                        let mut autopilots = Vec::new();
+                        let mut sessions = Vec::new();
+                        for ws in &workspaces {
+                            if let Ok(ws_projects) = conn.list_projects(ws.workspace_id).await {
+                                for p in &ws_projects {
+                                    if let Ok(wf) = conn.get_workflow(p.project_id).await {
+                                        workflows.push(wf);
+                                    }
+                                }
+                                projects.extend(ws_projects);
+                            }
+                            if let Ok(ws_squads) = conn.list_squads(ws.workspace_id).await {
+                                squads.extend(ws_squads);
+                            }
+                            if let Ok(ws_autos) = conn.list_autopilots(ws.workspace_id).await {
+                                autopilots.extend(ws_autos);
+                            }
+                            if let Ok(ws_sessions) =
+                                conn.list_sessions(Some(ws.workspace_id), 50).await
+                            {
+                                sessions.extend(ws_sessions);
+                            }
                         }
-                        for (_, sub) in std::mem::take(&mut run_log_subs) {
-                            let _ = sub.unsubscribe().await;
+                        for s in &sessions {
+                            if let Ok((session, turns)) =
+                                conn.get_thread_history(s.thread_id, None, 100).await
+                            {
+                                let _ = tx.send(BridgeEvent::LiveSnapshot(SomadSnapshot::Thread {
+                                    session,
+                                    turns,
+                                }));
+                            }
                         }
-                        for (_, sub) in std::mem::take(&mut thread_subs) {
-                            let _ = sub.unsubscribe().await;
-                        }
-                        unsubscribe_all(&mut subs).await;
-                        let (new_subs, new_threads) = fetch_and_send_snapshot(&conn, tx).await;
-                        subs = new_subs;
-                        thread_subs = new_threads;
+                        let _ = tx.send(BridgeEvent::SyncSnapshot {
+                            hosts,
+                            bots,
+                            workspaces,
+                            projects,
+                            workflows,
+                            issues: Vec::new(),
+                            inbox_items: Vec::new(),
+                            approvals: Vec::new(),
+                            squads,
+                            autopilots,
+                            sessions,
+                            mounts: Vec::new(),
+                            docs: Vec::new(),
+                            engram_available: false,
+                            engram_note: None,
+                        });
                         synced_flag.store(true, Ordering::Release);
                     }
                     Ok(ConnectionEvent::StateReset { .. }) => {

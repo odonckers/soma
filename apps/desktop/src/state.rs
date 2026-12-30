@@ -375,8 +375,10 @@ impl RunLogBuffer {
     }
 
     /// Replaces the buffer with an authoritative server snapshot, reconciling
-    /// `evicted_through`, cached rows, and gap ranges without double-counting.
+    /// `evicted_through`, cached rows, and gap ranges without double-counting
+    /// or inflating `unseen_while_paused`.
     pub fn replace_snapshot(&mut self, lines: Vec<RunLogLine>, evicted_through: u64) {
+        let prev_unseen = self.unseen_while_paused;
         self.lines.clear();
         self.seen_seqs.clear();
         self.missing_ranges.clear();
@@ -387,6 +389,7 @@ impl RunLogBuffer {
                 self.push(line);
             }
         }
+        self.unseen_while_paused = prev_unseen;
     }
 
     pub fn pause_at(&mut self, anchor_seq: u64) {

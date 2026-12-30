@@ -130,12 +130,20 @@ impl SomaDesktopApp {
                 self.state.workspaces = workspaces;
                 self.state.projects = projects;
                 self.state.workflows = workflows.into_iter().map(|w| (w.project_id, w)).collect();
-                self.state.issues = issues.into_iter().map(|i| (i.issue_id, i)).collect();
-                self.state.inbox_items = inbox_items.into_iter().map(|i| (i.issue_id, i)).collect();
-                for a in &approvals {
-                    self.state.approval_review.reconcile(a.approval_id);
+                if !issues.is_empty() || self.state.issues.is_empty() {
+                    self.state.issues = issues.into_iter().map(|i| (i.issue_id, i)).collect();
                 }
-                self.state.approvals = approvals.into_iter().map(|a| (a.approval_id, a)).collect();
+                if !inbox_items.is_empty() || self.state.inbox_items.is_empty() {
+                    self.state.inbox_items =
+                        inbox_items.into_iter().map(|i| (i.issue_id, i)).collect();
+                }
+                if !approvals.is_empty() || self.state.approvals.is_empty() {
+                    for a in &approvals {
+                        self.state.approval_review.reconcile(a.approval_id);
+                    }
+                    self.state.approvals =
+                        approvals.into_iter().map(|a| (a.approval_id, a)).collect();
+                }
                 self.state.squads = squads;
                 self.state.autopilots = autopilots;
                 if self.state.active_session_id.is_none() {
@@ -586,6 +594,55 @@ impl SomaDesktopApp {
                     _ => crate::state::ApprovalFocus::NeutralDefer,
                 }
             };
+            cx.notify();
+            return;
+        }
+
+        if key == "enter"
+            && let Some(open_id) = self.state.approval_review.open_approval_id
+            && let Some(approval) = self.state.approvals.get(&open_id).cloned()
+        {
+            match self.state.approval_review.focus {
+                crate::state::ApprovalFocus::NeutralDefer => {
+                    self.state.approval_review.dismiss();
+                }
+                crate::state::ApprovalFocus::ApproveButton => {
+                    self.state
+                        .approval_review
+                        .begin_confirm(&approval, PendingDecisionChoice::Approve);
+                }
+                crate::state::ApprovalFocus::DenyButton => {
+                    self.state
+                        .approval_review
+                        .begin_confirm(&approval, PendingDecisionChoice::Deny);
+                }
+                crate::state::ApprovalFocus::ConfirmBack => {
+                    self.state.approval_review.confirming = None;
+                    self.state.approval_review.focus = crate::state::ApprovalFocus::NeutralDefer;
+                }
+                crate::state::ApprovalFocus::ConfirmSubmit => {
+                    if !self.state.synced {
+                        self.state.approval_review.last_error =
+                            Some("Reconnect sync in progress — wait before deciding.".to_owned());
+                    } else if let Some((command_id, decision_choice)) =
+                        self.state.approval_review.submit(&approval, true)
+                    {
+                        let decision = match decision_choice {
+                            PendingDecisionChoice::Approve => ApprovalDecision::Approve,
+                            PendingDecisionChoice::Deny => ApprovalDecision::Deny,
+                        };
+                        if let Err(err) = self.send_command(BridgeCommand::DecideApproval {
+                            command_id,
+                            approval_id: approval.approval_id,
+                            base_revision: approval.revision,
+                            decision,
+                        }) {
+                            self.state.approval_review.reconcile(approval.approval_id);
+                            self.state.approval_review.last_error = Some(err);
+                        }
+                    }
+                }
+            }
             cx.notify();
             return;
         }
