@@ -119,6 +119,10 @@ pub struct SomadConfig {
     #[serde(default)]
     pub engram: EngramConfig,
     #[serde(default)]
+    pub worktrees: WorktreesConfig,
+    #[serde(default)]
+    pub harnesses: HarnessesConfig,
+    #[serde(default)]
     pub audit: AuditConfig,
     #[serde(default)]
     pub principals: BTreeMap<String, PrincipalConfig>,
@@ -226,7 +230,171 @@ pub struct EngramConfig {
     #[serde(default)]
     pub tls_spki_sha256: Option<String>,
     #[serde(default)]
+    pub tls_cert_sha256: Option<String>,
+    #[serde(default)]
+    pub tls_ca_cert: Option<PathBuf>,
+    #[serde(default)]
+    pub client_cert: Option<PathBuf>,
+    #[serde(default)]
+    pub client_key: Option<PathBuf>,
+    #[serde(default)]
     pub server_name: Option<String>,
+    #[serde(default)]
+    pub prime_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub prime_budget: Option<PrimeBudgetConfig>,
+    #[serde(default)]
+    pub vault_ids: BTreeMap<String, Uuid>,
+}
+
+/// Optional `[engram.prime_budget]` overrides for standing/cued/recent token budgets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrimeBudgetConfig {
+    #[serde(default = "default_prime_standing")]
+    pub standing: u32,
+    #[serde(default = "default_prime_cued")]
+    pub cued: u32,
+    #[serde(default = "default_prime_recent")]
+    pub recent: u32,
+}
+
+fn default_prime_standing() -> u32 {
+    synapse::engram::priming::DEFAULT_STANDING_BUDGET
+}
+
+fn default_prime_cued() -> u32 {
+    synapse::engram::priming::DEFAULT_CUED_BUDGET
+}
+
+fn default_prime_recent() -> u32 {
+    synapse::engram::priming::DEFAULT_RECENT_BUDGET
+}
+
+impl Default for PrimeBudgetConfig {
+    fn default() -> Self {
+        Self {
+            standing: default_prime_standing(),
+            cued: default_prime_cued(),
+            recent: default_prime_recent(),
+        }
+    }
+}
+
+impl PrimeBudgetConfig {
+    /// Converts to the wire `PrimeBudget` struct.
+    pub fn to_wire(self) -> synapse::engram::priming::PrimeBudget {
+        synapse::engram::priming::PrimeBudget {
+            standing: self.standing,
+            cued: self.cued,
+            recent: self.recent,
+        }
+    }
+}
+
+/// Cleanup policy for Git worktrees after a run finishes or cancels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeCleanupPolicy {
+    #[default]
+    OnEmptyOrCancel,
+    Always,
+    Keep,
+}
+
+/// `[worktrees]` configuration for parallel Git worktree isolation.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorktreesConfig {
+    #[serde(default)]
+    pub root_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub base_ref: Option<String>,
+    #[serde(default)]
+    pub cleanup: WorktreeCleanupPolicy,
+}
+
+/// Harness implementation identifier selectable purely via `somad.toml`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessKindConfig {
+    #[default]
+    Deterministic,
+    Antigravity,
+    Codex,
+    ClaudeCode,
+    Opencode,
+    MistralVibe,
+}
+
+/// Transport mode used by an external harness adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessTransportConfig {
+    #[default]
+    Auto,
+    Acp,
+    StreamJson,
+}
+
+/// Permission handling posture for a harness profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessPermissionMode {
+    #[default]
+    Mediate,
+    ReadOnly,
+    AcceptEdits,
+    Auto,
+}
+
+/// `[harnesses]` top-level section.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HarnessesConfig {
+    #[serde(default)]
+    pub default: Option<String>,
+    #[serde(default)]
+    pub profiles: BTreeMap<String, HarnessProfileConfig>,
+}
+
+/// Reusable named profile (`[harnesses.profiles.<name>]`) or inline `bots.<slug>.harness` table.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HarnessProfileConfig {
+    pub kind: HarnessKindConfig,
+    #[serde(default)]
+    pub bin: Option<PathBuf>,
+    #[serde(default)]
+    pub acp_bin: Option<PathBuf>,
+    #[serde(default)]
+    pub transport: HarnessTransportConfig,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub permission_mode: HarnessPermissionMode,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub max_turns: Option<u32>,
+    #[serde(default)]
+    pub max_budget_usd: Option<f64>,
+    #[serde(default)]
+    pub extra_args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+/// `bots.<slug>.harness` selector accepting either a kind/profile name string or an inline profile table.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum BotHarnessSelection {
+    Name(String),
+    Inline(Box<HarnessProfileConfig>),
 }
 
 impl EngramConfig {
@@ -343,6 +511,8 @@ pub struct BotConfig {
     pub vaults: BTreeMap<String, Vec<VaultPerm>>,
     #[serde(default)]
     pub policy: BotPolicyConfig,
+    #[serde(default)]
+    pub harness: Option<BotHarnessSelection>,
     #[serde(default)]
     pub display_name: Option<String>,
 }
@@ -685,6 +855,48 @@ pub fn validate_and_expand(
         return Err(ConfigError::Validation(
             "defaults.max_hops must be >= 1".to_owned(),
         ));
+    }
+
+    if let Some(ms) = raw.engram.prime_timeout_ms
+        && ms == 0
+    {
+        return Err(ConfigError::Validation(
+            "engram.prime_timeout_ms must be >= 1".to_owned(),
+        ));
+    }
+    if let Some(budget) = raw.engram.prime_budget
+        && !budget.to_wire().is_valid()
+    {
+        return Err(ConfigError::Validation(format!(
+            "engram.prime_budget layer exceeds maximum {}",
+            synapse::engram::priming::MAX_LAYER_BUDGET
+        )));
+    }
+    if let Some(ref default_harness) = raw.harnesses.default {
+        validate_harness_name(
+            default_harness,
+            &raw.harnesses.profiles,
+            "harnesses.default",
+        )?;
+    }
+    for (name, profile) in &raw.harnesses.profiles {
+        validate_harness_profile(profile, &format!("harnesses.profiles.{name}"))?;
+    }
+    for (slug, bot) in &raw.bots {
+        if let Some(ref sel) = bot.harness {
+            match sel {
+                BotHarnessSelection::Name(name) => {
+                    validate_harness_name(
+                        name,
+                        &raw.harnesses.profiles,
+                        &format!("bots.{slug}.harness"),
+                    )?;
+                }
+                BotHarnessSelection::Inline(profile) => {
+                    validate_harness_profile(profile, &format!("bots.{slug}.harness"))?;
+                }
+            }
+        }
     }
 
     let mut cfg = raw.clone();
@@ -1154,4 +1366,97 @@ fn validate_circle_dag(circles: &BTreeMap<String, CircleConfig>) -> Result<(), C
 /// Builds a canonical `HostId` from config.
 pub fn config_host_id(cfg: &SomadConfig) -> HostId {
     HostId::from_uuid(cfg.host.id)
+}
+
+/// Resolves a harness name string (built-in kind or named profile in `[harnesses.profiles]`).
+pub fn resolve_builtin_harness_kind(name: &str) -> Option<HarnessKindConfig> {
+    match name {
+        "deterministic" => Some(HarnessKindConfig::Deterministic),
+        "antigravity" => Some(HarnessKindConfig::Antigravity),
+        "codex" => Some(HarnessKindConfig::Codex),
+        "claude_code" => Some(HarnessKindConfig::ClaudeCode),
+        "opencode" => Some(HarnessKindConfig::Opencode),
+        "mistral_vibe" => Some(HarnessKindConfig::MistralVibe),
+        _ => None,
+    }
+}
+
+/// Resolves the effective [`HarnessProfileConfig`] for `bot_slug`.
+pub fn resolve_bot_harness_profile(cfg: &SomadConfig, bot_slug: &str) -> HarnessProfileConfig {
+    let selection = cfg.bots.get(bot_slug).and_then(|b| b.harness.as_ref());
+    if let Some(sel) = selection {
+        return match sel {
+            BotHarnessSelection::Inline(p) => (**p).clone(),
+            BotHarnessSelection::Name(name) => {
+                if let Some(p) = cfg.harnesses.profiles.get(name) {
+                    p.clone()
+                } else {
+                    HarnessProfileConfig {
+                        kind: resolve_builtin_harness_kind(name).unwrap_or_default(),
+                        ..HarnessProfileConfig::default()
+                    }
+                }
+            }
+        };
+    }
+    if let Some(ref default_name) = cfg.harnesses.default {
+        if let Some(p) = cfg.harnesses.profiles.get(default_name) {
+            return p.clone();
+        }
+        return HarnessProfileConfig {
+            kind: resolve_builtin_harness_kind(default_name).unwrap_or_default(),
+            ..HarnessProfileConfig::default()
+        };
+    }
+    HarnessProfileConfig::default()
+}
+
+fn validate_harness_name(
+    name: &str,
+    profiles: &BTreeMap<String, HarnessProfileConfig>,
+    ctx: &str,
+) -> Result<(), ConfigError> {
+    if resolve_builtin_harness_kind(name).is_some() || profiles.contains_key(name) {
+        return Ok(());
+    }
+    Err(ConfigError::Validation(format!(
+        "{ctx}: unknown harness '{name}' (expected one of deterministic, antigravity, codex, claude_code, opencode, mistral_vibe, or a key in [harnesses.profiles])"
+    )))
+}
+
+fn validate_harness_profile(profile: &HarnessProfileConfig, ctx: &str) -> Result<(), ConfigError> {
+    if let Some(secs) = profile.timeout_secs
+        && secs == 0
+    {
+        return Err(ConfigError::Validation(format!(
+            "{ctx}.timeout_secs must be >= 1"
+        )));
+    }
+    if let Some(turns) = profile.max_turns
+        && turns == 0
+    {
+        return Err(ConfigError::Validation(format!(
+            "{ctx}.max_turns must be >= 1"
+        )));
+    }
+    if let Some(budget) = profile.max_budget_usd
+        && (!budget.is_finite() || budget < 0.0)
+    {
+        return Err(ConfigError::Validation(format!(
+            "{ctx}.max_budget_usd must be finite and >= 0.0"
+        )));
+    }
+    for key in profile.env.keys() {
+        let upper = key.to_ascii_uppercase();
+        if upper == "LD_PRELOAD"
+            || upper.starts_with("LD_")
+            || upper.starts_with("DYLD_")
+            || upper.starts_with("SOMA_")
+        {
+            return Err(ConfigError::Validation(format!(
+                "{ctx}.env forbids key '{key}'"
+            )));
+        }
+    }
+    Ok(())
 }
