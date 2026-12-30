@@ -102,6 +102,7 @@ pub enum BackendCmd {
         approval_id: ApprovalId,
     },
     LoadDocs {
+        epoch: u64,
         workspace_id: Option<WorkspaceId>,
     },
     Reconnect,
@@ -188,6 +189,8 @@ pub enum BackendMsg {
         result: Result<ApprovalRecord, String>,
     },
     DocsLoaded {
+        epoch: u64,
+        workspace_id: Option<WorkspaceId>,
         mounts: Vec<String>,
         docs: Vec<GatewayDocSummary>,
         unavailable: Option<String>,
@@ -492,7 +495,7 @@ async fn bootstrap_initial(
         if reset_epoch.load(Ordering::Acquire) != epoch {
             return;
         }
-        load_docs(conn, tx, Some(ws_id)).await;
+        load_docs(conn, tx, epoch, reset_epoch, Some(ws_id)).await;
     }
 }
 
@@ -513,6 +516,7 @@ async fn handle_cmd(
             bootstrap_initial(conn, tx, None, epoch, reset_epoch, subs).await;
         }
         BackendCmd::SelectWorkspace { workspace_id } => {
+            let epoch = reset_epoch.load(Ordering::Acquire);
             let _ = replace_sub(
                 conn,
                 &mut subs.workspace,
@@ -527,7 +531,7 @@ async fn handle_cmd(
                     0,
                 )
                 .await;
-            load_docs(conn, tx, Some(workspace_id)).await;
+            load_docs(conn, tx, epoch, reset_epoch, Some(workspace_id)).await;
         }
         BackendCmd::SelectProject { project_id } => {
             if let Err(err) = replace_sub(
@@ -741,8 +745,11 @@ async fn handle_cmd(
                 result: res,
             });
         }
-        BackendCmd::LoadDocs { workspace_id } => {
-            load_docs(conn, tx, workspace_id).await;
+        BackendCmd::LoadDocs {
+            epoch,
+            workspace_id,
+        } => {
+            load_docs(conn, tx, epoch, reset_epoch, workspace_id).await;
         }
     }
 }
@@ -750,29 +757,52 @@ async fn handle_cmd(
 async fn load_docs(
     conn: &HostConnection,
     tx: &mpsc::UnboundedSender<BackendMsg>,
+    epoch: u64,
+    reset_epoch: &AtomicU64,
     workspace_id: Option<WorkspaceId>,
 ) {
+    if reset_epoch.load(Ordering::Acquire) != epoch {
+        return;
+    }
     match conn.gateway_list_mounts().await {
         Ok(mounts) => {
+            if reset_epoch.load(Ordering::Acquire) != epoch {
+                return;
+            }
             let docs = conn
                 .gateway_list_docs(workspace_id, None, None, None)
                 .await
                 .unwrap_or_default();
+            if reset_epoch.load(Ordering::Acquire) != epoch {
+                return;
+            }
             let _ = tx.send(BackendMsg::DocsLoaded {
+                epoch,
+                workspace_id,
                 mounts: mounts.into_iter().map(|m| m.to_string()).collect(),
                 docs,
                 unavailable: None,
             });
         }
         Err(ClientError::Server(ref f)) if f.code == ErrorCode::EngramUnavailable => {
+            if reset_epoch.load(Ordering::Acquire) != epoch {
+                return;
+            }
             let _ = tx.send(BackendMsg::DocsLoaded {
+                epoch,
+                workspace_id,
                 mounts: Vec::new(),
                 docs: Vec::new(),
                 unavailable: Some("engram unavailable".to_owned()),
             });
         }
         Err(err) => {
+            if reset_epoch.load(Ordering::Acquire) != epoch {
+                return;
+            }
             let _ = tx.send(BackendMsg::DocsLoaded {
+                epoch,
+                workspace_id,
                 mounts: Vec::new(),
                 docs: Vec::new(),
                 unavailable: Some(err.to_string()),

@@ -1216,3 +1216,100 @@ fn pass9_workspace_epoch_guard_and_quit_flush() {
     ));
     assert_eq!(app.pending_archive_ids.len(), 1);
 }
+
+#[test]
+fn pass10_docs_loaded_rejects_stale_epoch_and_wrong_workspace() {
+    use synapse::somad::GatewayDocSummary;
+    use synapse::visibility::{DocumentScope, WorkspaceDocVisibility};
+
+    for use_state_reset in [false, true] {
+        let (mut app, _, workspace_id, ..) = seeded_app();
+        let doc = GatewayDocSummary {
+            doc_id: synapse::ids::DocId::new_v4(),
+            scope: DocumentScope::Workspace {
+                workspace_id,
+                folder_id: None,
+                visibility: WorkspaceDocVisibility::Private {
+                    owner: "owner".to_owned(),
+                },
+            },
+            title: "PriorTitle".to_owned(),
+            revision: 1,
+            updated_at: ts("2026-12-29T20:00:00Z"),
+        };
+
+        let first = [
+            handle_key(&mut app, key(KeyCode::Char('g'))),
+            handle_key(&mut app, key(KeyCode::Char('d'))),
+        ]
+        .concat();
+        assert!(matches!(
+            first.as_slice(),
+            [BackendCmd::LoadDocs { epoch: 0, workspace_id: Some(id) }] if *id == workspace_id
+        ));
+        apply_backend_msg(
+            &mut app,
+            BackendMsg::DocsLoaded {
+                epoch: 0,
+                workspace_id: Some(workspace_id),
+                mounts: vec![],
+                docs: vec![doc.clone()],
+                unavailable: None,
+            },
+        );
+        assert!(render_to_string(&mut app, 120, 36, Theme::color_unicode()).contains("PriorTitle"));
+
+        let refresh = handle_key(&mut app, key(KeyCode::Char('r')));
+        assert!(matches!(
+            refresh.as_slice(),
+            [BackendCmd::LoadDocs { epoch: 0, workspace_id: Some(id) }] if *id == workspace_id
+        ));
+
+        if use_state_reset {
+            apply_backend_msg(
+                &mut app,
+                BackendMsg::StateReset {
+                    reason: "new principal".to_owned(),
+                },
+            );
+        } else {
+            app.apply_resync(ResyncReason::VisibilityRevoked, None);
+        }
+        assert_eq!(app.docs.len(), 0);
+        assert!(
+            !render_to_string(&mut app, 120, 36, Theme::color_unicode()).contains("PriorTitle")
+        );
+
+        // Late reply from epoch 0 is discarded (both before and after switching workspaces).
+        apply_backend_msg(
+            &mut app,
+            BackendMsg::DocsLoaded {
+                epoch: 0,
+                workspace_id: Some(workspace_id),
+                mounts: vec![],
+                docs: vec![doc.clone()],
+                unavailable: None,
+            },
+        );
+        assert_eq!(app.docs.len(), 0);
+        assert!(
+            !render_to_string(&mut app, 120, 36, Theme::color_unicode()).contains("PriorTitle")
+        );
+
+        // Current epoch but mismatched workspace_id is also discarded.
+        let other_ws = WorkspaceId::new_v4();
+        app.active_workspace_id = Some(other_ws);
+        let current_epoch = app.reset_epoch;
+        apply_backend_msg(
+            &mut app,
+            BackendMsg::DocsLoaded {
+                epoch: current_epoch,
+                workspace_id: Some(workspace_id),
+                mounts: vec![],
+                docs: vec![doc],
+                unavailable: None,
+            },
+        );
+        assert_eq!(app.docs.len(), 0);
+    }
+}

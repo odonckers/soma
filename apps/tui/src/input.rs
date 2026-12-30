@@ -248,6 +248,7 @@ fn activate_nav_item(app: &mut App, item: NavItem) -> Vec<BackendCmd> {
         NavItem::Docs => {
             app.main_view = MainView::Docs;
             return vec![BackendCmd::LoadDocs {
+                epoch: app.reset_epoch,
                 workspace_id: app.active_workspace_id,
             }];
         }
@@ -1106,6 +1107,7 @@ fn handle_docs_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
         }
         KeyCode::Char('r') => {
             return vec![BackendCmd::LoadDocs {
+                epoch: app.reset_epoch,
                 workspace_id: app.active_workspace_id,
             }];
         }

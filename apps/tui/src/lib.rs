@@ -361,13 +361,17 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
             app.set_banner(format!("Refresh approval failed: {err}"), true);
         }
         BackendMsg::DocsLoaded {
+            epoch,
+            workspace_id,
             mounts,
             docs,
             unavailable,
         } => {
-            app.doc_mounts = mounts;
-            app.docs = docs;
-            app.docs_unavailable = unavailable;
+            if epoch == app.reset_epoch && workspace_id == app.active_workspace_id {
+                app.doc_mounts = mounts;
+                app.docs = docs;
+                app.docs_unavailable = unavailable;
+            }
         }
         BackendMsg::Error(err) => {
             app.set_banner(err, true);
