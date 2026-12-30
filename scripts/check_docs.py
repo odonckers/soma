@@ -115,33 +115,117 @@ def _strip_inline_code(line: str) -> str:
     return INLINE_CODE_RE.sub("", line)
 
 
-def _collect_ref_defs(non_fenced: list[tuple[int, str]]) -> dict[str, str]:
+def _collect_ref_defs(non_fenced: list[tuple[int, str]], rel: str, errors: list[str]) -> dict[str, str]:
     defs: dict[str, str] = {}
-    for _, line in non_fenced:
+    for line_no, line in non_fenced:
         m = REF_DEF_RE.match(line)
         if m:
             label = m.group(1).strip().lower()
             raw_dest = m.group(2).strip()
+            if label in defs:
+                errors.append(f"{rel}:{line_no}: duplicate reference link definition '[{label}]'")
+                continue
             defs[label] = raw_dest
     return defs
 
 
-def _extract_rendered_links(line: str, ref_defs: dict[str, str]) -> list[tuple[str, str]]:
-    """Extract (label, raw_destination) for inline and reference Markdown links, ignoring code spans."""
-    cleaned = _strip_inline_code(line)
-    if REF_DEF_RE.match(cleaned):
+def _find_closing_bracket(line: str, start: int) -> int:
+    """Find matching `]` for `[` at `start`, skipping over inline code spans inside the label."""
+    i = start + 1
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "`":
+            tick_end = i
+            while tick_end < n and line[tick_end] == "`":
+                tick_end += 1
+            tick_str = line[i:tick_end]
+            close = line.find(tick_str, tick_end)
+            if close == -1:
+                i = tick_end
+            else:
+                i = close + len(tick_str)
+            continue
+        if ch == "]":
+            return i
+        i += 1
+    return -1
+
+
+def _extract_rendered_links(
+    line: str,
+    ref_defs: dict[str, str],
+    rel: str,
+    errors: list[str],
+    *,
+    strict_refs: bool = False,
+) -> list[tuple[str, str]]:
+    """Extract (label, raw_destination) for rendered Markdown links.
+
+    - Skips links wholly inside inline code spans (e.g. `` `[ADR-0001](...)` ``).
+    - Preserves inline code spans inside link labels (e.g. ``[`ADR-0001`](...)``).
+    - Resolves inline, full reference (`[label][ref]`), collapsed (`[label][]`),
+      and shortcut (`[label]`) links.
+    """
+    if REF_DEF_RE.match(line):
         return []
     links: list[tuple[str, str]] = []
-    # Inline links (non-image)
-    for m in re.finditer(r"(?<!!)\[([^\]]+)\]\(([^)]*)\)", cleaned):
-        links.append((m.group(1), m.group(2)))
-    # Strip inline links so reference scanner doesn't double-match their labels
-    without_inline = re.sub(r"!?\[[^\]]*\]\([^)]*\)", "", cleaned)
-    for m in REF_LINK_RE.finditer(without_inline):
-        label = m.group(1)
-        ref = (m.group(2) or label).strip().lower()
-        if ref in ref_defs:
-            links.append((label, ref_defs[ref]))
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "`":
+            tick_end = i
+            while tick_end < n and line[tick_end] == "`":
+                tick_end += 1
+            tick_str = line[i:tick_end]
+            close = line.find(tick_str, tick_end)
+            if close == -1:
+                i = tick_end
+            else:
+                i = close + len(tick_str)
+            continue
+        if ch == "[" and (i == 0 or line[i - 1] != "!"):
+            close_br = _find_closing_bracket(line, i)
+            if close_br == -1:
+                i += 1
+                continue
+            label = line[i + 1 : close_br]
+            after = close_br + 1
+            if after < n and line[after] == "(":
+                close_paren = line.find(")", after + 1)
+                if close_paren == -1:
+                    i = after + 1
+                    continue
+                dest = line[after + 1 : close_paren]
+                links.append((label, dest))
+                i = close_paren + 1
+                continue
+            if after < n and line[after] == "[":
+                close_ref = line.find("]", after + 1)
+                if close_ref == -1:
+                    i = after + 1
+                    continue
+                ref_key = (line[after + 1 : close_ref] or label).strip().lower()
+                if ref_key in ref_defs:
+                    links.append((label, ref_defs[ref_key]))
+                elif strict_refs:
+                    errors.append(f"{rel}: unresolved reference link '[{label}][{line[after + 1 : close_ref]}]'")
+                i = close_ref + 1
+                continue
+            # Shortcut reference link `[label]`
+            ref_key = label.strip().lower()
+            if ref_key in ref_defs:
+                links.append((label, ref_defs[ref_key]))
+            i = after
+            continue
+        i += 1
     return links
 
 
@@ -522,7 +606,7 @@ def _validate_adr_readme(root: Path, adrs: dict[str, dict[str, Any]], errors: li
         return
     text = readme_path.read_text(encoding="utf-8")
     non_fenced = _iter_non_fenced_lines(text)
-    ref_defs = _collect_ref_defs(non_fenced)
+    ref_defs = _collect_ref_defs(non_fenced, ADR_README, errors)
     sections: dict[str, list[str]] = {}
     current: str | None = None
     for _, line in non_fenced:
@@ -546,7 +630,7 @@ def _validate_adr_readme(root: Path, adrs: dict[str, dict[str, Any]], errors: li
         base_dir = readme_path.parent.resolve()
         root_res = root.resolve()
         for line in lines:
-            for _label, raw_target in _extract_rendered_links(line, ref_defs):
+            for _label, raw_target in _extract_rendered_links(line, ref_defs, ADR_README, errors, strict_refs=True):
                 parts = raw_target.strip().split()
                 if not parts:
                     errors.append(f"{ADR_README}: empty link destination")
@@ -602,11 +686,11 @@ def _validate_root_readme_and_ael(root: Path, adrs: dict[str, dict[str, Any]], e
     else:
         readme_text = root_readme.read_text(encoding="utf-8")
         nf = _iter_non_fenced_lines(readme_text)
-        ref_defs = _collect_ref_defs(nf)
+        ref_defs = _collect_ref_defs(nf, "README.md", errors)
         root_res = root.resolve()
         has_adr_link = False
         for _, line in nf:
-            for _label, raw_target in _extract_rendered_links(line, ref_defs):
+            for _label, raw_target in _extract_rendered_links(line, ref_defs, "README.md", errors):
                 parts = raw_target.strip().split()
                 if not parts:
                     continue
@@ -659,7 +743,7 @@ def _validate_living_specs(root: Path, adrs: dict[str, dict[str, Any]], errors: 
 
         text = spec_path.read_text(encoding="utf-8")
         non_fenced = _iter_non_fenced_lines(text)
-        ref_defs = _collect_ref_defs(non_fenced)
+        ref_defs = _collect_ref_defs(non_fenced, rel, errors)
         first_h2_pos = next((i for i, (_, ln) in enumerate(non_fenced) if ANY_H2_RE.match(ln)), len(non_fenced))
         meta = _parse_spec_metadata(non_fenced[:first_h2_pos], rel, errors)
 
@@ -674,19 +758,12 @@ def _validate_living_specs(root: Path, adrs: dict[str, dict[str, Any]], errors: 
             seen_spec_ids.add(spec_id)
 
         gov_raw = meta.get("Governing ADRs", "")
-        governing_ids = sorted(set(re.findall(r"ADR-\d{4}", gov_raw)))
-        for gid in governing_ids:
-            if gid not in adrs:
-                errors.append(f"{rel}: Governing ADRs references unknown '{gid}'")
-            elif adrs[gid]["status"] not in ACTIVE_STATUSES:
-                errors.append(
-                    f"{rel}: Governing ADRs cannot cite {adrs[gid]['status']} '{gid}'"
-                )
-
-        # Verify each Governing ADRs link (inline or reference) points to the exact ADR named in its label.
+        gov_links = _extract_rendered_links(gov_raw, ref_defs, rel, errors, strict_refs=True)
+        governing_id_set: set[str] = set()
         root_res = root.resolve()
-        for label, raw_dest in _extract_rendered_links(gov_raw, ref_defs):
-            label_ids = re.findall(r"ADR-\d{4}", label)
+        for label, raw_dest in gov_links:
+            label_ids = re.findall(r"ADR-\d{4}", label.replace("`", ""))
+            governing_id_set.update(label_ids)
             parts = raw_dest.strip().split()
             if not parts:
                 errors.append(f"{rel}: Governing ADR link [{label}] has empty destination")
@@ -705,6 +782,15 @@ def _validate_living_specs(root: Path, adrs: dict[str, dict[str, Any]], errors: 
                         f"{rel}: Governing ADR link [{label}]({raw_target}) resolves to '{dest_rel}', "
                         f"expected '{adrs[lid]['path']}'"
                     )
+
+        governing_ids = sorted(governing_id_set)
+        for gid in governing_ids:
+            if gid not in adrs:
+                errors.append(f"{rel}: Governing ADRs references unknown '{gid}'")
+            elif adrs[gid]["status"] not in ACTIVE_STATUSES:
+                errors.append(
+                    f"{rel}: Governing ADRs cannot cite {adrs[gid]['status']} '{gid}'"
+                )
 
         # Bidirectional symmetry: adr.id in spec.governing_adrs <=> (active and rel in adr.affects)
         for adr_id, adr in sorted(adrs.items()):
