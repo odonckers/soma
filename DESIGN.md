@@ -20,56 +20,29 @@ Soma feels like a first-party native tool built for focused, long-running multi-
 
 ## 2. Brand & Logo System
 
-### Concept & Rationale
+<img src="docs/design/assets/brand/soma-app-icon-1024.png" alt="Three violet folds around a teal nucleus on midnight blue" width="192" />
 
-*Soma* means "body" — a unified whole bringing together autonomous agents, durable Markdown memory (**Engram**), and federated hosts (**Soma Nodes**).
+**Living Soma** takes its shape from a cell body. Three uneven folds draw the eye toward one nucleus, much as Soma brings together signals from agents, shared memory and other nodes. The asymmetry gives the mark a direction. In one color, the opening carries the nucleus through to the smallest sizes.
 
-The Soma mark consists of **two 180°-rotationally symmetric interlocking curved forms** surrounding a continuous, uniform-width **negative-space `S` channel**. The silhouette intentionally avoids generic AI sparkles, brains, and robot clichés. Built strictly from C1-tangent circular arcs and straight horizontal spans inside a `1024 × 1024` coordinate frame:
+**Midnight** pairs violet folds (`#6554FF`) with a luminous teal core (`#27EDDD`) on deep blue (`#161834`). These are reference colors from the artwork. Keep the gradients in the SVGs and use the interface tokens below for controls and status.
 
-- Outer disc radius: `432 px` (`80 px` balanced margin on each side)
-- S-channel gap width: `96 px` (`1.50 px` at `16 × 16` — stays cleanly open under antialiasing)
-- Outer band thickness: `148 px` (nearly 1:1 optical match with the `140 px` inner rounded lobes)
+### Choose the artwork
 
-All three variants share the exact same two vector paths so the negative-space `S` stays identical across every surface.
-
-![Soma Brand Mark — Multi-Size Contact Sheet](docs/design/assets/brand/soma-logo-contact-sheet.png)
-
-### Asset Inventory
-
-| Asset | Path | Purpose |
+| Asset | Where to use it | Minimum |
 | --- | --- | --- |
-| Primary logomark | [`assets/brand/soma-mark.svg`](assets/brand/soma-mark.svg) | Dual-tone cobalt/indigo vector mark for light (`#FFFFFF`) and dark (`#191B20`) canvases |
-| App icon | [`assets/brand/soma-app-icon.svg`](assets/brand/soma-app-icon.svg) | Full-bleed, opaque, unmasked `1024 × 1024` macOS/iOS app icon source (no baked-in squircle mask or outer shadow) |
-| Monochrome template | [`assets/brand/soma-monochrome.svg`](assets/brand/soma-monochrome.svg) | Single-color, transparent, `currentColor`-tintable template for menu bars, trays, favicons, and monochrome UI |
-| Contact sheet proof | [`docs/design/assets/brand/soma-logo-contact-sheet.png`](docs/design/assets/brand/soma-logo-contact-sheet.png) | `1×` multi-size verification (`16`–`512 px`) on light, dark, and monochrome grounds, `16`/`20 px` template tints, full-bleed source sizes, and a labeled macOS squircle mask preview |
-| App icon proof | [`docs/design/assets/brand/soma-app-icon-1024.png`](docs/design/assets/brand/soma-app-icon-1024.png) | `1024 × 1024` full-bleed opaque raster render of `soma-app-icon.svg` |
+| [Primary mark](assets/brand/soma-mark.svg) | About panels, documentation and large headers on white or dark canvas | 32 px |
+| [Monochrome template](assets/brand/soma-monochrome.svg) | Menu bar, tray, favicon and small badges. Apply the system tint or set `currentColor` inline. | 16 px |
+| [App icon](assets/brand/soma-app-icon.svg) | Finder, Dock, Spotlight and iOS Home Screen. Supply the opaque, full-bleed square and let the OS apply its mask. | 16 px in lists, 32 px preferred |
 
-<img src="docs/design/assets/brand/soma-app-icon-1024.png" alt="Soma 1024×1024 App Icon Preview" width="256" />
+Keep the square artboard intact. For standalone marks, leave another **one eighth of the SVG width** clear on each side, or 4 px around a 32 px asset. In system slots, use the platform’s own padding. Preserve the upright silhouette and open template center. Avoid stretching, outlining, extra glow and baked-in rounded corners. Use a contrasting template over busy surfaces or wherever the symbol communicates a required action.
 
-### Size & Variant Rules
+[Compare the rendered sizes](docs/design/assets/brand/soma-logo-contact-sheet.png) or [inspect the full 1024 px icon](docs/design/assets/brand/soma-app-icon-1024.png). The 16 px color sample shows the limit of the detail. Prefer the template there.
 
-| Context | Recommended Asset | Notes |
-| --- | --- | --- |
-| macOS Dock, Spotlight, iOS Home Screen (`32`–`1024 px`) | `soma-app-icon.svg` | Full-bleed, opaque, square source per Apple HIG; let macOS/iOS apply the system squircle mask and elevation |
-| Marketing heroes, docs, README headers, in-app about (`≥ 32 px`) | `soma-mark.svg` | Contrast-verified on both `#FFFFFF` and `#191B20` (all gradient stops `≥ 3.08:1` unrounded) |
-| macOS menu bar, system tray, favicons, monochrome badges (`16`–`24 px`) | `soma-monochrome.svg` | Transparent & tintable via `currentColor` (`#191B20`, `#FFFFFF`, `#0056BC`, `#84BEFF`, or OS template tint) |
+### Living-cell motion
 
-### Clearspace & Minimum Sizes
+The app icon and primary mark share named layers inside `living-soma`. For future GPUI and SwiftUI in-app animation, keep `membrane` and `socket` steady. Let `fold-top`, `fold-left` and `fold-right` breathe together inside `folds`. Clip drifting folds to the membrane. Pulse `nucleus` about its local center (495, 515) in the 1000-unit square before applying the parent transform. Keep it inside the socket.
 
-- **Clearspace:** Maintain unobstructed padding around the `864 × 864` mark equal to at least **`1×` the mark's outer band thickness (`148 px` at `1024` scale, ~`17%` of mark width)**. Because `soma-mark.svg` and `soma-monochrome.svg` carry an **`80 px` built-in margin per side** inside the `1024 × 1024` viewBox, add at least **`68 px` extra clearance per side** (`148 − 80 = 68 px` at `1024` scale) beyond the SVG boundary so text or borders never crowd the S-channel exits.
-- **Minimum sizes:**
-  - `soma-monochrome.svg`: **`16 × 16 px`** (menu bar / favicon / tray).
-  - `soma-mark.svg`: **`16 × 16 px`** minimum (legible in verified proof); **`24 × 24 px`** or larger preferred for dual-tone clarity.
-  - `soma-app-icon.svg`: **`16 × 16 px`** Finder list / tab context; **`32 × 32 px`** or larger for Dock and Spotlight.
-
-### Do / Don't
-
-- **Do** use `soma-monochrome.svg` as a true template image (`currentColor` / OS tint) in macOS menu bars and dark/light status strips.
-- **Do** keep both interlocking curves intact with uniform negative-space separation.
-- **Do** preserve the `1:1` aspect ratio and keep `soma-app-icon.svg` full-bleed, opaque, and unmasked when importing into macOS/iOS asset catalogs (see the contact sheet for a labeled system-masked preview).
-- **Don't** stretch, skew, outline, or rotate the mark arbitrarily.
-- **Don't** recolor individual halves of `soma-monochrome.svg` or place `soma-mark.svg` on low-contrast mid-tone or busy photographic backgrounds without a calm backing surface.
-- **Don't** add glow halos, retro dither effects, extra shapes, or AI sparkle motifs.
+Use a single subtle breath when the view opens, then settle into the supplied static pose. Keep launcher icons, menu-bar templates and Reduce Motion presentations still. Always show run state separately in text.
 
 ---
 
@@ -97,7 +70,7 @@ Authoritative token definitions and contrast tables live in [`docs/design/soma-c
 All opaque foreground/background pairs meet or exceed WCAG 2.1 AA floors (measured with unrounded sRGB relative luminance):
 
 - **Normal text:** **`≥ 4.5:1`** (minimum across Soma's opaque token sets: `5.38:1` light, `5.56:1` dark; `text` hits `13.50:1` light / `10.01:1` dark).
-- **Essential graphics, control borders, and focus rings:** **`≥ 3.0:1`** (minimum opaque: `3.55:1` light, `3.49:1` dark; every gradient stop in `soma-mark.svg` passes `≥ 3.08:1` against both `#FFFFFF` and `#191B20`).
+- **Essential graphics, control borders, and focus rings:** **`≥ 3.0:1`** (minimum opaque: `3.55:1` light, `3.49:1` dark).
 - **Composited vibrancy layers** must also measure `≥ 4.5:1` for normal text and `≥ 3.0:1` for controls/focus rings.
 
 ### Typography, Spacing & Radii

@@ -1,15 +1,56 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-label="Soma mark">
-  <title>Soma</title>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1000 1000">
+  <title>Living Soma — Midnight mark</title>
   <defs>
-    <linearGradient id="soma-arc-a" x1="120" y1="120" x2="640" y2="700" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#2A85FF"/>
-      <stop offset="100%" stop-color="#1668E3"/>
+    <linearGradient id="cell" x1="22%" y1="0%" x2="72%" y2="100%">
+      <stop offset="0.000" stop-color="#948aff" />
+      <stop offset="0.333" stop-color="#6554ff" />
+      <stop offset="0.667" stop-color="#4831b9" />
+      <stop offset="1.000" stop-color="#312573" />
     </linearGradient>
-    <linearGradient id="soma-arc-b" x1="384" y1="324" x2="904" y2="904" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#6B7BFF"/>
-      <stop offset="100%" stop-color="#4658E2"/>
+    <linearGradient id="rim" x1="22%" y1="0%" x2="72%" y2="100%">
+      <stop offset="0.000" stop-color="#c6faff" />
+      <stop offset="0.333" stop-color="#83a1ff" />
+      <stop offset="0.667" stop-color="#8563ff" />
+      <stop offset="1.000" stop-color="#6143df" />
     </linearGradient>
+    <linearGradient id="cup" x1="22%" y1="0%" x2="72%" y2="100%">
+      <stop offset="0.000" stop-color="#191757" />
+      <stop offset="0.500" stop-color="#20368b" />
+      <stop offset="1.000" stop-color="#75efff" />
+    </linearGradient>
+    <linearGradient id="wave" x1="22%" y1="0%" x2="72%" y2="100%">
+      <stop offset="0.000" stop-color="#a1caff" />
+      <stop offset="0.333" stop-color="#807cff" />
+      <stop offset="0.667" stop-color="#6452ff" />
+      <stop offset="1.000" stop-color="#4542ca" />
+    </linearGradient>
+    <radialGradient id="pearl" cx="34%" cy="24%" r="80%">
+      <stop offset="0.000" stop-color="#efffff" />
+      <stop offset="0.333" stop-color="#9afffb" />
+      <stop offset="0.667" stop-color="#27eddd" />
+      <stop offset="1.000" stop-color="#00a5ca" />
+    </radialGradient>
   </defs>
-  <path fill="url(#soma-arc-a)" d="M 837.53 228.00 L 512.00 228.00 A 166.00 166.00 0 0 0 512.00 560.00 A 70.00 70.00 0 0 1 512.00 700.00 L 123.05 700.00 A 432.00 432.00 0 0 1 837.53 228.00 Z"/>
-  <path fill="url(#soma-arc-b)" d="M 186.47 796.00 L 512.00 796.00 A 166.00 166.00 0 0 0 512.00 464.00 A 70.00 70.00 0 0 1 512.00 324.00 L 900.95 324.00 A 432.00 432.00 0 0 1 186.47 796.00 Z"/>
+  <g id="living-soma">
+    <g id="membrane">
+      <path d="M440 86 C585 10 600 254 779 325 C998 412 976 562 818 655 C660 749 709 983 493 894 C312 820 98 940 95 700 C92 522 270 176 440 86Z" fill="url(#cell)" />
+    </g>
+    <g id="folds">
+      <g id="fold-top">
+        <path d="M95 700 C92 522 270 176 440 86 C585 10 600 254 779 325 C920 381 952 457 917 543 C854 352 628 399 542 243 Q406 52 95 700Z" fill="url(#rim)" />
+      </g>
+      <g id="fold-left">
+        <path d="M440 86 C256 238 238 546 365 687 Q452 787 622 763 C398 899 118 813 147 568 Q225 262 440 86Z" fill="url(#wave)" />
+      </g>
+      <g id="fold-right">
+        <path d="M917 543 C784 454 783 693 610 732 Q769 621 704 440 Q671 348 542 243 C628 399 854 352 917 543Z" fill="url(#wave)" />
+      </g>
+    </g>
+    <g id="socket">
+      <circle cx="495" cy="515" r="201" fill="url(#cup)" />
+    </g>
+    <g id="nucleus">
+      <circle cx="495" cy="515" r="146" fill="url(#pearl)" />
+    </g>
+  </g>
 </svg>

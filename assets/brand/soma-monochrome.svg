@@ -1,5 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" fill="currentColor" role="img" aria-label="Soma monochrome mark">
-  <title>Soma</title>
-  <path d="M 837.53 228.00 L 512.00 228.00 A 166.00 166.00 0 0 0 512.00 560.00 A 70.00 70.00 0 0 1 512.00 700.00 L 123.05 700.00 A 432.00 432.00 0 0 1 837.53 228.00 Z"/>
-  <path d="M 186.47 796.00 L 512.00 796.00 A 166.00 166.00 0 0 0 512.00 464.00 A 70.00 70.00 0 0 1 512.00 324.00 L 900.95 324.00 A 432.00 432.00 0 0 1 186.47 796.00 Z"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1000 1000">
+  <title>Living Soma — monochrome template</title>
+  <g id="menu-template" fill="currentColor">
+    <path fill-rule="evenodd" d="M440 86 C585 10 600 254 779 325 C998 412 976 562 818 655 C660 749 709 983 493 894 C312 820 98 940 95 700 C92 522 270 176 440 86ZM650 515 a155 155 0 1 1 -310 0 a155 155 0 1 1 310 0Z" />
+  </g>
 </svg>
