@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use gpui::{
-    App, AppContext, Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    App, AppContext, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use synapse::ids::HostId;
 use synapse::somad::{
@@ -29,11 +29,33 @@ use crate::tokens::{
 pub struct SomaDesktopApp {
     pub state: DesktopState,
     pub bridge: Option<SomaBridge>,
+    pub focus_handle: Option<FocusHandle>,
 }
 
 impl SomaDesktopApp {
     pub fn new(state: DesktopState, bridge: Option<SomaBridge>) -> Self {
-        Self { state, bridge }
+        Self {
+            state,
+            bridge,
+            focus_handle: None,
+        }
+    }
+
+    fn close_detail_and_unsubscribe(&mut self) {
+        if let Some(issue_id) = self.state.inspector_issue_id {
+            let _ = self.send_command(BridgeCommand::UnsubscribeIssue { issue_id });
+            let run_ids: Vec<_> = self
+                .state
+                .runs
+                .values()
+                .filter(|r| r.issue_id == issue_id)
+                .map(|r| r.run_id)
+                .collect();
+            for run_id in run_ids {
+                let _ = self.send_command(BridgeCommand::UnsubscribeRunLog { run_id });
+            }
+        }
+        self.state.close_issue_detail();
     }
 
     /// Drains any pending events from the background `soma-client` bridge without blocking.
@@ -174,6 +196,35 @@ impl SomaDesktopApp {
                         *slot = bot;
                     } else {
                         self.state.bots.push(bot);
+                    }
+                }
+                SomadEvent::TurnCommitted {
+                    thread_id,
+                    turn_id,
+                    item_id,
+                    origin,
+                    text,
+                } => {
+                    let turns = self.state.thread_turns.entry(thread_id).or_default();
+                    if !turns
+                        .iter()
+                        .any(|t| t.turn_id == turn_id && t.item_id == item_id)
+                    {
+                        let created_at =
+                            synapse::ids::Timestamp::parse(&crate::state::now_rfc3339_utc())
+                                .unwrap_or_else(|_| {
+                                    synapse::ids::Timestamp::parse("1970-01-01T00:00:00Z")
+                                        .expect("epoch")
+                                });
+                        turns.push(synapse::somad::TurnRecord {
+                            turn_id,
+                            thread_id,
+                            item_id,
+                            origin,
+                            text,
+                            sequence: synapse::ids::Sequence(0),
+                            created_at,
+                        });
                     }
                 }
                 _ => {}
@@ -466,7 +517,7 @@ impl SomaDesktopApp {
             } else if self.state.approval_review.open_approval_id.is_some() {
                 self.state.approval_review.dismiss();
             } else if self.state.inspector_issue_id.is_some() {
-                self.state.close_issue_detail();
+                self.close_detail_and_unsubscribe();
             } else if self.state.pending_move_warning.is_some() {
                 self.state.pending_move_warning = None;
             }
@@ -1352,6 +1403,7 @@ impl SomaDesktopApp {
 
         for s in &self.state.sessions {
             let sid = s.session_id;
+            let s_thread = s.thread_id;
             let selected = active.is_some_and(|a| a.session_id == sid);
             let taint = if s.peer_tainted {
                 " · Peer-tainted"
@@ -1367,6 +1419,9 @@ impl SomaDesktopApp {
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.active_session_id = Some(sid);
+                        let _ = this.send_command(BridgeCommand::SubscribeThread {
+                            thread_id: s_thread,
+                        });
                         cx.notify();
                     }))
                     .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
@@ -1690,11 +1745,13 @@ impl SomaDesktopApp {
             .state
             .issues
             .values()
-            .filter(|i| {
-                if self.state.builtin_view == BuiltinView::Working {
-                    return i.status == "in_progress";
-                }
-                true
+            .filter(|i| match self.state.builtin_view {
+                BuiltinView::Working => i.status == "in_progress",
+                BuiltinView::MyIssues => i
+                    .properties
+                    .get("assignee")
+                    .is_some_and(|a| a == &self.state.account_id),
+                BuiltinView::AllIssues => true,
             })
             .filter(|i| {
                 filter.is_empty()
@@ -1844,6 +1901,22 @@ impl SomaDesktopApp {
                                 .text_size(px(scaled_pt(TYPE_META_PT, scale)))
                                 .text_color(color(p.secondary))
                                 .child(format!("Progress: {progress_label}")),
+                        )
+                        .child(
+                            toolbar_button(
+                                "proj-focus-toggle",
+                                if self.state.focused_board_list {
+                                    "Split Chat"
+                                } else {
+                                    "Focus Board/List"
+                                },
+                                p,
+                                scale,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.focused_board_list = !this.state.focused_board_list;
+                                cx.notify();
+                            })),
                         )
                         .child(
                             tab_chip(
@@ -2500,9 +2573,7 @@ impl SomaDesktopApp {
                         .child(
                             toolbar_button("close-insp", "Back (Esc)", p, scale).on_click(
                                 cx.listener(move |this, _, _, cx| {
-                                    let _ = this
-                                        .send_command(BridgeCommand::UnsubscribeIssue { issue_id });
-                                    this.state.close_issue_detail();
+                                    this.close_detail_and_unsubscribe();
                                     cx.notify();
                                 }),
                             ),
@@ -2633,7 +2704,20 @@ impl SomaDesktopApp {
                                 .child(format!("— {} events unavailable —", b.unavailable_count())),
                         );
                     }
-                    for line in b.lines.iter().rev().take(20).rev() {
+                    let mut visible: Vec<_> = if !b.follow_tail
+                        && let Some(anchor) = b.scroll_anchor_seq
+                    {
+                        b.lines
+                            .iter()
+                            .filter(|l| l.run_seq <= anchor)
+                            .rev()
+                            .take(20)
+                            .collect()
+                    } else {
+                        b.lines.iter().rev().take(20).collect()
+                    };
+                    visible.reverse();
+                    for line in visible {
                         log_box = log_box.child(
                             div()
                                 .text_size(px(scaled_pt(TYPE_MONO_PT, scale)))
@@ -2872,7 +2956,11 @@ impl Render for SomaDesktopApp {
             .flex()
             .flex_col()
             .bg(color(p.canvas))
-            .text_color(color(p.text))
+            .text_color(color(p.text));
+        if let Some(handle) = &self.focus_handle {
+            root = root.track_focus(handle);
+        }
+        root = root
             .on_key_down(cx.listener(Self::handle_key_down))
             .child(self.render_toolbar(p, layout, cx))
             .child(content);
@@ -3059,8 +3147,14 @@ pub fn run_window(state: DesktopState, bridge: Option<SomaBridge>) {
             titlebar: Some(titlebar),
             ..Default::default()
         };
-        let _ = cx.open_window(options, |_, cx| {
-            let entity = cx.new(|_| SomaDesktopApp::new(state, bridge));
+        let _ = cx.open_window(options, |window, cx| {
+            let handle = cx.focus_handle();
+            handle.focus(window);
+            let entity = cx.new(|_| {
+                let mut app = SomaDesktopApp::new(state, bridge);
+                app.focus_handle = Some(handle);
+                app
+            });
             let weak = entity.downgrade();
             cx.spawn(async move |cx| {
                 loop {

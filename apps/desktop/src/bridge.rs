@@ -56,6 +56,12 @@ pub enum BridgeCommand {
     SubscribeRunLog {
         run_id: RunId,
     },
+    UnsubscribeRunLog {
+        run_id: RunId,
+    },
+    SubscribeThread {
+        thread_id: ThreadId,
+    },
     Resync,
 }
 
@@ -315,6 +321,15 @@ async fn fetch_and_send_snapshot(
         Err(err) => (Vec::new(), Vec::new(), false, Some(err.to_string())),
     };
 
+    for s in &sessions {
+        if let Ok((session, turns)) = conn.get_thread_history(s.thread_id, None, 100).await {
+            let _ = tx.send(BridgeEvent::LiveSnapshot(SomadSnapshot::Thread {
+                session,
+                turns,
+            }));
+        }
+    }
+
     let _ = tx.send(BridgeEvent::SyncSnapshot {
         hosts,
         bots,
@@ -354,6 +369,8 @@ async fn sync_and_stream(
     let mut issue_subs: std::collections::BTreeMap<IssueId, soma_client::SubscriptionHandle> =
         std::collections::BTreeMap::new();
     let mut run_log_subs: std::collections::BTreeMap<RunId, soma_client::SubscriptionHandle> =
+        std::collections::BTreeMap::new();
+    let mut thread_subs: std::collections::BTreeMap<ThreadId, soma_client::SubscriptionHandle> =
         std::collections::BTreeMap::new();
     synced_flag.store(true, Ordering::Release);
 
@@ -501,9 +518,41 @@ async fn sync_and_stream(
                             run_log_subs.insert(run_id, sub);
                         }
                     }
+                    BridgeCommand::UnsubscribeRunLog { run_id } => {
+                        if let Some(sub) = run_log_subs.remove(&run_id) {
+                            let _ = sub.unsubscribe().await;
+                        }
+                    }
+                    BridgeCommand::SubscribeThread { thread_id } => {
+                        if let Ok((session, turns)) =
+                            conn.get_thread_history(thread_id, None, 100).await
+                        {
+                            let _ = tx.send(BridgeEvent::LiveSnapshot(SomadSnapshot::Thread {
+                                session,
+                                turns,
+                            }));
+                        }
+                        if let std::collections::btree_map::Entry::Vacant(e) =
+                            thread_subs.entry(thread_id)
+                            && let Ok(sub) = conn
+                                .subscribe(SomadSubscriptionTarget::Thread { thread_id }, None, 0)
+                                .await
+                        {
+                            e.insert(sub);
+                        }
+                    }
                     BridgeCommand::Resync => {
                         synced_flag.store(false, Ordering::Release);
                         epoch.fetch_add(1, Ordering::AcqRel);
+                        for (_, sub) in std::mem::take(&mut issue_subs) {
+                            let _ = sub.unsubscribe().await;
+                        }
+                        for (_, sub) in std::mem::take(&mut run_log_subs) {
+                            let _ = sub.unsubscribe().await;
+                        }
+                        for (_, sub) in std::mem::take(&mut thread_subs) {
+                            let _ = sub.unsubscribe().await;
+                        }
                         unsubscribe_all(&mut subs).await;
                         subs = fetch_and_send_snapshot(&conn, tx).await;
                         synced_flag.store(true, Ordering::Release);
