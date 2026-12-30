@@ -893,6 +893,20 @@ impl App {
     }
 
     pub fn upsert_project_chat(&mut self, binding: ProjectChatBinding, session: SessionRecord) {
+        let matches_current = self
+            .projects
+            .iter()
+            .find(|p| p.project_id == binding.project_id)
+            .and_then(|p| p.private_chat.as_ref())
+            .is_some_and(|cur| {
+                cur.session_id == binding.session_id
+                    && cur.thread_id == binding.thread_id
+                    && cur.lead_bot_id == binding.lead_bot_id
+                    && cur.policy_generation == binding.policy_generation
+            });
+        if !matches_current {
+            return;
+        }
         self.project_threads
             .insert(binding.project_id, binding.thread_id);
         self.project_chats

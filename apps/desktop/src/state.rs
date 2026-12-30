@@ -1000,7 +1000,8 @@ impl DesktopState {
     }
 
     /// Immediately drops any cached `project_chats` entry whose binding was removed or changed
-    /// by an updated `ProjectRecord`, requiring fresh `ResolveProjectChat` before composing.
+    /// by an updated `ProjectRecord`, purging its turns, drafts, and delivery state immediately
+    /// (without touching standing session drafts) and requiring fresh `ResolveProjectChat`.
     pub fn sync_project_chat_from_record(&mut self, project: &ProjectRecord) {
         let stale = match (
             &project.private_chat,
@@ -1016,7 +1017,12 @@ impl DesktopState {
             _ => false,
         };
         if stale {
-            self.project_chats.remove(&project.project_id);
+            if let Some((old_binding, _)) = self.project_chats.remove(&project.project_id) {
+                let tid = old_binding.thread_id;
+                self.thread_turns.remove(&tid);
+                self.drafts.retain(|k, _| k.thread_id != tid);
+                self.chat_delivery.retain(|k, _| k.thread_id != tid);
+            }
             if matches!(self.destination, Destination::Project(pid) if pid == project.project_id) {
                 self.compose_focused = false;
             }

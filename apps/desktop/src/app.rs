@@ -3157,6 +3157,12 @@ impl SomaDesktopApp {
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.state.focused_board_list = !this.state.focused_board_list;
+                                if this.state.focused_board_list
+                                    && this.state.project_companion
+                                        == ProjectCompanionView::Overview
+                                {
+                                    this.state.project_companion = ProjectCompanionView::Issues;
+                                }
                                 cx.notify();
                             })),
                         )
@@ -3171,6 +3177,7 @@ impl SomaDesktopApp {
                                 )
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
+                                        this.state.focused_board_list = false;
                                         this.state.project_companion = ProjectCompanionView::Chat;
                                         cx.notify();
                                     },
@@ -4569,12 +4576,20 @@ impl SomaDesktopApp {
                 if lane_issues.is_empty() {
                     insp = insp.child(info_card("Lane", "No issues in this lane.", p, scale));
                 } else {
+                    let mut list = div()
+                        .id("comp-board-scroll")
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .gap(px(SPACE_8));
                     for issue in lane_issues {
                         let iid = issue.issue_id;
                         let key_label = issue.key.to_string();
                         let status_label = issue.status.clone();
                         let title = issue.title.clone();
-                        insp = insp.child(
+                        list = list.child(
                             div()
                                 .id(SharedString::from(format!("comp-issue-{iid}")))
                                 .flex()
@@ -4615,14 +4630,23 @@ impl SomaDesktopApp {
                                 ),
                         );
                     }
+                    insp = insp.child(list);
                 }
             } else {
+                let mut list = div()
+                    .id("comp-list-scroll")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .gap(px(SPACE_8));
                 for issue in all_issues {
                     let iid = issue.issue_id;
                     let key_label = issue.key.to_string();
                     let status_label = issue.status.clone();
                     let title = issue.title.clone();
-                    insp = insp.child(
+                    list = list.child(
                         div()
                             .id(SharedString::from(format!("comp-issue-{iid}")))
                             .flex()
@@ -4663,6 +4687,7 @@ impl SomaDesktopApp {
                             ),
                     );
                 }
+                insp = insp.child(list);
             }
         } else {
             insp = insp
