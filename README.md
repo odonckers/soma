@@ -31,11 +31,12 @@ By default, **Soma Node** (`soma`) embeds and manages **Engram** (`engram`) for 
 
 ## Architecture Specifications
 
-- [Architecture Decision Records (ADRs)](docs/adr/README.md) — immutable Cognitect/Nygard decision records (`ADR-0001`–`ADR-0012`) governing the living specs and `.ael/system.k`.
+- [Architecture Decision Records (ADRs)](docs/adr/README.md) — immutable Cognitect/Nygard decision records (`ADR-0001`–`ADR-0013`) governing the living specs and `.ael/system.k`.
 - [Circles, Vaults & Federated Authorization Specification](docs/architecture/authorization.md) — unified Principal/Circle/Vault model, TOML schemas (Personal, Family, Organization), On-Behalf-Of (`actor ∩ delegator`) scope evaluation, write-back tainting, cross-stack peer grants, and `.ael/` security invariants.
 - [Onboarding, Memory Ownership & Authorized Bot Discovery Specification](docs/architecture/onboarding-discovery.md) — zero-friction personal startup, two-step ALPN invite acceptance, authorized bot/team/Space discovery, and Engram Vault ownership over Synapse.
 - [Shared Terminology & Context-Aware Glossaries Specification](docs/architecture/terminology.md) — typed `kind = "terminology"` Vault collection inside Engram, pre-resolution OBO precedence, `ENGRIDX1` auto-priming budget, Synapse RPCs, and poisoning defenses.
 - [Profiles, Spaces, Team-Folder Sidebar, and Bot-Configurable Layout Specification](docs/architecture/profiles-spaces.md) — Arc/Ardia-inspired Profile → Space → Team Folder / Standalone Bot hierarchy, monotonic Profile Vault narrowing, `OOS-28` provider resolution, proposed Synapse `"profiles_spaces"` contract, and Desktop/TUI sidebar layouts.
+- [Pairing Mode & Multi-Human Agent Group Chat Specification](docs/architecture/group-chat-pairing.md) — `SessionKind::GroupRoom` over Synapse (`"group_chat_pairing"`), full-roster multi-human OBO intersection, four-channel mid-session narrowing isolation, ephemeral presence, and roster-bound approvals.
 
 ## Design Specifications
 

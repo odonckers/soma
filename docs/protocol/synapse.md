@@ -5,8 +5,8 @@
 | **Spec ID** | `SOMA-SPEC-SYNAPSE` |
 | **Version** | `0.1.0` |
 | **Status** | Living Specification |
-| **Governing ADRs** | [ADR-0003](../adr/0003-synapse-open-wire-protocol.md), [ADR-0004](../adr/0004-unified-soma-canonical-naming.md), [ADR-0005](../adr/0005-engram-dual-scope-documents-and-vaults.md), [ADR-0006](../adr/0006-circles-vaults-obo-federated-authorization.md), [ADR-0008](../adr/0008-cognitect-adrs-and-openid-living-specifications.md), [ADR-0009](../adr/0009-glass-box-xdg-and-zero-friction-ux.md), [ADR-0010](../adr/0010-interoperable-task-backends.md), [ADR-0011](../adr/0011-shared-terminology-and-context-aware-glossaries.md), [ADR-0012](../adr/0012-profiles-spaces-and-bot-configurable-layout.md) |
-| **Normative References** | RFC 2119, RFC 8174, [`.ael/system.k`](../../.ael/system.k), [`crates/synapse/schema/`](../../crates/synapse/schema/), [authorization.md](../architecture/authorization.md), [onboarding-discovery.md](../architecture/onboarding-discovery.md), [terminology.md](../architecture/terminology.md), [profiles-spaces.md](../architecture/profiles-spaces.md), [soma-clients.md](../design/soma-clients.md) |
+| **Governing ADRs** | [ADR-0003](../adr/0003-synapse-open-wire-protocol.md), [ADR-0004](../adr/0004-unified-soma-canonical-naming.md), [ADR-0005](../adr/0005-engram-dual-scope-documents-and-vaults.md), [ADR-0006](../adr/0006-circles-vaults-obo-federated-authorization.md), [ADR-0008](../adr/0008-cognitect-adrs-and-openid-living-specifications.md), [ADR-0009](../adr/0009-glass-box-xdg-and-zero-friction-ux.md), [ADR-0010](../adr/0010-interoperable-task-backends.md), [ADR-0011](../adr/0011-shared-terminology-and-context-aware-glossaries.md), [ADR-0012](../adr/0012-profiles-spaces-and-bot-configurable-layout.md), [ADR-0013](../adr/0013-pairing-mode-multi-human-group-chat.md) |
+| **Normative References** | RFC 2119, RFC 8174, [`.ael/system.k`](../../.ael/system.k), [`crates/synapse/schema/`](../../crates/synapse/schema/), [authorization.md](../architecture/authorization.md), [onboarding-discovery.md](../architecture/onboarding-discovery.md), [terminology.md](../architecture/terminology.md), [profiles-spaces.md](../architecture/profiles-spaces.md), [group-chat-pairing.md](../architecture/group-chat-pairing.md), [soma-clients.md](../design/soma-clients.md) |
 
 Synapse (`WIRE_MAJOR = 1`, `PROTOCOL_VERSION = "0.1.0"`) is the open, versioned, client-agnostic wire protocol for the Soma ecosystem. It defines one transport-agnostic framed byte-stream protocol across both **`somad`** (live orchestration) and **`engramd`** (durable Markdown knowledge, dual-scope documents, memory, recall, and priming), so anyone can build replacement clients or servers.
 
@@ -645,6 +645,26 @@ Independent Stage 2 plugins MUST encode and decode these canonical shapes (all t
 > *Proposed Synapse v0.1+ negotiated extension ([ADR-0012](../adr/0012-profiles-spaces-and-bot-configurable-layout.md), [profiles-spaces.md](../architecture/profiles-spaces.md)). Unnegotiated callers MUST fail closed with `ErrorCode::UnsupportedCapability`. Shipped `bot_harness_overrides` (§8.1) remains strictly separate and preserves local-human `circle:owner`/direct-`approve` restrictions and write-only `env_keys` redaction.*
 
 The proposed `"profiles_spaces"` capability exposes `list_profiles`, `get_profile`, `create_profile`, `update_profile`, `delete_profile`, `list_spaces`, `create_space`, `update_space`, `reorder_spaces`, `delete_space`, `place_bot`, `reorder_team_folder`, `update_bot_persona`, and `Catalog` events carrying `profile_id`, `layout_revision`, and host-qualified `(target_host_id, bot_id | squad_id)`. Authorized bots holding `profile_layout:write` on a Profile MAY update safe Profile display metadata (`display_name`, `cue`, `accent_token`), Spaces, placements, and non-security persona metadata, but MUST be denied (`forbidden`) for `slug`, `allowed_hosts`, `allowed_vaults`, `vault_ceiling`, `harness`, `provider`, `providers`, `create_profile`, `delete_profile`, or rebinding `profile_id`. Profile execution-setting changes require `LocalUnixOwner` + `Operator` + authenticated local human + `circle:owner` (remote human owners fail closed with `forbidden`); direct bot `approve` applies only to bot-level RPCs (`get_bot_harness_config` / `set_bot_harness_config`) per §8.1.
+
+---
+
+### 8.5 Proposed `"group_chat_pairing"` Extension (`ADR-0013`)
+
+Proposed Synapse v0.1+ negotiated capability `"group_chat_pairing"` on `ServiceKind::Somad` adds multi-human + multi-agent `SessionKind::GroupRoom` sessions (normative contract in [group-chat-pairing.md](../architecture/group-chat-pairing.md) §5; unnegotiated callers fail closed with `ErrorCode::UnsupportedCapability`):
+
+- **RPCs:** `create_group_room`, `update_group_room` (`base_settings_revision`-guarded; `revision_conflict` on drift), `add_room_member`, `update_room_member`, `remove_room_member`, `add_room_bot`, `remove_room_bot`, `get_room_roster`, `set_room_presence`, and extended `send_chat_message` (`text`, `mentions`, `reply_to_turn_id`, `delivery_mode`, `target_turn_id` required for `steer`/`interrupt`, `human_only`, `expected_roster_revision` and `expected_settings_revision` both required on `GroupRoom`; `revision_conflict` on drift followed by `get_room_roster` refresh).
+- **Durable `SomadEvent` variants (`Sequence(u64)`):** `GroupRoomUpdated`, `GroupRoomRosterChanged`, `TurnCommitted`, `RoomTurnQueueUpdated`, `RoomTurnCancelled`, and `ApprovalUpdated`.
+- **Ephemeral server frame (zero `fsync`):** `SomadServerFrame::RoomPresence` (`viewing` | `typing` | `idle`, `expires_in_ms <= 8000`).
+
+```json
+{
+  "frame": "room_presence",
+  "thread_id": "01950000-0000-7000-8000-00000000c100",
+  "principal_id": "human:maya",
+  "activity": "typing",
+  "expires_in_ms": 8000
+}
+```
 
 ---
 

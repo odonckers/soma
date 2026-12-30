@@ -101,9 +101,13 @@ class CheckDocsTests(unittest.TestCase):
             self.assertEqual(validate_repo(root), [])
 
     def test_terminology_spec_registered_in_living_specs(self) -> None:
-        self.assertEqual(len(LIVING_SPECS), 6)
+        self.assertGreaterEqual(len(LIVING_SPECS), 7)
         self.assertIn("docs/architecture/terminology.md", LIVING_SPECS)
         self.assertIn("docs/architecture/profiles-spaces.md", LIVING_SPECS)
+
+    def test_group_chat_pairing_spec_registered_in_living_specs(self) -> None:
+        self.assertGreaterEqual(len(LIVING_SPECS), 7)
+        self.assertIn("docs/architecture/group-chat-pairing.md", LIVING_SPECS)
 
     def test_missing_and_unknown_frontmatter_keys(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

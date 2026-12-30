@@ -7,6 +7,7 @@ supersedes: []
 superseded_by: null
 affects:
   - docs/architecture/terminology.md
+  - docs/architecture/group-chat-pairing.md
   - docs/architecture/authorization.md
   - docs/protocol/synapse.md
   - docs/design/soma-clients.md

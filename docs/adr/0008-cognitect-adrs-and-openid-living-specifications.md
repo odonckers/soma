@@ -13,6 +13,7 @@ affects:
   - docs/architecture/onboarding-discovery.md
   - docs/architecture/terminology.md
   - docs/architecture/profiles-spaces.md
+  - docs/architecture/group-chat-pairing.md
   - docs/design/soma-clients.md
   - .ael/system.k
   - scripts/check_docs.py
