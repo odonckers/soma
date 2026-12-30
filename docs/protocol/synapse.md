@@ -286,7 +286,7 @@ All fields below use backward-compatible defaults (`None` / `"native"` / empty) 
      - When `external_ref.url` is present, `somad` MUST validate that its scheme is `https://` (or `http://` solely when the administrator explicitly configured an `http://` `base_url` for that tracker in `somad.toml`), stripping or rejecting `javascript:`, `data:`, `file:`, or other URI schemes with `malformed`.
    - `human_assignees: Vec<PersonId>` — local `human` principals mapped bidirectionally to upstream tracker user accounts via `[principals.<slug>.external]`.
    - `bot_assignee: Option<BotId>` — **Soma-overlay authoritative** agent assignment (`somad` WAL only; never requires paid per-bot seats on GitHub, GitLab, or Redmine).
-   - `sync_state: IssueSyncState` — `"native" | "synced" | "pending_push" | "conflict"`. Under default `write_mode = "write_through"`, `CreateIssue` and `TransitionIssue` confirm upstream (`<= 5s` deadline) before committing `somad`'s final WAL batch and dispatching `starts_run_on_enter`. To handle lost `CreateIssue` acknowledgements on trackers without create idempotency keys (e.g., GitHub) or daemon restarts before the final batch commits `StoredEvent::CommandRecorded`, `somad` writes a pre-flight `ExternalCreateIntent { principal, command_id, request_digest, correlation_marker, state: "in_flight" }` to the WAL **before** calling `create_task`, embedding `<!-- soma-cmd:<command_id> -->` (or a provider-native correlation field). On confirmation, commit `IssueCreated` + `CommandRecorded` + `state: "committed"`; on explicit rejection (`400`/`403`/`404`/`422`), mark `state: "rejected"`; on timeout, drop, or restart while `in_flight`, transition to `state: "unknown_outcome"`. Retries or `sync_project` MUST NOT blindly repost `create_task`; they scan upstream for `correlation_marker` and otherwise surface `unknown_outcome` for explicit operator resolution. Under opt-in `write_mode = "offline_outbox"`, queued local comment/description edits project `sync_state: "pending_push"` (or `"conflict"` on upstream divergence) and MUST hold `starts_run_on_enter` until upstream confirmation succeeds.
+   - `sync_state: IssueSyncState` — `"native" | "synced" | "pending_push" | "conflict"`. Under default `write_mode = "write_through"`, `CreateIssue` and `TransitionIssue` confirm upstream (`<= 5s` deadline) before committing `somad`'s final WAL batch and dispatching `starts_run_on_enter`. To handle lost `CreateIssue` acknowledgements on trackers without create idempotency keys (e.g., GitHub) or daemon restarts before the final batch commits `StoredEvent::CommandRecorded` (which `somad` keys by `(principal, command_id)`), `somad` writes a pre-flight `ExternalCreateIntent { intent_id, principal_id, command_id, request_digest, tracker_alias, project_id, correlation_marker, state: "in_flight" }` to the WAL **before** calling `create_task`. `correlation_marker` MUST be uniquely scoped per intent (`UUIDv5(NAMESPACE_SOMA_TRACKER, "<tracker_uuid>:<project_id>:<principal_id>:<command_id>")`, embedded as `<!-- soma-intent:<uuid> -->` or a provider-native correlation field) so two principals reusing the same `command_id` cannot collide. On confirmation, commit `IssueCreated` + `CommandRecorded` + `state: "committed"`; on explicit rejection (`400`/`403`/`404`/`422`), mark `state: "rejected"`; on timeout, drop, or restart while `in_flight`, transition to `state: "unknown_outcome"`. Retries or `sync_project` MUST NOT blindly repost `create_task`; recovery requires **exactly one** verified upstream match on `(tracker_alias, project_id, correlation_marker)` not already claimed by another `intent_id` (zero or multiple matches stay `unknown_outcome` for explicit operator resolution via `resolve_create_intent`). Under opt-in `write_mode = "offline_outbox"`, queued local comment/description edits project `sync_state: "pending_push"` (or `"conflict"` on upstream divergence) and MUST hold `starts_run_on_enter` until upstream confirmation succeeds.
    - `source_integrity: IntegrityTier` — `"t0_operator" | "t1_verified_human" | "t2_agent" | "t3_tool_or_doc" | "t4_untrusted_external"` ([authorization.md](../architecture/authorization.md) §4.6).
 2. **`IssueComment` Extensions:**
    - `external_comment_id: Option<String>` — upstream comment/note/journal identifier.
@@ -294,7 +294,7 @@ All fields below use backward-compatible defaults (`None` / `"native"` / empty) 
    - `sync_state: IssueSyncState` and `source_integrity: IntegrityTier`.
    - `ReplyAction` buttons and thread resolve/unresolve folding remain Soma-overlay authoritative; upstream runs, streaming logs, worktrees, approvals, and wakeups remain **Soma-quiet by default** (`post_run_summary_comment = false`).
 3. **`ProjectRecord` Extensions:**
-   - `tracker_binding: Option<ProjectTrackerSummary>` — `{ tracker_alias: String, provider: "soma" | "github" | "gitlab" | "redmine" | "plugin", display_target: String, write_mode: "write_through" | "offline_outbox", post_run_summary_comment: bool, capabilities: TrackerCapabilities }`. MUST NOT expose secret values, key file paths, or Keychain identifiers.
+   - `tracker_binding: Option<ProjectTrackerSummary>` — `{ tracker_alias: String, provider: "soma" | "github" | "gitlab" | "redmine" | "plugin", display_target: String, write_mode: "write_through" | "offline_outbox", post_run_summary_comment: bool, status_mode: "native_fields" | "native_scoped_labels" | "emulated_labels" | "binary_only", capabilities: TrackerCapabilities }`. Clients use `status_mode` (never provider name branches) to determine whether intermediate workflow columns (`in_progress`, `in_review`, `blocked`) are writable or restricted to binary open/closed. MUST NOT expose secret values, key file paths, or Keychain identifiers.
    - `tracker_health: Option<TrackerHealth>` — `{ state: "online" | "syncing" | "rate_limited" | "auth_failed" | "offline", last_synced_at: Option<Timestamp>, retry_after_at: Option<Timestamp>, pending_outbox_count: u32, diagnostic: Option<String> }`. Any `diagnostic` text MUST pass `redact_secrets` before WAL persistence or wire serialization.
 
 #### Manual Project Sync RPC (`sync_project`)
@@ -332,6 +332,45 @@ Triggers an immediate conditional delta pull (`If-None-Match` / `updated_after` 
 }
 ```
 
+#### Durable Create-Intent Recovery RPCs (`list_create_intents` & `resolve_create_intent`)
+
+Exposes pending `ExternalCreateIntent` records over Synapse so clients never hold client-only recovery state ([ADR-0003](../adr/0003-synapse-open-wire-protocol.md)):
+
+- **`list_create_intents { project_id }`** (requires `TrackerPerm::Read ∈ EffTrackerPerms(t)`): returns `create_intents: Vec<ExternalCreateIntentSummary>` containing `{ intent_id, command_id, principal_id, project_id, tracker_alias, correlation_marker, state: "in_flight" | "unknown_outcome" | "committed" | "rejected" | "discarded", draft_title, created_at, resolved_issue_id: Option<IssueId>, diagnostic: Option<String> }`.
+- **`resolve_create_intent { command_id, intent_id, resolution }`** (idempotent; requires `TrackerPerm::Write ∈ EffTrackerPerms(t)` and caller ownership of `intent.principal_id` or `TrackerPerm::Admin`):
+  - `attach_existing { external_id }` — fetches `external_id` via `get_task`, verifies it belongs to `(tracker_alias, project_id)` and is unclaimed by another intent, commits `IssueCreated` / alias + `CommandRecorded` + `state: "committed"`, and returns the canonical `IssueRecord`.
+  - `confirm_not_created_and_retry` — marks the prior intent `state: "discarded"` (audit-logged with actor principal) and authorizes a fresh `ExternalCreateIntent` with a **new** `correlation_marker` and outbound `create_task`.
+  - `discard` — marks the intent `state: "discarded"` without posting upstream.
+
+```json
+{
+  "frame": "request",
+  "id": 22,
+  "body": {
+    "method": "resolve_create_intent",
+    "command_id": "01950000-0000-7000-8000-000000000222",
+    "intent_id": "01950000-0000-7000-8000-000000000210",
+    "resolution": {
+      "kind": "attach_existing",
+      "external_id": "202"
+    }
+  }
+}
+```
+
+```json
+{
+  "frame": "response",
+  "id": 22,
+  "body": {
+    "result": "create_intent_resolved",
+    "intent_id": "01950000-0000-7000-8000-000000000210",
+    "state": "committed",
+    "issue_id": "01950000-0000-5000-8000-000000000101"
+  }
+}
+```
+
 ### 8.3 Common Tracker Provider Stdio Protocol (`tracker-provider-frame`)
 
 Every tracker adapter in `crates/soma-trackers`—both compiled Stage 1 Rust adapters (`soma`, `github`, `gitlab`, `redmine`) and Stage 2 out-of-process `StdioTrackerProvider` plugins (`kind = "plugin"`)—implements **one universal normalized tracker protocol** ([ADR-0010](../adr/0010-interoperable-task-backends.md)). Stage 2 serializes that exact contract over `stdin`/`stdout` using Synapse binary framing ([Section 3](#3-binary-framing-and-limits)) validated against `crates/synapse/schema/tracker-provider-frame.schema.json`.
@@ -348,6 +387,7 @@ During `describe`, every provider declares an explicit `TrackerCapabilities` bit
 
 | Capability / Mapping | Built-in (`soma`) | GitHub Issues (`github`) | GitLab Issues (`gitlab`) | Redmine (`redmine`) | Stdio Plugin (`plugin`) | Fallback When `false` |
 | --- | --- | --- | --- | --- | --- | --- |
+| `status_mode` *(enum)* | `"native_fields"` | `"emulated_labels"` Tier A (`"native_fields"` Tier B Projects v2) | `"native_scoped_labels"` Premium/Ultimate, `"emulated_labels"` Free/CE (`"native_fields"` Tier B) | `"native_fields"` | Declared explicitly by plugin (`"native_fields" \| "native_scoped_labels" \| "emulated_labels" \| "binary_only"`) | Clients offer writable intermediate columns iff `status_mode != "binary_only"` (zero provider branching) |
 | `native_threads` | `true` | `false` (flat `/issues/{n}/comments`) | `true` (`discussions` + `notes`) | `false` (flat `journals[]`) | Declared by plugin | Prepend concise quote + `<!-- soma-parent: <ext_id> -->` HTML marker |
 | `scoped_labels` | `true` (`properties`) | `false` (emulated targeted add/remove on `status:*`, `priority:*`) | `true` on Premium/Ultimate (`status::*`); `false` on Free/CE (emulated add/remove) | `false` | Declared by plugin | Targeted per-label add/remove (never full-list replacement); multiple conflicting status labels set `sync_state = "conflict"` and withhold `starts_run_on_enter` |
 | `custom_statuses` | `true` (`WorkflowColumn`) | `false` Tier A (`true` Tier B Projects v2) | `false` Tier A (`true` Tier B Board lists / Work Items) | `true` (`/issue_statuses.json` `status_id`) | Declared by plugin | Project workflow columns via `scoped_labels` while open |
@@ -366,7 +406,7 @@ Every stdio request frame carries `{ "frame": "tracker_request", "id": <u64>, "o
 | `describe` | `protocol_version` (`"0.1.0"`), `tracker_alias`, `config` (non-secret TOML table), `auth` (in-memory credential payload) | `ProviderDescriptor { provider_kind, display_target, capabilities, rate_limit_policy }` | Mandatory first frame (`<= 4 KiB` pre-handshake response check; stdin carries `auth` once). |
 | `pull_delta` | `cursor: Option<String>`, `if_none_match: Option<String>`, `limit: u32` | `SyncDeltaPage { not_modified, tasks, comments, relations, tombstones, next_cursor, etag, has_more, rate_limit }` | Incremental conditional fetch (`304` → `not_modified: true`). Never trusts raw webhook payloads. |
 | `get_task` | `external_id: String`, `if_none_match: Option<String>` | `TaskFetchResult { not_modified, task: Option<NormalizedTask>, rate_limit }` | Point refresh before `optimistic_lock == false` mutations or after `409`/`422` conflicts. |
-| `create_task` | `idempotency_key: Uuid`, `correlation_marker: String`, `draft: NormalizedTaskDraft`, `obo: OboProvenance` | `MutationReceipt { task: NormalizedTask, upstream_version: String, rate_limit }` | Executed synchronously under `write_through` after persisting `ExternalCreateIntent`. Embeds `correlation_marker` (`<!-- soma-cmd:<command_id> -->` or native field) to reconcile lost acknowledgements without blind reposts. |
+| `create_task` | `idempotency_key: Uuid`, `correlation_marker: String`, `draft: NormalizedTaskDraft`, `obo: OboProvenance` | `MutationReceipt { task: NormalizedTask, upstream_version: String, rate_limit }` | Executed synchronously under `write_through` after persisting `ExternalCreateIntent`. Embeds unique per-intent `correlation_marker` (`<!-- soma-intent:<uuid> -->` or native field) to reconcile lost acknowledgements without cross-principal collisions or blind reposts. |
 | `update_task` | `idempotency_key: Uuid`, `external_id: String`, `expected_version: Option<String>`, `patch: NormalizedTaskPatch`, `obo: OboProvenance` | `MutationReceipt { task: NormalizedTask, upstream_version: String, rate_limit }` | Partial PATCH/PUT mutating **only** mapped fields so custom upstream fields/labels stay intact. Never replaces all labels on GitHub/GitLab. |
 | `transition_task` | `idempotency_key: Uuid`, `external_id: String`, `expected_version: Option<String>`, `target_status: NormalizedStatusTarget`, `obo: OboProvenance` | `MutationReceipt { task: NormalizedTask, upstream_version: String, rate_limit }` | Commits status/label/board transition upstream using targeted label add/remove (preserving unrelated labels) before `starts_run_on_enter` fires. |
 | `add_comment` | `idempotency_key: Uuid`, `external_id: String`, `parent_external_comment_id: Option<String>`, `body: String`, `visibility: "public" \| "internal"`, `obo: OboProvenance` | `CommentReceipt { comment: NormalizedComment, rate_limit }` | Rejects `visibility == "internal"` with `unsupported_capability` if `private_notes == false`. |
@@ -379,7 +419,8 @@ Independent Stage 2 plugins MUST encode and decode these canonical shapes (all t
 
 | Type | Required Fields (`name: type`) | Optional / Nullable Fields | Semantics & Invariants |
 | --- | --- | --- | --- |
-| `NormalizedTask` | `external_id: String`, `display: String`, `title: String`, `state: "open" \| "closed"`, `status_key: String`, `labels: Vec<String>`, `author: ExternalAuthor`, `assignee_ids: Vec<String>`, `updated_at: String`, `upstream_version: String` | `body: String \| null`, `url: String \| null`, `moved_to_external_id: String \| null`, `status_conflict: Vec<String> \| null`, `priority: String \| null`, `correlation_marker: String \| null` | `external_id` is the tracker's canonical ID (e.g., GitLab `issue.id` as string). `moved_to_external_id` triggers `somad`'s order-independent alias-merge reconciliation. Non-empty `status_conflict` lists conflicting status labels and forces `sync_state = "conflict"`. |
+| `NormalizedTask` | `external_id: String`, `display: String`, `title: String`, `state: "open" \| "closed"`, `status_key: String`, `labels: Vec<String>`, `author: ExternalAuthor`, `assignee_ids: Vec<String>`, `updated_at: String`, `upstream_version: String` | `body: String \| null`, `url: String \| null`, `moved_to_external_id: String \| null`, `status_conflict: Vec<String> \| null`, `priority: String \| null`, `correlation_marker: String \| null`, `changes: Vec<NormalizedChangeEvent>` | `external_id` is the tracker's canonical ID (e.g., GitLab `issue.id` as string). `author` identifies the issue creator only; per-field edits/transitions MUST be attributed via `changes`. `moved_to_external_id` triggers `somad`'s order-independent alias-merge reconciliation. Non-empty `status_conflict` lists conflicting status labels and forces `sync_state = "conflict"`. |
+| `NormalizedChangeEvent` | `change_id: String`, `field: "created" \| "title" \| "body" \| "status" \| "labels" \| "assignees" \| "other"`, `changed_at: String` | `author: ExternalAuthor \| null`, `from_value: String \| null`, `to_value: String \| null` | Enables independent `TrackerPerm::Write` and `T4_UntrustedExternal` evaluation when multiple authors edit/transition between polls. If a provider supplies only a snapshot (`changes` omitted or `author == null` for a changed field), `somad` fails closed: stamps that change `t4_untrusted_external` and withholds `auto_start_on_external_transition`. |
 | `ExternalAuthor` | `external_user_id: String`, `username: String` | `display_name: String \| null`, `is_bot: bool` | Matched against `[principals.<slug>.external]` by immutable `external_user_id` (never display name). Unmapped authors receive `t4_untrusted_external` taint. |
 | `NormalizedComment` | `external_comment_id: String`, `task_external_id: String`, `body: String`, `visibility: "public" \| "internal"`, `author: ExternalAuthor`, `created_at: String` | `parent_external_comment_id: String \| null`, `updated_at: String \| null`, `thread_id: String \| null` | `visibility: "internal"` is gated by `TrackerCapabilities.private_notes`. When `native_threads == false`, `parent_external_comment_id` may be parsed from `<!-- soma-parent: <ext_id> -->`. |
 | `NormalizedRelation` | `source_external_id: String`, `target_external_id: String`, `kind: "parent" \| "blocks" \| "blocked_by"` | `note: String \| null` | Directed edge between upstream IDs. Cross-tracker links remain in `somad`'s local overlay. |
@@ -402,7 +443,7 @@ Independent Stage 2 plugins MUST encode and decode these canonical shapes (all t
         "external_id": "101",
         "display": "platform/core#42",
         "title": "Fix token refresh race",
-        "body": "Repro steps...\n<!-- soma-cmd:01950000-0000-7000-8000-000000000301 -->",
+        "body": "Repro steps...\n<!-- soma-intent:01950000-0000-5000-8000-000000000301 -->",
         "state": "closed",
         "status_key": "done",
         "labels": ["bug", "status::done"],
@@ -417,7 +458,35 @@ Independent Stage 2 plugins MUST encode and decode these canonical shapes (all t
         "moved_to_external_id": "202",
         "status_conflict": null,
         "priority": "high",
-        "correlation_marker": "01950000-0000-7000-8000-000000000301",
+        "correlation_marker": "01950000-0000-5000-8000-000000000301",
+        "changes": [
+          {
+            "change_id": "ev-1",
+            "field": "body",
+            "author": {
+              "external_user_id": "9902",
+              "username": "outside-contrib",
+              "display_name": "External Contributor",
+              "is_bot": false
+            },
+            "changed_at": "2026-12-30T15:54:00Z",
+            "from_value": null,
+            "to_value": null
+          },
+          {
+            "change_id": "ev-2",
+            "field": "status",
+            "author": {
+              "external_user_id": "4821",
+              "username": "owen",
+              "display_name": "Owen Donckers",
+              "is_bot": false
+            },
+            "changed_at": "2026-12-30T15:55:00Z",
+            "from_value": "in_progress",
+            "to_value": "done"
+          }
+        ],
         "updated_at": "2026-12-30T15:55:00Z",
         "upstream_version": "2026-12-30T15:55:00Z"
       }
@@ -491,9 +560,9 @@ Independent Stage 2 plugins MUST encode and decode these canonical shapes (all t
   "result": {
     "task": {
       "external_id": "202",
-      "display": "platform/core#42",
+      "display": "platform/runtime#17",
       "title": "Fix token refresh race",
-      "body": "Repro steps...\n<!-- soma-cmd:01950000-0000-7000-8000-000000000301 -->",
+      "body": "Repro steps...",
       "state": "open",
       "status_key": "in_review",
       "labels": ["bug", "status::in-review"],
@@ -504,11 +573,12 @@ Independent Stage 2 plugins MUST encode and decode these canonical shapes (all t
         "is_bot": false
       },
       "assignee_ids": ["4821"],
-      "url": "https://gitlab.acme.example/platform/core/-/issues/42",
+      "url": "https://gitlab.acme.example/platform/runtime/-/issues/17",
       "moved_to_external_id": null,
       "status_conflict": null,
       "priority": "high",
-      "correlation_marker": "01950000-0000-7000-8000-000000000301",
+      "correlation_marker": null,
+      "changes": [],
       "updated_at": "2026-12-30T15:57:00Z",
       "upstream_version": "2026-12-30T15:57:00Z"
     },
@@ -549,6 +619,7 @@ Independent Stage 2 plugins MUST encode and decode these canonical shapes (all t
     "provider_kind": "gitlab",
     "display_target": "platform/core",
     "capabilities": {
+      "status_mode": "native_scoped_labels",
       "native_threads": true,
       "scoped_labels": true,
       "custom_statuses": false,
@@ -633,7 +704,7 @@ Automated conformance suites in `crates/synapse/tests/conformance.rs` verify:
 5. Visibility & Priming invariants (contact visibility matrix, `LocalUnixOwner` vs `PairedTls`, peer taint, cross-mind `NotFound`, `Origin` loop-closing 16-hop cap, mounted cross-workspace access & `MountReadOnly` vs workspace tenant isolation & path traversal rejection, M1 reader intersection, canonical Ana Ruiz `<memories layer="cued">` escaping vector, `standing_hash`, `context_hash`, `Memories used:` parser).
 6. Byte-for-byte drift checks against `crates/synapse/schema/*.schema.json` and every `synapse-json` example in this specification.
 7. Staged external tracker conformance ([ADR-0010](../adr/0010-interoperable-task-backends.md)):
-   - **Stage 1 (`"external_trackers"` on `ServiceKind::Somad`):** Promote Section 8.2 JSON examples to `synapse-json:somad_client` / `synapse-json:somad_server`, verify deterministic `UUIDv5` `IssueId` stability across cache wipes and GitLab/GitHub issue moves, `https://` `external_ref.url` validation, `write_through` conflict refusal before `starts_run_on_enter`, `private_notes` fail-closed `unsupported_capability` rejection, and `EffTrackerPerms` `not_found` visibility isolation.
+   - **Stage 1 (`"external_trackers"` on `ServiceKind::Somad`):** Promote Section 8.2 JSON examples to `synapse-json:somad_client` / `synapse-json:somad_server`, verify deterministic `UUIDv5` `IssueId` stability across cache wipes and GitLab/GitHub issue moves (distinct source/destination bindings), per-intent `correlation_marker` collision freedom across principals reusing `command_id`, `list_create_intents` / `resolve_create_intent` recovery flows, mixed-author `changes` tainting (including snapshot-only `author: null` fail-closed `t4_untrusted_external`), `https://` `external_ref.url` validation, `write_through` conflict refusal before `starts_run_on_enter`, `private_notes` fail-closed `unsupported_capability` rejection, and `EffTrackerPerms` `not_found` visibility isolation.
    - **Stage 2 (`tracker-provider-frame` stdio plugin contract):** Validate `crates/synapse/schema/tracker-provider-frame.schema.json` drift, pre-allocation framing bounds (`4 KiB` pre-`describe`, `16 MiB` post-`describe`), `env_clear()` + stdin-only credential delivery, `redact_secrets` scrubbing on plugin `stderr`, and `SIGTERM -> 250 ms -> SIGKILL` process-group cleanup on timeout.
 
 ---
