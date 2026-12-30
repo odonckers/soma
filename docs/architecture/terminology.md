@@ -239,7 +239,7 @@ Both authenticated `Person` principals (proxied via `somad`'s gateway) and `Bot`
 
 #### `lookup_term`
 
-Resolves a single term or alias across all admitted `active` entries using Section 3 precedence, **or** fetches a single exact `(vault_id, term_id)` entry (including a shadowed row) when both `vault_id` and `term_id` are provided. `status == candidate` entries remain excluded from normal resolution and may be fetched for edit/review only when `include_candidate: true` is set by an authenticated `Person` passing `admit_candidate_for_review` (Section 3.1).
+Resolves a single term or alias across all admitted `active` entries using Section 3 precedence, **or** fetches a single exact `(vault_id, term_id)` `active` entry (including a shadowed row) when both `vault_id` and `term_id` are provided. `status == candidate` entries are strictly **excluded** from `lookup_term`, including exact `(vault_id, term_id)` lookups; authorized human reviewers inspect full candidate details via `list_terminology { include_candidates: true }`.
 
 ```json
 {
@@ -248,8 +248,7 @@ Resolves a single term or alias across all admitted `active` entries using Secti
   "workspace_id": "01950000-0000-7000-8000-000000000010",
   "vault_id": null,
   "term_id": null,
-  "include_shadowed": true,
-  "include_candidate": false
+  "include_shadowed": true
 }
 ```
 
@@ -312,7 +311,7 @@ Lists admitted terminology entries with optional Vault, tier, workspace, and sea
 }
 ```
 
-`include_candidates: true` evaluates `admit_candidate_for_review` (Section 3.1) and returns `status == candidate` entries **only** for Vaults where the caller is an authenticated `Person` holding `VaultPerm::Read` plus `VaultPerm::Write` or `VaultPerm::Admin`, while keeping all audience, classification, and live `source_refs` checks intact.
+`include_candidates: true` evaluates `admit_candidate_for_review` (Section 3.1) and returns `status == candidate` entries **only** for Vaults where the caller is an authenticated `Person` holding `VaultPerm::Read` plus `VaultPerm::Write` or `VaultPerm::Admin`, while keeping all audience, classification, and live `source_refs` checks intact. For authorized review listings, each returned candidate item carries full editable `TermRecord` details (`vault_id`, `markdown_body`, `examples`, `see_also`, `case_sensitive`, `acronym`, `classification`, `audience`, `revision`, `updated_at`, `updated_by`, and `provenance`) so reviewers can inspect and approve without issuing a `lookup_term` call.
 
 Response (`EngramResponse::TerminologyList`):
 
@@ -450,7 +449,7 @@ Future implementation PRs across `crates/synapse`, `crates/engram`, `crates/soma
 | Invariant | Required Test Coverage | Target Crate(s) |
 | --- | --- | --- |
 | `INV-TERM-01` | `engram_terminology` / `engram_terminology_gateway` capability gating (`UnsupportedCapability`), `somad` gateway proxying for both `Person` and `Bot`, `EngramUnavailable` degradation, and zero `engram-client` deps in clients | `crates/synapse`, `crates/somad`, `apps/desktop`, `apps/tui` |
-| `INV-TERM-02` | Pre-resolution `admit_record` test suite proving confidential Work terms neither leak nor shadow in Family/Contractor sessions and return indistinguishable `NotFound`; unscoped `EngramClientFrame::Request` fails closed with `ErrorCode::Forbidden`; `admit_candidate_for_review` permits authorized `Person` review via `list_terminology { include_candidates: true }` while preserving audience/classification/`source_refs` checks and excluding `candidate` from `lookup_term`, `include_candidates: false`, and auto-priming | `crates/engram` |
+| `INV-TERM-02` | Pre-resolution `admit_record` test suite proving confidential Work terms neither leak nor shadow in Family/Contractor sessions and return indistinguishable `NotFound`; unscoped `EngramClientFrame::Request` fails closed with `ErrorCode::Forbidden`; `admit_candidate_for_review` returns full editable candidate details on `list_terminology { include_candidates: true }` for an authorized `Person` reviewer while preserving audience/classification/`source_refs` checks and excluding `candidate` from `lookup_term` (including exact `(vault_id, term_id)` lookup), `include_candidates: false`, and auto-priming | `crates/engram` |
 | `INV-TERM-03` | Deterministic precedence tests across `workspace`, `circle_org`, `family`, and `personal` tiers, intra-tier `glossary_priority`, `Term` vs. `Alias` tie-breakers, and `TermProvenance` accuracy | `crates/engram` |
 | `INV-TERM-04` | `ENGRIDX1` rebuild on stale schema version, Unicode word-boundary phrase matching, short-acronym stopword exact-case rule (`"IT"` vs. `"it"`), `PrimeBudget.terminology` cap, XML escaping, and `150ms` deadline degradation | `crates/engram`, `crates/synapse` |
 | `INV-TERM-05` | `evaluate_terminology_write_gate` tests covering `T4UntrustedExternal` refusal on `mounted_dir`, optional `candidate` quarantine on managed Vaults, `PeerTainted` refusal, secret-scanner refusal, and `ApprovalAttestation` enforcement | `crates/engram`, `crates/somad` |
