@@ -150,18 +150,80 @@ impl EngramCore {
     }
 
     fn apply_dream(&mut self, records: &[StoredMemory]) -> Result<usize, StoreError> {
+        let (count, _emitted, _rollback) = self.apply_dream_staged(records)?;
+        Ok(count)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn apply_dream_staged(
+        &mut self,
+        records: &[StoredMemory],
+    ) -> Result<(usize, Vec<StoredEvent>, Vec<(VaultId, MemoryId)>), StoreError> {
         let refs: Vec<&StoredMemory> = records.iter().collect();
         let synthesized = run_dream_consolidation(&refs);
-        let count = synthesized.len();
+        let ev_ckpt = self.event_log.checkpoint();
+        let mut written: Vec<(VaultId, MemoryId)> = Vec::with_capacity(synthesized.len());
+        let mut emitted: Vec<StoredEvent> = Vec::with_capacity(synthesized.len());
         for mem in synthesized {
             let vid = mem.meta.vault_id;
-            let saved = self.mind_store.put(mem)?;
-            self.index_mgr.invalidate(vid);
-            let _ = self.emit_event(EngramEvent::MemoryUpdated {
+            let saved = match self.mind_store.put(mem) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = self.event_log.rollback_to(ev_ckpt);
+                    for (rvid, rmid) in written.into_iter().rev() {
+                        let _ = self.mind_store.restore_exact(None, rvid, rmid);
+                        self.index_mgr.invalidate(rvid);
+                    }
+                    return Err(e);
+                }
+            };
+            let mid = saved.meta.id;
+            written.push((vid, mid));
+            match self.append_event(EngramEvent::MemoryUpdated {
                 memory: saved.to_wire(),
-            });
+            }) {
+                Ok(ev) => emitted.push(ev),
+                Err(e) => {
+                    let _ = self.event_log.rollback_to(ev_ckpt);
+                    for (rvid, rmid) in written.into_iter().rev() {
+                        let _ = self.mind_store.restore_exact(None, rvid, rmid);
+                        self.index_mgr.invalidate(rvid);
+                    }
+                    return Err(e);
+                }
+            }
+            self.index_mgr.invalidate(vid);
         }
-        Ok(count)
+        Ok((written.len(), emitted, written))
+    }
+
+    fn commit_events_and_ledger(
+        &mut self,
+        command_id: synapse::ids::CommandId,
+        p_hash: String,
+        resp: EngramResponse,
+        events: Vec<EngramEvent>,
+    ) -> Result<EngramResponse, (ErrorCode, String)> {
+        let ev_ckpt = self.event_log.checkpoint();
+        let mut emitted = Vec::with_capacity(events.len());
+        for ev in events {
+            match self.append_event(ev) {
+                Ok(stored) => emitted.push(stored),
+                Err(e) => {
+                    let _ = self.event_log.rollback_to(ev_ckpt);
+                    return Err((e.code, e.message));
+                }
+            }
+        }
+        if let Err(e) = self
+            .ledger
+            .record(&self.state_dir, command_id, p_hash, resp.clone())
+        {
+            let _ = self.event_log.rollback_to(ev_ckpt);
+            return Err((e.code, e.message));
+        }
+        self.publish_events(&emitted);
+        Ok(resp)
     }
 
     fn append_event(&mut self, event: EngramEvent) -> Result<StoredEvent, StoreError> {
@@ -174,12 +236,6 @@ impl EngramCore {
                 .events_tx
                 .send(BroadcastItem::Event(Box::new(stored.clone())));
         }
-    }
-
-    fn emit_event(&mut self, event: EngramEvent) -> Result<StoredEvent, StoreError> {
-        let stored = self.append_event(event)?;
-        self.publish_events(std::slice::from_ref(&stored));
-        Ok(stored)
     }
 
     fn offered_capabilities() -> BTreeSet<Capability> {
@@ -760,9 +816,9 @@ impl EngramCore {
                     synapse::visibility::DocumentScope::Mounted { .. } => scope.workspace_id,
                 };
                 let ev_ckpt = self.event_log.checkpoint();
-                let doc = self
+                let (doc, guard) = self
                     .doc_store
-                    .create_doc(
+                    .create_doc_tracked(
                         &self.config,
                         doc_scope,
                         title,
@@ -786,19 +842,17 @@ impl EngramCore {
                 let emitted = match self.append_event(EngramEvent::DocUpdated { summary }) {
                     Ok(ev) => ev,
                     Err(e) => {
-                        self.doc_store
-                            .rollback_created_doc(&self.config, &doc.scope, doc.doc_id);
+                        self.doc_store.rollback_created_doc(&self.config, guard);
                         return Err((e.code, e.message));
                     }
                 };
-                let resp = EngramResponse::Doc { doc: doc.clone() };
+                let resp = EngramResponse::Doc { doc };
                 if let Err(e) =
                     self.ledger
                         .record(&self.state_dir, command_id, p_hash, resp.clone())
                 {
                     let _ = self.event_log.rollback_to(ev_ckpt);
-                    self.doc_store
-                        .rollback_created_doc(&self.config, &doc.scope, doc.doc_id);
+                    self.doc_store.rollback_created_doc(&self.config, guard);
                     return Err((e.code, e.message));
                 }
                 self.publish_events(&[emitted]);
@@ -848,6 +902,8 @@ impl EngramCore {
                     ));
                 }
                 let updated_body = existing.markdown_body.replacen(&old_text, &new_text, 1);
+                let prev_db = self.doc_store.snapshot_db();
+                let prev_sidecar = self.doc_store.snapshot_sidecar(doc_id);
                 let doc = self
                     .doc_store
                     .update_doc(
@@ -874,12 +930,20 @@ impl EngramCore {
                     updated_at: doc.updated_at.clone(),
                     updated_by: doc.updated_by.clone(),
                 };
-                let _ = self.emit_event(EngramEvent::DocUpdated { summary });
                 let resp = EngramResponse::Doc { doc };
-                self.ledger
-                    .record(&self.state_dir, command_id, p_hash, resp.clone())
-                    .map_err(|e| (e.code, e.message))?;
-                Ok(resp)
+                match self.commit_events_and_ledger(
+                    command_id,
+                    p_hash,
+                    resp,
+                    vec![EngramEvent::DocUpdated { summary }],
+                ) {
+                    Ok(r) => Ok(r),
+                    Err(e) => {
+                        self.doc_store.restore_db(prev_db);
+                        self.doc_store.restore_sidecar(doc_id, prev_sidecar);
+                        Err(e)
+                    }
+                }
             }
 
             EngramRequest::DocUpdate {
@@ -914,6 +978,8 @@ impl EngramCore {
                     doc_id,
                     &[VaultPerm::Read, VaultPerm::Write],
                 )?;
+                let prev_db = self.doc_store.snapshot_db();
+                let prev_sidecar = self.doc_store.snapshot_sidecar(doc_id);
                 let doc = self
                     .doc_store
                     .update_doc(
@@ -940,12 +1006,20 @@ impl EngramCore {
                     updated_at: doc.updated_at.clone(),
                     updated_by: doc.updated_by.clone(),
                 };
-                let _ = self.emit_event(EngramEvent::DocUpdated { summary });
                 let resp = EngramResponse::Doc { doc };
-                self.ledger
-                    .record(&self.state_dir, command_id, p_hash, resp.clone())
-                    .map_err(|e| (e.code, e.message))?;
-                Ok(resp)
+                match self.commit_events_and_ledger(
+                    command_id,
+                    p_hash,
+                    resp,
+                    vec![EngramEvent::DocUpdated { summary }],
+                ) {
+                    Ok(r) => Ok(r),
+                    Err(e) => {
+                        self.doc_store.restore_db(prev_db);
+                        self.doc_store.restore_sidecar(doc_id, prev_sidecar);
+                        Err(e)
+                    }
+                }
             }
 
             EngramRequest::DocMove {
@@ -968,6 +1042,8 @@ impl EngramCore {
                     doc_id,
                     &[VaultPerm::Read, VaultPerm::Write],
                 )?;
+                let prev_db = self.doc_store.snapshot_db();
+                let prev_sidecar = self.doc_store.snapshot_sidecar(doc_id);
                 let doc = self
                     .doc_store
                     .move_doc(
@@ -988,12 +1064,20 @@ impl EngramCore {
                     updated_at: doc.updated_at.clone(),
                     updated_by: doc.updated_by.clone(),
                 };
-                let _ = self.emit_event(EngramEvent::DocUpdated { summary });
                 let resp = EngramResponse::Doc { doc };
-                self.ledger
-                    .record(&self.state_dir, command_id, p_hash, resp.clone())
-                    .map_err(|e| (e.code, e.message))?;
-                Ok(resp)
+                match self.commit_events_and_ledger(
+                    command_id,
+                    p_hash,
+                    resp,
+                    vec![EngramEvent::DocUpdated { summary }],
+                ) {
+                    Ok(r) => Ok(r),
+                    Err(e) => {
+                        self.doc_store.restore_db(prev_db);
+                        self.doc_store.restore_sidecar(doc_id, prev_sidecar);
+                        Err(e)
+                    }
+                }
             }
 
             EngramRequest::DocHistory { doc_id, limit } => {
@@ -1039,6 +1123,8 @@ impl EngramCore {
                     doc_id,
                     &[VaultPerm::Read, VaultPerm::Write],
                 )?;
+                let prev_db = self.doc_store.snapshot_db();
+                let prev_sidecar = self.doc_store.snapshot_sidecar(doc_id);
                 let doc = self
                     .doc_store
                     .restore_doc(
@@ -1062,12 +1148,20 @@ impl EngramCore {
                     updated_at: doc.updated_at.clone(),
                     updated_by: doc.updated_by.clone(),
                 };
-                let _ = self.emit_event(EngramEvent::DocUpdated { summary });
                 let resp = EngramResponse::Doc { doc };
-                self.ledger
-                    .record(&self.state_dir, command_id, p_hash, resp.clone())
-                    .map_err(|e| (e.code, e.message))?;
-                Ok(resp)
+                match self.commit_events_and_ledger(
+                    command_id,
+                    p_hash,
+                    resp,
+                    vec![EngramEvent::DocUpdated { summary }],
+                ) {
+                    Ok(r) => Ok(r),
+                    Err(e) => {
+                        self.doc_store.restore_db(prev_db);
+                        self.doc_store.restore_sidecar(doc_id, prev_sidecar);
+                        Err(e)
+                    }
+                }
             }
 
             EngramRequest::FolderList { workspace_id } => {
@@ -1102,6 +1196,7 @@ impl EngramCore {
                     workspace_id,
                     &[VaultPerm::Read, VaultPerm::Write],
                 )?;
+                let prev_db = self.doc_store.snapshot_db();
                 let folder = self
                     .doc_store
                     .create_folder(
@@ -1112,14 +1207,21 @@ impl EngramCore {
                         Some(workspace_id),
                     )
                     .map_err(|e| (e.code, e.message))?;
-                let _ = self.emit_event(EngramEvent::FolderUpdated {
+                let resp = EngramResponse::Folder {
                     folder: folder.clone(),
-                });
-                let resp = EngramResponse::Folder { folder };
-                self.ledger
-                    .record(&self.state_dir, command_id, p_hash, resp.clone())
-                    .map_err(|e| (e.code, e.message))?;
-                Ok(resp)
+                };
+                match self.commit_events_and_ledger(
+                    command_id,
+                    p_hash,
+                    resp,
+                    vec![EngramEvent::FolderUpdated { folder }],
+                ) {
+                    Ok(r) => Ok(r),
+                    Err(e) => {
+                        self.doc_store.restore_db(prev_db);
+                        Err(e)
+                    }
+                }
             }
 
             EngramRequest::FolderRename {
@@ -1142,18 +1244,26 @@ impl EngramCore {
                     folder_id,
                     &[VaultPerm::Read, VaultPerm::Write],
                 )?;
+                let prev_db = self.doc_store.snapshot_db();
                 let folder = self
                     .doc_store
                     .rename_folder(folder_id, base_revision, name, active_ws)
                     .map_err(|e| (e.code, e.message))?;
-                let _ = self.emit_event(EngramEvent::FolderUpdated {
+                let resp = EngramResponse::Folder {
                     folder: folder.clone(),
-                });
-                let resp = EngramResponse::Folder { folder };
-                self.ledger
-                    .record(&self.state_dir, command_id, p_hash, resp.clone())
-                    .map_err(|e| (e.code, e.message))?;
-                Ok(resp)
+                };
+                match self.commit_events_and_ledger(
+                    command_id,
+                    p_hash,
+                    resp,
+                    vec![EngramEvent::FolderUpdated { folder }],
+                ) {
+                    Ok(r) => Ok(r),
+                    Err(e) => {
+                        self.doc_store.restore_db(prev_db);
+                        Err(e)
+                    }
+                }
             }
 
             EngramRequest::FolderDelete {
@@ -1175,19 +1285,27 @@ impl EngramCore {
                     folder_id,
                     &[VaultPerm::Read, VaultPerm::Write],
                 )?;
+                let prev_db = self.doc_store.snapshot_db();
                 let workspace_id = self
                     .doc_store
                     .delete_folder(folder_id, base_revision, active_ws)
                     .map_err(|e| (e.code, e.message))?;
-                let _ = self.emit_event(EngramEvent::FolderDeleted {
-                    folder_id,
-                    workspace_id,
-                });
                 let resp = EngramResponse::FolderDeleted { folder_id };
-                self.ledger
-                    .record(&self.state_dir, command_id, p_hash, resp.clone())
-                    .map_err(|e| (e.code, e.message))?;
-                Ok(resp)
+                match self.commit_events_and_ledger(
+                    command_id,
+                    p_hash,
+                    resp,
+                    vec![EngramEvent::FolderDeleted {
+                        folder_id,
+                        workspace_id,
+                    }],
+                ) {
+                    Ok(r) => Ok(r),
+                    Err(e) => {
+                        self.doc_store.restore_db(prev_db);
+                        Err(e)
+                    }
+                }
             }
 
             EngramRequest::DocCommentList { doc_id } => {
@@ -1233,6 +1351,7 @@ impl EngramCore {
                     &[VaultPerm::Read, VaultPerm::Write],
                 )?;
                 let origin = self.origin_for(scope);
+                let prev_sidecar = self.doc_store.snapshot_sidecar(doc_id);
                 let comment = self
                     .doc_store
                     .add_comment(
@@ -1248,14 +1367,21 @@ impl EngramCore {
                         &allowed,
                     )
                     .map_err(|e| (e.code, e.message))?;
-                let _ = self.emit_event(EngramEvent::DocCommentAdded {
+                let resp = EngramResponse::DocComment {
                     comment: comment.clone(),
-                });
-                let resp = EngramResponse::DocComment { comment };
-                self.ledger
-                    .record(&self.state_dir, command_id, p_hash, resp.clone())
-                    .map_err(|e| (e.code, e.message))?;
-                Ok(resp)
+                };
+                match self.commit_events_and_ledger(
+                    command_id,
+                    p_hash,
+                    resp,
+                    vec![EngramEvent::DocCommentAdded { comment }],
+                ) {
+                    Ok(r) => Ok(r),
+                    Err(e) => {
+                        self.doc_store.restore_sidecar(doc_id, prev_sidecar);
+                        Err(e)
+                    }
+                }
             }
 
             EngramRequest::DocCommentResolve {
@@ -1714,28 +1840,55 @@ impl EngramCore {
                     },
                     content: new_content,
                 };
+                let prev_old = old_mem.clone();
                 let saved_old = self
                     .mind_store
                     .put(old_mem)
                     .map_err(|e| (e.code, e.message))?;
-                let saved = self
-                    .mind_store
-                    .put(new_mem)
-                    .map_err(|e| (e.code, e.message))?;
-                self.index_mgr.invalidate(saved.meta.vault_id);
-                let _ = self.emit_event(EngramEvent::MemoryForgotten {
-                    id: old_id,
-                    mind: saved_old.meta.mind,
-                });
+                let saved = match self.mind_store.put(new_mem) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = self.mind_store.restore_exact(
+                            Some(prev_old),
+                            saved_old.meta.vault_id,
+                            old_id,
+                        );
+                        return Err((e.code, e.message));
+                    }
+                };
                 let wire = saved.to_wire();
-                let _ = self.emit_event(EngramEvent::MemoryUpdated {
+                let resp = EngramResponse::Memory {
                     memory: wire.clone(),
-                });
-                let resp = EngramResponse::Memory { memory: wire };
-                self.ledger
-                    .record(&self.state_dir, command_id, p_hash, resp.clone())
-                    .map_err(|e| (e.code, e.message))?;
-                Ok(resp)
+                };
+                match self.commit_events_and_ledger(
+                    command_id,
+                    p_hash,
+                    resp,
+                    vec![
+                        EngramEvent::MemoryForgotten {
+                            id: old_id,
+                            mind: saved_old.meta.mind,
+                        },
+                        EngramEvent::MemoryUpdated { memory: wire },
+                    ],
+                ) {
+                    Ok(r) => {
+                        self.index_mgr.invalidate(saved.meta.vault_id);
+                        Ok(r)
+                    }
+                    Err(e) => {
+                        let _ =
+                            self.mind_store
+                                .restore_exact(None, saved.meta.vault_id, saved.meta.id);
+                        let _ = self.mind_store.restore_exact(
+                            Some(prev_old),
+                            saved_old.meta.vault_id,
+                            old_id,
+                        );
+                        self.index_mgr.invalidate(saved.meta.vault_id);
+                        Err(e)
+                    }
+                }
             }
 
             EngramRequest::SetMemoryPinned {
@@ -1757,18 +1910,30 @@ impl EngramCore {
                 if !scope.has_vault_perms(mem.meta.vault_id, &[VaultPerm::Write]) {
                     return Err((ErrorCode::NotFound, "memory not found".to_owned()));
                 }
+                let prev_mem = mem.clone();
                 mem.meta.pinned = pinned;
                 mem.meta.revision = mem.meta.revision.saturating_add(1);
                 let saved = self.mind_store.put(mem).map_err(|e| (e.code, e.message))?;
                 let wire = saved.to_wire();
-                let _ = self.emit_event(EngramEvent::MemoryUpdated {
+                let resp = EngramResponse::Memory {
                     memory: wire.clone(),
-                });
-                let resp = EngramResponse::Memory { memory: wire };
-                self.ledger
-                    .record(&self.state_dir, command_id, p_hash, resp.clone())
-                    .map_err(|e| (e.code, e.message))?;
-                Ok(resp)
+                };
+                match self.commit_events_and_ledger(
+                    command_id,
+                    p_hash,
+                    resp,
+                    vec![EngramEvent::MemoryUpdated { memory: wire }],
+                ) {
+                    Ok(r) => Ok(r),
+                    Err(e) => {
+                        let _ = self.mind_store.restore_exact(
+                            Some(prev_mem),
+                            saved.meta.vault_id,
+                            saved.meta.id,
+                        );
+                        Err(e)
+                    }
+                }
             }
 
             EngramRequest::ForgetMemory { command_id, id } => {
@@ -1786,19 +1951,30 @@ impl EngramCore {
                 if !scope.has_vault_perms(mem.meta.vault_id, &[VaultPerm::Write]) {
                     return Err((ErrorCode::NotFound, "memory not found".to_owned()));
                 }
+                let prev_mem = mem.clone();
                 self.mind_store
                     .forget(mem.meta.vault_id, id)
                     .map_err(|e| (e.code, e.message))?;
-                self.index_mgr.invalidate(mem.meta.vault_id);
-                let _ = self.emit_event(EngramEvent::MemoryForgotten {
-                    id,
-                    mind: mem.meta.mind,
-                });
                 let resp = EngramResponse::Forgotten { id };
-                self.ledger
-                    .record(&self.state_dir, command_id, p_hash, resp.clone())
-                    .map_err(|e| (e.code, e.message))?;
-                Ok(resp)
+                match self.commit_events_and_ledger(
+                    command_id,
+                    p_hash,
+                    resp,
+                    vec![EngramEvent::MemoryForgotten {
+                        id,
+                        mind: mem.meta.mind,
+                    }],
+                ) {
+                    Ok(r) => {
+                        self.index_mgr.invalidate(mem.meta.vault_id);
+                        Ok(r)
+                    }
+                    Err(e) => {
+                        self.mind_store.restore_forgotten(prev_mem);
+                        self.index_mgr.invalidate(mem.meta.vault_id);
+                        Err(e)
+                    }
+                }
             }
 
             EngramRequest::RecordSpacedUse { command_id, ids } => {
@@ -1811,6 +1987,8 @@ impl EngramCore {
                     return Ok(cached);
                 }
                 let mut count = 0u32;
+                let mut prevs = Vec::new();
+                let mut events = Vec::new();
                 for id in ids {
                     let Some(mut mem) = self.mind_store.find_by_id(id).cloned() else {
                         continue;
@@ -1818,6 +1996,7 @@ impl EngramCore {
                     if !scope.has_vault_perms(mem.meta.vault_id, &[VaultPerm::Write]) {
                         continue;
                     }
+                    let prev_mem = mem.clone();
                     mem.meta.use_count = mem.meta.use_count.saturating_add(1);
                     mem.meta.last_used_active_day = self
                         .mind_store
@@ -1831,17 +2010,21 @@ impl EngramCore {
                     }
                     mem.meta.revision = mem.meta.revision.saturating_add(1);
                     if let Ok(saved) = self.mind_store.put(mem) {
-                        let _ = self.emit_event(EngramEvent::MemoryUpdated {
+                        prevs.push((saved.meta.vault_id, saved.meta.id, Some(prev_mem)));
+                        events.push(EngramEvent::MemoryUpdated {
                             memory: saved.to_wire(),
                         });
                         count = count.saturating_add(1);
                     }
                 }
                 let resp = EngramResponse::SpacedUseRecorded { count };
-                self.ledger
-                    .record(&self.state_dir, command_id, p_hash, resp.clone())
-                    .map_err(|e| (e.code, e.message))?;
-                Ok(resp)
+                match self.commit_events_and_ledger(command_id, p_hash, resp, events) {
+                    Ok(r) => Ok(r),
+                    Err(e) => {
+                        self.mind_store.restore_batch(prevs);
+                        Err(e)
+                    }
+                }
             }
 
             EngramRequest::Prime(prime_req) => {
@@ -2008,14 +2191,32 @@ impl EngramCore {
                 {
                     return Ok(cached);
                 }
-                let _ = self.dream_mind(&mind).map_err(|e| (e.code, e.message))?;
+                let scoped: Vec<StoredMemory> = self
+                    .mind_store
+                    .all_memories()
+                    .filter(|m| m.meta.mind == mind)
+                    .cloned()
+                    .collect();
+                let ev_ckpt = self.event_log.checkpoint();
+                let (_count, emitted, written) = self
+                    .apply_dream_staged(&scoped)
+                    .map_err(|e| (e.code, e.message))?;
                 let resp = EngramResponse::DreamScheduled {
                     mind,
                     completed_at: now_timestamp(),
                 };
-                self.ledger
-                    .record(&self.state_dir, command_id, p_hash, resp.clone())
-                    .map_err(|e| (e.code, e.message))?;
+                if let Err(e) =
+                    self.ledger
+                        .record(&self.state_dir, command_id, p_hash, resp.clone())
+                {
+                    let _ = self.event_log.rollback_to(ev_ckpt);
+                    for (rvid, rmid) in written.into_iter().rev() {
+                        let _ = self.mind_store.restore_exact(None, rvid, rmid);
+                        self.index_mgr.invalidate(rvid);
+                    }
+                    return Err((e.code, e.message));
+                }
+                self.publish_events(&emitted);
                 Ok(resp)
             }
 

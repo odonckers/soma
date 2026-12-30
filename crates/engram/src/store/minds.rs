@@ -440,6 +440,17 @@ impl MindStore {
         }
     }
 
+    /// Restores a forgotten memory back to active storage and removes its tombstone file.
+    pub fn restore_forgotten(&mut self, prev: StoredMemory) {
+        let vid = prev.meta.vault_id;
+        let mid = prev.meta.id;
+        let _ = self.put(prev);
+        let tomb = self.forgotten_path(vid, mid);
+        if tomb.is_file() {
+            let _ = fs::remove_file(tomb);
+        }
+    }
+
     /// Moves a memory record to `forgotten/` tombstone directory.
     pub fn forget(&mut self, vault_id: VaultId, memory_id: MemoryId) -> Result<(), StoreError> {
         let Some(mut mem) = self.memories.remove(&(vault_id, memory_id)) else {

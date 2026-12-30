@@ -24,10 +24,13 @@ use crate::config::{EngramConfig, VaultConfig, sha256_hex};
 use crate::store::{StoreError, write_atomic_0600};
 use crate::time::{now_timestamp, system_time_to_timestamp};
 
-/// Safely unlinks a regular file inside `root` without following symlinks.
-fn remove_confined_mount_file(
+/// Safely unlinks a regular file inside `root` without following symlinks,
+/// and only if the target's `(dev, ino)` still matches the file we created.
+fn remove_confined_mount_file_if_inode(
     root: &Path,
     relative_path: &RelativeDocPath,
+    expected_dev: u64,
+    expected_ino: u64,
 ) -> Result<(), StoreError> {
     let mut cur_dir = rustix::fs::open(
         root,
@@ -49,6 +52,12 @@ fn remove_confined_mount_file(
         .map_err(|e| StoreError::new(ErrorCode::NotFound, format!("dir segment escaped: {e}")))?;
     }
     let leaf = segments[segments.len() - 1];
+    let st = rustix::fs::statat(&cur_dir, leaf, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|e| StoreError::new(ErrorCode::NotFound, format!("stat failed: {e}")))?;
+    #[allow(clippy::unnecessary_cast, clippy::cast_sign_loss)]
+    if (st.st_dev as u64) != expected_dev || (st.st_ino as u64) != expected_ino {
+        return Ok(());
+    }
     rustix::fs::unlinkat(&cur_dir, leaf, rustix::fs::AtFlags::empty())
         .map_err(|e| StoreError::new(ErrorCode::Internal, format!("unlink failed: {e}")))
 }
@@ -250,6 +259,19 @@ pub struct StoredWorkspaceDoc {
 struct WorkspaceDocDb {
     folders: BTreeMap<FolderId, DocFolder>,
     docs: BTreeMap<DocId, StoredWorkspaceDoc>,
+}
+
+/// Snapshot of `DocStore` database state for transactional rollback.
+#[derive(Debug, Clone)]
+pub struct DocDbSnapshot(WorkspaceDocDb);
+
+/// Snapshot of a mounted file created by `create_doc_tracked`.
+#[derive(Debug, Clone)]
+pub struct CreatedDocGuard {
+    pub scope: DocumentScope,
+    pub doc_id: DocId,
+    pub created_inode: Option<(u64, u64)>,
+    pub prev_sidecar: Option<Vec<u8>>,
 }
 
 /// Manages mounted Markdown directories and workspace-specific documents.
@@ -496,16 +518,43 @@ impl DocStore {
         self.db.folders.get(&folder_id).map(|f| f.workspace_id)
     }
 
-    /// Removes a newly created mounted or workspace document and its sidecar during rollback.
-    pub fn rollback_created_doc(
-        &mut self,
-        cfg: &EngramConfig,
-        scope: &DocumentScope,
-        doc_id: DocId,
-    ) {
-        match scope {
+    /// Captures an in-memory snapshot of `workspace_docs.json` state for rollback.
+    pub fn snapshot_db(&self) -> DocDbSnapshot {
+        DocDbSnapshot(self.db.clone())
+    }
+
+    /// Restores `workspace_docs.json` state from a prior snapshot.
+    pub fn restore_db(&mut self, snap: DocDbSnapshot) {
+        self.db = snap.0;
+        let _ = self.save_db();
+    }
+
+    /// Captures the raw bytes of a document's sidecar JSON, if present.
+    pub fn snapshot_sidecar(&self, doc_id: DocId) -> Option<Vec<u8>> {
+        fs::read(self.sidecar_path(doc_id)).ok()
+    }
+
+    /// Restores a document's sidecar JSON from prior raw bytes (or removes it if `None`).
+    pub fn restore_sidecar(&self, doc_id: DocId, prev: Option<Vec<u8>>) {
+        let path = self.sidecar_path(doc_id);
+        match prev {
+            Some(bytes) => {
+                let _ = write_atomic_0600(&path, &bytes);
+            }
+            None => {
+                if path.is_file() {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+    }
+
+    /// Removes a newly created mounted or workspace document and restores its prior sidecar.
+    /// For mounted files, only unlinks the path if its `(dev, ino)` still matches the file we created.
+    pub fn rollback_created_doc(&mut self, cfg: &EngramConfig, guard: CreatedDocGuard) {
+        match &guard.scope {
             DocumentScope::Workspace { .. } => {
-                if self.db.docs.remove(&doc_id).is_some() {
+                if self.db.docs.remove(&guard.doc_id).is_some() {
                     let _ = self.save_db();
                 }
             }
@@ -513,15 +562,14 @@ impl DocStore {
                 mount_id,
                 relative_path,
             } => {
-                if let Some((_, _, root)) = Self::find_mount_vault(cfg, *mount_id) {
-                    let _ = remove_confined_mount_file(root, relative_path);
+                if let Some((dev, ino)) = guard.created_inode
+                    && let Some((_, _, root)) = Self::find_mount_vault(cfg, *mount_id)
+                {
+                    let _ = remove_confined_mount_file_if_inode(root, relative_path, dev, ino);
                 }
             }
         }
-        let sidecar = self.sidecar_path(doc_id);
-        if sidecar.is_file() {
-            let _ = fs::remove_file(sidecar);
-        }
+        self.restore_sidecar(guard.doc_id, guard.prev_sidecar);
     }
 
     /// Returns true if `doc_id` is a workspace document visible to `(caller_principal, viewers)`.
@@ -722,13 +770,14 @@ impl DocStore {
         Err(StoreError::new(ErrorCode::NotFound, "document not found"))
     }
 
-    /// Creates a new document in either a writable `mounted_dir` or `workspace_docs`.
+    /// Creates a new document and returns a [`CreatedDocGuard`] carrying the created inode
+    /// and prior sidecar bytes so callers can roll back safely without clobbering concurrent edits.
     #[allow(
         clippy::too_many_arguments,
         clippy::too_many_lines,
         clippy::needless_pass_by_value
     )]
-    pub fn create_doc(
+    pub fn create_doc_tracked(
         &mut self,
         cfg: &EngramConfig,
         scope: DocumentScope,
@@ -739,7 +788,7 @@ impl DocStore {
         active_workspace: Option<WorkspaceId>,
         writable_mounts: &BTreeSet<MountId>,
         allowed_mounts: &BTreeSet<MountId>,
-    ) -> Result<DocRecord, StoreError> {
+    ) -> Result<(DocRecord, CreatedDocGuard), StoreError> {
         let now = now_timestamp();
         let sha = sha256_hex(markdown_body.as_bytes());
         match scope {
@@ -760,15 +809,25 @@ impl DocStore {
                 }
                 let mut f =
                     open_confined_mount_path_inner(root, relative_path, false, true, true, true)?;
+                let meta = f.metadata().map_err(|e| {
+                    StoreError::new(ErrorCode::Internal, format!("stat failed: {e}"))
+                })?;
+                let created_inode = (meta.dev(), meta.ino());
                 if let Err(e) = f
                     .set_len(0)
                     .and_then(|()| f.write_all(markdown_body.as_bytes()))
                     .and_then(|()| f.sync_all())
                 {
-                    let _ = remove_confined_mount_file(root, relative_path);
+                    let _ = remove_confined_mount_file_if_inode(
+                        root,
+                        relative_path,
+                        created_inode.0,
+                        created_inode.1,
+                    );
                     return Err(StoreError::new(ErrorCode::Internal, e.to_string()));
                 }
                 let doc_id = mounted_doc_id(mount_id, relative_path);
+                let prev_sidecar = self.snapshot_sidecar(doc_id);
                 let mut sidecar = self.load_sidecar(doc_id);
                 let next_rev = sidecar
                     .revisions
@@ -798,10 +857,24 @@ impl DocStore {
                     front_matter,
                 });
                 if let Err(e) = self.save_sidecar(doc_id, &sidecar) {
-                    let _ = remove_confined_mount_file(root, relative_path);
+                    let _ = remove_confined_mount_file_if_inode(
+                        root,
+                        relative_path,
+                        created_inode.0,
+                        created_inode.1,
+                    );
+                    self.restore_sidecar(doc_id, prev_sidecar);
                     return Err(e);
                 }
-                Ok(record)
+                Ok((
+                    record,
+                    CreatedDocGuard {
+                        scope,
+                        doc_id,
+                        created_inode: Some(created_inode),
+                        prev_sidecar,
+                    },
+                ))
             }
             DocumentScope::Workspace {
                 workspace_id,
@@ -821,6 +894,7 @@ impl DocStore {
                     return Err(StoreError::new(ErrorCode::NotFound, "folder not found"));
                 }
                 let doc_id = DocId::from_uuid(Uuid::now_v7());
+                let prev_sidecar = self.snapshot_sidecar(doc_id);
                 let record = DocRecord {
                     doc_id,
                     scope: scope.clone(),
@@ -859,15 +933,48 @@ impl DocStore {
                 );
                 if let Err(e) = self.save_db() {
                     self.db.docs.remove(&doc_id);
-                    let sidecar_p = self.sidecar_path(doc_id);
-                    if sidecar_p.is_file() {
-                        let _ = fs::remove_file(sidecar_p);
-                    }
+                    self.restore_sidecar(doc_id, prev_sidecar);
                     return Err(e);
                 }
-                Ok(record)
+                Ok((
+                    record,
+                    CreatedDocGuard {
+                        scope,
+                        doc_id,
+                        created_inode: None,
+                        prev_sidecar,
+                    },
+                ))
             }
         }
+    }
+
+    /// Creates a new document in either a writable `mounted_dir` or `workspace_docs`.
+    #[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
+    pub fn create_doc(
+        &mut self,
+        cfg: &EngramConfig,
+        scope: DocumentScope,
+        title: String,
+        markdown_body: String,
+        front_matter: BTreeMap<String, String>,
+        caller_principal: &str,
+        active_workspace: Option<WorkspaceId>,
+        writable_mounts: &BTreeSet<MountId>,
+        allowed_mounts: &BTreeSet<MountId>,
+    ) -> Result<DocRecord, StoreError> {
+        self.create_doc_tracked(
+            cfg,
+            scope,
+            title,
+            markdown_body,
+            front_matter,
+            caller_principal,
+            active_workspace,
+            writable_mounts,
+            allowed_mounts,
+        )
+        .map(|(rec, _)| rec)
     }
 
     /// Replaces the full body/title of an existing document with optimistic `base_revision`.
@@ -959,11 +1066,7 @@ impl DocStore {
             updated_by: caller_principal.to_owned(),
         };
 
-        if let Some(ws_doc) = self.db.docs.get_mut(&doc_id) {
-            ws_doc.record = updated.clone();
-            self.save_db()?;
-        }
-
+        let prev_sidecar = self.snapshot_sidecar(doc_id);
         let mut sidecar = self.load_sidecar(doc_id);
         sidecar.revisions.push(StoredDocRevision {
             entry: DocRevisionEntry {
@@ -978,6 +1081,18 @@ impl DocStore {
             front_matter,
         });
         self.save_sidecar(doc_id, &sidecar)?;
+
+        if let Some(ws_doc) = self.db.docs.get_mut(&doc_id) {
+            let prev_record = ws_doc.record.clone();
+            ws_doc.record = updated.clone();
+            if let Err(e) = self.save_db() {
+                if let Some(slot) = self.db.docs.get_mut(&doc_id) {
+                    slot.record = prev_record;
+                }
+                self.restore_sidecar(doc_id, prev_sidecar);
+                return Err(e);
+            }
+        }
         Ok(updated)
     }
 
