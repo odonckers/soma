@@ -128,6 +128,7 @@ impl SomaDesktopApp {
     fn submit_create_issue(&mut self) {
         let title = self.state.create_issue_title.trim().to_owned();
         let Some(project_id) = self.state.create_issue_project_id else {
+            self.state.status_banner = Some("Select a project before creating.".to_owned());
             return;
         };
         if title.is_empty() {
@@ -189,6 +190,9 @@ impl SomaDesktopApp {
                 if let Destination::Project(pid) = dest
                     && let Some(proj) = self.state.projects.iter().find(|p| p.project_id == pid)
                 {
+                    if self.state.active_workspace_id != Some(proj.workspace_id) {
+                        self.state.selected_doc_id = None;
+                    }
                     self.state.active_workspace_id = Some(proj.workspace_id);
                 }
                 self.state.destination = dest;
@@ -203,6 +207,9 @@ impl SomaDesktopApp {
                     .iter()
                     .find(|p| p.project_id == project_id)
                 {
+                    if self.state.active_workspace_id != Some(proj.workspace_id) {
+                        self.state.selected_doc_id = None;
+                    }
                     self.state.active_workspace_id = Some(proj.workspace_id);
                 }
                 self.state.destination = Destination::Project(project_id);
@@ -1124,9 +1131,23 @@ impl SomaDesktopApp {
                 "c" if !chat_visible && !event.is_held => {
                     self.state.show_create_issue = true;
                     self.state.create_issue_title.clear();
-                    self.state.create_issue_project_id = match self.state.destination {
-                        Destination::Project(pid) => Some(pid),
-                        _ => self.state.projects.first().map(|p| p.project_id),
+                    self.state.create_issue_project_id = if let Destination::Project(pid) =
+                        self.state.destination
+                    {
+                        Some(pid)
+                    } else {
+                        let active_ws = self.state.active_workspace_id;
+                        let matching: Vec<_> = self
+                            .state
+                            .projects
+                            .iter()
+                            .filter(|p| active_ws.is_none() || Some(p.workspace_id) == active_ws)
+                            .collect();
+                        if matching.len() == 1 {
+                            Some(matching[0].project_id)
+                        } else {
+                            None
+                        }
                     };
                     cx.notify();
                 }
@@ -1547,6 +1568,9 @@ impl SomaDesktopApp {
                     cx.listener(move |this, _, _, cx| {
                         this.close_detail_and_unsubscribe();
                         this.state.approval_review.dismiss();
+                        if this.state.active_workspace_id != Some(ws_id) {
+                            this.state.selected_doc_id = None;
+                        }
                         this.state.active_workspace_id = Some(ws_id);
                         this.state.destination = Destination::Project(pid);
                         this.state.focused_board_list = false;
@@ -1616,12 +1640,20 @@ impl SomaDesktopApp {
         }
 
         if self.state.show_create_issue {
+            let active_ws = self.state.active_workspace_id;
+            let ws_projects: Vec<_> = self
+                .state
+                .projects
+                .iter()
+                .filter(|pr| active_ws.is_none() || Some(pr.workspace_id) == active_ws)
+                .map(|pr| (pr.project_id, format!("# {} ({})", pr.name, pr.key_prefix)))
+                .collect();
             let bound_label = self
                 .state
                 .create_issue_project_id
                 .and_then(|pid| self.state.projects.iter().find(|pr| pr.project_id == pid))
                 .map_or_else(
-                    || "(no project)".to_owned(),
+                    || "(select project)".to_owned(),
                     |pr| format!("# {} ({})", pr.name, pr.key_prefix),
                 );
             let title_text = if self.state.create_issue_title.is_empty() {
@@ -1629,45 +1661,63 @@ impl SomaDesktopApp {
             } else {
                 self.state.create_issue_title.clone()
             };
-            container = container.child(
-                div()
-                    .p(px(SPACE_12))
-                    .rounded(px(CONTROL_RADIUS_PT))
-                    .bg(color(p.panel))
-                    .border_1()
-                    .border_color(color(p.focus_ring))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
-                            .text_color(color(p.text))
-                            .child(format!("New issue in {bound_label}: {title_text}")),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(SPACE_8))
-                            .child(
-                                toolbar_button("create-cancel", "Cancel (Esc)", p, scale).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.state.show_create_issue = false;
-                                        this.state.create_issue_title.clear();
-                                        this.state.create_issue_project_id = None;
-                                        cx.notify();
-                                    }),
+            let mut banner = div()
+                .p(px(SPACE_12))
+                .rounded(px(CONTROL_RADIUS_PT))
+                .bg(color(p.panel))
+                .border_1()
+                .border_color(color(p.focus_ring))
+                .flex()
+                .flex_col()
+                .gap(px(SPACE_8))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
+                                .text_color(color(p.text))
+                                .child(format!("New issue in {bound_label}: {title_text}")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(SPACE_8))
+                                .child(
+                                    toolbar_button("create-cancel", "Cancel (Esc)", p, scale)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.state.show_create_issue = false;
+                                            this.state.create_issue_title.clear();
+                                            this.state.create_issue_project_id = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    toolbar_button("create-submit", "Create (Return)", p, scale)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.submit_create_issue();
+                                            cx.notify();
+                                        })),
                                 ),
-                            )
-                            .child(
-                                toolbar_button("create-submit", "Create (Return)", p, scale)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.submit_create_issue();
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            );
+                        ),
+                );
+            if ws_projects.len() > 1 || self.state.create_issue_project_id.is_none() {
+                let mut chips = div().flex().gap(px(SPACE_4)).items_center();
+                for (pid, label) in ws_projects {
+                    let selected = self.state.create_issue_project_id == Some(pid);
+                    chips = chips.child(
+                        tab_chip(format!("create-proj-{pid}"), &label, selected, p, scale)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.state.create_issue_project_id = Some(pid);
+                                cx.notify();
+                            })),
+                    );
+                }
+                banner = banner.child(chips);
+            }
+            container = container.child(banner);
         }
 
         if let Some((issue_id, base_revision, from_status)) = self.state.move_picker.clone() {
@@ -2715,12 +2765,13 @@ impl SomaDesktopApp {
             .state
             .docs
             .iter()
-            .filter(|d| {
-                matches!(
-                    (self.state.docs_root, &d.scope),
-                    (DocsRoot::MountedDirs, DocumentScope::Mounted { .. })
-                        | (DocsRoot::WorkspaceDocs, DocumentScope::Workspace { .. })
-                )
+            .filter(|d| match (self.state.docs_root, &d.scope) {
+                (DocsRoot::MountedDirs, DocumentScope::Mounted { .. }) => true,
+                (DocsRoot::WorkspaceDocs, DocumentScope::Workspace { workspace_id, .. }) => {
+                    self.state.active_workspace_id.is_none()
+                        || self.state.active_workspace_id == Some(*workspace_id)
+                }
+                _ => false,
             })
             .collect();
 
@@ -3726,8 +3777,9 @@ impl SomaDesktopApp {
             SettingsSection::Workspace => {
                 let ws_name = self
                     .state
-                    .workspaces
-                    .first()
+                    .active_workspace_id
+                    .and_then(|wid| self.state.workspaces.iter().find(|w| w.workspace_id == wid))
+                    .or_else(|| self.state.workspaces.first())
                     .map_or("Default", |w| w.display_name.as_str());
                 root = root.child(info_card(
                     "Active Workspace",

@@ -1311,6 +1311,13 @@ impl DesktopState {
                 ));
             }
             for doc in &self.docs {
+                if let synapse::visibility::DocumentScope::Workspace { workspace_id, .. } =
+                    &doc.scope
+                    && self.active_workspace_id.is_some()
+                    && self.active_workspace_id != Some(*workspace_id)
+                {
+                    continue;
+                }
                 let title_low = doc.title.to_ascii_lowercase();
                 let rank = if title_low == q {
                     0

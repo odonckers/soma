@@ -391,11 +391,27 @@ async fn fetch_and_send_snapshot(
 
     let (mounts, docs, engram_available, engram_note) = match conn.gateway_list_mounts().await {
         Ok(m) => {
-            let ws_id = workspaces.first().map(|w| w.workspace_id);
-            let docs = conn
-                .gateway_list_docs(ws_id, None, None, None)
-                .await
-                .unwrap_or_default();
+            let mut docs = Vec::new();
+            let mut seen_docs = std::collections::HashSet::new();
+            if workspaces.is_empty() {
+                docs = conn
+                    .gateway_list_docs(None, None, None, None)
+                    .await
+                    .unwrap_or_default();
+            } else {
+                for ws in &workspaces {
+                    if let Ok(list) = conn
+                        .gateway_list_docs(Some(ws.workspace_id), None, None, None)
+                        .await
+                    {
+                        for doc in list {
+                            if seen_docs.insert(doc.doc_id) {
+                                docs.push(doc);
+                            }
+                        }
+                    }
+                }
+            }
             (
                 m.into_iter().map(|id| id.to_string()).collect(),
                 docs,
@@ -849,11 +865,32 @@ async fn sync_and_stream(
                         let (mounts, docs, engram_available, engram_note) =
                             match conn.gateway_list_mounts().await {
                                 Ok(m) => {
-                                    let ws_id = workspaces.first().map(|w| w.workspace_id);
-                                    let docs = conn
-                                        .gateway_list_docs(ws_id, None, None, None)
-                                        .await
-                                        .unwrap_or_default();
+                                    let mut docs = Vec::new();
+                                    let mut seen_docs = std::collections::HashSet::new();
+                                    if workspaces.is_empty() {
+                                        docs = conn
+                                            .gateway_list_docs(None, None, None, None)
+                                            .await
+                                            .unwrap_or_default();
+                                    } else {
+                                        for ws in &workspaces {
+                                            if let Ok(list) = conn
+                                                .gateway_list_docs(
+                                                    Some(ws.workspace_id),
+                                                    None,
+                                                    None,
+                                                    None,
+                                                )
+                                                .await
+                                            {
+                                                for doc in list {
+                                                    if seen_docs.insert(doc.doc_id) {
+                                                        docs.push(doc);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                     (
                                         m.into_iter().map(|id| id.to_string()).collect(),
                                         docs,
