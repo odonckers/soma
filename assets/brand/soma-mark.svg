@@ -1,34 +1,34 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1000 1000">
-  <title>Living Soma — Midnight mark</title>
+  <title>Living Soma — Canopy mark</title>
   <defs>
     <linearGradient id="cell" x1="22%" y1="0%" x2="72%" y2="100%">
-      <stop offset="0.000" stop-color="#948aff" />
-      <stop offset="0.333" stop-color="#6554ff" />
-      <stop offset="0.667" stop-color="#4831b9" />
-      <stop offset="1.000" stop-color="#312573" />
+      <stop offset="0.000" stop-color="#b6ffba" />
+      <stop offset="0.333" stop-color="#40da9d" />
+      <stop offset="0.667" stop-color="#009682" />
+      <stop offset="1.000" stop-color="#006353" />
     </linearGradient>
     <linearGradient id="rim" x1="22%" y1="0%" x2="72%" y2="100%">
-      <stop offset="0.000" stop-color="#c6faff" />
-      <stop offset="0.333" stop-color="#83a1ff" />
-      <stop offset="0.667" stop-color="#8563ff" />
-      <stop offset="1.000" stop-color="#6143df" />
+      <stop offset="0.000" stop-color="#e4ffdb" />
+      <stop offset="0.333" stop-color="#91ffb5" />
+      <stop offset="0.667" stop-color="#3be4bc" />
+      <stop offset="1.000" stop-color="#00a790" />
     </linearGradient>
     <linearGradient id="cup" x1="22%" y1="0%" x2="72%" y2="100%">
-      <stop offset="0.000" stop-color="#191757" />
-      <stop offset="0.500" stop-color="#20368b" />
-      <stop offset="1.000" stop-color="#75efff" />
+      <stop offset="0.000" stop-color="#014646" />
+      <stop offset="0.500" stop-color="#008a79" />
+      <stop offset="1.000" stop-color="#7cfad2" />
     </linearGradient>
     <linearGradient id="wave" x1="22%" y1="0%" x2="72%" y2="100%">
-      <stop offset="0.000" stop-color="#a1caff" />
-      <stop offset="0.333" stop-color="#807cff" />
-      <stop offset="0.667" stop-color="#6452ff" />
-      <stop offset="1.000" stop-color="#4542ca" />
+      <stop offset="0.000" stop-color="#ccffaf" />
+      <stop offset="0.333" stop-color="#83f59f" />
+      <stop offset="0.667" stop-color="#22cc9b" />
+      <stop offset="1.000" stop-color="#008589" />
     </linearGradient>
     <radialGradient id="pearl" cx="34%" cy="24%" r="80%">
-      <stop offset="0.000" stop-color="#efffff" />
-      <stop offset="0.333" stop-color="#9afffb" />
-      <stop offset="0.667" stop-color="#27eddd" />
-      <stop offset="1.000" stop-color="#00a5ca" />
+      <stop offset="0.000" stop-color="#f6ffff" />
+      <stop offset="0.333" stop-color="#bffff6" />
+      <stop offset="0.667" stop-color="#64ffe7" />
+      <stop offset="1.000" stop-color="#24cfcb" />
     </radialGradient>
   </defs>
   <g id="living-soma">

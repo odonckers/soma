@@ -20,11 +20,11 @@ Soma feels like a first-party native tool built for focused, long-running multi-
 
 ## 2. Brand & Logo System
 
-<img src="docs/design/assets/brand/soma-app-icon-1024.png" alt="Three violet folds around a teal nucleus on midnight blue" width="192" />
+<img src="docs/design/assets/brand/soma-app-icon-1024.png" alt="Three green folds around a mint nucleus on deep pine" width="192" />
 
 **Living Soma** takes its shape from a cell body. Three uneven folds draw the eye toward one nucleus, much as Soma brings together signals from agents, shared memory and other nodes. The asymmetry gives the mark a direction. In one color, the opening carries the nucleus through to the smallest sizes.
 
-**Midnight** pairs violet folds (`#6554FF`) with a luminous teal core (`#27EDDD`) on deep blue (`#161834`). These are reference colors from the artwork. Keep the gradients in the SVGs and use the interface tokens below for controls and status.
+**Canopy** is the default for the brand mark and app icon. Green folds (`#40DA9D`) surround a luminous mint core (`#64FFE7`) on deep pine (`#063F38`). These are reference colors from the artwork. Keep the gradients in the SVGs and use the interface tokens below for controls and status.
 
 ### Choose the artwork
 
@@ -37,6 +37,20 @@ Soma feels like a first-party native tool built for focused, long-running multi-
 Keep the square artboard intact. For standalone marks, leave another **one eighth of the SVG width** clear on each side, or 4 px around a 32 px asset. In system slots, use the platform’s own padding. Preserve the upright silhouette and open template center. Avoid stretching, outlining, extra glow and baked-in rounded corners. Use a contrasting template over busy surfaces or wherever the symbol communicates a required action.
 
 [Compare the rendered sizes](docs/design/assets/brand/soma-logo-contact-sheet.png) or [inspect the full 1024 px icon](docs/design/assets/brand/soma-app-icon-1024.png). The 16 px color sample shows the limit of the detail. Prefer the template there.
+
+### App icon choices
+
+Desktop and iOS should offer these [five palettes](docs/design/assets/brand/soma-a-colorways.png) in the icon picker. A preference changes only the launcher icon. Keep the primary mark in Canopy and use the [same monochrome template](assets/brand/soma-monochrome.svg) for every menu bar.
+
+| Palette | Full-bleed 1024 × 1024 source |
+| --- | --- |
+| Canopy (default) | [`assets/brand/variants/soma-app-icon-canopy.svg`](assets/brand/variants/soma-app-icon-canopy.svg) |
+| Midnight | [`assets/brand/variants/soma-app-icon-midnight.svg`](assets/brand/variants/soma-app-icon-midnight.svg) |
+| Ember | [`assets/brand/variants/soma-app-icon-ember.svg`](assets/brand/variants/soma-app-icon-ember.svg) |
+| Porcelain | [`assets/brand/variants/soma-app-icon-porcelain.svg`](assets/brand/variants/soma-app-icon-porcelain.svg) |
+| Florid | [`assets/brand/variants/soma-app-icon-florid.svg`](assets/brand/variants/soma-app-icon-florid.svg) |
+
+Keep the Canopy source byte-identical to the default app icon. All five sources share the same geometry, transforms and named animation layers. Only the palette and accessible title vary.
 
 ### Living-cell motion
 

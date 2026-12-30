@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1000 1000">
+  <title>Soma — Living Soma — Canopy</title>
+  <defs>
+    <radialGradient id="ground" cx="42%" cy="23%" r="86%">
+      <stop offset="0.000" stop-color="#11645e" />
+      <stop offset="0.500" stop-color="#063f38" />
+      <stop offset="1.000" stop-color="#011f21" />
+    </radialGradient>
+    <linearGradient id="cell" x1="22%" y1="0%" x2="72%" y2="100%">
+      <stop offset="0.000" stop-color="#b6ffba" />
+      <stop offset="0.333" stop-color="#40da9d" />
+      <stop offset="0.667" stop-color="#009682" />
+      <stop offset="1.000" stop-color="#006353" />
+    </linearGradient>
+    <linearGradient id="rim" x1="22%" y1="0%" x2="72%" y2="100%">
+      <stop offset="0.000" stop-color="#e4ffdb" />
+      <stop offset="0.333" stop-color="#91ffb5" />
+      <stop offset="0.667" stop-color="#3be4bc" />
+      <stop offset="1.000" stop-color="#00a790" />
+    </linearGradient>
+    <linearGradient id="cup" x1="22%" y1="0%" x2="72%" y2="100%">
+      <stop offset="0.000" stop-color="#014646" />
+      <stop offset="0.500" stop-color="#008a79" />
+      <stop offset="1.000" stop-color="#7cfad2" />
+    </linearGradient>
+    <linearGradient id="wave" x1="22%" y1="0%" x2="72%" y2="100%">
+      <stop offset="0.000" stop-color="#ccffaf" />
+      <stop offset="0.333" stop-color="#83f59f" />
+      <stop offset="0.667" stop-color="#22cc9b" />
+      <stop offset="1.000" stop-color="#008589" />
+    </linearGradient>
+    <radialGradient id="pearl" cx="34%" cy="24%" r="80%">
+      <stop offset="0.000" stop-color="#f6ffff" />
+      <stop offset="0.333" stop-color="#bffff6" />
+      <stop offset="0.667" stop-color="#64ffe7" />
+      <stop offset="1.000" stop-color="#24cfcb" />
+    </radialGradient>
+    <filter id="lift" x="-50%" y="-50%" width="200%" height="200%" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="24" />
+    </filter>
+  </defs>
+  <rect width="1000" height="1000" fill="url(#ground)" id="background" />
+  <g transform="translate(95.00 95.00) scale(0.81)" id="living-soma">
+    <g filter="url(#lift)" transform="translate(0 30)" opacity=".36" id="shadow">
+      <path fill-rule="evenodd" d="M440 86 C585 10 600 254 779 325 C998 412 976 562 818 655 C660 749 709 983 493 894 C312 820 98 940 95 700 C92 522 270 176 440 86ZM650 515 a155 155 0 1 1 -310 0 a155 155 0 1 1 310 0Z" />
+    </g>
+    <g id="membrane">
+      <path d="M440 86 C585 10 600 254 779 325 C998 412 976 562 818 655 C660 749 709 983 493 894 C312 820 98 940 95 700 C92 522 270 176 440 86Z" fill="url(#cell)" />
+    </g>
+    <g id="folds">
+      <g id="fold-top">
+        <path d="M95 700 C92 522 270 176 440 86 C585 10 600 254 779 325 C920 381 952 457 917 543 C854 352 628 399 542 243 Q406 52 95 700Z" fill="url(#rim)" />
+      </g>
+      <g id="fold-left">
+        <path d="M440 86 C256 238 238 546 365 687 Q452 787 622 763 C398 899 118 813 147 568 Q225 262 440 86Z" fill="url(#wave)" />
+      </g>
+      <g id="fold-right">
+        <path d="M917 543 C784 454 783 693 610 732 Q769 621 704 440 Q671 348 542 243 C628 399 854 352 917 543Z" fill="url(#wave)" />
+      </g>
+    </g>
+    <g id="socket">
+      <circle cx="495" cy="515" r="201" fill="url(#cup)" />
+    </g>
+    <g id="nucleus">
+      <circle cx="495" cy="515" r="146" fill="url(#pearl)" />
+    </g>
+  </g>
+</svg>
