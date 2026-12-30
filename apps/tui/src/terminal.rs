@@ -20,13 +20,17 @@ impl TerminalGuard {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
         if let Err(err) = execute!(stdout, EnterAlternateScreen, EnableBracketedPaste) {
-            let _ = disable_raw_mode();
+            let _ = restore_stdout();
             return Err(err);
         }
         let backend = CrosstermBackend::new(stdout);
         match Terminal::new(backend) {
             Ok(mut terminal) => {
-                terminal.hide_cursor()?;
+                if let Err(err) = terminal.hide_cursor() {
+                    let _ = terminal.show_cursor();
+                    let _ = restore_stdout();
+                    return Err(err);
+                }
                 install_panic_hook();
                 Ok(Self {
                     terminal,
