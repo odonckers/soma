@@ -22,10 +22,11 @@ def _make_valid_repo(root: Path) -> None:
         "# ADRs\n\n## Active ADRs\n\n- [ADR-0001](0001-initial.md)\n\n"
         "## Superseded / Deprecated ADRs\n\nNone.\n",
     )
+    affects_block = "\n".join(f"  - {p}" for p in (".ael/system.k", *LIVING_SPECS))
     _write(
         root,
         "docs/adr/0001-initial.md",
-        """---
+        f"""---
 id: ADR-0001
 title: Initial Decision
 status: accepted # proposed | accepted | deprecated | superseded
@@ -33,11 +34,7 @@ date: 2026-12-30
 supersedes: []
 superseded_by: null
 affects:
-  - .ael/system.k
-  - docs/protocol/synapse.md
-  - docs/architecture/authorization.md
-  - docs/architecture/onboarding-discovery.md
-  - docs/design/soma-clients.md
+{affects_block}
 ---
 
 # ADR-0001: Initial Decision
@@ -102,6 +99,10 @@ class CheckDocsTests(unittest.TestCase):
             root = Path(tmp)
             _make_valid_repo(root)
             self.assertEqual(validate_repo(root), [])
+
+    def test_terminology_spec_registered_in_living_specs(self) -> None:
+        self.assertEqual(len(LIVING_SPECS), 5)
+        self.assertIn("docs/architecture/terminology.md", LIVING_SPECS)
 
     def test_missing_and_unknown_frontmatter_keys(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -201,10 +202,11 @@ D.
 E.
 """,
             )
+            affects_next = "\n".join(f"  - {p}" for p in (".ael/system.k", *LIVING_SPECS))
             _write(
                 root,
                 "docs/adr/0002-next.md",
-                """---
+                f"""---
 id: ADR-0002
 title: Next
 status: accepted
@@ -213,11 +215,7 @@ supersedes:
   - ADR-0001
 superseded_by: null
 affects:
-  - .ael/system.k
-  - docs/protocol/synapse.md
-  - docs/architecture/authorization.md
-  - docs/architecture/onboarding-discovery.md
-  - docs/design/soma-clients.md
+{affects_next}
 ---
 
 # ADR-0002: Next
@@ -370,10 +368,11 @@ D.
 E.
 """,
             )
+            affects_next = "\n".join(f"  - {p}" for p in (".ael/system.k", *LIVING_SPECS))
             _write(
                 root,
                 "docs/adr/0002-next.md",
-                """---
+                f"""---
 id: ADR-0002
 title: Next
 status: accepted
@@ -381,11 +380,7 @@ date: 2026-12-30
 supersedes: [ADR-0001]
 superseded_by: null
 affects:
-  - .ael/system.k
-  - docs/protocol/synapse.md
-  - docs/architecture/authorization.md
-  - docs/architecture/onboarding-discovery.md
-  - docs/design/soma-clients.md
+{affects_next}
 ---
 
 # ADR-0002: Next

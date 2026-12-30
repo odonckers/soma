@@ -5,8 +5,8 @@
 | **Spec ID** | `SOMA-SPEC-CLIENTS` |
 | **Version** | `1.0.0` |
 | **Status** | Living Specification |
-| **Governing ADRs** | [ADR-0003](../adr/0003-synapse-open-wire-protocol.md), [ADR-0004](../adr/0004-unified-soma-canonical-naming.md), [ADR-0005](../adr/0005-engram-dual-scope-documents-and-vaults.md), [ADR-0007](../adr/0007-apple-first-local-node-and-tailscale-networking.md), [ADR-0008](../adr/0008-cognitect-adrs-and-openid-living-specifications.md), [ADR-0009](../adr/0009-glass-box-xdg-and-zero-friction-ux.md), [ADR-0010](../adr/0010-interoperable-task-backends.md) |
-| **Normative References** | RFC 2119, RFC 8174, [`.ael/system.k`](../../.ael/system.k), [DESIGN.md](../../DESIGN.md), [synapse.md](../protocol/synapse.md), [authorization.md](../architecture/authorization.md), [onboarding-discovery.md](../architecture/onboarding-discovery.md) |
+| **Governing ADRs** | [ADR-0003](../adr/0003-synapse-open-wire-protocol.md), [ADR-0004](../adr/0004-unified-soma-canonical-naming.md), [ADR-0005](../adr/0005-engram-dual-scope-documents-and-vaults.md), [ADR-0007](../adr/0007-apple-first-local-node-and-tailscale-networking.md), [ADR-0008](../adr/0008-cognitect-adrs-and-openid-living-specifications.md), [ADR-0009](../adr/0009-glass-box-xdg-and-zero-friction-ux.md), [ADR-0010](../adr/0010-interoperable-task-backends.md), [ADR-0011](../adr/0011-shared-terminology-and-context-aware-glossaries.md) |
+| **Normative References** | RFC 2119, RFC 8174, [`.ael/system.k`](../../.ael/system.k), [DESIGN.md](../../DESIGN.md), [synapse.md](../protocol/synapse.md), [authorization.md](../architecture/authorization.md), [onboarding-discovery.md](../architecture/onboarding-discovery.md), [terminology.md](../architecture/terminology.md) |
 
 Canonical Phase 3 design and interaction contract for **Soma Desktop** (`apps/desktop`, Rust + GPUI desktop client / macOS `Soma.app`) and **Soma TUI** (`soma` / `apps/tui`, Rust + Ratatui terminal client) in **soma**.
 
@@ -498,7 +498,7 @@ Enforce human-only approval (`BotCapTier::Approve`). For memory/document promoti
 
 > *Proposal — no public Multica Workspace Docs or live co-editing screenshot.* Backed by **Engram** (`engram`) over Synapse (`engram-client`).
 
-Top-level destination placed immediately below `Chat`. Exposes three roots:
+Top-level destination placed immediately below `Chat`. Pins the built-in **Terminology** typed collection (`kind = "terminology"`, [terminology.md](../architecture/terminology.md) §6) at the top—filterable by `glossary_tier` (`All Admitted`, `Workspace`, `Circle / Org`, `Family`, `Personal`) and Vault, with provenance badges, shadowed-override disclosure, and a `Candidates` review badge for human approvers—above three document roots:
 1. **Always-accessible Mounts** (`mounted_dir`) — local/shared filesystem Markdown trees mounted across workspaces (`read_only` clamped when configured).
 2. **Workspace Docs** (`workspace_docs`) — hierarchical folders and versioned Markdown documents scoped strictly to the active `workspace_id`.
 3. **Only me** — private documents and owner/agent mind views (`agent_mind` / owner-private).
@@ -562,6 +562,7 @@ Clients never reach directly into daemon storage or infer permissions locally. *
 | Squads, agents, `.squad` packages, host availability, capabilities | `somad` over `synapse` | Display `Unknown (offline)` availability when heartbeat/capability data is absent |
 | Autopilot run history & webhook delivery replay | `somad` over `synapse` | Render read-only schedule summary with `History unavailable` if replay endpoints are missing |
 | Docs / Vaults (`mounted_dir`, `workspace_docs`, `--base-revision`, effective access, `VisibilityRevoked`) | `engram` over `synapse` | Flag `engram unavailable` inline on doc refs; keep `somad` Issues/Chat usable; purge cache on `VisibilityRevoked` |
+| Shared Terminology (`lookup_term`, `list_terminology`, `upsert_term`, capability `"engram_terminology_gateway"`) | `engram` via `somad` gateway over `synapse` | When capability `"engram_terminology_gateway"` is absent, hide or disable the pinned **Terminology** collection cleanly; on `VisibilityRevoked`, immediately purge cached definitions and drafts |
 | Circles, Peer Grants, Tailscale reachability | `somad` over `synapse` | Show read-only/unavailable indicator if introspection endpoint is missing; peer loss leaves local node usable |
 | External Trackers (`external_ref`, `bot_assignee`, `tracker_health`, `sync_project`, capability `"external_trackers"`) | `somad` over `synapse` | When capability `"external_trackers"` is absent or `tracker_binding` is `None`, render standard built-in Soma project/issue chrome with zero external badges or `Sync now` controls; never talk directly to GitHub/GitLab/Redmine from clients |
 

@@ -31,9 +31,10 @@ By default, **Soma Node** (`soma`) embeds and manages **Engram** (`engram`) for 
 
 ## Architecture Specifications
 
-- [Architecture Decision Records (ADRs)](docs/adr/README.md) — immutable Cognitect/Nygard decision records (`ADR-0001`–`ADR-0009`) governing the living specs and `.ael/system.k`.
+- [Architecture Decision Records (ADRs)](docs/adr/README.md) — immutable Cognitect/Nygard decision records (`ADR-0001`–`ADR-0011`) governing the living specs and `.ael/system.k`.
 - [Circles, Vaults & Federated Authorization Specification](docs/architecture/authorization.md) — unified Principal/Circle/Vault model, TOML schemas (Personal, Family, Organization), On-Behalf-Of (`actor ∩ delegator`) scope evaluation, write-back tainting, cross-stack peer grants, and `.ael/` security invariants.
 - [Onboarding, Memory Ownership & Authorized Bot Discovery Specification](docs/architecture/onboarding-discovery.md) — zero-friction personal startup, two-step ALPN invite acceptance, authorized bot/team/Space discovery, and Engram Vault ownership over Synapse.
+- [Shared Terminology & Context-Aware Glossaries Specification](docs/architecture/terminology.md) — typed `kind = "terminology"` Vault collection inside Engram, pre-resolution OBO precedence, `ENGRIDX1` auto-priming budget, Synapse RPCs, and poisoning defenses.
 
 ## Design Specifications
 

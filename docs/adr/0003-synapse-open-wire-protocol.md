@@ -8,6 +8,7 @@ superseded_by: null
 affects:
   - docs/protocol/synapse.md
   - docs/architecture/onboarding-discovery.md
+  - docs/architecture/terminology.md
   - docs/design/soma-clients.md
   - .ael/system.k
 ---

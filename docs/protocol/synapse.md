@@ -5,8 +5,8 @@
 | **Spec ID** | `SOMA-SPEC-SYNAPSE` |
 | **Version** | `0.1.0` |
 | **Status** | Living Specification |
-| **Governing ADRs** | [ADR-0003](../adr/0003-synapse-open-wire-protocol.md), [ADR-0004](../adr/0004-unified-soma-canonical-naming.md), [ADR-0005](../adr/0005-engram-dual-scope-documents-and-vaults.md), [ADR-0006](../adr/0006-circles-vaults-obo-federated-authorization.md), [ADR-0008](../adr/0008-cognitect-adrs-and-openid-living-specifications.md), [ADR-0009](../adr/0009-glass-box-xdg-and-zero-friction-ux.md), [ADR-0010](../adr/0010-interoperable-task-backends.md) |
-| **Normative References** | RFC 2119, RFC 8174, [`.ael/system.k`](../../.ael/system.k), [`crates/synapse/schema/`](../../crates/synapse/schema/), [authorization.md](../architecture/authorization.md), [onboarding-discovery.md](../architecture/onboarding-discovery.md), [soma-clients.md](../design/soma-clients.md) |
+| **Governing ADRs** | [ADR-0003](../adr/0003-synapse-open-wire-protocol.md), [ADR-0004](../adr/0004-unified-soma-canonical-naming.md), [ADR-0005](../adr/0005-engram-dual-scope-documents-and-vaults.md), [ADR-0006](../adr/0006-circles-vaults-obo-federated-authorization.md), [ADR-0008](../adr/0008-cognitect-adrs-and-openid-living-specifications.md), [ADR-0009](../adr/0009-glass-box-xdg-and-zero-friction-ux.md), [ADR-0010](../adr/0010-interoperable-task-backends.md), [ADR-0011](../adr/0011-shared-terminology-and-context-aware-glossaries.md) |
+| **Normative References** | RFC 2119, RFC 8174, [`.ael/system.k`](../../.ael/system.k), [`crates/synapse/schema/`](../../crates/synapse/schema/), [authorization.md](../architecture/authorization.md), [onboarding-discovery.md](../architecture/onboarding-discovery.md), [terminology.md](../architecture/terminology.md), [soma-clients.md](../design/soma-clients.md) |
 
 Synapse (`WIRE_MAJOR = 1`, `PROTOCOL_VERSION = "0.1.0"`) is the open, versioned, client-agnostic wire protocol for the Soma ecosystem. It defines one transport-agnostic framed byte-stream protocol across both **`somad`** (live orchestration) and **`engramd`** (durable Markdown knowledge, dual-scope documents, memory, recall, and priming), so anyone can build replacement clients or servers.
 
@@ -692,6 +692,21 @@ attrs      = attr "ref" attr "kind" attr "why" attr "source" attr "trust" attr "
 - **`standing.hash`**: Lowercase hex SHA-256 of the rendered standing layer UTF-8 text.
 - **`context_hash`**: Lowercase hex SHA-256 of compact JSON `{"cued":...,"recent":...,"standing":...}` (keys in that exact order, no whitespace).
 
+### 9.3 Proposed Shared Terminology Extension (`"engram_terminology"` / `"engram_terminology_gateway"`)
+
+> *Proposed Synapse v0.1+ negotiated extension ([ADR-0011](../adr/0011-shared-terminology-and-context-aware-glossaries.md), [terminology.md](../architecture/terminology.md)). Unnegotiated callers MUST fail closed with `ErrorCode::UnsupportedCapability`.*
+
+`engramd` (`"engram_terminology"`) and `somad`'s stateless gateway (`"engram_terminology_gateway"`) extend Vaults with `lookup_term`, `list_terminology`, and `upsert_term` (admitting both `Person` via gateway and `Bot` within `ScopeAssertion`), `EngramEvent::TerminologyUpdated` / `TerminologyDeleted` deltas, and an inert XML-escaped `<terminology>` auto-priming block budgeted independently under `PrimeBudget.terminology`.
+
+```json
+{
+  "method": "lookup_term",
+  "term": "P0",
+  "workspace_id": "01950000-0000-7000-8000-000000000010",
+  "include_shadowed": true
+}
+```
+
 ---
 
 ## 10. Conformance Matrix
@@ -707,6 +722,7 @@ Automated conformance suites in `crates/synapse/tests/conformance.rs` verify:
 7. Staged external tracker conformance ([ADR-0010](../adr/0010-interoperable-task-backends.md)):
    - **Stage 1 (`"external_trackers"` on `ServiceKind::Somad`):** Promote Section 8.2 JSON examples to `synapse-json:somad_client` / `synapse-json:somad_server`, verify deterministic `UUIDv5` `IssueId` stability across cache wipes and GitLab/GitHub issue moves (distinct source/destination bindings), per-intent `correlation_marker` collision freedom across principals reusing `command_id`, `list_create_intents` / `resolve_create_intent` recovery flows, mixed-author `changes` tainting (including snapshot-only `author: null` fail-closed `t4_untrusted_external`), `https://` `external_ref.url` validation, `write_through` conflict refusal before `starts_run_on_enter`, `private_notes` fail-closed `unsupported_capability` rejection, and `EffTrackerPerms` `not_found` visibility isolation.
    - **Stage 2 (`tracker-provider-frame` stdio plugin contract):** Validate `crates/synapse/schema/tracker-provider-frame.schema.json` drift, pre-allocation framing bounds (`4 KiB` pre-`describe`, `16 MiB` post-`describe`), `env_clear()` + stdin-only credential delivery, `redact_secrets` scrubbing on plugin `stderr`, and `SIGTERM -> 250 ms -> SIGKILL` process-group cleanup on timeout.
+8. Shared terminology & context-aware glossaries ([ADR-0011](../adr/0011-shared-terminology-and-context-aware-glossaries.md), [terminology.md](../architecture/terminology.md)): Proposed Synapse v0.1+ extensions `"engram_terminology"` (`ServiceKind::Engramd`) and `"engram_terminology_gateway"` (`ServiceKind::Somad`) add `lookup_term`, `list_terminology`, and `upsert_term` plus bounded `<terminology>` auto-priming. Examples remain in ```` ```json ```` fences until implemented in `crates/synapse` and MUST fail closed with `UnsupportedCapability` when unnegotiated.
 
 ---
 
