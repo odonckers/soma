@@ -340,7 +340,8 @@ impl SomaDesktopApp {
                 }
                 self.state.approvals = approvals.into_iter().map(|a| (a.approval_id, a)).collect();
             }
-            SomadSnapshot::Thread { session, .. } => {
+            SomadSnapshot::Thread { session, turns } => {
+                self.state.thread_turns.insert(session.thread_id, turns);
                 if !self
                     .state
                     .sessions
@@ -397,7 +398,15 @@ impl SomaDesktopApp {
                     cx.quit();
                     return;
                 }
-                "enter" if self.state.destination == Destination::Chat => {
+                "enter"
+                    if self.state.destination == Destination::Chat
+                        && !self.state.show_command_palette
+                        && !self.state.show_help_overlay
+                        && !self.state.show_quit_sheet
+                        && self.state.approval_review.open_approval_id.is_none()
+                        && (self.state.layout() == PaneLayout::ThreePane
+                            || self.state.inspector_issue_id.is_none()) =>
+                {
                     if let Some(session) = self
                         .state
                         .active_session_id
@@ -420,14 +429,23 @@ impl SomaDesktopApp {
                         };
                         let text = self.state.draft_for(&draft_key).to_owned();
                         if !text.is_empty() && self.state.synced {
-                            let command_id = self.state.begin_chat_send(draft_key.clone());
-                            if let Err(err) = self.send_command(BridgeCommand::SendChatMessage {
-                                command_id,
-                                thread_id,
-                                text,
-                            }) {
-                                self.state
-                                    .record_chat_unknown_receipt(&draft_key, command_id, err);
+                            if let Some(command_id) = self.state.begin_chat_send(draft_key.clone())
+                            {
+                                if let Err(err) =
+                                    self.send_command(BridgeCommand::SendChatMessage {
+                                        command_id,
+                                        thread_id,
+                                        text,
+                                    })
+                                {
+                                    self.state
+                                        .record_chat_unknown_receipt(&draft_key, command_id, err);
+                                }
+                            } else {
+                                self.state.status_banner = Some(
+                                    "Wait for pending send or reconcile unknown delivery before resending edited text."
+                                        .to_owned(),
+                                );
                             }
                             cx.notify();
                         }
@@ -461,19 +479,23 @@ impl SomaDesktopApp {
             && !self.state.show_command_palette
             && !self.state.show_help_overlay
             && !self.state.show_quit_sheet
+            && self.state.approval_review.open_approval_id.is_none()
         {
+            let chat_visible = self.state.destination == Destination::Chat
+                && (self.state.layout() == PaneLayout::ThreePane
+                    || self.state.inspector_issue_id.is_none());
             match key {
-                "v" if !matches!(self.state.destination, Destination::Chat) => {
+                "v" if !chat_visible => {
                     self.state.toggle_issue_view_mode();
                     cx.notify();
                 }
-                "f" if !matches!(self.state.destination, Destination::Chat) => {
+                "f" if !chat_visible => {
                     for buf in self.state.run_logs.values_mut() {
                         buf.resume_tail();
                     }
                     cx.notify();
                 }
-                _ if self.state.destination == Destination::Chat => {
+                _ if chat_visible => {
                     if let Some(session) = self
                         .state
                         .active_session_id
@@ -1188,7 +1210,19 @@ impl SomaDesktopApp {
                     )
                     .child(
                         toolbar_button("approval-confirm", label, p, scale).on_click(cx.listener(
-                            move |this, _, _, cx| {
+                            move |this, click: &gpui::ClickEvent, _, cx| {
+                                // Ignore carried-over double-clicks so a fresh activation is required.
+                                if click.click_count() != 1 {
+                                    return;
+                                }
+                                if !this.state.synced {
+                                    this.state.approval_review.last_error = Some(
+                                        "Reconnect sync in progress — wait before deciding."
+                                            .to_owned(),
+                                    );
+                                    cx.notify();
+                                    return;
+                                }
                                 if let Some((command_id, decision_choice)) =
                                     this.state.approval_review.submit(&app_c, true)
                                 {
@@ -1364,6 +1398,35 @@ impl SomaDesktopApp {
                 }
                 _ => "Draft ready",
             };
+            let turns = self.state.thread_turns.get(&session.thread_id);
+            if let Some(turn_list) = turns
+                && !turn_list.is_empty()
+            {
+                let mut tbox = div()
+                    .p(px(SPACE_12))
+                    .rounded(px(CONTROL_RADIUS_PT))
+                    .bg(color(p.canvas))
+                    .border_1()
+                    .border_color(color(p.border))
+                    .flex()
+                    .flex_col()
+                    .gap(px(SPACE_4))
+                    .child(section_label(
+                        &format!("Transcript ({})", turn_list.len()),
+                        p,
+                        scale,
+                    ));
+                for turn in turn_list {
+                    tbox = tbox.child(
+                        div()
+                            .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
+                            .text_color(color(p.text))
+                            .child(turn.text.clone()),
+                    );
+                }
+                root = root.child(tbox);
+            }
+
             let thread_id = session.thread_id;
             let send_key = key.clone();
             let send_text = draft_text.clone();
@@ -1402,16 +1465,24 @@ impl SomaDesktopApp {
                                             .to_owned(),
                                     );
                                 } else if !send_text.is_empty() {
-                                    let command_id = this.state.begin_chat_send(send_key.clone());
-                                    if let Err(err) =
-                                        this.send_command(BridgeCommand::SendChatMessage {
-                                            command_id,
-                                            thread_id,
-                                            text: send_text.clone(),
-                                        })
+                                    if let Some(command_id) =
+                                        this.state.begin_chat_send(send_key.clone())
                                     {
-                                        this.state.record_chat_unknown_receipt(
-                                            &send_key, command_id, err,
+                                        if let Err(err) =
+                                            this.send_command(BridgeCommand::SendChatMessage {
+                                                command_id,
+                                                thread_id,
+                                                text: send_text.clone(),
+                                            })
+                                        {
+                                            this.state.record_chat_unknown_receipt(
+                                                &send_key, command_id, err,
+                                            );
+                                        }
+                                    } else {
+                                        this.state.status_banner = Some(
+                                            "Wait for pending send or reconcile unknown delivery before resending edited text."
+                                                .to_owned(),
                                         );
                                     }
                                 }
@@ -2428,7 +2499,9 @@ impl SomaDesktopApp {
                         .child(heading(issue.key.as_str(), p, scale))
                         .child(
                             toolbar_button("close-insp", "Back (Esc)", p, scale).on_click(
-                                cx.listener(|this, _, _, cx| {
+                                cx.listener(move |this, _, _, cx| {
+                                    let _ = this
+                                        .send_command(BridgeCommand::UnsubscribeIssue { issue_id });
                                     this.state.close_issue_detail();
                                     cx.notify();
                                 }),
@@ -2509,14 +2582,46 @@ impl SomaDesktopApp {
                                     .child(format!("Run {:?} · {status_label}", run.state)),
                             )
                             .child(
-                                toolbar_button("sub-run-log", "Load log", p, scale).on_click(
-                                    cx.listener(move |this, _, _, cx| {
-                                        let _ = this.send_command(BridgeCommand::SubscribeRunLog {
-                                            run_id,
-                                        });
-                                        cx.notify();
-                                    }),
-                                ),
+                                div()
+                                    .flex()
+                                    .gap(px(SPACE_4))
+                                    .child(
+                                        toolbar_button(
+                                            "toggle-log-follow",
+                                            match buf {
+                                                Some(b) if !b.follow_tail => "Resume (f)",
+                                                _ => "Pause",
+                                            },
+                                            p,
+                                            scale,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                if let Some(b) =
+                                                    this.state.run_logs.get_mut(&run_id)
+                                                {
+                                                    if b.follow_tail {
+                                                        if let Some(last) = b.lines.back() {
+                                                            let seq = last.run_seq;
+                                                            b.pause_at(seq);
+                                                        }
+                                                    } else {
+                                                        b.resume_tail();
+                                                    }
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        toolbar_button("sub-run-log", "Load log", p, scale)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let _ = this.send_command(
+                                                    BridgeCommand::SubscribeRunLog { run_id },
+                                                );
+                                                cx.notify();
+                                            })),
+                                    ),
                             ),
                     );
                 if let Some(b) = buf {

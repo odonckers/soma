@@ -50,6 +50,9 @@ pub enum BridgeCommand {
     SubscribeIssue {
         issue_id: IssueId,
     },
+    UnsubscribeIssue {
+        issue_id: IssueId,
+    },
     SubscribeRunLog {
         run_id: RunId,
     },
@@ -348,6 +351,10 @@ async fn sync_and_stream(
 ) -> Result<(), ClientError> {
     let mut events = conn.subscribe_events();
     let mut subs = fetch_and_send_snapshot(&conn, tx).await;
+    let mut issue_subs: std::collections::BTreeMap<IssueId, soma_client::SubscriptionHandle> =
+        std::collections::BTreeMap::new();
+    let mut run_log_subs: std::collections::BTreeMap<RunId, soma_client::SubscriptionHandle> =
+        std::collections::BTreeMap::new();
     synced_flag.store(true, Ordering::Release);
 
     loop {
@@ -438,6 +445,18 @@ async fn sync_and_stream(
                         }
                     }
                     BridgeCommand::SubscribeIssue { issue_id } => {
+                        if let Some(existing) = issue_subs.get(&issue_id) {
+                            if let ProjectionState::Issue(iss) = existing.state()
+                                && let Some(issue) = iss.issue
+                            {
+                                let _ = tx.send(BridgeEvent::LiveSnapshot(SomadSnapshot::Issue {
+                                    issue,
+                                    comments: iss.comments,
+                                    runs: iss.runs.into_values().collect(),
+                                }));
+                            }
+                            continue;
+                        }
                         if let Ok(sub) = conn.subscribe(SomadSubscriptionTarget::Issue { issue_id }, None, 0).await {
                             tokio::time::sleep(Duration::from_millis(40)).await;
                             if let ProjectionState::Issue(iss) = sub.state()
@@ -449,10 +468,26 @@ async fn sync_and_stream(
                                     runs: iss.runs.into_values().collect(),
                                 }));
                             }
-                            subs.push(sub);
+                            issue_subs.insert(issue_id, sub);
+                        }
+                    }
+                    BridgeCommand::UnsubscribeIssue { issue_id } => {
+                        if let Some(sub) = issue_subs.remove(&issue_id) {
+                            let _ = sub.unsubscribe().await;
                         }
                     }
                     BridgeCommand::SubscribeRunLog { run_id } => {
+                        if let Some(existing) = run_log_subs.get(&run_id) {
+                            if let ProjectionState::RunLog(rl) = existing.state()
+                                && let Some(run) = rl.run
+                            {
+                                let _ = tx.send(BridgeEvent::RunLogSnapshot {
+                                    run,
+                                    lines: rl.lines.into_values().collect(),
+                                });
+                            }
+                            continue;
+                        }
                         if let Ok(sub) = conn.subscribe(SomadSubscriptionTarget::RunLog { run_id }, None, 0).await {
                             tokio::time::sleep(Duration::from_millis(40)).await;
                             if let ProjectionState::RunLog(rl) = sub.state()
@@ -463,7 +498,7 @@ async fn sync_and_stream(
                                     lines: rl.lines.into_values().collect(),
                                 });
                             }
-                            subs.push(sub);
+                            run_log_subs.insert(run_id, sub);
                         }
                     }
                     BridgeCommand::Resync => {

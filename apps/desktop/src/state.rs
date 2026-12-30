@@ -604,6 +604,7 @@ pub struct DesktopState {
     pub approvals: BTreeMap<ApprovalId, ApprovalRecord>,
     pub sessions: Vec<SessionRecord>,
     pub active_session_id: Option<SessionId>,
+    pub thread_turns: BTreeMap<ThreadId, Vec<synapse::somad::TurnRecord>>,
     pub docs: Vec<GatewayDocSummary>,
     pub mounts: Vec<String>,
 
@@ -690,6 +691,7 @@ impl Default for DesktopState {
             approvals: BTreeMap::new(),
             sessions: Vec::new(),
             active_session_id: None,
+            thread_turns: BTreeMap::new(),
             docs: Vec::new(),
             mounts: Vec::new(),
 
@@ -741,6 +743,7 @@ impl DesktopState {
         self.approvals.clear();
         self.sessions.clear();
         self.active_session_id = None;
+        self.thread_turns.clear();
         self.docs.clear();
         self.mounts.clear();
         self.doc_cache.clear();
@@ -891,34 +894,46 @@ impl DesktopState {
         false
     }
 
-    /// Begins a chat send using a stable `CommandId`, reusing it if retrying a lost ack.
-    /// Captures the exact `sent_text` so a later acknowledgement never deletes newer edits.
-    pub fn begin_chat_send(&mut self, key: DraftKey) -> CommandId {
-        let sent_text = self.draft_for(&key).to_owned();
-        if let Some(
-            ChatDeliveryState::UnknownReceipt { command_id, .. }
-            | ChatDeliveryState::Sending { command_id, .. },
-        ) = self.chat_delivery.get(&key)
-        {
-            let existing = *command_id;
-            self.chat_delivery.insert(
-                key,
-                ChatDeliveryState::Sending {
-                    command_id: existing,
-                    sent_text,
-                },
-            );
-            return existing;
-        }
-        let command_id = CommandId::new_v7();
-        self.chat_delivery.insert(
-            key,
-            ChatDeliveryState::Sending {
+    /// Begins a chat send using an immutable `(CommandId, sent_text)` binding.
+    ///
+    /// - Blocks concurrent sends while a command for `key` is already `Sending`.
+    /// - On `UnknownReceipt`, allows retrying the exact same `sent_text` with its original
+    ///   `CommandId`, and rejects reusing that `CommandId` if the draft text changed.
+    pub fn begin_chat_send(&mut self, key: DraftKey) -> Option<CommandId> {
+        let current_text = self.draft_for(&key).to_owned();
+        match self.chat_delivery.get(&key) {
+            Some(ChatDeliveryState::Sending { .. }) => None,
+            Some(ChatDeliveryState::UnknownReceipt {
                 command_id,
                 sent_text,
-            },
-        );
-        command_id
+                ..
+            }) => {
+                if &current_text != sent_text {
+                    return None;
+                }
+                let existing = *command_id;
+                let kept_text = sent_text.clone();
+                self.chat_delivery.insert(
+                    key,
+                    ChatDeliveryState::Sending {
+                        command_id: existing,
+                        sent_text: kept_text,
+                    },
+                );
+                Some(existing)
+            }
+            _ => {
+                let command_id = CommandId::new_v7();
+                self.chat_delivery.insert(
+                    key,
+                    ChatDeliveryState::Sending {
+                        command_id,
+                        sent_text: current_text,
+                    },
+                );
+                Some(command_id)
+            }
+        }
     }
 
     /// Records delivery and clears the draft ONLY if it still equals the acknowledged `sent_text`.
@@ -1163,10 +1178,19 @@ mod tests {
         assert_eq!(state.draft_for(&key_a), "Alice private draft");
         assert_eq!(state.draft_for(&key_b), "");
 
-        let cmd1 = state.begin_chat_send(key_a.clone());
+        let cmd1 = state.begin_chat_send(key_a.clone()).expect("first send");
+        // Concurrent second send while `cmd1` is still in flight is blocked.
+        state.set_draft(key_a.clone(), "Alice edited while sending");
+        assert!(state.begin_chat_send(key_a.clone()).is_none());
+
         state.record_chat_unknown_receipt(&key_a, cmd1, "lost ack");
-        // Retrying an unknown receipt reuses the exact same CommandId.
-        let cmd2 = state.begin_chat_send(key_a.clone());
+        // Retrying an unknown receipt with CHANGED text is rejected (immutable CommandId binding).
+        assert!(state.begin_chat_send(key_a.clone()).is_none());
+        // Retrying with the EXACT original text reuses the exact same CommandId.
+        state.set_draft(key_a.clone(), "Alice private draft");
+        let cmd2 = state
+            .begin_chat_send(key_a.clone())
+            .expect("idempotent retry");
         assert_eq!(cmd1, cmd2);
         // Draft stays intact until delivered.
         assert_eq!(state.draft_for(&key_a), "Alice private draft");
@@ -1176,7 +1200,7 @@ mod tests {
 
         // Newer edit after send MUST survive the earlier send's acknowledgement.
         state.set_draft(key_a.clone(), "first");
-        let cmd3 = state.begin_chat_send(key_a.clone());
+        let cmd3 = state.begin_chat_send(key_a.clone()).expect("third send");
         state.set_draft(key_a.clone(), "first + unsent edit");
         state.record_chat_delivered(&key_a, cmd3);
         assert_eq!(state.draft_for(&key_a), "first + unsent edit");
