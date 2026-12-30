@@ -27,6 +27,28 @@ use crate::tokens::{
     TYPE_BODY_PT, TYPE_HEADING_PT, TYPE_META_PT, TYPE_MONO_PT, ThemePalette, color, scaled_pt,
 };
 
+/// Drag payload for Board card drag-and-drop across workflow lanes.
+#[derive(Clone)]
+struct DragIssue {
+    issue_id: IssueId,
+    base_revision: u64,
+    from_status: String,
+    label: String,
+}
+
+impl Render for DragIssue {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(SPACE_8))
+            .py(px(SPACE_4))
+            .rounded(px(CONTROL_RADIUS_PT))
+            .bg(color(0x001f_6feb))
+            .text_color(color(0x00ff_ffff))
+            .text_size(px(TYPE_META_PT))
+            .child(self.label.clone())
+    }
+}
+
 /// Root GPUI view for Soma Desktop.
 pub struct SomaDesktopApp {
     pub state: DesktopState,
@@ -746,6 +768,8 @@ impl SomaDesktopApp {
                 self.state.approval_review.dismiss();
             } else if self.state.pending_move_warning.is_some() {
                 self.state.pending_move_warning = None;
+            } else if self.state.move_picker.is_some() {
+                self.state.move_picker = None;
             } else if self.state.log_search_focused {
                 self.state.log_search_focused = false;
             } else if self.state.inspector_issue_id.is_some() {
@@ -801,11 +825,18 @@ impl SomaDesktopApp {
                     }
                     cx.notify();
                 }
-                "m" if !chat_visible => {
-                    if let Some(issue_id) = self
-                        .state
-                        .inspector_issue_id
-                        .or(self.state.selected_issue_id)
+                "m" if !chat_visible && !event.is_held => {
+                    let visible_issue_id = self.state.inspector_issue_id.or(
+                        if matches!(
+                            self.state.destination,
+                            Destination::Project(_) | Destination::Views | Destination::Inbox
+                        ) {
+                            self.state.selected_issue_id
+                        } else {
+                            None
+                        },
+                    );
+                    if let Some(issue_id) = visible_issue_id
                         && let Some(issue) = self.state.issues.get(&issue_id)
                     {
                         let allowed = self.state.allowed_transitions(issue_id);
@@ -814,16 +845,12 @@ impl SomaDesktopApp {
                                 "Reconnect sync in progress — wait before moving issues."
                                     .to_owned(),
                             );
-                        } else if let Some((target, _, _)) = allowed.first() {
-                            let _ = self.send_command(BridgeCommand::PreviewTransition {
-                                issue_id,
-                                base_revision: issue.revision,
-                                from_status: issue.status.clone(),
-                                to_status: target.clone(),
-                            });
-                        } else {
+                        } else if allowed.is_empty() {
                             self.state.status_banner =
                                 Some("No allowed transitions for this issue.".to_owned());
+                        } else {
+                            self.state.move_picker =
+                                Some((issue_id, issue.revision, issue.status.clone()));
                         }
                         cx.notify();
                     }
@@ -867,15 +894,20 @@ impl SomaDesktopApp {
                         .map(|i| i.issue_id)
                         .collect();
                     if !ids.is_empty() {
+                        let page_size = 12usize;
+                        let max_offset = (ids.len().saturating_sub(1) / page_size) * page_size;
+                        let offset = self.state.inbox_offset().min(max_offset);
+                        let end = (offset + page_size).min(ids.len());
                         let next_idx = self
                             .state
                             .inbox_selected_issue
                             .and_then(|cur| ids.iter().position(|id| *id == cur))
-                            .map_or(0, |i| (i + 1).min(ids.len() - 1));
+                            .filter(|&i| i >= offset && i < end)
+                            .map_or(offset, |i| (i + 1).min(ids.len() - 1));
                         self.state.inbox_selected_issue = Some(ids[next_idx]);
-                        let offset = self.state.inbox_offset();
-                        if next_idx >= offset + 12 {
-                            self.state.set_inbox_offset((next_idx / 12) * 12);
+                        if next_idx >= offset + page_size {
+                            self.state
+                                .set_inbox_offset((next_idx / page_size) * page_size);
                         }
                         cx.notify();
                     }
@@ -894,15 +926,20 @@ impl SomaDesktopApp {
                         .map(|i| i.issue_id)
                         .collect();
                     if !ids.is_empty() {
+                        let page_size = 12usize;
+                        let max_offset = (ids.len().saturating_sub(1) / page_size) * page_size;
+                        let offset = self.state.inbox_offset().min(max_offset);
+                        let end = (offset + page_size).min(ids.len());
                         let next_idx = self
                             .state
                             .inbox_selected_issue
                             .and_then(|cur| ids.iter().position(|id| *id == cur))
-                            .map_or(0, |i| i.saturating_sub(1));
+                            .filter(|&i| i >= offset && i < end)
+                            .map_or(end.saturating_sub(1), |i| i.saturating_sub(1));
                         self.state.inbox_selected_issue = Some(ids[next_idx]);
-                        let offset = self.state.inbox_offset();
                         if next_idx < offset {
-                            self.state.set_inbox_offset((next_idx / 12) * 12);
+                            self.state
+                                .set_inbox_offset((next_idx / page_size) * page_size);
                         }
                         cx.notify();
                     }
@@ -1224,6 +1261,65 @@ impl SomaDesktopApp {
             );
         }
 
+        if let Some((issue_id, base_revision, from_status)) = self.state.move_picker.clone() {
+            let allowed = self.state.allowed_transitions(issue_id);
+            let title = self
+                .state
+                .issues
+                .get(&issue_id)
+                .map_or_else(|| "issue".to_owned(), |i| i.key.as_str().to_owned());
+            let mut choices = div().flex().flex_wrap().gap(px(SPACE_8)).child(
+                toolbar_button("move-picker-cancel", "Cancel (Esc)", p, scale).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.state.move_picker = None;
+                        cx.notify();
+                    }),
+                ),
+            );
+            for (target, _label, _starts_run) in allowed {
+                let t_key = target.clone();
+                let from_key = from_status.clone();
+                choices = choices.child(
+                    toolbar_button(
+                        SharedString::from(format!("mp-{target}")),
+                        format!("→ {target}"),
+                        p,
+                        scale,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.move_picker = None;
+                        let _ = this.send_command(BridgeCommand::PreviewTransition {
+                            issue_id,
+                            base_revision,
+                            from_status: from_key.clone(),
+                            to_status: t_key.clone(),
+                        });
+                        cx.notify();
+                    })),
+                );
+            }
+            container = container.child(
+                div()
+                    .p(px(SPACE_12))
+                    .rounded(px(CONTROL_RADIUS_PT))
+                    .bg(color(p.panel))
+                    .border_1()
+                    .border_color(color(p.focus_ring))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
+                            .text_color(color(p.text))
+                            .child(format!(
+                                "Move {title} (from `{from_status}` r{base_revision}):"
+                            )),
+                    )
+                    .child(choices),
+            );
+        }
+
         if let Some(pending) = self.state.pending_move_warning.clone() {
             let issue_id = pending.issue_id;
             let rev = pending.base_revision;
@@ -1469,6 +1565,23 @@ impl SomaDesktopApp {
                                         let next =
                                             this.state.inbox_offset().saturating_sub(page_size);
                                         this.state.set_inbox_offset(next);
+                                        let now_utc = now_rfc3339_utc();
+                                        let first_on_page = this
+                                            .state
+                                            .inbox_items
+                                            .values()
+                                            .filter(|i| match this.state.inbox_tab {
+                                                InboxTab::Inbox => {
+                                                    !i.archived && !is_snooze_active(i, &now_utc)
+                                                }
+                                                InboxTab::Snoozed => {
+                                                    !i.archived && is_snooze_active(i, &now_utc)
+                                                }
+                                                InboxTab::Archived => i.archived,
+                                            })
+                                            .nth(next)
+                                            .map(|i| i.issue_id);
+                                        this.state.inbox_selected_issue = first_on_page;
                                         cx.notify();
                                     }),
                                 ))
@@ -1476,7 +1589,26 @@ impl SomaDesktopApp {
                                     cx.listener(move |this, _, _, cx| {
                                         let cur = this.state.inbox_offset();
                                         if cur + page_size < total {
-                                            this.state.set_inbox_offset(cur + page_size);
+                                            let next = cur + page_size;
+                                            this.state.set_inbox_offset(next);
+                                            let now_utc = now_rfc3339_utc();
+                                            let first_on_page = this
+                                                .state
+                                                .inbox_items
+                                                .values()
+                                                .filter(|i| match this.state.inbox_tab {
+                                                    InboxTab::Inbox => {
+                                                        !i.archived
+                                                            && !is_snooze_active(i, &now_utc)
+                                                    }
+                                                    InboxTab::Snoozed => {
+                                                        !i.archived && is_snooze_active(i, &now_utc)
+                                                    }
+                                                    InboxTab::Archived => i.archived,
+                                                })
+                                                .nth(next)
+                                                .map(|i| i.issue_id);
+                                            this.state.inbox_selected_issue = first_on_page;
                                         }
                                         cx.notify();
                                     }),
@@ -2576,7 +2708,9 @@ impl SomaDesktopApp {
         if active_issue_mode == IssueViewMode::Board && !lanes.is_empty() {
             let mut board = div().flex().flex_row().gap(px(SPACE_12));
             for (key, label, starts_run) in &lanes {
+                let lane_status = key.clone();
                 let mut lane = div()
+                    .id(SharedString::from(format!("lane-{key}")))
                     .w(px(280.0))
                     .p(px(SPACE_8))
                     .rounded(px(CONTROL_RADIUS_PT))
@@ -2584,6 +2718,24 @@ impl SomaDesktopApp {
                     .flex()
                     .flex_col()
                     .gap(px(SPACE_8))
+                    .on_drop(cx.listener(move |this, drag: &DragIssue, _, cx| {
+                        if drag.from_status != lane_status {
+                            if this.state.synced {
+                                let _ = this.send_command(BridgeCommand::PreviewTransition {
+                                    issue_id: drag.issue_id,
+                                    base_revision: drag.base_revision,
+                                    from_status: drag.from_status.clone(),
+                                    to_status: lane_status.clone(),
+                                });
+                            } else {
+                                this.state.status_banner = Some(
+                                    "Reconnect sync in progress — wait before moving issues."
+                                        .to_owned(),
+                                );
+                            }
+                            cx.notify();
+                        }
+                    }))
                     .child(section_label(
                         &if *starts_run {
                             format!("{label} [starts run]")
@@ -2595,6 +2747,12 @@ impl SomaDesktopApp {
                     ));
                 for issue in proj_issues.iter().filter(|i| &i.status == key) {
                     let issue_id = issue.issue_id;
+                    let drag_payload = DragIssue {
+                        issue_id,
+                        base_revision: issue.revision,
+                        from_status: issue.status.clone(),
+                        label: format!("{} {}", issue.key.as_str(), issue.title),
+                    };
                     let allowed = self.state.allowed_transitions(issue_id);
                     let mut card = div()
                         .id(SharedString::from(format!("pb-{}", issue.key.as_str())))
@@ -2607,6 +2765,7 @@ impl SomaDesktopApp {
                         .flex_col()
                         .gap(px(SPACE_4))
                         .cursor_pointer()
+                        .on_drag(drag_payload, |drag, _, _, cx| cx.new(|_| drag.clone()))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.open_issue_and_subscribe(issue_id, true);
                             cx.notify();

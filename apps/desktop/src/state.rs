@@ -692,6 +692,7 @@ pub struct DesktopState {
     pub inspector_issue_id: Option<IssueId>,
     pub issue_detail_opened_from_companion: bool,
     pub pending_move_warning: Option<PendingMoveWarning>,
+    pub move_picker: Option<(IssueId, u64, String)>,
 
     pub builtin_view: BuiltinView,
     pub roster_tab: RosterTab,
@@ -784,6 +785,7 @@ impl Default for DesktopState {
             inspector_issue_id: None,
             issue_detail_opened_from_companion: false,
             pending_move_warning: None,
+            move_picker: None,
 
             builtin_view: BuiltinView::AllIssues,
             roster_tab: RosterTab::Agents,
@@ -889,6 +891,7 @@ impl DesktopState {
         self.inbox_return_anchor = None;
         self.inbox_undo = None;
         self.pending_move_warning = None;
+        self.move_picker = None;
         self.approval_review = ApprovalReviewState::default();
         self.active_run_count = None;
         self.synced = false;
@@ -1039,6 +1042,7 @@ impl DesktopState {
             return true;
         }
         self.pending_move_warning = None;
+        self.move_picker = None;
         false
     }
 
