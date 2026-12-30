@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1000 1000">
+  <title>Soma — Synaptic Imprint</title>
+  <defs>
+    <g id="menu-template">
+      <path fill-rule="evenodd" d="M95 542 L399 160 Q429 122 480 122 H853 Q901 122 869 161 L624 425 Q605 448 569 448 H394 Q349 448 318 473 L130 608 Q57 643 95 542Z" />
+      <g transform="rotate(180 500 500)">
+        <path fill-rule="evenodd" d="M95 542 L399 160 Q429 122 480 122 H853 Q901 122 869 161 L624 425 Q605 448 569 448 H394 Q349 448 318 473 L130 608 Q57 643 95 542Z" />
+      </g>
+    </g>
+    <radialGradient id="ground" cx="42%" cy="23%" r="86%">
+      <stop offset="0.000" stop-color="#5444bd" />
+      <stop offset="0.500" stop-color="#241459" />
+      <stop offset="1.000" stop-color="#100a28" />
+    </radialGradient>
+    <linearGradient id="upper" x1="22%" y1="0%" x2="72%" y2="100%">
+      <stop offset="0.000" stop-color="#ffffff" />
+      <stop offset="0.333" stop-color="#bfeeff" />
+      <stop offset="0.667" stop-color="#84c8ff" />
+      <stop offset="1.000" stop-color="#7983ff" />
+    </linearGradient>
+    <linearGradient id="lower" x1="22%" y1="0%" x2="72%" y2="100%">
+      <stop offset="0.000" stop-color="#feffff" />
+      <stop offset="0.333" stop-color="#e3cfff" />
+      <stop offset="0.667" stop-color="#a078ff" />
+      <stop offset="1.000" stop-color="#5932df" />
+    </linearGradient>
+    <linearGradient id="wing" x1="22%" y1="0%" x2="72%" y2="100%">
+      <stop offset="0.000" stop-color="#ffffff" />
+      <stop offset="0.333" stop-color="#92ffff" />
+      <stop offset="0.667" stop-color="#549aff" />
+      <stop offset="1.000" stop-color="#4536db" />
+    </linearGradient>
+    <linearGradient id="tail" x1="22%" y1="0%" x2="72%" y2="100%">
+      <stop offset="0.000" stop-color="#6534e8" />
+      <stop offset="0.333" stop-color="#b371ff" />
+      <stop offset="0.667" stop-color="#ffc5ff" />
+      <stop offset="1.000" stop-color="#ffffff" />
+    </linearGradient>
+    <linearGradient id="light" x1="22%" y1="0%" x2="72%" y2="100%">
+      <stop offset="0.000" stop-color="#84ffff" />
+      <stop offset="0.500" stop-color="#ffffff" />
+      <stop offset="1.000" stop-color="#ffabff" />
+    </linearGradient>
+    <filter id="lift" x="-50%" y="-50%" width="200%" height="200%" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="24" />
+    </filter>
+  </defs>
+  <rect width="1000" height="1000" fill="url(#ground)" />
+  <g transform="translate(95.00 95.00) scale(0.81)">
+    <g filter="url(#lift)" transform="translate(0 30)" opacity=".36">
+      <path fill-rule="evenodd" d="M95 542 L399 160 Q429 122 480 122 H853 Q901 122 869 161 L624 425 Q605 448 569 448 H394 Q349 448 318 473 L130 608 Q57 643 95 542Z" />
+      <g transform="rotate(180 500 500)">
+        <path fill-rule="evenodd" d="M95 542 L399 160 Q429 122 480 122 H853 Q901 122 869 161 L624 425 Q605 448 569 448 H394 Q349 448 318 473 L130 608 Q57 643 95 542Z" />
+      </g>
+    </g>
+    <path d="M95 542 L399 160 Q429 122 480 122 H853 Q901 122 869 161 L624 450 Q605 473 569 473 H394 Q349 473 318 498 L130 608 Q57 643 95 542Z" fill="url(#upper)" />
+    <path d="M95 542 L399 160 Q429 122 480 122 H853 Q779 122 717 185 L386 456 Q351 480 318 498 L130 608 Q57 643 95 542Z" fill="url(#wing)" />
+    <path d="M95 542 L399 160 Q429 122 480 122 H853 Q901 122 869 161 L624 450 Q605 473 569 473 H394 Q349 473 318 498 L130 608 Q57 643 95 542Z" fill="url(#lower)" transform="rotate(180 500 500)" />
+    <path d="M95 542 L399 160 Q429 122 480 122 H853 Q779 122 717 185 L386 456 Q351 480 318 498 L130 608 Q57 643 95 542Z" fill="url(#tail)" transform="rotate(180 500 500)" />
+    <path d="M340 500 L500 488 660 500 500 512Z" fill="url(#light)" />
+  </g>
+</svg>

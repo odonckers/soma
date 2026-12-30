@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1000 1000">
+  <title>Soma — The Vessel</title>
+  <defs>
+    <g id="menu-template">
+      <path fill-rule="evenodd" d="M815 201 C553 -72 79 94 79 500 C79 906 553 1072 815 799 C514 984 218 771 218 500 C218 229 514 16 815 201ZM365 267 C603 89 907 243 907 500 C907 757 603 911 365 733 C608 834 755 648 755 500 C755 352 608 166 365 267Z" />
+      <circle cx="503" cy="500" r="126" fill="black" />
+    </g>
+    <radialGradient id="ground" cx="42%" cy="23%" r="86%">
+      <stop offset="0.000" stop-color="#16766a" />
+      <stop offset="0.500" stop-color="#074441" />
+      <stop offset="1.000" stop-color="#012328" />
+    </radialGradient>
+    <linearGradient id="shell" x1="22%" y1="0%" x2="72%" y2="100%">
+      <stop offset="0.000" stop-color="#fffed8" />
+      <stop offset="0.333" stop-color="#71ffcf" />
+      <stop offset="0.667" stop-color="#00c79d" />
+      <stop offset="1.000" stop-color="#01848b" />
+    </linearGradient>
+    <linearGradient id="inside" x1="22%" y1="0%" x2="72%" y2="100%">
+      <stop offset="0.000" stop-color="#fbffda" />
+      <stop offset="0.333" stop-color="#aeef85" />
+      <stop offset="0.667" stop-color="#36d6ae" />
+      <stop offset="1.000" stop-color="#00a49e" />
+    </linearGradient>
+    <radialGradient id="pearl" cx="34%" cy="24%" r="80%">
+      <stop offset="0.000" stop-color="#fffef0" />
+      <stop offset="0.333" stop-color="#fff4b0" />
+      <stop offset="0.667" stop-color="#ffad37" />
+      <stop offset="1.000" stop-color="#e84b12" />
+    </radialGradient>
+    <filter id="lift" x="-50%" y="-50%" width="200%" height="200%" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="24" />
+    </filter>
+  </defs>
+  <rect width="1000" height="1000" fill="url(#ground)" />
+  <g transform="translate(95.00 95.00) scale(0.81)">
+    <g filter="url(#lift)" transform="translate(0 30)" opacity=".36">
+      <path fill-rule="evenodd" d="M815 201 C553 -72 79 94 79 500 C79 906 553 1072 815 799 C514 984 218 771 218 500 C218 229 514 16 815 201ZM365 267 C603 89 907 243 907 500 C907 757 603 911 365 733 C608 834 755 648 755 500 C755 352 608 166 365 267Z" />
+      <circle cx="503" cy="500" r="126" fill="black" />
+    </g>
+    <path d="M815 201 C553 -72 79 94 79 500 C79 906 553 1072 815 799 C514 984 218 771 218 500 C218 229 514 16 815 201Z" fill="url(#shell)" />
+    <path d="M365 267 C603 89 907 243 907 500 C907 757 603 911 365 733 C608 834 755 648 755 500 C755 352 608 166 365 267Z" fill="url(#inside)" />
+    <circle cx="503" cy="500" r="150" fill="url(#pearl)" />
+  </g>
+</svg>
