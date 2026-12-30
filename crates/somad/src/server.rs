@@ -139,6 +139,7 @@ pub struct SomadNode {
     pub audit: Mutex<Option<AuditLedger>>,
     pub events_tx: broadcast::Sender<BroadcastEvent>,
     pub turn_deltas_tx: broadcast::Sender<TurnDeltaBroadcast>,
+    pub thread_resync_tx: broadcast::Sender<ThreadId>,
     pub resync_tx: broadcast::Sender<(Uuid, ResyncReason)>,
     pub active_runs: Mutex<BTreeMap<synapse::ids::RunId, CancellationToken>>,
     pub approval_waiters: Mutex<
@@ -228,6 +229,7 @@ impl SomadNode {
 
         let (events_tx, _) = broadcast::channel(512);
         let (turn_deltas_tx, _) = broadcast::channel(512);
+        let (thread_resync_tx, _) = broadcast::channel(128);
         let (resync_tx, _) = broadcast::channel(64);
 
         let live_config = RwLock::new(config.clone());
@@ -251,6 +253,7 @@ impl SomadNode {
             audit: Mutex::new(audit),
             events_tx,
             turn_deltas_tx,
+            thread_resync_tx,
             resync_tx,
             active_runs: Mutex::new(BTreeMap::new()),
             approval_waiters: Mutex::new(BTreeMap::new()),
@@ -593,6 +596,7 @@ impl SomadNode {
         let mut next_sub_id = 1u64;
         let mut events_rx = self.events_tx.subscribe();
         let mut deltas_rx = self.turn_deltas_tx.subscribe();
+        let mut thread_resync_rx = self.thread_resync_tx.subscribe();
         let mut resync_rx = self.resync_tx.subscribe();
         let mut buf = [0u8; 8192];
 
@@ -724,6 +728,43 @@ impl SomadNode {
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+                resync_thread_res = thread_resync_rx.recv() => {
+                    let Ok(thread_id) = resync_thread_res else { continue };
+                    let policy = self.policy.read().await.clone();
+                    let actor = Self::caller_auth_principal(&policy, &ctx);
+                    let target = SomadSubscriptionTarget::Thread { thread_id };
+                    let include_tainted = can_read_peer_tainted_thread(true, &ctx.role, false);
+                    let mut out_frames = Vec::new();
+                    {
+                        let store = self.store.read().await;
+                        if Self::is_target_authorized(&policy, &ctx, &actor, &store, &target)
+                            && let Ok(snapshot) = store.build_snapshot(
+                                &target,
+                                Vec::new(),
+                                Vec::new(),
+                                ctx.principal_uuid,
+                                include_tainted,
+                            )
+                        {
+                            let at_seq = store.high_water();
+                            for (&sid, sub) in &mut subs {
+                                if sub.target == target {
+                                    sub.stream_cursor = at_seq;
+                                    out_frames.push(SomadServerFrame::Snapshot(SnapshotEnvelope {
+                                        subscription_id: sid,
+                                        at_sequence: at_seq,
+                                        body: snapshot.clone(),
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                    for frame in out_frames {
+                        if write_async_frame(&mut stream, &frame, MAX_FRAME_BYTES).await.is_err() {
+                            return;
                         }
                     }
                 }
@@ -2774,6 +2815,7 @@ impl SomadNode {
                     idx = idx.saturating_add(1);
                 }
             }
+            idx > 0
         });
 
         let mediator: Arc<dyn HarnessPermissionMediator> = Arc::new(NodeApprovalMediator {
@@ -2808,9 +2850,16 @@ impl SomadNode {
             CancellationToken::new(),
         )
         .await;
-        let _ = delta_task.await;
+        let emitted_delta = tokio::time::timeout(Duration::from_millis(500), delta_task)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(true);
 
         let Ok(outcome) = result else {
+            if emitted_delta {
+                let _ = self.thread_resync_tx.send(thread_id);
+            }
             return;
         };
         if outcome.succeeded && !outcome.cancelled && !outcome.reply_text.is_empty() {
@@ -2862,6 +2911,9 @@ impl SomadNode {
                     reply_text: outcome.reply_text,
                 })
                 .await;
+        } else if emitted_delta {
+            // Clear any partial in-flight streaming buffers on clients without committing failed text.
+            let _ = self.thread_resync_tx.send(thread_id);
         }
     }
 

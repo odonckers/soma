@@ -548,6 +548,7 @@ async fn timeout_terminates_grandchild_and_releases_sink() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn acp_eof_fails_and_blocked_write_times_out() {
     let dir = short_temp_dir("s9-acp");
 
@@ -634,6 +635,70 @@ time.sleep(5)
         t0.elapsed()
     );
 
+    // 3. Startup timeout during `initialize` must terminate grandchild and close event sink.
+    let init_pid = dir.join("init-gc.pid");
+    let init_shim = dir.join("init-hang.sh");
+    write_executable(
+        &init_shim,
+        &format!(
+            "#!/bin/sh\nread _line\nsleep 10 &\necho $! > \"{}\"\nwait\n",
+            init_pid.display()
+        ),
+    );
+    let init_prof = HarnessProfileConfig {
+        kind: HarnessKindConfig::Antigravity,
+        acp_bin: Some(init_shim),
+        transport: HarnessTransportConfig::Acp,
+        timeout_secs: Some(1),
+        ..HarnessProfileConfig::default()
+    };
+    let (tx3, mut rx3) = mpsc::channel(16);
+    let t_init = Instant::now();
+    let res3 = dispatch_harness_turn(
+        adapter_for_profile(&init_prof).as_ref(),
+        sample_turn_request(dir.clone(), init_prof, "init", None),
+        tx3,
+        Arc::new(StaticPermissionMediator {
+            effective_tier: BotCapTier::Act,
+            permission_mode: HarnessPermissionMode::Auto,
+        }),
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(matches!(
+        res3,
+        Err(somad::harness::HarnessError::Timeout(_))
+    ));
+    assert!(t_init.elapsed() < Duration::from_millis(2500));
+    let close_dl = Instant::now() + Duration::from_millis(250);
+    loop {
+        let rem = close_dl.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(rem, rx3.recv()).await {
+            Ok(None) => break,
+            Ok(Some(_)) => {}
+            Err(err) => panic!("init timeout leaked event sink: {err}"),
+        }
+    }
+    if let Ok(raw) = fs::read_to_string(&init_pid)
+        && let Ok(gpid) = raw.trim().parse::<i32>()
+    {
+        let dl = Instant::now() + Duration::from_secs(1);
+        loop {
+            let alive = StdCommand::new("kill")
+                .args(["-0", &gpid.to_string()])
+                .status()
+                .is_ok_and(|s| s.success());
+            if !alive {
+                break;
+            }
+            assert!(
+                Instant::now() < dl,
+                "init grandchild {gpid} survived timeout"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -717,6 +782,24 @@ async fn worktree_shared_prefix_and_deleted_base_ref_preserve_work() {
         !rep1.removed,
         "committed worktree must be retained when base_ref is deleted"
     );
+
+    // Reacquire the same (project, scope, bot) — must keep original base_sha so a no-op turn
+    // does NOT delete the earlier commit!
+    let r3 = RunId::from_uuid(Uuid::parse_str("12345678-0000-4000-8000-000000000003").expect("u3"));
+    let w3 = mgr
+        .acquire_execution_workspace(pid, "s", bid, "chief", r3, ExecutionMode::Worktree, &res)
+        .await
+        .expect("w3 reuse");
+    assert!(
+        w3.cwd.join("prior.txt").exists(),
+        "reused tree has prior commit"
+    );
+    let rep3 = mgr.release_workspace(w3, false).await;
+    assert!(
+        !rep3.removed,
+        "no-op follow-up turn must preserve earlier commit on reused worktree"
+    );
+
     let _ = mgr.release_workspace(w2, false).await;
     let _ = fs::remove_dir_all(&dir);
 }

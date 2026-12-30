@@ -64,13 +64,74 @@ pub async fn run_acp_turn(
     });
 
     let mut reader = BufReader::new(stdout).lines();
+    let result = run_acp_session(
+        &mut reader,
+        &mut stdin,
+        &req,
+        &sink,
+        &mediator,
+        &cancel,
+        started,
+    )
+    .await;
+
+    drop(stdin);
+    if let Some(task) = stderr_task {
+        task.abort();
+    }
+    match result {
+        Ok((session_id, reply_text, mut usage, mut succeeded, cancelled, mut exit_reason)) => {
+            if cancelled {
+                terminate_process_group(&mut child).await;
+            } else {
+                let status =
+                    tokio::time::timeout(std::time::Duration::from_millis(500), child.wait()).await;
+                match status {
+                    Ok(Ok(s)) if !s.success() && succeeded => {
+                        succeeded = false;
+                        exit_reason = format!("exit status {s}");
+                    }
+                    Err(_) => terminate_process_group(&mut child).await,
+                    _ => {}
+                }
+            }
+            usage.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let _ = sink.send(HarnessEvent::Usage(usage.clone())).await;
+            Ok(HarnessTurnOutcome {
+                succeeded,
+                cancelled,
+                external_session_id: Some(session_id),
+                reply_text,
+                usage,
+                exit_reason,
+            })
+        }
+        Err(err) => {
+            terminate_process_group(&mut child).await;
+            Err(err)
+        }
+    }
+}
+
+type AcpSessionResult = (String, String, HarnessUsage, bool, bool, String);
+
+#[allow(clippy::too_many_lines)]
+async fn run_acp_session(
+    reader: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    stdin: &mut tokio::process::ChildStdin,
+    req: &HarnessTurnRequest,
+    sink: &mpsc::Sender<HarnessEvent>,
+    mediator: &Arc<dyn HarnessPermissionMediator>,
+    cancel: &CancellationToken,
+    _started: Instant,
+) -> Result<AcpSessionResult, HarnessError> {
     let mut next_id = 1u64;
 
     // 1. initialize
     let init_id = next_id;
     next_id += 1;
     send_json_line_cancellable(
-        &mut stdin,
+        stdin,
         &json!({
             "jsonrpc": "2.0",
             "id": init_id,
@@ -84,18 +145,18 @@ pub async fn run_acp_turn(
                 "capabilities": {}
             }
         }),
-        &cancel,
+        cancel,
     )
     .await?;
-    let _ = wait_response(&mut reader, &mut stdin, init_id, &sink, &mediator, &cancel).await?;
+    let _ = wait_response(reader, stdin, init_id, sink, mediator, cancel).await?;
 
     // 2. session/resume (if binding provided) or session/new
     let cwd_str = req.cwd.to_string_lossy().to_string();
     let session_id = if let Some(ref resume_id) = req.resume_session_id {
         let res_id = next_id;
         next_id += 1;
-        send_json_line(
-            &mut stdin,
+        send_json_line_cancellable(
+            stdin,
             &json!({
                 "jsonrpc": "2.0",
                 "id": res_id,
@@ -105,35 +166,32 @@ pub async fn run_acp_turn(
                     "cwd": cwd_str,
                 }
             }),
+            cancel,
         )
         .await?;
-        let resp = wait_response(&mut reader, &mut stdin, res_id, &sink, &mediator, &cancel).await;
+        let resp = wait_response(reader, stdin, res_id, sink, mediator, cancel).await;
         match resp {
             Ok(v) => v
                 .get("result")
                 .and_then(|r| r.get("sessionId"))
                 .and_then(Value::as_str)
                 .map_or_else(|| resume_id.clone(), str::to_owned),
-            Err(HarnessError::Cancelled) => {
-                terminate_process_group(&mut child).await;
-                return Err(HarnessError::Cancelled);
-            }
+            Err(HarnessError::Cancelled) => return Err(HarnessError::Cancelled),
             Err(_) => {
-                // Fall back to session/new if resume is unsupported by this server.
                 let new_id = next_id;
                 next_id += 1;
-                send_json_line(
-                    &mut stdin,
+                send_json_line_cancellable(
+                    stdin,
                     &json!({
                         "jsonrpc": "2.0",
                         "id": new_id,
                         "method": "session/new",
                         "params": { "cwd": cwd_str, "mcpServers": [] }
                     }),
+                    cancel,
                 )
                 .await?;
-                let v = wait_response(&mut reader, &mut stdin, new_id, &sink, &mediator, &cancel)
-                    .await?;
+                let v = wait_response(reader, stdin, new_id, sink, mediator, cancel).await?;
                 v.get("result")
                     .and_then(|r| r.get("sessionId"))
                     .and_then(Value::as_str)
@@ -144,17 +202,18 @@ pub async fn run_acp_turn(
     } else {
         let new_id = next_id;
         next_id += 1;
-        send_json_line(
-            &mut stdin,
+        send_json_line_cancellable(
+            stdin,
             &json!({
                 "jsonrpc": "2.0",
                 "id": new_id,
                 "method": "session/new",
                 "params": { "cwd": cwd_str, "mcpServers": [] }
             }),
+            cancel,
         )
         .await?;
-        let v = wait_response(&mut reader, &mut stdin, new_id, &sink, &mediator, &cancel).await?;
+        let v = wait_response(reader, stdin, new_id, sink, mediator, cancel).await?;
         v.get("result")
             .and_then(|r| r.get("sessionId"))
             .and_then(Value::as_str)
@@ -170,8 +229,8 @@ pub async fn run_acp_turn(
 
     // 3. session/prompt
     let prompt_id = next_id;
-    let send_res = send_json_line_cancellable(
-        &mut stdin,
+    send_json_line_cancellable(
+        stdin,
         &json!({
             "jsonrpc": "2.0",
             "id": prompt_id,
@@ -181,17 +240,9 @@ pub async fn run_acp_turn(
                 "prompt": [{ "type": "text", "text": req.prompt }],
             }
         }),
-        &cancel,
+        cancel,
     )
-    .await;
-    if let Err(err) = send_res {
-        drop(stdin);
-        terminate_process_group(&mut child).await;
-        if let Some(task) = stderr_task {
-            task.abort();
-        }
-        return Err(err);
-    }
+    .await?;
 
     let mut reply_text = String::new();
     let mut usage = HarnessUsage {
@@ -208,7 +259,7 @@ pub async fn run_acp_turn(
             () = cancel.cancelled() => {
                 let _ = tokio::time::timeout(
                     std::time::Duration::from_millis(100),
-                    send_json_line(&mut stdin, &json!({
+                    send_json_line(stdin, &json!({
                         "jsonrpc": "2.0",
                         "method": "session/cancel",
                         "params": { "sessionId": session_id }
@@ -227,7 +278,7 @@ pub async fn run_acp_turn(
                             continue;
                         }
                         let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-                            emit_log(&sink, "stdout", trimmed).await;
+                            emit_log(sink, "stdout", trimmed).await;
                             continue;
                         };
                         if val.get("method").is_none()
@@ -241,7 +292,7 @@ pub async fn run_acp_turn(
                             }
                             break;
                         }
-                        handle_server_message(&val, &mut stdin, &sink, &mediator, &cancel, &mut reply_text, &mut usage).await?;
+                        handle_server_message(&val, stdin, sink, mediator, cancel, &mut reply_text, &mut usage).await?;
                     }
                     Ok(None) => {
                         succeeded = false;
@@ -258,36 +309,14 @@ pub async fn run_acp_turn(
         }
     }
 
-    drop(stdin);
-    if cancelled {
-        terminate_process_group(&mut child).await;
-    } else {
-        let status =
-            tokio::time::timeout(std::time::Duration::from_millis(500), child.wait()).await;
-        match status {
-            Ok(Ok(s)) if !s.success() && succeeded => {
-                succeeded = false;
-                exit_reason = format!("exit status {s}");
-            }
-            Err(_) => terminate_process_group(&mut child).await,
-            _ => {}
-        }
-    }
-
-    if let Some(task) = stderr_task {
-        task.abort();
-    }
-    usage.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let _ = sink.send(HarnessEvent::Usage(usage.clone())).await;
-
-    Ok(HarnessTurnOutcome {
-        succeeded,
-        cancelled,
-        external_session_id: Some(session_id),
+    Ok((
+        session_id,
         reply_text,
         usage,
+        succeeded,
+        cancelled,
         exit_reason,
-    })
+    ))
 }
 
 async fn wait_response(

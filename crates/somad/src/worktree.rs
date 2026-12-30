@@ -54,7 +54,8 @@ pub struct ExecutionWorkspace {
     _in_place_guard: Option<OwnedMutexGuard<()>>,
 }
 
-type ReusableWorktreeMap = BTreeMap<(ProjectId, String, BotId), (PathBuf, PathBuf, String)>;
+type ReusableWorktreeEntry = (PathBuf, PathBuf, String, Option<String>);
+type ReusableWorktreeMap = BTreeMap<(ProjectId, String, BotId), ReusableWorktreeEntry>;
 
 /// Coordinates Git worktrees, `InPlace` repo leases, and isolated scratch sandboxes.
 pub struct WorktreeManager {
@@ -227,30 +228,30 @@ impl WorktreeManager {
                 let lease_key = (project_id, scope_id.to_owned(), bot_id);
 
                 // Reuse an idle worktree for sequential turns on the same `(project, scope, bot)`.
-                if let Some((path, cached_common, branch)) = self
-                    .reusable_worktrees
-                    .lock()
-                    .await
-                    .get(&lease_key)
-                    .cloned()
-                    && cached_common == common_dir
-                    && path.exists()
+                // Lock order is ALWAYS `reusable_worktrees` -> `active_paths` so cleanup can never
+                // remove a worktree that another task just leased.
                 {
-                    let mut active = self.active_paths.lock().await;
-                    if !active.contains(&path) {
-                        active.insert(path.clone());
-                        let base_sha = git_rev_parse_head(&path).await.ok();
-                        return Ok(ExecutionWorkspace {
-                            cwd: path,
-                            repo_root: Some(repo_root),
-                            git_common_dir: Some(common_dir),
-                            branch: Some(branch),
-                            base_sha,
-                            mode,
-                            is_worktree: true,
-                            lease_key: Some(lease_key),
-                            _in_place_guard: None,
-                        });
+                    let reuse = self.reusable_worktrees.lock().await;
+                    if let Some((path, cached_common, branch, cached_base_sha)) =
+                        reuse.get(&lease_key).cloned()
+                        && cached_common == common_dir
+                        && path.exists()
+                    {
+                        let mut active = self.active_paths.lock().await;
+                        if !active.contains(&path) {
+                            active.insert(path.clone());
+                            return Ok(ExecutionWorkspace {
+                                cwd: path,
+                                repo_root: Some(repo_root),
+                                git_common_dir: Some(common_dir),
+                                branch: Some(branch),
+                                base_sha: cached_base_sha,
+                                mode,
+                                is_worktree: true,
+                                lease_key: Some(lease_key),
+                                _in_place_guard: None,
+                            });
+                        }
                     }
                 }
 
@@ -293,12 +294,19 @@ impl WorktreeManager {
 
                 let canon_wt = std::fs::canonicalize(&wt_dir).unwrap_or(wt_dir);
                 let base_sha = git_rev_parse_head(&canon_wt).await.ok();
-                self.active_paths.lock().await.insert(canon_wt.clone());
-                self.reusable_worktrees
-                    .lock()
-                    .await
-                    .entry(lease_key.clone())
-                    .or_insert_with(|| (canon_wt.clone(), common_dir.clone(), branch.clone()));
+                {
+                    let mut reuse = self.reusable_worktrees.lock().await;
+                    let mut active = self.active_paths.lock().await;
+                    active.insert(canon_wt.clone());
+                    reuse.entry(lease_key.clone()).or_insert_with(|| {
+                        (
+                            canon_wt.clone(),
+                            common_dir.clone(),
+                            branch.clone(),
+                            base_sha.clone(),
+                        )
+                    });
+                }
 
                 Ok(ExecutionWorkspace {
                     cwd: canon_wt,
@@ -360,15 +368,18 @@ impl WorktreeManager {
             WorktreeCleanupPolicy::OnEmptyOrCancel => !has_new_commits && !is_dirty,
         };
 
-        self.active_paths.lock().await.remove(&path);
-
         if should_remove && let (Some(rr), Some(cd)) = (repo_root.as_deref(), common_dir.as_deref())
         {
-            if let Some(ref key) = ws.lease_key {
+            // Lock order `reusable_worktrees` -> `active_paths`: evict from reuse BEFORE
+            // clearing active_paths so no concurrent acquire can lease a tree we are deleting.
+            {
                 let mut reuse = self.reusable_worktrees.lock().await;
-                if reuse.get(key).is_some_and(|(p, _, _)| p == &path) {
+                if let Some(ref key) = ws.lease_key
+                    && reuse.get(key).is_some_and(|(p, _, _, _)| p == &path)
+                {
                     reuse.remove(key);
                 }
+                self.active_paths.lock().await.remove(&path);
             }
             let meta_lock = self.meta_lock(cd).await;
             let _meta_guard = meta_lock.lock().await;
@@ -393,6 +404,8 @@ impl WorktreeManager {
                 },
             };
         }
+
+        self.active_paths.lock().await.remove(&path);
 
         WorkspaceReleaseReport {
             path,
