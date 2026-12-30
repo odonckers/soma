@@ -241,62 +241,52 @@ pub fn socket_path_for(state_dir: &Path) -> PathBuf {
     state_dir.join("run/somad.sock")
 }
 
-/// Single-flight lock file guarding managed `soma up` spawns.
+/// OS-held exclusive lock file guarding managed `soma up` spawns.
+///
+/// Uses `File::try_lock()` (advisory flock/fcntl lock) without unlinking the file
+/// so concurrent contenders can never delete another live process's lock.
 #[derive(Debug)]
 pub struct SpawnLock {
-    path: PathBuf,
     _file: File,
 }
 
 impl SpawnLock {
-    /// Attempts to acquire an exclusive lock file atomically (`create_new`).
-    /// If an existing lock references a dead PID, clears the stale lock and retries once.
+    /// Attempts to acquire an exclusive OS-held lock on `<state_dir>/run/desktop-spawn.lock`.
     pub fn acquire(state_dir: &Path) -> Result<Self, String> {
         let run_dir = state_dir.join("run");
         fs::create_dir_all(&run_dir)
             .map_err(|e| format!("failed to create {}: {e}", run_dir.display()))?;
         let path = run_dir.join("desktop-spawn.lock");
 
-        for attempt in 0..2 {
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(mut file) => {
-                    let _ = writeln!(file, "{}", std::process::id());
-                    let _ = file.flush();
-                    return Ok(Self { path, _file: file });
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if attempt == 0
-                        && let Ok(raw) = fs::read_to_string(&path)
-                        && let Ok(pid) = raw.trim().parse::<u32>()
-                        && !is_pid_alive(pid)
-                    {
-                        let _ = fs::remove_file(&path);
-                        continue;
-                    }
-                    return Err(format!(
-                        "another Soma Desktop launch holds spawn lock {}",
-                        path.display()
-                    ));
-                }
-                Err(err) => {
-                    return Err(format!(
-                        "cannot acquire spawn lock {}: {err}",
-                        path.display()
-                    ));
-                }
-            }
-        }
-        Err(format!("cannot acquire spawn lock {}", path.display()))
-    }
-}
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|err| format!("cannot open spawn lock {}: {err}", path.display()))?;
 
-impl Drop for SpawnLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        match file.try_lock() {
+            Ok(()) => {
+                let _ = file.set_len(0);
+                let _ = writeln!(file, "{}", std::process::id());
+                let _ = file.flush();
+                Ok(Self { _file: file })
+            }
+            Err(std::fs::TryLockError::WouldBlock) => Err(format!(
+                "another Soma Desktop launch holds spawn lock {}",
+                path.display()
+            )),
+            Err(std::fs::TryLockError::Error(err)) => Err(format!(
+                "cannot acquire spawn lock {}: {err}",
+                path.display()
+            )),
+        }
     }
 }
 
 /// Checks whether a local PID is currently running via `kill -0` (zero `unsafe`).
+#[allow(dead_code)]
 #[must_use]
 pub fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 {

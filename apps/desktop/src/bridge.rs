@@ -41,6 +41,9 @@ pub enum BridgeCommand {
         base_revision: u64,
         to_status: String,
     },
+    SubscribeIssue {
+        issue_id: IssueId,
+    },
     SubscribeRunLog {
         run_id: RunId,
     },
@@ -304,13 +307,20 @@ async fn fetch_and_send_snapshot(
     subs
 }
 
+async fn unsubscribe_all(subs: &mut Vec<soma_client::SubscriptionHandle>) {
+    for sub in subs.drain(..) {
+        let _ = sub.unsubscribe().await;
+    }
+}
+
 async fn sync_and_stream(
     conn: HostConnection,
     tx: &mpsc::Sender<BridgeEvent>,
     cmd_rx: &mut tokio_mpsc::UnboundedReceiver<BridgeCommand>,
 ) -> Result<(), ClientError> {
     let mut events = conn.subscribe_events();
-    let mut _subs = fetch_and_send_snapshot(&conn, tx).await;
+    let mut subs = fetch_and_send_snapshot(&conn, tx).await;
+    let mut synced = true;
 
     loop {
         tokio::select! {
@@ -320,19 +330,40 @@ async fn sync_and_stream(
                 };
                 match cmd {
                     BridgeCommand::DecideApproval { command_id, approval_id, base_revision, decision } => {
+                        if !synced {
+                            let _ = tx.send(BridgeEvent::ApprovalDecisionFailed {
+                                approval_id,
+                                error: "Reconnect sync in progress — mutations blocked until synced.".to_owned(),
+                            });
+                            continue;
+                        }
                         match conn.decide_approval(command_id, approval_id, base_revision, decision).await {
                             Ok(approval) => {
                                 let _ = tx.send(BridgeEvent::ApprovalDecided { approval });
                             }
                             Err(err) => {
-                                let _ = tx.send(BridgeEvent::ApprovalDecisionFailed {
-                                    approval_id,
-                                    error: err.to_string(),
-                                });
+                                // Reconcile with authoritative server state before releasing any lock.
+                                if let Ok(approval) = conn.get_approval(approval_id).await {
+                                    let _ = tx.send(BridgeEvent::ApprovalDecided { approval });
+                                } else {
+                                    let _ = tx.send(BridgeEvent::ApprovalDecisionFailed {
+                                        approval_id,
+                                        error: err.to_string(),
+                                    });
+                                }
                             }
                         }
                     }
                     BridgeCommand::SendChatMessage { command_id, thread_id, text } => {
+                        if !synced {
+                            let _ = tx.send(BridgeEvent::ChatFailed {
+                                command_id,
+                                thread_id,
+                                error: "Reconnect sync in progress — mutations blocked until synced.".to_owned(),
+                                unknown_outcome: false,
+                            });
+                            continue;
+                        }
                         match conn.send_chat_message(command_id, thread_id, text).await {
                             Ok(_) => {
                                 let _ = tx.send(BridgeEvent::ChatAccepted { command_id, thread_id });
@@ -349,8 +380,29 @@ async fn sync_and_stream(
                         }
                     }
                     BridgeCommand::TransitionIssue { command_id, issue_id, base_revision, to_status } => {
+                        if !synced {
+                            let _ = tx.send(BridgeEvent::Error(
+                                "Reconnect sync in progress — mutations blocked until synced.".to_owned(),
+                            ));
+                            continue;
+                        }
                         if let Err(err) = conn.transition_issue(command_id, issue_id, base_revision, to_status).await {
                             let _ = tx.send(BridgeEvent::Error(format!("Issue move failed: {err}")));
+                        }
+                    }
+                    BridgeCommand::SubscribeIssue { issue_id } => {
+                        if let Ok(sub) = conn.subscribe(SomadSubscriptionTarget::Issue { issue_id }, None, 0).await {
+                            tokio::time::sleep(Duration::from_millis(40)).await;
+                            if let ProjectionState::Issue(iss) = sub.state()
+                                && let Some(issue) = iss.issue
+                            {
+                                let _ = tx.send(BridgeEvent::LiveSnapshot(SomadSnapshot::Issue {
+                                    issue,
+                                    comments: iss.comments,
+                                    runs: iss.runs.into_values().collect(),
+                                }));
+                            }
+                            subs.push(sub);
                         }
                     }
                     BridgeCommand::SubscribeRunLog { run_id } => {
@@ -364,11 +416,13 @@ async fn sync_and_stream(
                                     lines: rl.lines.into_values().collect(),
                                 });
                             }
-                            _subs.push(sub);
+                            subs.push(sub);
                         }
                     }
                     BridgeCommand::Resync => {
-                        _subs = fetch_and_send_snapshot(&conn, tx).await;
+                        unsubscribe_all(&mut subs).await;
+                        subs = fetch_and_send_snapshot(&conn, tx).await;
+                        synced = true;
                     }
                 }
             }
@@ -381,6 +435,7 @@ async fn sync_and_stream(
                         let _ = tx.send(BridgeEvent::LiveEvent(event));
                     }
                     Ok(ConnectionEvent::Reconnecting { attempt, last_error }) => {
+                        synced = false;
                         let _ = tx.send(BridgeEvent::Reconnecting {
                             attempt,
                             reason: last_error,
@@ -388,11 +443,15 @@ async fn sync_and_stream(
                     }
                     Ok(ConnectionEvent::Connected(hello)) => {
                         let _ = tx.send(BridgeEvent::Reconnected(Box::new(hello)));
-                        _subs = fetch_and_send_snapshot(&conn, tx).await;
+                        unsubscribe_all(&mut subs).await;
+                        subs = fetch_and_send_snapshot(&conn, tx).await;
+                        synced = true;
                     }
                     Ok(ConnectionEvent::StateReset { .. }) => {
                         let _ = tx.send(BridgeEvent::StateReset);
-                        _subs = fetch_and_send_snapshot(&conn, tx).await;
+                        unsubscribe_all(&mut subs).await;
+                        subs = fetch_and_send_snapshot(&conn, tx).await;
+                        synced = true;
                     }
                     Ok(ConnectionEvent::Resync { reason: ResyncReason::VisibilityRevoked, .. }) => {
                         let _ = tx.send(BridgeEvent::VisibilityRevoked);

@@ -613,6 +613,8 @@ pub struct DesktopState {
     pub status_banner: Option<String>,
     /// `None` means the active run count is unknown (treated as requiring quit prompt on managed nodes).
     pub active_run_count: Option<usize>,
+    /// `false` until the current connection completes a full snapshot sync; mutations are gated.
+    pub synced: bool,
     pub last_synced_label: String,
 }
 
@@ -696,6 +698,7 @@ impl Default for DesktopState {
 
             status_banner: None,
             active_run_count: None,
+            synced: false,
             last_synced_label: "Not synced yet".to_owned(),
         }
     }
@@ -751,6 +754,7 @@ impl DesktopState {
         self.pending_move_warning = None;
         self.approval_review = ApprovalReviewState::default();
         self.active_run_count = None;
+        self.synced = false;
         self.peer_count = 0;
         self.engram_available = false;
         self.engram_status_note = None;
@@ -820,6 +824,30 @@ impl DesktopState {
         {
             self.inbox_selected_issue = Some(anchor);
         }
+    }
+
+    /// Returns allowed next workflow transitions for `issue_id` from its project workflow.
+    #[must_use]
+    pub fn allowed_transitions(&self, issue_id: IssueId) -> Vec<(String, String, bool)> {
+        let Some(issue) = self.issues.get(&issue_id) else {
+            return Vec::new();
+        };
+        let Some(wf) = self.workflows.get(&issue.project_id) else {
+            return Vec::new();
+        };
+        let Some(current) = wf.columns.iter().find(|c| c.key == issue.status) else {
+            return Vec::new();
+        };
+        current
+            .allowed_next
+            .iter()
+            .filter_map(|next_key| {
+                wf.columns
+                    .iter()
+                    .find(|c| &c.key == next_key)
+                    .map(|c| (c.key.clone(), c.label.clone(), c.starts_run_on_enter))
+            })
+            .collect()
     }
 
     /// Returns workflow lanes in project-defined order (never alphabetical).

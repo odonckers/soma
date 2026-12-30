@@ -113,6 +113,7 @@ impl SomaDesktopApp {
                 self.state.docs = docs;
                 self.state.engram_available = engram_available;
                 self.state.engram_status_note = engram_note;
+                self.state.synced = true;
                 self.state.last_synced_label = "Synced just now".to_owned();
             }
             BridgeEvent::LiveSnapshot(snapshot) => self.apply_live_snapshot(snapshot),
@@ -130,11 +131,10 @@ impl SomaDesktopApp {
                     self.state.issues.insert(issue.issue_id, issue);
                 }
                 SomadEvent::CommentAdded { comment } => {
-                    self.state
-                        .comments
-                        .entry(comment.issue_id)
-                        .or_default()
-                        .push(comment);
+                    let list = self.state.comments.entry(comment.issue_id).or_default();
+                    if !list.iter().any(|c| c.comment_id == comment.comment_id) {
+                        list.push(comment);
+                    }
                 }
                 SomadEvent::RunUpdated { run } => {
                     self.state.runs.insert(run.run_id, run);
@@ -182,8 +182,9 @@ impl SomaDesktopApp {
                 self.state.approvals.insert(approval.approval_id, approval);
                 self.state.status_banner = None;
             }
-            BridgeEvent::ApprovalDecisionFailed { approval_id, error } => {
-                self.state.approval_review.reconcile(approval_id);
+            BridgeEvent::ApprovalDecisionFailed { error, .. } => {
+                // Keep the single-flight lock held across dismissal until an authoritative
+                // refresh (`ApprovalDecided` / `ApprovalUpdated` / `LiveSnapshot`) reconciles it.
                 self.state.approval_review.last_error = Some(error);
             }
             BridgeEvent::ChatAccepted { command_id, .. } => {
@@ -225,6 +226,7 @@ impl SomaDesktopApp {
                 }
             }
             BridgeEvent::Reconnecting { attempt, reason } => {
+                self.state.synced = false;
                 if let Some(ownership) = self.state.node.ownership() {
                     self.state.node = NodeLifecycleState::Disconnected {
                         ownership,
@@ -234,6 +236,7 @@ impl SomaDesktopApp {
                 }
             }
             BridgeEvent::Reconnected(hello) => {
+                self.state.synced = false;
                 let (ownership, socket_path, pid) = match &self.state.node {
                     NodeLifecycleState::Connected {
                         ownership,
@@ -390,6 +393,43 @@ impl SomaDesktopApp {
                     cx.quit();
                     return;
                 }
+                "enter" if self.state.destination == Destination::Chat => {
+                    if let Some(session) = self
+                        .state
+                        .active_session_id
+                        .and_then(|sid| self.state.sessions.iter().find(|s| s.session_id == sid))
+                        .or_else(|| self.state.sessions.first())
+                    {
+                        let thread_id = session.thread_id;
+                        let session_id = session.session_id;
+                        let host_id = self
+                            .state
+                            .hosts
+                            .first()
+                            .map_or_else(HostId::new_v4, |h| h.host_id);
+                        let draft_key = DraftKey {
+                            account_id: self.state.account_id.clone(),
+                            host_id,
+                            workspace_id: self.state.active_workspace_id,
+                            session_id,
+                            thread_id,
+                        };
+                        let text = self.state.draft_for(&draft_key).to_owned();
+                        if !text.is_empty() && self.state.synced {
+                            let command_id = self.state.begin_chat_send(draft_key.clone());
+                            if let Err(err) = self.send_command(BridgeCommand::SendChatMessage {
+                                command_id,
+                                thread_id,
+                                text,
+                            }) {
+                                self.state
+                                    .record_chat_unknown_receipt(&draft_key, command_id, err);
+                            }
+                            cx.notify();
+                        }
+                    }
+                    return;
+                }
                 _ => {}
             }
         }
@@ -419,15 +459,52 @@ impl SomaDesktopApp {
             && !self.state.show_quit_sheet
         {
             match key {
-                "v" => {
+                "v" if !matches!(self.state.destination, Destination::Chat) => {
                     self.state.toggle_issue_view_mode();
                     cx.notify();
                 }
-                "f" => {
+                "f" if !matches!(self.state.destination, Destination::Chat) => {
                     for buf in self.state.run_logs.values_mut() {
                         buf.resume_tail();
                     }
                     cx.notify();
+                }
+                _ if self.state.destination == Destination::Chat => {
+                    if let Some(session) = self
+                        .state
+                        .active_session_id
+                        .and_then(|sid| self.state.sessions.iter().find(|s| s.session_id == sid))
+                        .or_else(|| self.state.sessions.first())
+                    {
+                        let host_id = self
+                            .state
+                            .hosts
+                            .first()
+                            .map_or_else(HostId::new_v4, |h| h.host_id);
+                        let draft_key = DraftKey {
+                            account_id: self.state.account_id.clone(),
+                            host_id,
+                            workspace_id: self.state.active_workspace_id,
+                            session_id: session.session_id,
+                            thread_id: session.thread_id,
+                        };
+                        if key == "backspace" {
+                            let mut buf = self.state.draft_for(&draft_key).to_owned();
+                            buf.pop();
+                            self.state.set_draft(draft_key, buf);
+                            cx.notify();
+                        } else if key == "enter" {
+                            let mut buf = self.state.draft_for(&draft_key).to_owned();
+                            buf.push('\n');
+                            self.state.set_draft(draft_key, buf);
+                            cx.notify();
+                        } else if let Some(ch) = event.keystroke.key_char.as_deref() {
+                            let mut buf = self.state.draft_for(&draft_key).to_owned();
+                            buf.push_str(ch);
+                            self.state.set_draft(draft_key, buf);
+                            cx.notify();
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -916,6 +993,7 @@ impl SomaDesktopApp {
                             this.state.inbox_selected_issue = Some(issue_id);
                             this.state.inbox_return_anchor = Some(issue_id);
                             this.state.open_issue_detail(issue_id, false);
+                            let _ = this.send_command(BridgeCommand::SubscribeIssue { issue_id });
                             cx.notify();
                         }))
                         .child(
@@ -1528,6 +1606,15 @@ impl SomaDesktopApp {
 
         if self.state.focused_issue_mode == IssueViewMode::Board {
             let mut cols: Vec<String> = Vec::new();
+            for wf in self.state.workflows.values() {
+                let mut sorted = wf.columns.clone();
+                sorted.sort_by_key(|c| c.position);
+                for c in sorted {
+                    if !cols.contains(&c.key) {
+                        cols.push(c.key);
+                    }
+                }
+            }
             for issue in &issues {
                 if !cols.contains(&issue.status) {
                     cols.push(issue.status.clone());
@@ -1587,6 +1674,7 @@ impl SomaDesktopApp {
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.open_issue_detail(issue_id, false);
+                        let _ = this.send_command(BridgeCommand::SubscribeIssue { issue_id });
                         cx.notify();
                     }))
                     .child(
@@ -1753,16 +1841,13 @@ impl SomaDesktopApp {
 
         for issue in proj_issues {
             let issue_id = issue.issue_id;
-            let next_lane = lanes
-                .iter()
-                .find(|(k, _, _)| k != &issue.status)
-                .map(|(k, _, _)| k.clone());
+            let allowed = self.state.allowed_transitions(issue_id);
             let mut row = div()
                 .id(SharedString::from(format!(
                     "p-issue-{}",
                     issue.key.as_str()
                 )))
-                .h(px(ROW_HEIGHT_PT * scale))
+                .min_h(px(ROW_HEIGHT_PT * scale))
                 .px(px(SPACE_12))
                 .rounded(px(CONTROL_RADIUS_PT))
                 .bg(color(p.panel))
@@ -1772,36 +1857,52 @@ impl SomaDesktopApp {
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.state.open_issue_detail(issue_id, true);
+                    let _ = this.send_command(BridgeCommand::SubscribeIssue { issue_id });
                     cx.notify();
                 }))
                 .child(
                     div()
                         .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
                         .text_color(color(p.text))
-                        .child(format!("{}  {}", issue.key.as_str(), issue.title)),
+                        .child(format!(
+                            "{}  {}  [{}]",
+                            issue.key.as_str(),
+                            issue.title,
+                            issue.status
+                        )),
                 );
-            if let Some(target) = next_lane {
+            if !allowed.is_empty() {
                 let rev = issue.revision;
-                let t_label = format!("Move → {target}");
-                row = row.child(
-                    toolbar_button(
-                        SharedString::from(format!("mv-{}", issue.key.as_str())),
-                        t_label,
-                        p,
-                        scale,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.state.request_move_issue(issue_id, &target) {
-                            let _ = this.send_command(BridgeCommand::TransitionIssue {
-                                command_id: soma_client::new_command_id(),
-                                issue_id,
-                                base_revision: rev,
-                                to_status: target.clone(),
-                            });
-                        }
-                        cx.notify();
-                    })),
-                );
+                let mut btns = div().flex().gap(px(SPACE_4));
+                for (target, _label, _starts_run) in allowed {
+                    let t_label = format!("→ {target}");
+                    let t_key = target.clone();
+                    btns = btns.child(
+                        toolbar_button(
+                            SharedString::from(format!("mv-{}-{target}", issue.key.as_str())),
+                            t_label,
+                            p,
+                            scale,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.state.synced {
+                                this.state.status_banner = Some(
+                                    "Reconnect sync in progress — wait before moving issues."
+                                        .to_owned(),
+                                );
+                            } else if !this.state.request_move_issue(issue_id, &t_key) {
+                                let _ = this.send_command(BridgeCommand::TransitionIssue {
+                                    command_id: soma_client::new_command_id(),
+                                    issue_id,
+                                    base_revision: rev,
+                                    to_status: t_key.clone(),
+                                });
+                            }
+                            cx.notify();
+                        })),
+                    );
+                }
+                row = row.child(btns);
             }
             root = root.child(row);
         }
