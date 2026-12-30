@@ -312,36 +312,46 @@ impl EventLog {
         (self.events.len(), len)
     }
 
-    /// Rolls back any events appended since `checkpoint` (truncating `events.jsonl` and popping in-memory entries).
+    /// Rolls back any events (and any partial trailing bytes) appended since `checkpoint`.
     pub fn rollback_to(&mut self, checkpoint: (usize, u64)) -> Result<(), StoreError> {
         let (prev_count, prev_len) = checkpoint;
-        if self.events.len() <= prev_count {
-            return Ok(());
+        if self.events.len() > prev_count {
+            self.events.truncate(prev_count);
         }
-        self.events.truncate(prev_count);
         if self.path.is_file() {
-            let f = OpenOptions::new()
-                .write(true)
-                .open(&self.path)
+            let cur_len = fs::metadata(&self.path)
                 .map_err(|e| {
                     StoreError::new(
                         ErrorCode::Internal,
-                        format!("rollback open events.jsonl: {e}"),
+                        format!("rollback stat events.jsonl: {e}"),
                     )
-                })?;
-            f.set_len(prev_len)
-                .and_then(|()| f.sync_all())
-                .map_err(|e| {
-                    StoreError::new(
-                        ErrorCode::Internal,
-                        format!("rollback truncate events.jsonl: {e}"),
-                    )
-                })?;
+                })?
+                .len();
+            if cur_len != prev_len {
+                let f = OpenOptions::new()
+                    .write(true)
+                    .open(&self.path)
+                    .map_err(|e| {
+                        StoreError::new(
+                            ErrorCode::Internal,
+                            format!("rollback open events.jsonl: {e}"),
+                        )
+                    })?;
+                f.set_len(prev_len)
+                    .and_then(|()| f.sync_all())
+                    .map_err(|e| {
+                        StoreError::new(
+                            ErrorCode::Internal,
+                            format!("rollback truncate events.jsonl: {e}"),
+                        )
+                    })?;
+            }
         }
         Ok(())
     }
 
     /// Appends a new event with chained `previous -> sequence` and `fsync`s `events.jsonl`.
+    /// Truncates back to the prior byte length if writing fails so partial lines cannot break reopen.
     pub fn append(&mut self, event: EngramEvent) -> Result<StoredEvent, StoreError> {
         let previous = self.high_water();
         let next_seq = Sequence(previous.map_or(1, |s| s.0.saturating_add(1)));
@@ -354,17 +364,20 @@ impl EventLog {
             .map_err(|e| StoreError::new(ErrorCode::Internal, e.to_string()))?;
         line.push(b'\n');
 
+        let prev_len = fs::metadata(&self.path).map_or(0, |m| m.len());
         let mut f = OpenOptions::new()
             .create(true)
             .append(true)
             .mode(0o600)
             .open(&self.path)
             .map_err(|e| StoreError::new(ErrorCode::Internal, format!("open events.jsonl: {e}")))?;
-        f.write_all(&line)
-            .and_then(|()| f.sync_all())
-            .map_err(|e| {
-                StoreError::new(ErrorCode::Internal, format!("append events.jsonl: {e}"))
-            })?;
+        if let Err(e) = f.write_all(&line).and_then(|()| f.sync_all()) {
+            let _ = f.set_len(prev_len).and_then(|()| f.sync_all());
+            return Err(StoreError::new(
+                ErrorCode::Internal,
+                format!("append events.jsonl: {e}"),
+            ));
+        }
 
         self.events.push(stored.clone());
         Ok(stored)

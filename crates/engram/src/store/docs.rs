@@ -24,6 +24,35 @@ use crate::config::{EngramConfig, VaultConfig, sha256_hex};
 use crate::store::{StoreError, write_atomic_0600};
 use crate::time::{now_timestamp, system_time_to_timestamp};
 
+/// Safely unlinks a regular file inside `root` without following symlinks.
+fn remove_confined_mount_file(
+    root: &Path,
+    relative_path: &RelativeDocPath,
+) -> Result<(), StoreError> {
+    let mut cur_dir = rustix::fs::open(
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| StoreError::new(ErrorCode::NotFound, format!("mount root unavailable: {e}")))?;
+    let segments: Vec<&str> = relative_path.as_str().split('/').collect();
+    if segments.is_empty() {
+        return Err(StoreError::new(ErrorCode::Malformed, "empty relative path"));
+    }
+    for dir_seg in &segments[..segments.len() - 1] {
+        cur_dir = openat(
+            &cur_dir,
+            *dir_seg,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| StoreError::new(ErrorCode::NotFound, format!("dir segment escaped: {e}")))?;
+    }
+    let leaf = segments[segments.len() - 1];
+    rustix::fs::unlinkat(&cur_dir, leaf, rustix::fs::AtFlags::empty())
+        .map_err(|e| StoreError::new(ErrorCode::Internal, format!("unlink failed: {e}")))
+}
+
 /// Namespace UUID for deterministic `mounted_dir` document IDs (`UUIDv5`).
 const MOUNTED_DOC_NAMESPACE: Uuid = Uuid::from_bytes([
     0x7c, 0x1a, 0x42, 0x90, 0x5d, 0x13, 0x4b, 0x6f, 0x9f, 0x2c, 0x8e, 0x3b, 0x4a, 0x1f, 0x0d, 0x88,
@@ -467,10 +496,27 @@ impl DocStore {
         self.db.folders.get(&folder_id).map(|f| f.workspace_id)
     }
 
-    /// Removes a newly created workspace document and its sidecar during transaction rollback.
-    pub fn rollback_created_workspace_doc(&mut self, doc_id: DocId) {
-        if self.db.docs.remove(&doc_id).is_some() {
-            let _ = self.save_db();
+    /// Removes a newly created mounted or workspace document and its sidecar during rollback.
+    pub fn rollback_created_doc(
+        &mut self,
+        cfg: &EngramConfig,
+        scope: &DocumentScope,
+        doc_id: DocId,
+    ) {
+        match scope {
+            DocumentScope::Workspace { .. } => {
+                if self.db.docs.remove(&doc_id).is_some() {
+                    let _ = self.save_db();
+                }
+            }
+            DocumentScope::Mounted {
+                mount_id,
+                relative_path,
+            } => {
+                if let Some((_, _, root)) = Self::find_mount_vault(cfg, *mount_id) {
+                    let _ = remove_confined_mount_file(root, relative_path);
+                }
+            }
         }
         let sidecar = self.sidecar_path(doc_id);
         if sidecar.is_file() {
@@ -677,7 +723,11 @@ impl DocStore {
     }
 
     /// Creates a new document in either a writable `mounted_dir` or `workspace_docs`.
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::needless_pass_by_value
+    )]
     pub fn create_doc(
         &mut self,
         cfg: &EngramConfig,
@@ -710,10 +760,14 @@ impl DocStore {
                 }
                 let mut f =
                     open_confined_mount_path_inner(root, relative_path, false, true, true, true)?;
-                f.set_len(0)
+                if let Err(e) = f
+                    .set_len(0)
                     .and_then(|()| f.write_all(markdown_body.as_bytes()))
                     .and_then(|()| f.sync_all())
-                    .map_err(|e| StoreError::new(ErrorCode::Internal, e.to_string()))?;
+                {
+                    let _ = remove_confined_mount_file(root, relative_path);
+                    return Err(StoreError::new(ErrorCode::Internal, e.to_string()));
+                }
                 let doc_id = mounted_doc_id(mount_id, relative_path);
                 let mut sidecar = self.load_sidecar(doc_id);
                 let next_rev = sidecar
@@ -722,7 +776,7 @@ impl DocStore {
                     .map_or(1, |r| r.entry.revision.saturating_add(1));
                 let record = DocRecord {
                     doc_id,
-                    scope,
+                    scope: scope.clone(),
                     title: title.clone(),
                     markdown_body: markdown_body.clone(),
                     front_matter: front_matter.clone(),
@@ -743,7 +797,10 @@ impl DocStore {
                     markdown_body,
                     front_matter,
                 });
-                self.save_sidecar(doc_id, &sidecar)?;
+                if let Err(e) = self.save_sidecar(doc_id, &sidecar) {
+                    let _ = remove_confined_mount_file(root, relative_path);
+                    return Err(e);
+                }
                 Ok(record)
             }
             DocumentScope::Workspace {
@@ -775,16 +832,6 @@ impl DocStore {
                     updated_at: now.clone(),
                     updated_by: caller_principal.to_owned(),
                 };
-                self.db.docs.insert(
-                    doc_id,
-                    StoredWorkspaceDoc {
-                        record: record.clone(),
-                        workspace_id,
-                        folder_id,
-                        visibility: visibility.clone(),
-                    },
-                );
-                self.save_db()?;
                 let sidecar = DocMetaSidecar {
                     revisions: vec![StoredDocRevision {
                         entry: DocRevisionEntry {
@@ -801,6 +848,23 @@ impl DocStore {
                     comments: Vec::new(),
                 };
                 self.save_sidecar(doc_id, &sidecar)?;
+                self.db.docs.insert(
+                    doc_id,
+                    StoredWorkspaceDoc {
+                        record: record.clone(),
+                        workspace_id,
+                        folder_id,
+                        visibility: visibility.clone(),
+                    },
+                );
+                if let Err(e) = self.save_db() {
+                    self.db.docs.remove(&doc_id);
+                    let sidecar_p = self.sidecar_path(doc_id);
+                    if sidecar_p.is_file() {
+                        let _ = fs::remove_file(sidecar_p);
+                    }
+                    return Err(e);
+                }
                 Ok(record)
             }
         }

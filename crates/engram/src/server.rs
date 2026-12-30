@@ -164,11 +164,21 @@ impl EngramCore {
         Ok(count)
     }
 
+    fn append_event(&mut self, event: EngramEvent) -> Result<StoredEvent, StoreError> {
+        self.event_log.append(event)
+    }
+
+    fn publish_events(&self, events: &[StoredEvent]) {
+        for stored in events {
+            let _ = self
+                .events_tx
+                .send(BroadcastItem::Event(Box::new(stored.clone())));
+        }
+    }
+
     fn emit_event(&mut self, event: EngramEvent) -> Result<StoredEvent, StoreError> {
-        let stored = self.event_log.append(event)?;
-        let _ = self
-            .events_tx
-            .send(BroadcastItem::Event(Box::new(stored.clone())));
+        let stored = self.append_event(event)?;
+        self.publish_events(std::slice::from_ref(&stored));
         Ok(stored)
     }
 
@@ -750,10 +760,6 @@ impl EngramCore {
                     synapse::visibility::DocumentScope::Mounted { .. } => scope.workspace_id,
                 };
                 let ev_ckpt = self.event_log.checkpoint();
-                let is_workspace_doc = matches!(
-                    doc_scope,
-                    synapse::visibility::DocumentScope::Workspace { .. }
-                );
                 let doc = self
                     .doc_store
                     .create_doc(
@@ -777,23 +783,25 @@ impl EngramCore {
                     updated_at: doc.updated_at.clone(),
                     updated_by: doc.updated_by.clone(),
                 };
-                if let Err(e) = self.emit_event(EngramEvent::DocUpdated { summary }) {
-                    if is_workspace_doc {
-                        self.doc_store.rollback_created_workspace_doc(doc.doc_id);
+                let emitted = match self.append_event(EngramEvent::DocUpdated { summary }) {
+                    Ok(ev) => ev,
+                    Err(e) => {
+                        self.doc_store
+                            .rollback_created_doc(&self.config, &doc.scope, doc.doc_id);
+                        return Err((e.code, e.message));
                     }
-                    return Err((e.code, e.message));
-                }
+                };
                 let resp = EngramResponse::Doc { doc: doc.clone() };
                 if let Err(e) =
                     self.ledger
                         .record(&self.state_dir, command_id, p_hash, resp.clone())
                 {
                     let _ = self.event_log.rollback_to(ev_ckpt);
-                    if is_workspace_doc {
-                        self.doc_store.rollback_created_workspace_doc(doc.doc_id);
-                    }
+                    self.doc_store
+                        .rollback_created_doc(&self.config, &doc.scope, doc.doc_id);
                     return Err((e.code, e.message));
                 }
+                self.publish_events(&[emitted]);
                 Ok(resp)
             }
 
@@ -1427,15 +1435,18 @@ impl EngramCore {
                 let ev_ckpt = self.event_log.checkpoint();
                 let saved = self.mind_store.put(mem).map_err(|e| (e.code, e.message))?;
                 let wire = saved.to_wire();
-                if let Err(e) = self.emit_event(EngramEvent::MemoryUpdated {
+                let emitted = match self.append_event(EngramEvent::MemoryUpdated {
                     memory: wire.clone(),
                 }) {
-                    let _ = self
-                        .mind_store
-                        .restore_exact(prev_mem, target_vault, saved.meta.id);
-                    self.index_mgr.invalidate(target_vault);
-                    return Err((e.code, e.message));
-                }
+                    Ok(ev) => ev,
+                    Err(e) => {
+                        let _ =
+                            self.mind_store
+                                .restore_exact(prev_mem, target_vault, saved.meta.id);
+                        self.index_mgr.invalidate(target_vault);
+                        return Err((e.code, e.message));
+                    }
+                };
                 let resp = EngramResponse::Memory { memory: wire };
                 if let Err(e) =
                     self.ledger
@@ -1449,6 +1460,7 @@ impl EngramCore {
                     return Err((e.code, e.message));
                 }
                 self.index_mgr.invalidate(target_vault);
+                self.publish_events(&[emitted]);
                 Ok(resp)
             }
 
@@ -1621,18 +1633,42 @@ impl EngramCore {
                         "memory revision conflict".to_owned(),
                     ));
                 }
+                let prev_mem = mem.clone();
+                let ev_ckpt = self.event_log.checkpoint();
                 mem.content = content;
                 mem.meta.revision = mem.meta.revision.saturating_add(1);
                 let saved = self.mind_store.put(mem).map_err(|e| (e.code, e.message))?;
-                self.index_mgr.invalidate(saved.meta.vault_id);
                 let wire = saved.to_wire();
-                let _ = self.emit_event(EngramEvent::MemoryUpdated {
+                let emitted = match self.append_event(EngramEvent::MemoryUpdated {
                     memory: wire.clone(),
-                });
+                }) {
+                    Ok(ev) => ev,
+                    Err(e) => {
+                        let _ = self.mind_store.restore_exact(
+                            Some(prev_mem),
+                            saved.meta.vault_id,
+                            saved.meta.id,
+                        );
+                        self.index_mgr.invalidate(saved.meta.vault_id);
+                        return Err((e.code, e.message));
+                    }
+                };
                 let resp = EngramResponse::Memory { memory: wire };
-                self.ledger
-                    .record(&self.state_dir, command_id, p_hash, resp.clone())
-                    .map_err(|e| (e.code, e.message))?;
+                if let Err(e) =
+                    self.ledger
+                        .record(&self.state_dir, command_id, p_hash, resp.clone())
+                {
+                    let _ = self.event_log.rollback_to(ev_ckpt);
+                    let _ = self.mind_store.restore_exact(
+                        Some(prev_mem),
+                        saved.meta.vault_id,
+                        saved.meta.id,
+                    );
+                    self.index_mgr.invalidate(saved.meta.vault_id);
+                    return Err((e.code, e.message));
+                }
+                self.index_mgr.invalidate(saved.meta.vault_id);
+                self.publish_events(&[emitted]);
                 Ok(resp)
             }
 
@@ -1922,17 +1958,21 @@ impl EngramCore {
                     touched_vaults.insert(m.meta.vault_id);
                 }
                 let mut memories = Vec::with_capacity(imported.len());
+                let mut emitted = Vec::with_capacity(imported.len());
                 for m in imported {
                     let wire = m.to_wire();
-                    if let Err(e) = self.emit_event(EngramEvent::MemoryUpdated {
+                    match self.append_event(EngramEvent::MemoryUpdated {
                         memory: wire.clone(),
                     }) {
-                        let _ = self.event_log.rollback_to(ev_ckpt);
-                        self.mind_store.restore_batch(prev_states);
-                        for touched in &touched_vaults {
-                            self.index_mgr.invalidate(*touched);
+                        Ok(ev) => emitted.push(ev),
+                        Err(e) => {
+                            let _ = self.event_log.rollback_to(ev_ckpt);
+                            self.mind_store.restore_batch(prev_states);
+                            for touched in &touched_vaults {
+                                self.index_mgr.invalidate(*touched);
+                            }
+                            return Err((e.code, e.message));
                         }
-                        return Err((e.code, e.message));
                     }
                     memories.push(wire);
                 }
@@ -1951,6 +1991,7 @@ impl EngramCore {
                 for touched in touched_vaults {
                     self.index_mgr.invalidate(touched);
                 }
+                self.publish_events(&emitted);
                 Ok(resp)
             }
 
