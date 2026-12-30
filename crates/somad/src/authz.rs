@@ -1306,6 +1306,8 @@ struct PolicyEpochFile {
     pending_invalidation: bool,
     #[serde(default)]
     pending_revoked_enrollments: Vec<Uuid>,
+    #[serde(default)]
+    pending_revoked_daemons: Vec<String>,
 }
 
 /// Manages strictly monotonically increasing `policy_generation` and crash-replay markers.
@@ -1322,6 +1324,7 @@ impl PolicyEpochStore {
             policy_generation: 0,
             pending_invalidation: false,
             pending_revoked_enrollments: Vec::new(),
+            pending_revoked_daemons: Vec::new(),
         });
         state.policy_generation = state.policy_generation.saturating_add(1);
         write_json_atomic(&path, &state)?;
@@ -1340,6 +1343,10 @@ impl PolicyEpochStore {
         self.state.pending_revoked_enrollments.clone()
     }
 
+    pub fn pending_revoked_daemons(&self) -> Vec<String> {
+        self.state.pending_revoked_daemons.clone()
+    }
+
     /// Increments `policy_generation` and persists with `fsync`.
     pub fn bump(&mut self) -> std::io::Result<u64> {
         self.state.policy_generation = self.state.policy_generation.saturating_add(1);
@@ -1349,6 +1356,15 @@ impl PolicyEpochStore {
 
     /// Step 1 of `revoke_enrollment`: bump epoch, mark `pending_invalidation = true`, `fsync`.
     pub fn begin_revocation(&mut self, enrollment_id: Uuid) -> std::io::Result<u64> {
+        self.begin_revocation_with_daemon(enrollment_id, "")
+    }
+
+    /// Step 1 of `revoke_enrollment` with durable daemon name for crash-replay handoff cancellation.
+    pub fn begin_revocation_with_daemon(
+        &mut self,
+        enrollment_id: Uuid,
+        daemon_name: &str,
+    ) -> std::io::Result<u64> {
         self.state.policy_generation = self.state.policy_generation.saturating_add(1);
         self.state.pending_invalidation = true;
         if !self
@@ -1357,6 +1373,17 @@ impl PolicyEpochStore {
             .contains(&enrollment_id)
         {
             self.state.pending_revoked_enrollments.push(enrollment_id);
+        }
+        if !daemon_name.is_empty()
+            && !self
+                .state
+                .pending_revoked_daemons
+                .iter()
+                .any(|d| d == daemon_name)
+        {
+            self.state
+                .pending_revoked_daemons
+                .push(daemon_name.to_owned());
         }
         write_json_atomic(&self.path, &self.state)?;
         Ok(self.state.policy_generation)
@@ -1367,6 +1394,9 @@ impl PolicyEpochStore {
         self.state
             .pending_revoked_enrollments
             .retain(|id| *id != enrollment_id);
+        if self.state.pending_revoked_enrollments.is_empty() {
+            self.state.pending_revoked_daemons.clear();
+        }
         self.state.pending_invalidation = !self.state.pending_revoked_enrollments.is_empty();
         write_json_atomic(&self.path, &self.state)
     }

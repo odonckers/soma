@@ -2092,20 +2092,21 @@ impl SomadNode {
         let eid = peer.enrollment_id;
         let daemon_name = peer.daemon_name.clone();
 
-        // Step 1: persist registry removal + bumped policy_generation + pending_invalidation = true.
-        if self.peers.remove_and_persist(alias).await.is_err() {
-            self.peers.mark_offline_fail_closed();
-            return Ok(RevokeOutcome::OfflineFailClosed);
-        }
+        // Step 1: persist recovery intent (epoch bump + pending_invalidation + daemon name) FIRST,
+        // BEFORE removing the peer from peers.json, so a failure here leaves no partial removal.
         let new_gen = {
             let mut guard = self.epoch_store.lock().await;
-            if let Ok(g) = guard.begin_revocation(eid) {
+            if let Ok(g) = guard.begin_revocation_with_daemon(eid, &daemon_name) {
                 g
             } else {
                 self.peers.mark_offline_fail_closed();
                 return Ok(RevokeOutcome::OfflineFailClosed);
             }
         };
+        if self.peers.remove_and_persist(alias).await.is_err() {
+            self.peers.mark_offline_fail_closed();
+            return Ok(RevokeOutcome::OfflineFailClosed);
+        }
         // Publish the committed generation to the live compiled policy before any further work.
         let new_policy = Arc::new(
             CompiledPolicy::compile(&self.config, self.owner.as_ref(), new_gen)
@@ -2168,18 +2169,33 @@ impl SomadNode {
         })
     }
 
-    /// Replays any durable `pending_invalidation` markers to `engramd` at startup (`INV-AUTH-10`).
+    /// Replays any durable `pending_invalidation` markers at startup (`INV-AUTH-10`):
+    /// 1. Durably cancels pending handoffs for any `pending_revoked_daemons` (fail closed if WAL fails).
+    /// 2. Pushes `InvalidatePolicyGeneration` to `engramd` and clears the marker only after both succeed.
     pub async fn replay_pending_invalidations(&self) {
-        let (pending, generation, host_id) = {
+        let (pending, generation, host_id, pending_daemons) = {
             let epoch = self.epoch_store.lock().await;
             (
                 epoch.pending_invalidation(),
                 epoch.generation(),
                 HostId::from_uuid(self.config.host.id),
+                epoch.pending_revoked_daemons(),
             )
         };
         if !pending {
             return;
+        }
+        if !pending_daemons.is_empty() {
+            let mut store = self.store.write().await;
+            for daemon_name in &pending_daemons {
+                if store.cancel_pending_handoffs_for_peer(daemon_name).is_err() {
+                    self.peers.mark_offline_fail_closed();
+                    return;
+                }
+            }
+            for evt in store.drain_broadcasts() {
+                let _ = self.events_tx.send(evt);
+            }
         }
         if self
             .engram
