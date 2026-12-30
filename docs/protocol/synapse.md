@@ -652,7 +652,7 @@ The proposed `"profiles_spaces"` capability exposes `list_profiles`, `get_profil
 
 Proposed Synapse v0.1+ negotiated capability `"group_chat_pairing"` on `ServiceKind::Somad` adds multi-human + multi-agent `SessionKind::GroupRoom` sessions (normative contract in [group-chat-pairing.md](../architecture/group-chat-pairing.md) §5; unnegotiated callers fail closed with `ErrorCode::UnsupportedCapability`):
 
-- **RPCs:** `create_group_room`, `update_group_room` (`base_settings_revision`-guarded), `add_room_member`, `update_room_member`, `remove_room_member`, `add_room_bot`, `remove_room_bot`, `get_room_roster`, `set_room_presence`, and extended `send_chat_message` (`text`, `mentions`, `reply_to_turn_id`, `delivery_mode`, `target_turn_id` required for `steer`/`interrupt`, `human_only`, `expected_roster_revision` required on `GroupRoom`).
+- **RPCs:** `create_group_room`, `update_group_room` (`base_settings_revision`-guarded; `revision_conflict` on drift), `add_room_member`, `update_room_member`, `remove_room_member`, `add_room_bot`, `remove_room_bot`, `get_room_roster`, `set_room_presence`, and extended `send_chat_message` (`text`, `mentions`, `reply_to_turn_id`, `delivery_mode`, `target_turn_id` required for `steer`/`interrupt`, `human_only`, `expected_roster_revision` and `expected_settings_revision` both required on `GroupRoom`; `revision_conflict` on drift followed by `get_room_roster` refresh).
 - **Durable `SomadEvent` variants (`Sequence(u64)`):** `GroupRoomUpdated`, `GroupRoomRosterChanged`, `TurnCommitted`, `RoomTurnQueueUpdated`, `RoomTurnCancelled`, and `ApprovalUpdated`.
 - **Ephemeral server frame (zero `fsync`):** `SomadServerFrame::RoomPresence` (`viewing` | `typing` | `idle`, `expires_in_ms <= 8000`).
 
