@@ -400,6 +400,25 @@ impl SomaDesktopApp {
                     }
                 }
             }
+            BridgeEvent::CreateIssueSucceeded { issue, .. } => {
+                self.state.issues.insert(issue.issue_id, issue);
+                self.state.show_create_issue = false;
+                self.state.create_issue_title.clear();
+                self.state.create_issue_project_id = None;
+                self.state.status_banner = None;
+            }
+            BridgeEvent::CreateIssueFailed {
+                error,
+                unknown_outcome,
+                ..
+            } => {
+                let kind = if unknown_outcome {
+                    "outcome unknown — verify before retrying"
+                } else {
+                    "rejected by server"
+                };
+                self.state.status_banner = Some(format!("Create issue failed ({kind}): {error}"));
+            }
             BridgeEvent::Reconnecting { attempt, reason } => {
                 self.state.synced = false;
                 if let Some(ownership) = self.state.node.ownership() {
@@ -766,14 +785,14 @@ impl SomaDesktopApp {
         if key == "escape" {
             if self.state.show_quit_sheet {
                 self.state.show_quit_sheet = false;
-            } else if self.state.show_create_issue {
-                self.state.show_create_issue = false;
-                self.state.create_issue_title.clear();
-                self.state.create_issue_project_id = None;
             } else if self.state.show_command_palette {
                 self.state.show_command_palette = false;
             } else if self.state.show_help_overlay {
                 self.state.show_help_overlay = false;
+            } else if self.state.show_create_issue {
+                self.state.show_create_issue = false;
+                self.state.create_issue_title.clear();
+                self.state.create_issue_project_id = None;
             } else if self.state.approval_review.open_approval_id.is_some() {
                 self.state.approval_review.dismiss();
             } else if self.state.pending_move_warning.is_some() {
@@ -822,23 +841,15 @@ impl SomaDesktopApp {
                         Some("Reconnect sync in progress — wait before creating.".to_owned());
                 } else if let Some(pid) = project_id
                     && !title.is_empty()
-                {
-                    match self.send_command(BridgeCommand::CreateIssue {
+                    && let Err(err) = self.send_command(BridgeCommand::CreateIssue {
                         command_id: soma_client::new_command_id(),
                         project_id: pid,
                         title,
                         description: String::new(),
                         priority: synapse::somad::IssuePriority::Medium,
-                    }) {
-                        Ok(()) => {
-                            self.state.show_create_issue = false;
-                            self.state.create_issue_title.clear();
-                            self.state.create_issue_project_id = None;
-                        }
-                        Err(err) => {
-                            self.state.status_banner = Some(err);
-                        }
-                    }
+                    })
+                {
+                    self.state.status_banner = Some(err);
                 }
                 cx.notify();
                 return;
@@ -1473,23 +1484,16 @@ impl SomaDesktopApp {
                                             );
                                         } else if let Some(pid) = project_id
                                             && !title.is_empty()
+                                            && let Err(err) =
+                                                this.send_command(BridgeCommand::CreateIssue {
+                                                    command_id: soma_client::new_command_id(),
+                                                    project_id: pid,
+                                                    title,
+                                                    description: String::new(),
+                                                    priority: synapse::somad::IssuePriority::Medium,
+                                                })
                                         {
-                                            match this.send_command(BridgeCommand::CreateIssue {
-                                                command_id: soma_client::new_command_id(),
-                                                project_id: pid,
-                                                title,
-                                                description: String::new(),
-                                                priority: synapse::somad::IssuePriority::Medium,
-                                            }) {
-                                                Ok(()) => {
-                                                    this.state.show_create_issue = false;
-                                                    this.state.create_issue_title.clear();
-                                                    this.state.create_issue_project_id = None;
-                                                }
-                                                Err(err) => {
-                                                    this.state.status_banner = Some(err);
-                                                }
-                                            }
+                                            this.state.status_banner = Some(err);
                                         }
                                         cx.notify();
                                     })),

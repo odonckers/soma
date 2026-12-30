@@ -142,6 +142,15 @@ pub enum BridgeEvent {
         error: String,
         unknown_outcome: bool,
     },
+    CreateIssueSucceeded {
+        command_id: CommandId,
+        issue: IssueRecord,
+    },
+    CreateIssueFailed {
+        command_id: CommandId,
+        error: String,
+        unknown_outcome: bool,
+    },
     Reconnecting {
         attempt: usize,
         reason: String,
@@ -252,6 +261,7 @@ impl SomaBridge {
             BridgeCommand::DecideApproval { .. }
                 | BridgeCommand::SendChatMessage { .. }
                 | BridgeCommand::CreateIssue { .. }
+                | BridgeCommand::PreviewTransition { .. }
                 | BridgeCommand::TransitionIssue { .. }
                 | BridgeCommand::ApplyInboxMutation { .. }
         );
@@ -523,10 +533,12 @@ async fn sync_and_stream(
                         priority,
                     } => {
                         if stale_or_unsynced {
-                            let _ = tx.send(BridgeEvent::Error(
-                                "Reconnect sync in progress — issue creation blocked until synced."
+                            let _ = tx.send(BridgeEvent::CreateIssueFailed {
+                                command_id,
+                                error: "Reconnect sync in progress — issue creation blocked until synced."
                                     .to_owned(),
-                            ));
+                                unknown_outcome: false,
+                            });
                             continue;
                         }
                         match conn
@@ -534,14 +546,19 @@ async fn sync_and_stream(
                             .await
                         {
                             Ok(issue) => {
-                                let _ = tx.send(BridgeEvent::LiveEvent(SomadEvent::IssueUpdated {
+                                let _ = tx.send(BridgeEvent::CreateIssueSucceeded {
+                                    command_id,
                                     issue,
-                                }));
+                                });
                             }
                             Err(err) => {
-                                let _ = tx.send(BridgeEvent::Error(format!(
-                                    "Create issue failed: {err}"
-                                )));
+                                let unknown_outcome =
+                                    matches!(err, ClientError::Timeout | ClientError::Disconnected);
+                                let _ = tx.send(BridgeEvent::CreateIssueFailed {
+                                    command_id,
+                                    error: err.to_string(),
+                                    unknown_outcome,
+                                });
                             }
                         }
                     }
@@ -562,6 +579,18 @@ async fn sync_and_stream(
                         from_status,
                         to_status,
                     } => {
+                        if stale_or_unsynced {
+                            let _ = tx.send(BridgeEvent::TransitionPreview {
+                                issue_id,
+                                base_revision,
+                                from_status,
+                                to_status,
+                                starts_run: false,
+                                allowed: false,
+                                reason: Some("Connection resynced — please choose a move again.".to_owned()),
+                            });
+                            continue;
+                        }
                         match conn.preview_transition(issue_id, to_status.clone()).await {
                             Ok(preview) => {
                                 if preview.from_status == from_status {

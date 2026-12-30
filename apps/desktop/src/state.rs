@@ -1054,11 +1054,6 @@ impl DesktopState {
             return true;
         }
         self.pending_move_warning = None;
-        self.move_picker = None;
-        self.move_picker_focus = 0;
-        self.show_create_issue = false;
-        self.create_issue_title.clear();
-        self.create_issue_project_id = None;
         false
     }
 
