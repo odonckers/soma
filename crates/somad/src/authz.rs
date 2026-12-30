@@ -258,6 +258,9 @@ pub struct CompiledPolicy {
     pub workspace_viewers: BTreeMap<WorkspaceId, BTreeSet<AuthPrincipal>>,
     pub project_viewers: BTreeMap<ProjectId, BTreeSet<AuthPrincipal>>,
     pub project_lead_bots: BTreeMap<ProjectId, String>,
+    /// Current declared non-internal squad leader per workspace (compiled from `cfg.squads`,
+    /// never from stale WAL-retained squad records).
+    pub workspace_squad_leaders: BTreeMap<WorkspaceId, Option<String>>,
 }
 
 impl CompiledPolicy {
@@ -535,6 +538,43 @@ impl CompiledPolicy {
             }
         }
 
+        // Compile current declared non-internal squad leaders per workspace.
+        let mut ws_leader_sets: BTreeMap<WorkspaceId, BTreeSet<String>> = BTreeMap::new();
+        for squad in cfg.squads.values() {
+            let ws_id = ws_ids_by_slug
+                .get(&squad.workspace)
+                .copied()
+                .unwrap_or_else(|| {
+                    WorkspaceId::from_uuid(Uuid::new_v5(
+                        &host_id,
+                        format!("ws:{}", squad.workspace).as_bytes(),
+                    ))
+                });
+            if let Some(raw_leader) = squad.leader.as_deref() {
+                let bot_slug = raw_leader.strip_prefix("bot:").unwrap_or(raw_leader);
+                if bots_by_slug
+                    .get(bot_slug)
+                    .is_some_and(|b| b.contact != ContactVisibility::Internal)
+                {
+                    ws_leader_sets
+                        .entry(ws_id)
+                        .or_default()
+                        .insert(bot_slug.to_owned());
+                }
+            }
+        }
+        let workspace_squad_leaders: BTreeMap<WorkspaceId, Option<String>> = ws_leader_sets
+            .into_iter()
+            .map(|(ws_id, leaders)| {
+                let unique = if leaders.len() == 1 {
+                    leaders.into_iter().next()
+                } else {
+                    None
+                };
+                (ws_id, unique)
+            })
+            .collect();
+
         Ok(Self {
             policy_generation,
             host_id,
@@ -558,6 +598,7 @@ impl CompiledPolicy {
             workspace_viewers,
             project_viewers,
             project_lead_bots,
+            workspace_squad_leaders,
         })
     }
 
@@ -659,7 +700,7 @@ impl CompiledPolicy {
         &self,
         project_id: ProjectId,
         workspace_id: WorkspaceId,
-        squads: &BTreeMap<synapse::ids::SquadId, synapse::somad::SquadRecord>,
+        _squads: &BTreeMap<synapse::ids::SquadId, synapse::somad::SquadRecord>,
     ) -> Option<&CompiledBot> {
         if let Some(slug) = self.project_lead_bots.get(&project_id) {
             return self
@@ -668,17 +709,11 @@ impl CompiledPolicy {
                 .filter(|b| b.contact != ContactVisibility::Internal);
         }
 
-        let mut ws_leaders: Vec<&CompiledBot> = squads
-            .values()
-            .filter(|s| s.workspace_id == workspace_id)
-            .filter_map(|s| s.leader_bot_id)
-            .filter_map(|bid| self.bot_by_id(bid))
-            .filter(|b| b.contact != ContactVisibility::Internal)
-            .collect();
-        ws_leaders.sort_by_key(|b| b.id);
-        ws_leaders.dedup_by_key(|b| b.id);
-        if ws_leaders.len() == 1 {
-            return Some(ws_leaders[0]);
+        if let Some(Some(slug)) = self.workspace_squad_leaders.get(&workspace_id) {
+            return self
+                .bots_by_slug
+                .get(slug)
+                .filter(|b| b.contact != ContactVisibility::Internal);
         }
 
         let non_internal: Vec<&CompiledBot> = self

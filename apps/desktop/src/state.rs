@@ -996,13 +996,32 @@ impl DesktopState {
         self.project_chats.get(&project_id)
     }
 
+    /// Returns true when the verified private project chat composer is visibly rendered
+    /// and no blocking modal/overlay covers it.
+    pub fn project_chat_composer_visible(&self, project_id: ProjectId) -> bool {
+        matches!(self.destination, Destination::Project(pid) if pid == project_id)
+            && !self.focused_board_list
+            && self.verified_project_chat(project_id).is_some()
+            && !self.show_command_palette
+            && !self.show_help_overlay
+            && !self.show_quit_sheet
+            && !self.show_create_issue
+            && self.move_picker.is_none()
+            && self.pending_move_warning.is_none()
+            && self.approval_review.open_approval_id.is_none()
+            && !self.log_search_focused
+            && (self.layout() == PaneLayout::ThreePane || self.inspector_issue_id.is_none())
+    }
+
     /// Returns the `(DraftKey, ThreadId)` for the currently visible chat composer:
-    /// - On `Destination::Chat`: the active standing 1:1 session.
+    /// - On `Destination::Chat`: the active standing 1:1 session (when visible).
     /// - On `Destination::Project(pid)` when `!focused_board_list`: only if `somad` verified a
-    ///   private `ProjectChatBinding` for `pid`.
+    ///   private `ProjectChatBinding` for `pid` and the composer is visibly active.
     pub fn active_chat_target(&self) -> Option<(DraftKey, ThreadId)> {
         match self.destination {
-            Destination::Chat => {
+            Destination::Chat
+                if self.layout() == PaneLayout::ThreePane || self.inspector_issue_id.is_none() =>
+            {
                 let session = self
                     .active_session_id
                     .and_then(|sid| self.sessions.iter().find(|s| s.session_id == sid))
@@ -1022,7 +1041,7 @@ impl DesktopState {
                     session.thread_id,
                 ))
             }
-            Destination::Project(pid) if !self.focused_board_list => {
+            Destination::Project(pid) if self.project_chat_composer_visible(pid) => {
                 let (binding, _) = self.project_chats.get(&pid)?;
                 let host_id = self
                     .hosts
@@ -1792,6 +1811,59 @@ mod tests {
         state.toggle_issue_view_mode();
         assert_eq!(state.focused_issue_mode, IssueViewMode::Board);
         assert_eq!(state.companion_issue_mode, IssueViewMode::Board);
+    }
+
+    #[test]
+    fn project_chat_composer_gated_by_overlays_and_narrow_detail() {
+        let ws_id = WorkspaceId::new_v4();
+        let pid = ProjectId::new_v4();
+        let sid = SessionId::new_v4();
+        let tid = ThreadId::new_v4();
+        let bot_id = BotId::new_v4();
+        let binding = ProjectChatBinding {
+            project_id: pid,
+            workspace_id: ws_id,
+            session_id: sid,
+            thread_id: tid,
+            lead_bot_id: bot_id,
+            lead_bot_slug: synapse::ids::AgentSlug::parse("chief").expect("slug"),
+            lead_display_name: "Chief".to_owned(),
+            peer_tainted: false,
+            policy_generation: 1,
+        };
+        let session = SessionRecord {
+            session_id: sid,
+            thread_id: tid,
+            title: "Alpha · Chief".to_owned(),
+            peer_tainted: false,
+            latest_sequence: synapse::ids::Sequence(0),
+            kind: synapse::somad::SessionKind::ProjectChat {
+                workspace_id: ws_id,
+                project_id: pid,
+                lead_bot_id: bot_id,
+            },
+        };
+        let mut state = DesktopState {
+            destination: Destination::Project(pid),
+            focused_board_list: false,
+            window_width_pt: 1440.0,
+            ..DesktopState::default()
+        };
+        state.project_chats.insert(pid, (binding, session));
+        assert!(state.project_chat_composer_visible(pid));
+        assert!(state.active_chat_target().is_some());
+
+        // Create Issue modal hides composer and blocks active_chat_target().
+        state.show_create_issue = true;
+        assert!(!state.project_chat_composer_visible(pid));
+        assert!(state.active_chat_target().is_none());
+        state.show_create_issue = false;
+
+        // Narrow layout with in-place Issue Detail hides composer.
+        state.window_width_pt = 800.0;
+        state.inspector_issue_id = Some(IssueId::new_v4());
+        assert!(!state.project_chat_composer_visible(pid));
+        assert!(state.active_chat_target().is_none());
     }
 
     #[test]

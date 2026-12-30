@@ -902,11 +902,7 @@ impl App {
     pub fn active_session(&self) -> Option<&SessionRecord> {
         if self.main_view == MainView::ProjectChat {
             let pid = self.active_project_id?;
-            if let Some((_, session)) = self.project_chats.get(&pid) {
-                return Some(session);
-            }
-            let tid = self.project_threads.get(&pid).copied()?;
-            return self.sessions.iter().find(|s| s.thread_id == tid);
+            return self.project_chats.get(&pid).map(|(_, session)| session);
         }
         self.active_thread_id
             .and_then(|tid| self.sessions.iter().find(|s| s.thread_id == tid))
@@ -1391,12 +1387,18 @@ impl App {
                 self.active_workspace_id
                     .get_or_insert(workspace.workspace_id);
                 self.project_threads.clear();
-                self.project_chats.clear();
+                let mut valid_projects = std::collections::BTreeSet::new();
                 for proj in &projects {
-                    if let Some(tid) = proj.lead_thread_id {
-                        self.project_threads.insert(proj.project_id, tid);
+                    valid_projects.insert(proj.project_id);
+                    if let Some(binding) = &proj.private_chat {
+                        self.project_threads
+                            .insert(proj.project_id, binding.thread_id);
+                    } else {
+                        self.project_chats.remove(&proj.project_id);
                     }
                 }
+                self.project_chats
+                    .retain(|pid, _| valid_projects.contains(pid));
                 self.projects = projects;
                 if self.active_project_id.is_none()
                     && let Some(first) = self.projects.first()
@@ -1414,10 +1416,12 @@ impl App {
                 for issue in issues {
                     self.issues.insert(issue.issue_id, issue);
                 }
-                if let Some(tid) = project.lead_thread_id {
-                    self.project_threads.insert(project.project_id, tid);
+                if let Some(binding) = &project.private_chat {
+                    self.project_threads
+                        .insert(project.project_id, binding.thread_id);
                 } else {
                     self.project_threads.remove(&project.project_id);
+                    self.project_chats.remove(&project.project_id);
                 }
                 if let Some(existing) = self
                     .projects
@@ -1470,14 +1474,27 @@ impl App {
             }
             SomadSnapshot::Thread { session, turns } => {
                 let tid = session.thread_id;
-                if let Some(existing) = self.sessions.iter_mut().find(|s| s.thread_id == tid) {
-                    *existing = session;
-                } else {
-                    self.sessions.push(session);
+                match session.kind {
+                    synapse::somad::SessionKind::ProjectChat { project_id, .. } => {
+                        if let Some((binding, existing)) = self.project_chats.get_mut(&project_id)
+                            && binding.thread_id == tid
+                        {
+                            *existing = session;
+                        }
+                    }
+                    synapse::somad::SessionKind::Standing { .. } => {
+                        if let Some(existing) =
+                            self.sessions.iter_mut().find(|s| s.thread_id == tid)
+                        {
+                            *existing = session;
+                        } else {
+                            self.sessions.push(session);
+                        }
+                        self.active_thread_id.get_or_insert(tid);
+                    }
                 }
-                self.active_thread_id.get_or_insert(tid);
                 // Do NOT auto-bind projects to sessions by title substring (#1).
-                // Only explicit bindings via `bind_project_thread` authorize ProjectChat sends.
+                // Only verified `ProjectChatBinding`s authorize ProjectChat sends.
                 self.turns_by_thread.insert(tid, turns);
                 self.streaming_by_thread.remove(&tid);
                 self.reconcile_unknown_deliveries(tid);
@@ -1505,8 +1522,9 @@ impl App {
                 }
             }
             SomadEvent::ProjectUpdated { project } => {
-                if let Some(tid) = project.lead_thread_id {
-                    self.project_threads.insert(project.project_id, tid);
+                if let Some(binding) = &project.private_chat {
+                    self.project_threads
+                        .insert(project.project_id, binding.thread_id);
                 } else {
                     self.project_threads.remove(&project.project_id);
                     self.project_chats.remove(&project.project_id);

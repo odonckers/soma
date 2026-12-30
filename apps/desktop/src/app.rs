@@ -812,13 +812,12 @@ impl SomaDesktopApp {
                     if !self.state.show_command_palette
                         && !self.state.show_help_overlay
                         && !self.state.show_quit_sheet
+                        && !self.state.show_create_issue
+                        && self.state.move_picker.is_none()
+                        && self.state.pending_move_warning.is_none()
+                        && !self.state.log_search_focused
                         && self.state.approval_review.open_approval_id.is_none()
-                        && (self.state.destination == Destination::Chat
-                            && (self.state.layout() == PaneLayout::ThreePane
-                                || self.state.inspector_issue_id.is_none())
-                            || matches!(self.state.destination, Destination::Project(pid)
-                                if !self.state.focused_board_list
-                                    && self.state.verified_project_chat(pid).is_some())) =>
+                        && self.state.active_chat_target().is_some() =>
                 {
                     if let Some((draft_key, thread_id)) = self.state.active_chat_target() {
                         let text = self.state.draft_for(&draft_key).to_owned();
@@ -981,6 +980,8 @@ impl SomaDesktopApp {
                 self.state.move_picker = None;
             } else if self.state.log_search_focused {
                 self.state.log_search_focused = false;
+            } else if self.state.compose_focused {
+                self.state.compose_focused = false;
             } else if self.state.inspector_issue_id.is_some() {
                 self.close_detail_and_unsubscribe();
             }
@@ -1159,9 +1160,7 @@ impl SomaDesktopApp {
                     || self.state.inspector_issue_id.is_none());
             let project_chat_visible = matches!(
                 self.state.destination,
-                Destination::Project(pid)
-                    if !self.state.focused_board_list
-                        && self.state.verified_project_chat(pid).is_some()
+                Destination::Project(pid) if self.state.project_chat_composer_visible(pid)
             );
             let chat_visible = standalone_chat_visible || project_chat_visible;
             let strict_compose =
@@ -3187,6 +3186,188 @@ impl SomaDesktopApp {
                 ),
         );
 
+        if !self.state.focused_board_list
+            && (self.state.layout() == PaneLayout::ThreePane
+                || self.state.project_companion == ProjectCompanionView::Overview)
+        {
+            if let Some((binding, _)) = self.state.verified_project_chat(pid) {
+                let audience = if binding.peer_tainted {
+                    format!(
+                        "Peer-tainted · Project: {project_name} · Private Lead Agent ({})",
+                        binding.lead_display_name
+                    )
+                } else {
+                    format!(
+                        "Project: {project_name} · Private Lead Agent ({})",
+                        binding.lead_display_name
+                    )
+                };
+                let host_id = self
+                    .state
+                    .hosts
+                    .first()
+                    .map_or_else(HostId::new_v4, |h| h.host_id);
+                let draft_key = DraftKey {
+                    account_id: self.state.account_id.clone(),
+                    host_id,
+                    workspace_id: Some(binding.workspace_id),
+                    session_id: binding.session_id,
+                    thread_id: binding.thread_id,
+                };
+                let thread_id = binding.thread_id;
+                let draft = self.state.draft_for(&draft_key).to_owned();
+                let delivery = self.state.chat_delivery.get(&draft_key).cloned();
+                let delivery_label = match &delivery {
+                    Some(ChatDeliveryState::Idle) | None => "Ready",
+                    Some(ChatDeliveryState::Sending { .. }) => "Sending...",
+                    Some(ChatDeliveryState::Delivered { .. }) => "Delivered",
+                    Some(
+                        ChatDeliveryState::Failed { reason, .. }
+                        | ChatDeliveryState::UnknownReceipt { reason, .. },
+                    ) => reason.as_str(),
+                };
+                let turns: Vec<_> = self
+                    .state
+                    .thread_turns
+                    .get(&thread_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut transcript = div().flex().flex_col().gap(px(SPACE_8));
+                if turns.is_empty() {
+                    transcript = transcript.child(info_card(
+                        &audience,
+                        "No messages yet. Start a private thread with this project's lead agent.",
+                        p,
+                        scale,
+                    ));
+                } else {
+                    for turn in &turns {
+                        let author = turn
+                            .origin
+                            .principal
+                            .display_name
+                            .as_deref()
+                            .unwrap_or("Message");
+                        transcript = transcript.child(info_card(author, &turn.text, p, scale));
+                    }
+                }
+                let composer_border = if self.state.compose_focused {
+                    p.accent
+                } else {
+                    p.border
+                };
+                let composer_hint = if self.state.compose_focused {
+                    "Composing · Esc/Tab to browse · Return newline · ⌘Return send"
+                } else {
+                    "Click or press e to compose · ⌘Return to send"
+                };
+                let send_draft_key = draft_key.clone();
+                let send_text = draft.clone();
+                root = root
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(scaled_pt(TYPE_META_PT, scale)))
+                                    .text_color(color(p.secondary))
+                                    .child(audience),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(scaled_pt(TYPE_META_PT, scale)))
+                                    .text_color(color(p.secondary))
+                                    .child(delivery_label.to_owned()),
+                            ),
+                    )
+                    .child(transcript)
+                    .child(
+                        div()
+                            .id("proj-chat-composer")
+                            .flex()
+                            .flex_col()
+                            .gap(px(SPACE_8))
+                            .p(px(SPACE_12))
+                            .rounded(px(8.0))
+                            .bg(color(p.elevated))
+                            .border_1()
+                            .border_color(color(composer_border))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.compose_focused = true;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
+                                    .text_color(color(if draft.is_empty() {
+                                        p.secondary
+                                    } else {
+                                        p.text
+                                    }))
+                                    .child(if draft.is_empty() {
+                                        "Message private project lead...".to_owned()
+                                    } else {
+                                        draft
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(scaled_pt(TYPE_META_PT, scale)))
+                                            .text_color(color(p.secondary))
+                                            .child(composer_hint),
+                                    )
+                                    .child(
+                                        toolbar_button(
+                                            "proj-chat-send",
+                                            "Send (⌘Return)",
+                                            p,
+                                            scale,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                if !send_text.is_empty() && this.state.synced {
+                                                    if let Some(command_id) = this
+                                                        .state
+                                                        .begin_chat_send(send_draft_key.clone())
+                                                        && let Err(err) = this.send_command(
+                                                            BridgeCommand::SendChatMessage {
+                                                                command_id,
+                                                                thread_id,
+                                                                text: send_text.clone(),
+                                                            },
+                                                        )
+                                                    {
+                                                        this.state.record_chat_unknown_receipt(
+                                                            &send_draft_key,
+                                                            command_id,
+                                                            err,
+                                                        );
+                                                    }
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        ),
+                                    ),
+                            ),
+                    );
+            } else {
+                root = root.child(info_card(
+                    "Lead Agent Chat",
+                    "No verified private project thread binding is available from somad for your account; sending is disabled here so messages cannot route to an unrelated session. Use Chat in the sidebar for standing sessions.",
+                    p,
+                    scale,
+                ));
+            }
+            return root;
+        }
+
         if self.state.project_companion == ProjectCompanionView::Overview {
             let res_count = project.map_or(0, |pr| pr.resources.len());
             root = root.child(info_card(
@@ -4280,42 +4461,93 @@ impl SomaDesktopApp {
         if self.state.inspector_issue_id.is_some() {
             insp = insp.child(self.render_issue_detail_content(p, scale, cx));
         } else if let Destination::Project(pid) = self.state.destination {
-            let proj_name = self
-                .state
-                .projects
-                .iter()
-                .find(|pr| pr.project_id == pid)
-                .map_or("Project", |pr| pr.name.as_str());
-            let issue_count = self
+            let proj = self.state.projects.iter().find(|pr| pr.project_id == pid);
+            let proj_name = proj.map_or("Project", |pr| pr.name.as_str());
+            let all_issues: Vec<_> = self
                 .state
                 .issues
                 .values()
                 .filter(|i| i.project_id == pid)
-                .count();
-            let chat_status = if let Some((binding, _)) = self.state.verified_project_chat(pid) {
-                format!(
-                    "Private Lead Agent verified: {} ({})",
-                    binding.lead_display_name, binding.lead_bot_slug
-                )
+                .collect();
+            let mode = if self.state.focused_board_list {
+                self.state.focused_issue_mode
             } else {
-                "No verified private project chat binding (composer disabled).".to_owned()
+                self.state.companion_issue_mode
             };
             insp = insp
                 .child(heading(&format!("{proj_name} Companion"), p, scale))
-                .child(info_card(
-                    "View Mode",
-                    &format!(
-                        "{:?} · {issue_count} issue(s) · Press v to toggle List/Board",
-                        if self.state.focused_board_list {
-                            self.state.focused_issue_mode
-                        } else {
-                            self.state.companion_issue_mode
-                        }
-                    ),
+                .child(
+                    div()
+                        .text_size(px(scaled_pt(TYPE_META_PT, scale)))
+                        .text_color(color(p.secondary))
+                        .child(format!(
+                            "{mode:?} · {} issue(s) · Press v to toggle",
+                            all_issues.len()
+                        )),
+                );
+            if self.state.project_companion == ProjectCompanionView::Overview {
+                let res_count = proj.map_or(0, |pr| pr.resources.len());
+                insp = insp.child(info_card(
+                    "Overview",
+                    &format!("{} issue(s) · {res_count} resource(s)", all_issues.len()),
                     p,
                     scale,
-                ))
-                .child(info_card("Project Chat", &chat_status, p, scale));
+                ));
+            } else if all_issues.is_empty() {
+                insp = insp.child(info_card(
+                    "Issues",
+                    "No issues in this project yet.",
+                    p,
+                    scale,
+                ));
+            } else {
+                for issue in all_issues.into_iter().take(20) {
+                    let iid = issue.issue_id;
+                    let key_label = issue.key.to_string();
+                    let status_label = issue.status.clone();
+                    let title = issue.title.clone();
+                    insp = insp.child(
+                        div()
+                            .id(SharedString::from(format!("comp-issue-{iid}")))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .p(px(SPACE_8))
+                            .rounded(px(6.0))
+                            .bg(color(p.elevated))
+                            .border_1()
+                            .border_color(color(p.border))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.state.open_issue_detail(iid, true);
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(scaled_pt(TYPE_META_PT, scale)))
+                                            .text_color(color(p.secondary))
+                                            .child(key_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(scaled_pt(TYPE_META_PT, scale)))
+                                            .text_color(color(p.secondary))
+                                            .child(status_label),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
+                                    .text_color(color(p.text))
+                                    .child(title),
+                            ),
+                    );
+                }
+            }
         } else {
             insp = insp
                 .child(heading("Inspector", p, scale))

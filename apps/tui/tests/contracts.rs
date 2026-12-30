@@ -1371,6 +1371,7 @@ fn pass11_mismatched_workspace_snapshot_rejected_and_missing_project_blocks_writ
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn pass12_project_lead_thread_binding_requires_authorized_session() {
     let (mut app, _, ws_id, proj_id, _, _, tid_a, _) = seeded_app();
     let tid_b = ThreadId::new_v4();
@@ -1405,8 +1406,51 @@ fn pass12_project_lead_thread_binding_requires_authorized_session() {
     assert!(handle_key(&mut app, key(KeyCode::Char('e'))).is_empty());
     assert!(!app.compose_active);
 
-    // 3. Authorized lead_thread_id (second bot, NOT first) binds strictly to tid_b.
+    // 3. Legacy lead_thread_id without private_chat stays safely disabled (cannot target standing).
     proj.lead_thread_id = Some(tid_b);
+    proj.private_chat = None;
+    apply_backend_msg(
+        &mut app,
+        BackendMsg::WorkspaceListed {
+            epoch,
+            workspace: ws.clone(),
+            projects: vec![proj.clone()],
+        },
+    );
+    assert_eq!(app.active_session(), None);
+    assert!(handle_key(&mut app, key(KeyCode::Char('e'))).is_empty());
+    assert!(!app.compose_active);
+
+    // 4. Verified ProjectChatBinding enables ProjectChat strictly on its private thread,
+    // without polluting the standing session selector.
+    let private_tid = ThreadId::new_v4();
+    let private_session_id = SessionId::new_v4();
+    let lead_bot_id = BotId::new_v4();
+    let binding = synapse::somad::ProjectChatBinding {
+        project_id: proj.project_id,
+        workspace_id: ws.workspace_id,
+        session_id: private_session_id,
+        thread_id: private_tid,
+        lead_bot_id,
+        lead_bot_slug: synapse::ids::AgentSlug::parse("chief").unwrap(),
+        lead_display_name: "Chief".to_owned(),
+        peer_tainted: false,
+        policy_generation: 1,
+    };
+    let private_session = SessionRecord {
+        session_id: private_session_id,
+        thread_id: private_tid,
+        title: "soma · Chief".to_owned(),
+        peer_tainted: false,
+        latest_sequence: Sequence(0),
+        kind: synapse::somad::SessionKind::ProjectChat {
+            workspace_id: ws.workspace_id,
+            project_id: proj.project_id,
+            lead_bot_id,
+        },
+    };
+    proj.private_chat = Some(binding.clone());
+    proj.lead_thread_id = Some(private_tid);
     apply_backend_msg(
         &mut app,
         BackendMsg::WorkspaceListed {
@@ -1415,19 +1459,29 @@ fn pass12_project_lead_thread_binding_requires_authorized_session() {
             projects: vec![proj],
         },
     );
-    assert_eq!(app.active_session().map(|s| s.thread_id), Some(tid_b));
+    app.upsert_project_chat(binding, private_session.clone());
+    let standing_count = app.sessions.len();
+    apply_backend_msg(
+        &mut app,
+        BackendMsg::Snapshot(SomadSnapshot::Thread {
+            session: private_session,
+            turns: vec![],
+        }),
+    );
+    assert_eq!(app.sessions.len(), standing_count);
+    assert_eq!(app.active_session().map(|s| s.thread_id), Some(private_tid));
     assert_ne!(app.active_session().map(|s| s.thread_id), Some(tid_a));
 
-    // Pressing Enter in AllProjects selects both the project and its lead thread.
+    // Pressing Enter in AllProjects selects both the project and its private thread.
     app.main_view = MainView::Projects;
     app.projects_cursor = 0;
     let enter_cmds = handle_key(&mut app, key(KeyCode::Enter));
     assert!(enter_cmds.iter().any(|c| matches!(
         c,
-        BackendCmd::SelectThread { thread_id } if *thread_id == tid_b
+        BackendCmd::SelectThread { thread_id } if *thread_id == private_tid
     )));
 
-    // Composing and sending targets tid_b specifically.
+    // Composing and sending targets private_tid specifically.
     assert!(handle_key(&mut app, key(KeyCode::Char('e'))).is_empty());
     assert!(app.compose_active);
     handle_paste(&mut app, "hello lead");
@@ -1435,25 +1489,25 @@ fn pass12_project_lead_thread_binding_requires_authorized_session() {
     assert!(matches!(
         send_cmds.as_slice(),
         [BackendCmd::SendChat { thread_id, text, .. }]
-            if *thread_id == tid_b && text == "hello lead"
+            if *thread_id == private_tid && text == "hello lead"
     ));
 
-    // Pressing `r` in Project Chat subscribes to the project's lead thread (tid_b),
+    // Pressing `r` in Project Chat subscribes to the project's private thread (private_tid),
     // NOT the ordinary chat's active_thread_id (tid_a).
     app.active_thread_id = Some(tid_a);
     let refresh_cmds = handle_key(&mut app, key(KeyCode::Char('r')));
     assert!(refresh_cmds.iter().any(|c| matches!(
         c,
-        BackendCmd::SelectThread { thread_id } if *thread_id == tid_b
+        BackendCmd::SelectThread { thread_id } if *thread_id == private_tid
     )));
     assert!(!refresh_cmds.iter().any(|c| matches!(
         c,
         BackendCmd::SelectThread { thread_id } if *thread_id == tid_a
     )));
 
-    // Pressing `n` in Project Chat does not hijack the thread subscription away from tid_b.
+    // Pressing `n` in Project Chat does not hijack the thread subscription away from private_tid.
     assert!(handle_key(&mut app, key(KeyCode::Char('n'))).is_empty());
-    assert_eq!(app.active_session().map(|s| s.thread_id), Some(tid_b));
+    assert_eq!(app.active_session().map(|s| s.thread_id), Some(private_tid));
 
     // Returning to ordinary Chat via `g c` restores the subscription to tid_a.
     let gc_cmds = [
@@ -1466,13 +1520,13 @@ fn pass12_project_lead_thread_binding_requires_authorized_session() {
         BackendCmd::SelectThread { thread_id } if *thread_id == tid_a
     )));
 
-    // Opening the project via command palette `:OOS Enter` subscribes to tid_b.
+    // Opening the project via command palette `:OOS Enter` subscribes to private_tid.
     handle_key(&mut app, key(KeyCode::Char(':')));
     handle_paste(&mut app, "OOS");
     let pal_cmds = handle_key(&mut app, key(KeyCode::Enter));
     assert!(pal_cmds.iter().any(|c| matches!(
         c,
-        BackendCmd::SelectThread { thread_id } if *thread_id == tid_b
+        BackendCmd::SelectThread { thread_id } if *thread_id == private_tid
     )));
 
     // Returning to ordinary Chat via palette `:Chat Enter` subscribes back to tid_a.
@@ -1484,7 +1538,7 @@ fn pass12_project_lead_thread_binding_requires_authorized_session() {
         BackendCmd::SelectThread { thread_id } if *thread_id == tid_a
     )));
 
-    // Restoring Project Chat via Back (`Esc` from nav snapshot) subscribes back to tid_b.
+    // Restoring Project Chat via Back (`Esc` from nav snapshot) subscribes back to private_tid.
     app.main_view = MainView::ProjectChat;
     app.push_nav_snapshot();
     app.main_view = MainView::Chat;
@@ -1492,6 +1546,6 @@ fn pass12_project_lead_thread_binding_requires_authorized_session() {
     assert_eq!(app.main_view, MainView::ProjectChat);
     assert!(back_cmds.iter().any(|c| matches!(
         c,
-        BackendCmd::SelectThread { thread_id } if *thread_id == tid_b
+        BackendCmd::SelectThread { thread_id } if *thread_id == private_tid
     )));
 }

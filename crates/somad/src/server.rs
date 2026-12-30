@@ -58,6 +58,7 @@ pub struct ConnectionContext {
     pub principal_id: String,
     pub principal_uuid: Uuid,
     pub scoped_bot: Option<AgentSlug>,
+    pub delegators: Vec<AuthPrincipal>,
 }
 
 /// Capabilities advertised by `somad`.
@@ -126,6 +127,10 @@ pub struct SomadNode {
     pub state_dir: PathBuf,
     pub instance_id: String,
     pub config: SomadConfig,
+    /// Current live configuration kept in lockstep with `policy` under `policy_reload_lock`.
+    pub live_config: RwLock<SomadConfig>,
+    /// Serializes policy compilation and publication across `reload_policy` and `revoke_peer`.
+    pub policy_reload_lock: Mutex<()>,
     pub owner: Option<OwnerRecord>,
     pub policy: RwLock<Arc<CompiledPolicy>>,
     pub epoch_store: Mutex<PolicyEpochStore>,
@@ -214,10 +219,13 @@ impl SomadNode {
         let (events_tx, _) = broadcast::channel(512);
         let (resync_tx, _) = broadcast::channel(64);
 
+        let live_config = RwLock::new(config.clone());
         Ok(Arc::new(Self {
             state_dir,
             instance_id: Uuid::now_v7().to_string(),
             config,
+            live_config,
+            policy_reload_lock: Mutex::new(()),
             owner,
             policy: RwLock::new(policy),
             epoch_store: Mutex::new(epoch_store),
@@ -331,6 +339,7 @@ impl SomadNode {
                 principal_id: format!("bot:{}", agent.as_str()),
                 principal_uuid: bot_uuid,
                 scoped_bot: Some(agent.clone()),
+                delegators: Vec::new(),
             }
         } else {
             let (pid, puuid) = self.owner_principal_identity().await;
@@ -340,6 +349,7 @@ impl SomadNode {
                 principal_id: pid,
                 principal_uuid: puuid,
                 scoped_bot: None,
+                delegators: Vec::new(),
             }
         };
 
@@ -416,6 +426,7 @@ impl SomadNode {
                             principal_id: format!("device:{device_id}"),
                             principal_uuid: owner_uuid,
                             scoped_bot: None,
+                            delegators: Vec::new(),
                         };
                         let paired = PairedDevice {
                             device_id,
@@ -459,6 +470,7 @@ impl SomadNode {
                         principal_id: format!("device:{}", record.device_id),
                         principal_uuid: owner_uuid,
                         scoped_bot: None,
+                        delegators: Vec::new(),
                     },
                     None,
                 )
@@ -701,75 +713,81 @@ impl SomadNode {
                     let Ok(evt) = evt_res else { continue };
                     let policy = self.policy.read().await.clone();
                     let actor = Self::caller_auth_principal(&policy, &ctx);
-                    let store = self.store.read().await;
+                    let mut out_frames = Vec::new();
                     let mut revoked_subs = Vec::new();
-                    for (&sub_id, sub) in &mut subs {
-                        if !evt.target_hint.matches(&sub.target) {
-                            continue;
-                        }
-                        if !Self::is_target_authorized(&policy, &ctx, &actor, &store, &sub.target) {
-                            revoked_subs.push(sub_id);
-                            continue;
-                        }
-                        if evt.peer_tainted && !can_read_peer_tainted_thread(true, &ctx.role, false) {
-                            continue;
-                        }
-                        if let Some(target_principal) = evt.inbox_principal
-                            && target_principal != ctx.principal_uuid
-                        {
-                            continue;
-                        }
-                        let previous = sub.stream_cursor;
-                        if previous.is_some_and(|p| evt.sequence <= p) {
-                            continue;
-                        }
-                        sub.stream_cursor = Some(evt.sequence);
-                        let event_body = match &evt.event {
-                            synapse::somad::SomadEvent::ProjectUpdated { project } => {
-                                synapse::somad::SomadEvent::ProjectUpdated {
-                                    project: Self::decorate_project_for_caller(
-                                        &policy, &ctx, &actor, &store, project,
-                                    ),
-                                }
+                    {
+                        let store = self.store.read().await;
+                        for (&sub_id, sub) in &mut subs {
+                            if !evt.target_hint.matches(&sub.target) {
+                                continue;
                             }
-                            other => other.clone(),
-                        };
-                        let frame = SomadServerFrame::Event(EventEnvelope {
-                            subscription_id: sub_id,
-                            previous,
-                            sequence: evt.sequence,
-                            body: event_body,
-                        });
+                            if !Self::is_target_authorized(&policy, &ctx, &actor, &store, &sub.target) {
+                                revoked_subs.push(sub_id);
+                                continue;
+                            }
+                            if evt.peer_tainted && !can_read_peer_tainted_thread(true, &ctx.role, false) {
+                                continue;
+                            }
+                            if let Some(target_principal) = evt.inbox_principal
+                                && target_principal != ctx.principal_uuid
+                            {
+                                continue;
+                            }
+                            let previous = sub.stream_cursor;
+                            if previous.is_some_and(|p| evt.sequence <= p) {
+                                continue;
+                            }
+                            sub.stream_cursor = Some(evt.sequence);
+                            let event_body = match &evt.event {
+                                synapse::somad::SomadEvent::ProjectUpdated { project } => {
+                                    synapse::somad::SomadEvent::ProjectUpdated {
+                                        project: Self::decorate_project_for_caller(
+                                            &policy, &ctx, &actor, &store, project,
+                                        ),
+                                    }
+                                }
+                                other => other.clone(),
+                            };
+                            out_frames.push(SomadServerFrame::Event(EventEnvelope {
+                                subscription_id: sub_id,
+                                previous,
+                                sequence: evt.sequence,
+                                body: event_body,
+                            }));
+                        }
+                    }
+                    for sub_id in revoked_subs {
+                        subs.remove(&sub_id);
+                    }
+                    for frame in out_frames {
                         if write_async_frame(&mut stream, &frame, MAX_FRAME_BYTES).await.is_err() {
                             return;
                         }
-                    }
-                    drop(store);
-                    for sub_id in revoked_subs {
-                        subs.remove(&sub_id);
                     }
                 }
                 resync_res = resync_rx.recv() => {
                     let Ok((_enrollment_id, reason)) = resync_res else { continue };
                     let policy = self.policy.read().await.clone();
                     let actor = Self::caller_auth_principal(&policy, &ctx);
-                    let store = self.store.read().await;
-                    let hw = store.high_water();
-                    let sub_ids: Vec<(SubscriptionId, bool)> = subs
-                        .iter()
-                        .map(|(&sub_id, sub)| {
-                            let still_ok = reason != ResyncReason::VisibilityRevoked
-                                || Self::is_target_authorized(
-                                    &policy,
-                                    &ctx,
-                                    &actor,
-                                    &store,
-                                    &sub.target,
-                                );
-                            (sub_id, still_ok)
-                        })
-                        .collect();
-                    drop(store);
+                    let (hw, sub_ids) = {
+                        let store = self.store.read().await;
+                        let hw = store.high_water();
+                        let sub_ids: Vec<(SubscriptionId, bool)> = subs
+                            .iter()
+                            .map(|(&sub_id, sub)| {
+                                let still_ok = reason != ResyncReason::VisibilityRevoked
+                                    || Self::is_target_authorized(
+                                        &policy,
+                                        &ctx,
+                                        &actor,
+                                        &store,
+                                        &sub.target,
+                                    );
+                                (sub_id, still_ok)
+                            })
+                            .collect();
+                        (hw, sub_ids)
+                    };
                     for (sub_id, still_ok) in sub_ids {
                         let frame = SomadServerFrame::Resync(ResyncFrame {
                             subscription_id: sub_id,
@@ -853,7 +871,12 @@ impl SomadNode {
                 match &mut snapshot {
                     SomadSnapshot::Workspace { projects, .. } => {
                         projects.retain(|p| {
-                            policy.can_view_project(p.workspace_id, p.project_id, &actor, &[])
+                            policy.can_view_project(
+                                p.workspace_id,
+                                p.project_id,
+                                &actor,
+                                &ctx.delegators,
+                            )
                         });
                         for p in projects.iter_mut() {
                             *p = Self::decorate_project_for_caller(&policy, ctx, &actor, &store, p);
@@ -945,14 +968,14 @@ impl SomadNode {
                     .state()
                     .workspaces
                     .values()
-                    .filter(|w| policy.can_view_workspace(w.workspace_id, &actor, &[]))
+                    .filter(|w| policy.can_view_workspace(w.workspace_id, &actor, &ctx.delegators))
                     .cloned()
                     .collect();
                 Ok((SomadResponse::Workspaces { workspaces }, Vec::new()))
             }
             SomadRequest::ListProjects { workspace_id } => {
                 let actor = Self::caller_auth_principal(&policy, ctx);
-                if !policy.can_view_workspace(workspace_id, &actor, &[]) {
+                if !policy.can_view_workspace(workspace_id, &actor, &ctx.delegators) {
                     return Err(map_err(ErrorCode::NotFound, "workspace not found"));
                 }
                 let store = self.store.read().await;
@@ -962,7 +985,12 @@ impl SomadNode {
                     .values()
                     .filter(|p| {
                         p.workspace_id == workspace_id
-                            && policy.can_view_project(workspace_id, p.project_id, &actor, &[])
+                            && policy.can_view_project(
+                                workspace_id,
+                                p.project_id,
+                                &actor,
+                                &ctx.delegators,
+                            )
                     })
                     .map(|p| Self::decorate_project_for_caller(&policy, ctx, &actor, &store, p))
                     .collect();
@@ -977,7 +1005,12 @@ impl SomadNode {
                     .get(&project_id)
                     .cloned()
                     .ok_or_else(|| map_err(ErrorCode::NotFound, "project not found"))?;
-                if !policy.can_view_project(project.workspace_id, project_id, &actor, &[]) {
+                if !policy.can_view_project(
+                    project.workspace_id,
+                    project_id,
+                    &actor,
+                    &ctx.delegators,
+                ) {
                     return Err(map_err(ErrorCode::NotFound, "project not found"));
                 }
                 let Some(binding) =
@@ -2215,7 +2248,7 @@ impl SomadNode {
         let lead = policy.authorize_project_chat(
             &ctx.role,
             actor,
-            &[],
+            &ctx.delegators,
             project.project_id,
             project.workspace_id,
             &store.state().squads,
@@ -2283,7 +2316,7 @@ impl SomadNode {
                 let Some(lead) = policy.authorize_project_chat(
                     &ctx.role,
                     actor,
-                    &[],
+                    &ctx.delegators,
                     *project_id,
                     *workspace_id,
                     &store.state().squads,
@@ -2307,17 +2340,22 @@ impl SomadNode {
                 Self::is_thread_authorized(policy, ctx, actor, store, *thread_id)
             }
             SomadSubscriptionTarget::Workspace { workspace_id } => {
-                policy.can_view_workspace(*workspace_id, actor, &[])
+                policy.can_view_workspace(*workspace_id, actor, &ctx.delegators)
             }
             SomadSubscriptionTarget::Project { project_id } => {
                 store.state().projects.get(project_id).is_some_and(|p| {
-                    policy.can_view_project(p.workspace_id, *project_id, actor, &[])
+                    policy.can_view_project(p.workspace_id, *project_id, actor, &ctx.delegators)
                 })
             }
             SomadSubscriptionTarget::Issue { issue_id } => {
                 store.state().issues.get(issue_id).is_some_and(|i| {
                     store.state().projects.get(&i.project_id).is_some_and(|p| {
-                        policy.can_view_project(p.workspace_id, p.project_id, actor, &[])
+                        policy.can_view_project(
+                            p.workspace_id,
+                            p.project_id,
+                            actor,
+                            &ctx.delegators,
+                        )
                     })
                 })
             }
@@ -2326,9 +2364,10 @@ impl SomadNode {
     }
 
     /// Recompiles and publishes a new `SomadConfig` policy generation live with `fsync`,
-    /// then broadcasts `ResyncReason::VisibilityRevoked` so active client subscriptions
-    /// are immediately re-verified and unauthorized streams are dropped.
+    /// serialized under `policy_reload_lock` so concurrent reloads and peer revocations
+    /// never regress `policy_generation` or restore stale config.
     pub async fn reload_policy(&self, new_config: SomadConfig) -> Result<u64, String> {
+        let _reload_guard = self.policy_reload_lock.lock().await;
         let new_gen = {
             let mut guard = self.epoch_store.lock().await;
             guard
@@ -2339,6 +2378,7 @@ impl SomadNode {
             CompiledPolicy::compile(&new_config, self.owner.as_ref(), new_gen)
                 .map_err(|e| format!("failed to compile reloaded policy: {e}"))?,
         );
+        *self.live_config.write().await = new_config;
         *self.policy.write().await = new_policy;
         let _ = self
             .resync_tx
@@ -2370,8 +2410,9 @@ impl SomadNode {
         let eid = peer.enrollment_id;
         let daemon_name = peer.daemon_name.clone();
 
-        // Step 1: persist recovery intent (epoch bump + pending_invalidation + daemon name) FIRST,
-        // BEFORE removing the peer from peers.json, so a failure here leaves no partial removal.
+        // Step 1: serialize with reload_policy so revocation recompiles the latest live config
+        // and never regresses policy_generation.
+        let _reload_guard = self.policy_reload_lock.lock().await;
         let new_gen = {
             let mut guard = self.epoch_store.lock().await;
             if let Ok(g) = guard.begin_revocation_with_daemon(eid, &daemon_name) {
@@ -2385,9 +2426,10 @@ impl SomadNode {
             self.peers.mark_offline_fail_closed();
             return Ok(RevokeOutcome::OfflineFailClosed);
         }
-        // Publish the committed generation to the live compiled policy before any further work.
+        // Publish the committed generation using the live config (not stale startup self.config).
+        let current_cfg = self.live_config.read().await.clone();
         let new_policy = Arc::new(
-            CompiledPolicy::compile(&self.config, self.owner.as_ref(), new_gen)
+            CompiledPolicy::compile(&current_cfg, self.owner.as_ref(), new_gen)
                 .map_err(|e| format!("failed to recompile policy at generation {new_gen}: {e}"))?,
         );
         *self.policy.write().await = new_policy;
