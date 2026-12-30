@@ -252,6 +252,48 @@ pub struct MindStore {
 }
 
 impl MindStore {
+    /// Strictly validates every `.md` file under `<state_dir>/minds/<vault_id>/`.
+    /// Fails closed on any unreadable or unparseable Markdown record.
+    pub fn validate_dir(state_dir: &Path) -> Result<(), StoreError> {
+        let minds_root = state_dir.join("minds");
+        if !minds_root.exists() {
+            return Ok(());
+        }
+        let vault_dirs = fs::read_dir(&minds_root)
+            .map_err(|e| StoreError::new(ErrorCode::Internal, format!("read minds dir: {e}")))?;
+        for v_entry in vault_dirs {
+            let v_path = v_entry
+                .map_err(|e| StoreError::new(ErrorCode::Internal, e.to_string()))?
+                .path();
+            if !v_path.is_dir() {
+                continue;
+            }
+            for f_entry in fs::read_dir(&v_path)
+                .map_err(|e| StoreError::new(ErrorCode::Internal, format!("read vault dir: {e}")))?
+            {
+                let f_path = f_entry
+                    .map_err(|e| StoreError::new(ErrorCode::Internal, e.to_string()))?
+                    .path();
+                if f_path.extension().and_then(|s| s.to_str()) != Some("md") {
+                    continue;
+                }
+                let raw = fs::read_to_string(&f_path).map_err(|e| {
+                    StoreError::new(
+                        ErrorCode::Malformed,
+                        format!("unreadable markdown {}: {e}", f_path.display()),
+                    )
+                })?;
+                StoredMemory::parse_markdown(&raw).map_err(|e| {
+                    StoreError::new(
+                        ErrorCode::Malformed,
+                        format!("corrupt markdown {}: {}", f_path.display(), e.message),
+                    )
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     /// Loads all Markdown memory files across `<state_dir>/minds/<vault_id>/`.
     pub fn load(state_dir: &Path) -> Result<Self, StoreError> {
         let minds_root = state_dir.join("minds");
@@ -470,10 +512,11 @@ impl MindStore {
 
     /// Exports all authorized memories in `mind` as a canonical `+++` Markdown bundle.
     pub fn export_bundle(&self, records: &[&StoredMemory]) -> Result<(String, u32), StoreError> {
+        const BUNDLE_DELIM: &str = "\n<!-- engram-record-boundary-v1 -->\n";
         let mut out = String::new();
         for (i, rec) in records.iter().enumerate() {
             if i > 0 {
-                out.push_str("\n---\n");
+                out.push_str(BUNDLE_DELIM);
             }
             out.push_str(&rec.to_markdown()?);
         }
@@ -492,8 +535,10 @@ impl MindStore {
         audience: RecordAudience,
         classification: DataClassification,
     ) -> Result<Vec<StoredMemory>, StoreError> {
+        const BUNDLE_DELIM: &str = "\n<!-- engram-record-boundary-v1 -->\n";
+        let m_hash = mind_hash(mind);
         let mut imported = Vec::new();
-        for chunk in bundle.split("\n---\n") {
+        for chunk in bundle.split(BUNDLE_DELIM) {
             let trimmed = chunk.trim();
             if trimmed.is_empty() {
                 continue;
@@ -501,7 +546,7 @@ impl MindStore {
             let mut mem = if trimmed.starts_with("+++\n") {
                 StoredMemory::parse_markdown(trimmed)?
             } else {
-                let id_key = format!("import:{vault_id}:{trimmed}");
+                let id_key = format!("import:{vault_id}:{m_hash}:{trimmed}");
                 let id =
                     MemoryId::from_uuid(Uuid::new_v5(&IMPORT_NOTE_NAMESPACE, id_key.as_bytes()));
                 StoredMemory {
@@ -548,6 +593,14 @@ impl MindStore {
                     content: trimmed.to_owned(),
                 }
             };
+            if let Some(existing) = self.find_by_id(mem.meta.id)
+                && &existing.meta.mind != mind
+            {
+                return Err(StoreError::new(
+                    ErrorCode::Forbidden,
+                    "cannot reassign existing memory record across minds",
+                ));
+            }
             mem.meta.vault_id = vault_id;
             mem.meta.mind = mind.clone();
             if mem.meta.audience.is_none() {

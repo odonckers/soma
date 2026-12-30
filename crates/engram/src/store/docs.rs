@@ -929,6 +929,20 @@ impl DocStore {
         let rec = updated.record.clone();
         self.db.docs.insert(doc_id, updated);
         self.save_db()?;
+        let mut sidecar = self.load_sidecar(doc_id);
+        sidecar.revisions.push(StoredDocRevision {
+            entry: DocRevisionEntry {
+                revision: rec.revision,
+                content_sha256: rec.content_sha256.clone(),
+                updated_at: rec.updated_at.clone(),
+                updated_by: rec.updated_by.clone(),
+                summary: "moved".to_owned(),
+            },
+            title: rec.title.clone(),
+            markdown_body: rec.markdown_body.clone(),
+            front_matter: rec.front_matter.clone(),
+        });
+        self.save_sidecar(doc_id, &sidecar)?;
         Ok(rec)
     }
 
@@ -1098,6 +1112,22 @@ impl DocStore {
             return Err(StoreError::new(
                 ErrorCode::RevisionConflict,
                 "folder revision conflict",
+            ));
+        }
+        if self
+            .db
+            .docs
+            .values()
+            .any(|d| d.folder_id == Some(folder_id))
+            || self
+                .db
+                .folders
+                .values()
+                .any(|f| f.parent_folder_id == Some(folder_id))
+        {
+            return Err(StoreError::new(
+                ErrorCode::RevisionConflict,
+                "cannot delete non-empty folder",
             ));
         }
         self.db.folders.remove(&folder_id);

@@ -1028,6 +1028,11 @@ impl EngramCore {
                 {
                     return Ok(cached);
                 }
+                let _ = self.authorize_workspace_vault(
+                    scope,
+                    workspace_id,
+                    &[VaultPerm::Read, VaultPerm::Write],
+                )?;
                 let folder = self
                     .doc_store
                     .create_folder(
@@ -1035,7 +1040,7 @@ impl EngramCore {
                         parent_folder_id,
                         name,
                         visibility,
-                        scope.workspace_id,
+                        Some(workspace_id),
                     )
                     .map_err(|e| (e.code, e.message))?;
                 let _ = self.emit_event(EngramEvent::FolderUpdated {
@@ -1185,6 +1190,11 @@ impl EngramCore {
                     return Ok(cached);
                 }
                 let allowed = self.allowed_mounts_for(scope);
+                let active_ws = self.resolve_doc_workspace_for_action(
+                    scope,
+                    doc_id,
+                    &[VaultPerm::Read, VaultPerm::Write],
+                )?;
                 let comment = self
                     .doc_store
                     .resolve_comment(
@@ -1194,7 +1204,7 @@ impl EngramCore {
                         resolved,
                         &scope.principal_id,
                         &scope.channel_viewers,
-                        scope.workspace_id,
+                        active_ws,
                         &allowed,
                     )
                     .map_err(|e| (e.code, e.message))?;

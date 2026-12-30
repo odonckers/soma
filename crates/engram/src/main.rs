@@ -126,18 +126,50 @@ fn validate_backup_source(from: &Path, state_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn move_dir_entries_except_lock(src: &Path, dst: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
+type MoveLog = Vec<(PathBuf, PathBuf)>;
+
+fn move_dir_entries_except_lock(
+    src: &Path,
+    dst: &Path,
+) -> Result<MoveLog, (std::io::Error, MoveLog)> {
+    if let Err(e) = fs::create_dir_all(dst) {
+        return Err((e, Vec::new()));
+    }
+    let entries = match fs::read_dir(src) {
+        Ok(rd) => rd,
+        Err(e) => return Err((e, Vec::new())),
+    };
+    let mut moved = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => return Err((e, moved)),
+        };
         if entry.file_name() == "store.lock" {
             continue;
         }
         let from_p = entry.path();
         let to_p = dst.join(entry.file_name());
-        fs::rename(from_p, to_p)?;
+        if let Err(e) = fs::rename(&from_p, &to_p) {
+            return Err((e, moved));
+        }
+        moved.push((from_p, to_p));
     }
-    Ok(())
+    Ok(moved)
+}
+
+fn rollback_moves(moved: Vec<(PathBuf, PathBuf)>) -> Result<(), String> {
+    let mut errs = Vec::new();
+    for (orig, curr) in moved.into_iter().rev() {
+        if let Err(e) = fs::rename(&curr, &orig) {
+            errs.push(format!("{} -> {}: {e}", curr.display(), orig.display()));
+        }
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("; "))
+    }
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -239,6 +271,9 @@ async fn main() -> ExitCode {
                         let prev = parent.join(format!(".restore-prev-{id}"));
                         let stage_res = (|| -> Result<(), String> {
                             copy_dir_recursive(&from, &stage).map_err(|e| e.to_string())?;
+                            // Validate all durable Markdown records strictly before touching live state.
+                            engram::store::minds::MindStore::validate_dir(&stage)
+                                .map_err(|e| format!("invalid backup markdown: {e}"))?;
                             // Validate the entire staged backup by opening it with EngramCore
                             // before touching the live state_dir.
                             let validated = EngramCore::open(cfg, stage.clone())
@@ -257,17 +292,40 @@ async fn main() -> ExitCode {
                             let _ = fs::remove_dir_all(&stage);
                             return Err(err);
                         }
-                        if let Err(e) = move_dir_entries_except_lock(&state_dir, &prev) {
+                        let parked = match move_dir_entries_except_lock(&state_dir, &prev) {
+                            Ok(m) => m,
+                            Err((e, partial)) => {
+                                let rb = rollback_moves(partial);
+                                let _ = fs::remove_dir_all(&stage);
+                                return match rb {
+                                    Ok(()) => {
+                                        let _ = fs::remove_dir_all(&prev);
+                                        Err(format!("failed to park existing state: {e}"))
+                                    }
+                                    Err(rbe) => Err(format!(
+                                        "failed to park existing state: {e} (rollback errors: {rbe}; recovery preserved at {})",
+                                        prev.display()
+                                    )),
+                                };
+                            }
+                        };
+                        if let Err((e, partial_stage)) =
+                            move_dir_entries_except_lock(&stage, &state_dir)
+                        {
+                            // Reverse any staged moves first, then reverse parked moves.
+                            let rb_stage = rollback_moves(partial_stage);
+                            let rb_prev = rollback_moves(parked);
                             let _ = fs::remove_dir_all(&stage);
-                            let _ = fs::remove_dir_all(&prev);
-                            return Err(format!("failed to park existing state: {e}"));
-                        }
-                        if let Err(e) = move_dir_entries_except_lock(&stage, &state_dir) {
-                            // Roll back original state if installing staged replacement fails.
-                            let _ = move_dir_entries_except_lock(&prev, &state_dir);
-                            let _ = fs::remove_dir_all(&stage);
-                            let _ = fs::remove_dir_all(&prev);
-                            return Err(format!("failed to install restored state: {e}"));
+                            return match (rb_stage, rb_prev) {
+                                (Ok(()), Ok(())) => {
+                                    let _ = fs::remove_dir_all(&prev);
+                                    Err(format!("failed to install restored state: {e}"))
+                                }
+                                (rs, rp) => Err(format!(
+                                    "failed to install restored state: {e} (rollback stage={rs:?}, prev={rp:?}; recovery preserved at {})",
+                                    prev.display()
+                                )),
+                            };
                         }
                         let _ = fs::remove_dir_all(&stage);
                         let _ = fs::remove_dir_all(&prev);
