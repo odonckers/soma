@@ -189,7 +189,9 @@ async fn run(cmd: Commands) -> Result<(), Box<dyn std::error::Error + Send + Syn
                 }
             });
             if !cfg_path.exists() {
-                if let Some(parent) = cfg_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                if let Some(parent) = cfg_path.parent().filter(|p| !p.as_os_str().is_empty())
+                    && !parent.exists()
+                {
                     ensure_private_dir(parent)?;
                 }
                 let content = default_personal_config_toml(&state_dir, "local");

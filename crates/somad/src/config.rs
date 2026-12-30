@@ -474,6 +474,32 @@ impl std::fmt::Debug for HarnessProfileConfig {
 }
 
 impl HarnessProfileConfig {
+    /// Returns the transport-aware effective command override (if any) matching
+    /// the concrete adapter's binary selection.
+    pub fn effective_command(&self) -> Option<String> {
+        if let Some(ref cmd) = self.command {
+            return Some(cmd.clone());
+        }
+        match self.kind {
+            HarnessKindConfig::Deterministic => None,
+            HarnessKindConfig::Codex | HarnessKindConfig::ClaudeCode => {
+                self.bin.as_ref().map(|p| p.display().to_string())
+            }
+            HarnessKindConfig::Antigravity
+            | HarnessKindConfig::Opencode
+            | HarnessKindConfig::MistralVibe => match self.transport {
+                HarnessTransportConfig::StreamJson => {
+                    self.bin.as_ref().map(|p| p.display().to_string())
+                }
+                HarnessTransportConfig::Auto | HarnessTransportConfig::Acp => self
+                    .acp_bin
+                    .as_ref()
+                    .or(self.bin.as_ref())
+                    .map(|p| p.display().to_string()),
+            },
+        }
+    }
+
     /// Returns the effective executable for headless/stream-JSON runs.
     /// `command` overrides `bin`.
     pub fn effective_bin(&self, default_bin: &str) -> PathBuf {

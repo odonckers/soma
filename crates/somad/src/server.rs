@@ -203,11 +203,7 @@ fn build_bot_harness_config_view(
             env_keys: ov.env.keys().cloned().collect(),
         });
     let eff = crate::config::resolve_bot_harness_profile(cfg, bot_slug);
-    let eff_cmd = eff
-        .command
-        .clone()
-        .or_else(|| eff.acp_bin.as_ref().map(|p| p.display().to_string()))
-        .or_else(|| eff.bin.as_ref().map(|p| p.display().to_string()));
+    let eff_cmd = eff.effective_command();
     let effective_provider = synapse::somad::ProviderOverrideSummary {
         command: eff_cmd,
         args: eff.args.clone(),
@@ -2291,7 +2287,12 @@ impl SomadNode {
                 ))
             }
             SomadRequest::GetBotHarnessConfig { bot_id } => {
-                let policy = self.policy.read().await.clone();
+                let _reload_guard = self.policy_reload_lock.lock().await;
+                let (policy, live_cfg) = {
+                    let p = self.policy.read().await.clone();
+                    let c = self.live_config.read().await.clone();
+                    (p, c)
+                };
                 let Some(bot_slug) = policy.bots_by_id.get(&bot_id.as_uuid()).cloned() else {
                     return Err(map_err(ErrorCode::NotFound, "bot not found"));
                 };
@@ -2310,7 +2311,6 @@ impl SomadNode {
                     }
                     return Err(map_err(ErrorCode::Forbidden, reason));
                 }
-                let live_cfg = self.live_config.read().await.clone();
                 let Some(view) = build_bot_harness_config_view(
                     &live_cfg,
                     &bot_slug,
@@ -2341,7 +2341,14 @@ impl SomadNode {
                 clear_harness,
                 ref provider,
             } => {
-                let policy_snapshot = self.policy.read().await.clone();
+                let full_digest =
+                    crate::fs_util::sha256_hex(&serde_json::to_vec(&req).unwrap_or_default());
+                let _reload_guard = self.policy_reload_lock.lock().await;
+                let (policy_snapshot, current_cfg) = {
+                    let p = self.policy.read().await.clone();
+                    let c = self.live_config.read().await.clone();
+                    (p, c)
+                };
                 let Some(bot_slug) = policy_snapshot.bots_by_id.get(&bot_id.as_uuid()).cloned()
                 else {
                     return Err(map_err(ErrorCode::NotFound, "bot not found"));
@@ -2371,9 +2378,6 @@ impl SomadNode {
                     ));
                 }
 
-                let full_digest =
-                    crate::fs_util::sha256_hex(&serde_json::to_vec(&req).unwrap_or_default());
-                let _reload_guard = self.policy_reload_lock.lock().await;
                 if let Some(cached) = self
                     .store
                     .read()
@@ -2384,7 +2388,7 @@ impl SomadNode {
                     return Ok((cached, Vec::new()));
                 }
 
-                let current_gen = self.policy.read().await.policy_generation;
+                let current_gen = policy_snapshot.policy_generation;
                 if let Some(expected) = expected_policy_generation
                     && expected != current_gen
                 {
@@ -2394,7 +2398,7 @@ impl SomadNode {
                     ));
                 }
 
-                let mut candidate = self.live_config.read().await.clone();
+                let mut candidate = current_cfg;
                 let Some(bot_cfg) = candidate.bots.get_mut(&bot_slug) else {
                     return Err(map_err(ErrorCode::NotFound, "bot not found in live config"));
                 };
@@ -2444,6 +2448,7 @@ impl SomadNode {
                     .config_path
                     .parent()
                     .filter(|p| !p.as_os_str().is_empty())
+                    && !parent.exists()
                 {
                     ensure_private_dir(parent)
                         .map_err(|e| map_err(ErrorCode::Internal, &e.to_string()))?;
@@ -2931,7 +2936,10 @@ impl SomadNode {
                     outcome.cancelled,
                     outcome.reply_text,
                     outcome.external_session_id,
-                    Some(outcome.exit_reason),
+                    Some(crate::harness::redact_secrets_with_env(
+                        &outcome.exit_reason,
+                        &profile.env,
+                    )),
                 )
             }
             Err(crate::harness::HarnessError::Cancelled) => (
@@ -3240,6 +3248,28 @@ impl SomadNode {
                 return;
             }
         };
+        if !outcome.succeeded && !outcome.cancelled {
+            let diag =
+                crate::harness::redact_secrets_with_env(&outcome.exit_reason, &profile_env_for_err);
+            let origin =
+                EventStore::local_bot_origin(&policy.daemon_name, &bot.slug, bot_id.as_uuid());
+            let mut store = self.store.write().await;
+            let _ = store.append_activity(origin, "harness.turn.failed", diag);
+            for evt in store.drain_broadcasts() {
+                let _ = self.events_tx.send(evt);
+            }
+            drop(store);
+            if emitted_delta {
+                let mut failed = self.failed_turns.write().await;
+                if failed.len() > 1024 {
+                    failed.clear();
+                }
+                failed.insert(turn_id);
+                drop(failed);
+                let _ = self.thread_resync_tx.send((thread_id, turn_id));
+            }
+            return;
+        }
         if outcome.succeeded && !outcome.cancelled && !outcome.reply_text.is_empty() {
             let origin =
                 EventStore::local_bot_origin(&policy.daemon_name, &bot.slug, bot_id.as_uuid());

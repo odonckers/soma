@@ -167,14 +167,14 @@
     "invariant.per_bot_provider_override_isolation": {
       "verifier_files": {
         "crates/somad/tests/provider_overrides.rs": {
-          "content_hash": "11bd086096f603a72c5d51c1ad2c8dd056232652cf203289081eed983e3a5a83"
+          "content_hash": "6775119ef208061e172d699e38444ab3ffa713313f2bdae856e71b048972ef74"
         }
       },
       "verifier_symbols": {
         "crates::somad::src::config::resolve_bot_harness_profile": {
           "file": "crates/somad/src/config.rs",
           "signature_hash": "e00c46bedb8679bace5cd4587f346ece9dd7f2fd93b25121c539116aca74956a",
-          "body_hash": "7c51c31e54f5d68e14f7e166c65d6637e8f97012cef724d84b39de489c8146ba"
+          "body_hash": "b694ebf8a65e12c3cb984adf9c496b384600a0cd620e6ba8d5fd1a7f1e2239ec"
         },
         "crates::somad::src::config::validate_provider_override": {
           "file": "crates/somad/src/config.rs",

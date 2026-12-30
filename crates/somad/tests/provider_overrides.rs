@@ -969,3 +969,336 @@ locator = "{repo_dir}"
     let _ = WorkspaceId::from_uuid(ws_id);
     let _ = ThreadId::new_v4();
 }
+
+#[tokio::test]
+async fn vex_regressions_outcome_redaction_race_transport_and_parent_perms() {
+    let dir = short_temp_dir("s28-vex");
+    let repo_dir = dir.join("repo");
+    init_git_repo(&repo_dir);
+
+    // Custom 0750 parent directory must NOT be chmodded to 0700 on save.
+    let custom_cfg_dir = dir.join("custom-0750");
+    fs::create_dir_all(&custom_cfg_dir).unwrap();
+    fs::set_permissions(&custom_cfg_dir, fs::Permissions::from_mode(0o750)).unwrap();
+    let cfg_path = custom_cfg_dir.join("user.toml");
+
+    let secret_tok = "vex-secret-token-778899";
+    let err_shim = dir.join("err-claude");
+    write_executable(
+        &err_shim,
+        &format!(
+            "#!/bin/sh\ncat >/dev/null\nprintf '{{\"type\":\"error\",\"is_error\":true,\"message\":\"boom {secret_tok}\"}}\\n'\n"
+        ),
+    );
+
+    let host_id = Uuid::now_v7();
+    let ws_id = Uuid::now_v7();
+    let proj_id = Uuid::now_v7();
+    let bot_a_id = Uuid::now_v7();
+    let bot_b_id = Uuid::now_v7();
+
+    let toml_text = format!(
+        r#"
+schema_version = 1
+mode = "personal"
+
+[host]
+id = "{host_id}"
+name = "soma-vex"
+key_file = "keys/host.key"
+listen_unix = "run/somad.sock"
+
+[worktrees]
+root_dir = "worktrees"
+cleanup = "always"
+
+[bots.alpha]
+id = "{bot_a_id}"
+contact = "public"
+tier_ceiling = "act"
+
+[bots.alpha.harness]
+kind = "claude_code"
+bin = "{err_shim}"
+acp_bin = "/opt/unused-acp"
+env = {{ WORK_API_TOKEN = "{secret_tok}" }}
+
+[workspaces.ws]
+id = "{ws_id}"
+display_name = "WS"
+
+[projects.proj]
+id = "{proj_id}"
+workspace = "ws"
+key_prefix = "PRJ"
+name = "Proj"
+
+[[projects.proj.resources]]
+kind = "git_repo"
+label = "repo"
+locator = "{repo_dir}"
+"#,
+        err_shim = err_shim.display(),
+        repo_dir = repo_dir.display(),
+    );
+
+    fs::write(&cfg_path, &toml_text).unwrap();
+    fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let raw = parse_config(&toml_text).expect("parse config");
+
+    // Finding 4: transport-aware effective_command and fingerprint ignore unused acp_bin for claude_code.
+    let mut prof1 = resolve_bot_harness_profile(&raw, "alpha");
+    assert_eq!(
+        prof1.effective_command().as_deref(),
+        Some(err_shim.to_string_lossy().as_ref())
+    );
+    let fp1 = compute_provider_fingerprint(HarnessKind::ClaudeCode, &prof1);
+    prof1.bin = Some(PathBuf::from("/opt/claude-second"));
+    let fp2 = compute_provider_fingerprint(HarnessKind::ClaudeCode, &prof1);
+    assert_ne!(
+        fp1, fp2,
+        "changing claude_code bin must change provider_fingerprint"
+    );
+
+    let node = SomadNode::open_with_config_path(
+        raw.clone(),
+        &dir,
+        cfg_path.clone(),
+        dir.clone(),
+        None,
+        Duration::from_millis(10),
+    )
+    .expect("open node");
+    let ctx = owner_ctx(&node).await;
+
+    // Finding 4 over Synapse GetBotHarnessConfig.
+    let (get_resp, _) = dispatch(
+        &node,
+        &ctx,
+        SomadRequest::GetBotHarnessConfig {
+            bot_id: BotId::from_uuid(bot_a_id),
+        },
+    )
+    .await
+    .expect("get alpha config");
+    match get_resp {
+        SomadResponse::BotHarnessConfig { config } => {
+            assert_eq!(
+                config.effective_provider.command.as_deref(),
+                Some(err_shim.to_string_lossy().as_ref())
+            );
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+
+    // Finding 1: unsuccessful JSONL Ok(outcome) must redact env secret in RunLog, Activity, and WAL.
+    let issue_id =
+        create_issue_for_project(&node, &ctx, ProjectId::from_uuid(proj_id), "Err").await;
+    let (run_resp, _) = dispatch(
+        &node,
+        &ctx,
+        SomadRequest::StartRun {
+            command_id: CommandId::new_v7(),
+            issue_id,
+            bot_id: BotId::from_uuid(bot_a_id),
+        },
+    )
+    .await
+    .expect("start err run");
+    let run_id = match run_resp {
+        SomadResponse::Run { run } => run.run_id,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let done = wait_for_run_terminal(&node, run_id).await;
+    assert_eq!(done.state, RunState::Failed);
+
+    let stderr_joined = {
+        let store = node.store.read().await;
+        store
+            .state()
+            .run_logs
+            .get(&run_id)
+            .map(|b| {
+                b.lines
+                    .iter()
+                    .map(|l| l.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default()
+    };
+    assert!(!stderr_joined.contains(secret_tok), "RunLog leaked secret");
+    assert!(stderr_joined.contains("[REDACTED]"));
+
+    // Finding 3: unsuccessful non-cancelled chat outcome with zero deltas records redacted harness.turn.failed.
+    let (chat_opt, _) = dispatch(
+        &node,
+        &ctx,
+        SomadRequest::ResolveProjectChat {
+            project_id: ProjectId::from_uuid(proj_id),
+        },
+    )
+    .await
+    .expect("resolve project chat");
+    if let SomadResponse::ProjectChat {
+        binding: Some(binding),
+        ..
+    } = chat_opt
+    {
+        dispatch(
+            &node,
+            &ctx,
+            SomadRequest::SendChatMessage {
+                command_id: CommandId::new_v7(),
+                thread_id: binding.thread_id,
+                text: "trigger error".to_owned(),
+            },
+        )
+        .await
+        .expect("send chat message");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let found = {
+                let store = node.store.read().await;
+                store
+                    .query_activity(None, 200)
+                    .into_iter()
+                    .any(|e| e.action == "harness.turn.failed")
+            };
+            if found {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected harness.turn.failed activity entry for JSONL error outcome"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    } else {
+        panic!("expected ProjectChat binding");
+    }
+
+    let (act, _) = dispatch(
+        &node,
+        &ctx,
+        SomadRequest::QueryActivity {
+            after: None,
+            limit: 200,
+            include_full: true,
+        },
+    )
+    .await
+    .unwrap();
+    let act_json = serde_json::to_string(&act).unwrap();
+    assert!(
+        !act_json.contains(secret_tok),
+        "QueryActivity leaked secret"
+    );
+    let wal_text = fs::read_to_string(dir.join("events.wal.jsonl")).unwrap_or_default();
+    assert!(!wal_text.contains(secret_tok), "WAL leaked secret");
+
+    // Finding 5: Set on custom user.toml preserves parent 0750 while writing file as 0600.
+    dispatch(
+        &node,
+        &ctx,
+        SomadRequest::SetBotHarnessConfig {
+            command_id: CommandId::new_v7(),
+            bot_id: BotId::from_uuid(bot_a_id),
+            expected_policy_generation: None,
+            profile: None,
+            clear_profile: false,
+            harness: None,
+            clear_harness: false,
+            provider: Some(BotProviderOverride {
+                command: Some("/bin/true".to_owned()),
+                args: Some(vec!["--check".to_owned()]),
+                env: BTreeMap::new(),
+            }),
+        },
+    )
+    .await
+    .expect("set custom user.toml override");
+    let parent_mode = fs::metadata(&custom_cfg_dir).unwrap().permissions().mode() & 0o777;
+    let file_mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        parent_mode, 0o750,
+        "parent directory permissions must be preserved"
+    );
+    assert_eq!(file_mode, 0o600, "config file must remain mode 0600");
+
+    // Finding 2: queued Set for bot A across a reload replacing A with B under the same slug fails closed (NotFound).
+    let mut swapped = node.live_config.read().await.clone();
+    swapped.bots.get_mut("alpha").unwrap().id = bot_b_id;
+    let guard = node.policy_reload_lock.lock().await;
+    let node_for_set = Arc::clone(&node);
+    let ctx_for_set = ctx.clone();
+    let set_task = tokio::spawn(async move {
+        dispatch(
+            &node_for_set,
+            &ctx_for_set,
+            SomadRequest::SetBotHarnessConfig {
+                command_id: CommandId::new_v7(),
+                bot_id: BotId::from_uuid(bot_a_id),
+                expected_policy_generation: None,
+                profile: None,
+                clear_profile: false,
+                harness: None,
+                clear_harness: false,
+                provider: Some(BotProviderOverride {
+                    command: Some("/bin/false".to_owned()),
+                    args: None,
+                    env: BTreeMap::new(),
+                }),
+            },
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let new_gen = {
+        let mut eg = node.epoch_store.lock().await;
+        eg.bump().unwrap()
+    };
+    let new_policy = Arc::new(
+        somad::authz::CompiledPolicy::compile(&swapped, node.owner.as_ref(), new_gen).unwrap(),
+    );
+    *node.live_config.write().await = swapped;
+    *node.policy.write().await = new_policy;
+    drop(guard);
+
+    let err = set_task
+        .await
+        .expect("join set task")
+        .expect_err("Set for replaced bot A must fail closed");
+    assert_eq!(err.code, ErrorCode::NotFound);
+    let after_swap_cmd = node
+        .live_config
+        .read()
+        .await
+        .bots
+        .get("alpha")
+        .unwrap()
+        .provider
+        .as_ref()
+        .and_then(|p| p.command.clone());
+    assert_eq!(after_swap_cmd.as_deref(), Some("/bin/true"));
+
+    // Restart persistence round-trip from custom 0600 TOML.
+    let reloaded = load_config(&cfg_path).expect("reload custom user.toml");
+    let _reopened = SomadNode::open_with_config_path(
+        reloaded.clone(),
+        &dir,
+        cfg_path.clone(),
+        dir.clone(),
+        None,
+        Duration::from_millis(10),
+    )
+    .expect("reopen node after restart");
+    assert_eq!(
+        resolve_bot_harness_profile(&reloaded, "alpha")
+            .effective_command()
+            .as_deref(),
+        Some("/bin/true")
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

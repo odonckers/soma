@@ -138,12 +138,7 @@ pub fn compute_provider_fingerprint(
         h.update(val);
     };
     feed(&mut hasher, b"kind:", adapter_kind.as_str().as_bytes());
-    let eff_cmd = profile
-        .command
-        .as_deref()
-        .or_else(|| profile.acp_bin.as_deref().and_then(|p| p.to_str()))
-        .or_else(|| profile.bin.as_deref().and_then(|p| p.to_str()))
-        .unwrap_or("");
+    let eff_cmd = profile.effective_command().unwrap_or_default();
     feed(&mut hasher, b"cmd:", eff_cmd.as_bytes());
     if let Some(ref args) = profile.args {
         feed(&mut hasher, b"args_present:", b"1");
