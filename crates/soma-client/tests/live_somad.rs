@@ -32,8 +32,23 @@ fn workspace_root() -> PathBuf {
 }
 
 fn target_dir() -> PathBuf {
-    std::env::var_os("CARGO_TARGET_DIR")
-        .map_or_else(|| workspace_root().join("target"), PathBuf::from)
+    if let Some(raw) = std::env::var_os("CARGO_TARGET_DIR") {
+        let p = PathBuf::from(raw);
+        return if p.is_absolute() {
+            p
+        } else {
+            workspace_root().join(p)
+        };
+    }
+    // Derive target dir from the test executable (`<target>/debug/deps/<test>`).
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(deps) = exe.parent()
+        && let Some(profile_dir) = deps.parent()
+        && let Some(root) = profile_dir.parent()
+    {
+        return root.to_path_buf();
+    }
+    workspace_root().join("target")
 }
 
 fn soma_binary_path() -> PathBuf {
@@ -423,5 +438,164 @@ async fn live_somad_handshake_rpc_streaming_and_reconnect() {
 
     conn.close();
     restarted.kill_and_wait();
+    let _ = fs::remove_dir_all(&state_dir);
+}
+
+/// Verifies that when a second client writes while the reader is disconnected
+/// and the `soma` Node stays alive (retaining history), the reader resumes via
+/// delta `Event` replay without a replacement `Snapshot` and projects the missed issue.
+#[allow(clippy::too_many_lines)]
+#[tokio::test]
+async fn live_somad_cursor_resume_replays_retained_events() {
+    let state_dir = unique_state_dir();
+    let _ = fs::remove_dir_all(&state_dir);
+
+    let host_id = Uuid::now_v7();
+    let bot_id = Uuid::now_v7();
+    let ws_id = Uuid::now_v7();
+    let proj_id = Uuid::now_v7();
+    write_test_config(&state_dir, host_id, bot_id, ws_id, proj_id);
+
+    let sock = state_dir.join("run/somad.sock");
+    let mut daemon = SomaProcess::spawn(&state_dir);
+    wait_for_socket(&sock, Duration::from_secs(10)).await;
+
+    let reader = HostConnection::connect(HostEndpoint::new(
+        "reader",
+        TransportConfig::Unix { path: sock.clone() },
+    ))
+    .await
+    .expect("connect reader");
+    let projects = reader
+        .list_projects(reader.list_workspaces().await.unwrap()[0].workspace_id)
+        .await
+        .unwrap();
+    let project_id = projects[0].project_id;
+
+    let sub1 = reader
+        .subscribe(SomadSubscriptionTarget::Project { project_id }, None, 0)
+        .await
+        .unwrap();
+    wait_for_condition(
+        Duration::from_secs(3),
+        "initial snapshot",
+        || matches!(sub1.state(), ProjectionState::Project(p) if p.project.is_some()),
+    )
+    .await;
+
+    let first = reader
+        .create_issue(
+            new_command_id(),
+            project_id,
+            "Before disconnect",
+            "baseline",
+            IssuePriority::Medium,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    wait_for_condition(Duration::from_secs(3), "first issue event", || {
+        matches!(sub1.state(), ProjectionState::Project(p) if p.issues.contains_key(&first.issue_id))
+    })
+    .await;
+    let saved_cursor = sub1.last_applied().expect("saved cursor");
+
+    // Disconnect reader while keeping soma alive, then create an offline issue.
+    reader.close();
+    let writer = HostConnection::connect(HostEndpoint::new(
+        "writer",
+        TransportConfig::Unix { path: sock.clone() },
+    ))
+    .await
+    .unwrap();
+    let missed = writer
+        .create_issue(
+            new_command_id(),
+            project_id,
+            "Offline issue",
+            "written while reader disconnected",
+            IssuePriority::High,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    writer.close();
+
+    // Reconnect and verify direct synapse-level cursor replay (resumed: true, no snapshot).
+    let stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
+    let (rh, wh) = tokio::io::split(stream);
+    let mut rd = soma_client::framing::FrameReader::new_pre_auth(rh);
+    let mut wr = soma_client::framing::FrameWriter::new(wh, synapse::framing::MAX_HELLO_BYTES);
+    let hello = synapse::somad::SomadClientFrame::Hello(synapse::handshake::ClientHello {
+        wire_version: synapse::WIRE_MAJOR,
+        protocol_version: synapse::PROTOCOL_VERSION.to_owned(),
+        service: synapse::handshake::ServiceKind::Somad,
+        client: synapse::handshake::ClientInfo {
+            name: "resume-check".to_owned(),
+            version: "0.1.0".to_owned(),
+        },
+        requested_capabilities: [Capability::SomadCore, Capability::CursorReplay]
+            .into_iter()
+            .collect(),
+        auth: None,
+    });
+    wr.send(&hello).await.unwrap();
+    let _srv_hello = rd
+        .next_frame::<synapse::somad::SomadServerFrame>()
+        .await
+        .unwrap()
+        .expect("server hello");
+    rd.enter_post_auth(synapse::framing::MAX_FRAME_BYTES)
+        .unwrap();
+    wr.set_max_len(synapse::framing::MAX_FRAME_BYTES);
+    wr.send(&synapse::somad::SomadClientFrame::Subscribe(
+        synapse::somad::SomadSubscribeRequest {
+            id: synapse::ids::RequestId(1),
+            target: SomadSubscriptionTarget::Project { project_id },
+            after: Some(saved_cursor),
+            initial_credits: 0,
+        },
+    ))
+    .await
+    .unwrap();
+
+    let mut saw_resumed = false;
+    let mut saw_snapshot = false;
+    let mut saw_missed_event = false;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !saw_missed_event {
+        let frame = tokio::time::timeout(
+            Duration::from_millis(200),
+            rd.next_frame::<synapse::somad::SomadServerFrame>(),
+        )
+        .await
+        .expect("frame timeout")
+        .unwrap()
+        .expect("unexpected EOF");
+        match frame {
+            synapse::somad::SomadServerFrame::Subscribed { ack, .. } => {
+                saw_resumed = ack.resumed;
+            }
+            synapse::somad::SomadServerFrame::Snapshot(_) => {
+                saw_snapshot = true;
+            }
+            synapse::somad::SomadServerFrame::Event(env) => {
+                if let synapse::somad::SomadEvent::IssueUpdated { issue } = env.body
+                    && issue.issue_id == missed.issue_id
+                {
+                    assert_eq!(env.previous, Some(saved_cursor));
+                    saw_missed_event = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_resumed, "expected resumed=true on retained history");
+    assert!(!saw_snapshot, "expected delta replay without snapshot");
+    assert!(saw_missed_event, "expected offline issue in delta replay");
+
+    daemon.kill_and_wait();
     let _ = fs::remove_dir_all(&state_dir);
 }
