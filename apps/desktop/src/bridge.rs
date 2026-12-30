@@ -3,6 +3,8 @@
 //! Strictly consumes `soma-client` and `synapse` — zero direct `somad` or `engram` imports.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -13,9 +15,9 @@ use synapse::ids::{ApprovalId, CommandId, IssueId, RunId, ThreadId};
 use synapse::replay::ResyncReason;
 use synapse::somad::{
     ApprovalDecision, ApprovalRecord, AutopilotRecord, BotDescriptor, GatewayDocSummary,
-    HostDescriptor, InboxItem, IssueRecord, ProjectRecord, RunLogLine, SessionRecord, SomadEvent,
-    SomadSnapshot, SomadSubscriptionTarget, SquadRecord, TaskRunRecord, WorkflowDefinition,
-    WorkspaceRecord,
+    HostDescriptor, InboxItem, InboxMutation, IssueRecord, ProjectRecord, RunLogLine,
+    SessionRecord, SomadEvent, SomadSnapshot, SomadSubscriptionTarget, SquadRecord, TaskRunRecord,
+    WorkflowDefinition, WorkspaceRecord,
 };
 use tokio::sync::mpsc as tokio_mpsc;
 
@@ -40,6 +42,10 @@ pub enum BridgeCommand {
         issue_id: IssueId,
         base_revision: u64,
         to_status: String,
+    },
+    ApplyInboxMutation {
+        command_id: CommandId,
+        mutation: InboxMutation,
     },
     SubscribeIssue {
         issue_id: IssueId,
@@ -107,7 +113,9 @@ pub enum BridgeEvent {
 /// Handle to the background node runtime and connection.
 pub struct SomaBridge {
     pub rx: mpsc::Receiver<BridgeEvent>,
-    cmd_tx: tokio_mpsc::UnboundedSender<BridgeCommand>,
+    cmd_tx: tokio_mpsc::UnboundedSender<(u64, BridgeCommand)>,
+    synced_flag: Arc<AtomicBool>,
+    epoch: Arc<AtomicU64>,
     managed_proc: Option<ManagedSomaProcess>,
     _runtime: tokio::runtime::Runtime,
 }
@@ -130,6 +138,10 @@ impl SomaBridge {
         let (tx, rx) = mpsc::channel();
         let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel();
         let (proc_tx, proc_rx) = mpsc::channel();
+        let synced_flag = Arc::new(AtomicBool::new(false));
+        let epoch = Arc::new(AtomicU64::new(0));
+        let synced_bg = Arc::clone(&synced_flag);
+        let epoch_bg = Arc::clone(&epoch);
 
         let _ = tx.send(BridgeEvent::Lifecycle(NodeLifecycleState::Probing));
 
@@ -143,7 +155,7 @@ impl SomaBridge {
                 return;
             };
 
-            if let Err(err) = sync_and_stream(conn, &tx, &mut cmd_rx).await {
+            if let Err(err) = sync_and_stream(conn, &tx, &mut cmd_rx, &synced_bg, &epoch_bg).await {
                 let _ = tx.send(BridgeEvent::Error(err.to_string()));
             }
         });
@@ -153,15 +165,29 @@ impl SomaBridge {
         Ok(Self {
             rx,
             cmd_tx,
+            synced_flag,
+            epoch,
             managed_proc,
             _runtime: runtime,
         })
     }
 
     /// Sends an outbound RPC/subscription command to the background runtime.
+    /// Rejects mutating commands immediately while the current connection is not synced.
     pub fn send(&self, cmd: BridgeCommand) -> Result<(), String> {
+        let is_mutation = matches!(
+            cmd,
+            BridgeCommand::DecideApproval { .. }
+                | BridgeCommand::SendChatMessage { .. }
+                | BridgeCommand::TransitionIssue { .. }
+                | BridgeCommand::ApplyInboxMutation { .. }
+        );
+        if is_mutation && !self.synced_flag.load(Ordering::Acquire) {
+            return Err("Connection is resyncing — mutation rejected until synced.".to_owned());
+        }
+        let current_epoch = self.epoch.load(Ordering::Acquire);
         self.cmd_tx
-            .send(cmd)
+            .send((current_epoch, cmd))
             .map_err(|e| format!("bridge command channel closed: {e}"))
     }
 
@@ -316,21 +342,26 @@ async fn unsubscribe_all(subs: &mut Vec<soma_client::SubscriptionHandle>) {
 async fn sync_and_stream(
     conn: HostConnection,
     tx: &mpsc::Sender<BridgeEvent>,
-    cmd_rx: &mut tokio_mpsc::UnboundedReceiver<BridgeCommand>,
+    cmd_rx: &mut tokio_mpsc::UnboundedReceiver<(u64, BridgeCommand)>,
+    synced_flag: &AtomicBool,
+    epoch: &AtomicU64,
 ) -> Result<(), ClientError> {
     let mut events = conn.subscribe_events();
     let mut subs = fetch_and_send_snapshot(&conn, tx).await;
-    let mut synced = true;
+    synced_flag.store(true, Ordering::Release);
 
     loop {
         tokio::select! {
-            cmd = cmd_rx.recv() => {
-                let Some(cmd) = cmd else {
+            item = cmd_rx.recv() => {
+                let Some((cmd_epoch, cmd)) = item else {
                     break;
                 };
+                let is_synced = synced_flag.load(Ordering::Acquire);
+                let current_epoch = epoch.load(Ordering::Acquire);
+                let stale_or_unsynced = !is_synced || cmd_epoch != current_epoch;
                 match cmd {
                     BridgeCommand::DecideApproval { command_id, approval_id, base_revision, decision } => {
-                        if !synced {
+                        if stale_or_unsynced {
                             let _ = tx.send(BridgeEvent::ApprovalDecisionFailed {
                                 approval_id,
                                 error: "Reconnect sync in progress — mutations blocked until synced.".to_owned(),
@@ -355,7 +386,7 @@ async fn sync_and_stream(
                         }
                     }
                     BridgeCommand::SendChatMessage { command_id, thread_id, text } => {
-                        if !synced {
+                        if stale_or_unsynced {
                             let _ = tx.send(BridgeEvent::ChatFailed {
                                 command_id,
                                 thread_id,
@@ -380,7 +411,7 @@ async fn sync_and_stream(
                         }
                     }
                     BridgeCommand::TransitionIssue { command_id, issue_id, base_revision, to_status } => {
-                        if !synced {
+                        if stale_or_unsynced {
                             let _ = tx.send(BridgeEvent::Error(
                                 "Reconnect sync in progress — mutations blocked until synced.".to_owned(),
                             ));
@@ -388,6 +419,22 @@ async fn sync_and_stream(
                         }
                         if let Err(err) = conn.transition_issue(command_id, issue_id, base_revision, to_status).await {
                             let _ = tx.send(BridgeEvent::Error(format!("Issue move failed: {err}")));
+                        }
+                    }
+                    BridgeCommand::ApplyInboxMutation { command_id, mutation } => {
+                        if stale_or_unsynced {
+                            let _ = tx.send(BridgeEvent::Error(
+                                "Reconnect sync in progress — inbox mutation rejected.".to_owned(),
+                            ));
+                            continue;
+                        }
+                        match conn.apply_inbox_mutation(command_id, mutation).await {
+                            Ok(item) => {
+                                let _ = tx.send(BridgeEvent::LiveEvent(SomadEvent::InboxUpdated { item }));
+                            }
+                            Err(err) => {
+                                let _ = tx.send(BridgeEvent::Error(format!("Inbox update failed: {err}")));
+                            }
                         }
                     }
                     BridgeCommand::SubscribeIssue { issue_id } => {
@@ -420,9 +467,11 @@ async fn sync_and_stream(
                         }
                     }
                     BridgeCommand::Resync => {
+                        synced_flag.store(false, Ordering::Release);
+                        epoch.fetch_add(1, Ordering::AcqRel);
                         unsubscribe_all(&mut subs).await;
                         subs = fetch_and_send_snapshot(&conn, tx).await;
-                        synced = true;
+                        synced_flag.store(true, Ordering::Release);
                     }
                 }
             }
@@ -435,28 +484,34 @@ async fn sync_and_stream(
                         let _ = tx.send(BridgeEvent::LiveEvent(event));
                     }
                     Ok(ConnectionEvent::Reconnecting { attempt, last_error }) => {
-                        synced = false;
+                        synced_flag.store(false, Ordering::Release);
+                        epoch.fetch_add(1, Ordering::AcqRel);
                         let _ = tx.send(BridgeEvent::Reconnecting {
                             attempt,
                             reason: last_error,
                         });
                     }
                     Ok(ConnectionEvent::Connected(hello)) => {
+                        synced_flag.store(false, Ordering::Release);
+                        epoch.fetch_add(1, Ordering::AcqRel);
                         let _ = tx.send(BridgeEvent::Reconnected(Box::new(hello)));
                         unsubscribe_all(&mut subs).await;
                         subs = fetch_and_send_snapshot(&conn, tx).await;
-                        synced = true;
+                        synced_flag.store(true, Ordering::Release);
                     }
                     Ok(ConnectionEvent::StateReset { .. }) => {
+                        synced_flag.store(false, Ordering::Release);
+                        epoch.fetch_add(1, Ordering::AcqRel);
                         let _ = tx.send(BridgeEvent::StateReset);
                         unsubscribe_all(&mut subs).await;
                         subs = fetch_and_send_snapshot(&conn, tx).await;
-                        synced = true;
+                        synced_flag.store(true, Ordering::Release);
                     }
                     Ok(ConnectionEvent::Resync { reason: ResyncReason::VisibilityRevoked, .. }) => {
                         let _ = tx.send(BridgeEvent::VisibilityRevoked);
                     }
                     Ok(ConnectionEvent::Closed) | Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        synced_flag.store(false, Ordering::Release);
                         break;
                     }
                     _ => {}

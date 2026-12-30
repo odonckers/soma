@@ -7,7 +7,9 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use synapse::ids::HostId;
-use synapse::somad::{ApprovalDecision, ApprovalState, RunState, SomadEvent, SomadSnapshot};
+use synapse::somad::{
+    ApprovalDecision, ApprovalState, InboxMutation, RunState, SomadEvent, SomadSnapshot,
+};
 use synapse::visibility::DocumentScope;
 
 use crate::bridge::{BridgeCommand, BridgeEvent, SomaBridge};
@@ -59,13 +61,9 @@ impl SomaDesktopApp {
     }
 
     fn recompute_active_runs(&mut self) {
-        self.state.active_run_count = Some(
-            self.state
-                .runs
-                .values()
-                .filter(|r| matches!(r.state, RunState::Running | RunState::Queued))
-                .count(),
-        );
+        // Issue-scoped snapshots do not cover the whole node; keep `active_run_count = None`
+        // until an authoritative node-wide census exists so managed quit stays safe.
+        let _ = RunState::Running;
     }
 
     #[allow(clippy::too_many_lines)]
@@ -102,6 +100,9 @@ impl SomaDesktopApp {
                 self.state.workflows = workflows.into_iter().map(|w| (w.project_id, w)).collect();
                 self.state.issues = issues.into_iter().map(|i| (i.issue_id, i)).collect();
                 self.state.inbox_items = inbox_items.into_iter().map(|i| (i.issue_id, i)).collect();
+                for a in &approvals {
+                    self.state.approval_review.reconcile(a.approval_id);
+                }
                 self.state.approvals = approvals.into_iter().map(|a| (a.approval_id, a)).collect();
                 self.state.squads = squads;
                 self.state.autopilots = autopilots;
@@ -189,7 +190,7 @@ impl SomaDesktopApp {
             }
             BridgeEvent::ChatAccepted { command_id, .. } => {
                 let matched = self.state.chat_delivery.iter().find_map(|(k, v)| match v {
-                    ChatDeliveryState::Sending { command_id: c } if *c == command_id => {
+                    ChatDeliveryState::Sending { command_id: c, .. } if *c == command_id => {
                         Some(k.clone())
                     }
                     _ => None,
@@ -205,7 +206,7 @@ impl SomaDesktopApp {
                 ..
             } => {
                 let matched = self.state.chat_delivery.iter().find_map(|(k, v)| match v {
-                    ChatDeliveryState::Sending { command_id: c } if *c == command_id => {
+                    ChatDeliveryState::Sending { command_id: c, .. } if *c == command_id => {
                         Some(k.clone())
                     }
                     _ => None,
@@ -334,6 +335,9 @@ impl SomaDesktopApp {
                 self.state.inbox_items = items.into_iter().map(|i| (i.issue_id, i)).collect();
             }
             SomadSnapshot::Approvals { approvals } => {
+                for a in &approvals {
+                    self.state.approval_review.reconcile(a.approval_id);
+                }
                 self.state.approvals = approvals.into_iter().map(|a| (a.approval_id, a)).collect();
             }
             SomadSnapshot::Thread { session, .. } => {
@@ -973,6 +977,8 @@ impl SomaDesktopApp {
                 let issue_id = item.issue_id;
                 let selected = self.state.inbox_selected_issue == Some(issue_id);
                 let marker = if item.unread { "● " } else { "" };
+                let is_unread = item.unread;
+                let latest_seq = item.latest_sequence;
                 root = root.child(
                     div()
                         .id(SharedString::from(format!(
@@ -1007,10 +1013,36 @@ impl SomaDesktopApp {
                                 )),
                         )
                         .child(
-                            div()
-                                .text_size(px(scaled_pt(TYPE_META_PT, scale)))
-                                .text_color(color(p.secondary))
-                                .child(if item.unread { "Unread" } else { "Read" }),
+                            toolbar_button(
+                                SharedString::from(format!(
+                                    "inbox-read-{}",
+                                    item.issue_key.as_str()
+                                )),
+                                if is_unread {
+                                    "Mark read"
+                                } else {
+                                    "Mark unread"
+                                },
+                                p,
+                                scale,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    let mutation = if is_unread {
+                                        InboxMutation::MarkRead {
+                                            issue_id,
+                                            through_sequence: latest_seq,
+                                        }
+                                    } else {
+                                        InboxMutation::MarkUnread { issue_id }
+                                    };
+                                    let _ = this.send_command(BridgeCommand::ApplyInboxMutation {
+                                        command_id: soma_client::new_command_id(),
+                                        mutation,
+                                    });
+                                    cx.notify();
+                                },
+                            )),
                         ),
                 );
             }
@@ -1261,7 +1293,7 @@ impl SomaDesktopApp {
 
         let audience = match active {
             Some(s) if s.peer_tainted => "Audience: Peer-tainted · Restricted cross-host scope",
-            Some(_) => "Audience: Private 1:1 · Only you & agent",
+            Some(_) => "Audience: Scope unknown (server metadata unavailable)",
             None => "Audience: No active session",
         };
         root = root.child(
@@ -1364,7 +1396,12 @@ impl SomaDesktopApp {
                     .child(
                         toolbar_button("chat-send", "Send (⌘Return)", p, scale).on_click(
                             cx.listener(move |this, _, _, cx| {
-                                if !send_text.is_empty() {
+                                if !this.state.synced {
+                                    this.state.status_banner = Some(
+                                        "Reconnect sync in progress — wait before sending."
+                                            .to_owned(),
+                                    );
+                                } else if !send_text.is_empty() {
                                     let command_id = this.state.begin_chat_send(send_key.clone());
                                     if let Err(err) =
                                         this.send_command(BridgeCommand::SendChatMessage {
@@ -1377,8 +1414,8 @@ impl SomaDesktopApp {
                                             &send_key, command_id, err,
                                         );
                                     }
-                                    cx.notify();
                                 }
+                                cx.notify();
                             }),
                         ),
                     ),
@@ -1644,6 +1681,8 @@ impl SomaDesktopApp {
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.state.open_issue_detail(issue_id, false);
+                                let _ =
+                                    this.send_command(BridgeCommand::SubscribeIssue { issue_id });
                                 cx.notify();
                             }))
                             .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
@@ -1818,6 +1857,8 @@ impl SomaDesktopApp {
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.state.open_issue_detail(issue_id, true);
+                                let _ =
+                                    this.send_command(BridgeCommand::SubscribeIssue { issue_id });
                                 cx.notify();
                             }))
                             .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
@@ -2411,6 +2452,32 @@ impl SomaDesktopApp {
                             issue.revision
                         )),
                 );
+
+            if let Some(comments) = self.state.comments.get(&issue_id)
+                && !comments.is_empty()
+            {
+                let mut cbox = div()
+                    .p(px(SPACE_8))
+                    .rounded(px(CONTROL_RADIUS_PT))
+                    .bg(color(p.canvas))
+                    .flex()
+                    .flex_col()
+                    .gap(px(SPACE_4))
+                    .child(section_label(
+                        &format!("Comments ({})", comments.len()),
+                        p,
+                        scale,
+                    ));
+                for c in comments {
+                    cbox = cbox.child(
+                        div()
+                            .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
+                            .text_color(color(p.text))
+                            .child(c.body.clone()),
+                    );
+                }
+                col = col.child(cbox);
+            }
 
             let run_opt = self.state.runs.values().find(|r| r.issue_id == issue_id);
             if let Some(run) = run_opt {

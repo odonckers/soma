@@ -145,6 +145,7 @@ pub enum ChatDeliveryState {
     Idle,
     Sending {
         command_id: CommandId,
+        sent_text: String,
     },
     Delivered {
         command_id: CommandId,
@@ -155,6 +156,7 @@ pub enum ChatDeliveryState {
     },
     UnknownReceipt {
         command_id: CommandId,
+        sent_text: String,
         reason: String,
     },
 }
@@ -890,10 +892,12 @@ impl DesktopState {
     }
 
     /// Begins a chat send using a stable `CommandId`, reusing it if retrying a lost ack.
+    /// Captures the exact `sent_text` so a later acknowledgement never deletes newer edits.
     pub fn begin_chat_send(&mut self, key: DraftKey) -> CommandId {
+        let sent_text = self.draft_for(&key).to_owned();
         if let Some(
             ChatDeliveryState::UnknownReceipt { command_id, .. }
-            | ChatDeliveryState::Sending { command_id },
+            | ChatDeliveryState::Sending { command_id, .. },
         ) = self.chat_delivery.get(&key)
         {
             let existing = *command_id;
@@ -901,20 +905,45 @@ impl DesktopState {
                 key,
                 ChatDeliveryState::Sending {
                     command_id: existing,
+                    sent_text,
                 },
             );
             return existing;
         }
         let command_id = CommandId::new_v7();
-        self.chat_delivery
-            .insert(key, ChatDeliveryState::Sending { command_id });
+        self.chat_delivery.insert(
+            key,
+            ChatDeliveryState::Sending {
+                command_id,
+                sent_text,
+            },
+        );
         command_id
     }
 
+    /// Records delivery and clears the draft ONLY if it still equals the acknowledged `sent_text`.
     pub fn record_chat_delivered(&mut self, key: &DraftKey, command_id: CommandId) {
+        let sent_text = match self.chat_delivery.get(key) {
+            Some(
+                ChatDeliveryState::Sending {
+                    command_id: c,
+                    sent_text,
+                }
+                | ChatDeliveryState::UnknownReceipt {
+                    command_id: c,
+                    sent_text,
+                    ..
+                },
+            ) if *c == command_id => Some(sent_text.clone()),
+            _ => None,
+        };
         self.chat_delivery
             .insert(key.clone(), ChatDeliveryState::Delivered { command_id });
-        self.drafts.remove(key);
+        if let Some(ack_text) = sent_text
+            && self.drafts.get(key) == Some(&ack_text)
+        {
+            self.drafts.remove(key);
+        }
     }
 
     pub fn record_chat_unknown_receipt(
@@ -923,10 +952,18 @@ impl DesktopState {
         command_id: CommandId,
         reason: impl Into<String>,
     ) {
+        let sent_text = match self.chat_delivery.get(key) {
+            Some(
+                ChatDeliveryState::Sending { sent_text, .. }
+                | ChatDeliveryState::UnknownReceipt { sent_text, .. },
+            ) => sent_text.clone(),
+            _ => self.draft_for(key).to_owned(),
+        };
         self.chat_delivery.insert(
             key.clone(),
             ChatDeliveryState::UnknownReceipt {
                 command_id,
+                sent_text,
                 reason: reason.into(),
             },
         );
@@ -1136,6 +1173,13 @@ mod tests {
 
         state.record_chat_delivered(&key_a, cmd2);
         assert_eq!(state.draft_for(&key_a), "");
+
+        // Newer edit after send MUST survive the earlier send's acknowledgement.
+        state.set_draft(key_a.clone(), "first");
+        let cmd3 = state.begin_chat_send(key_a.clone());
+        state.set_draft(key_a.clone(), "first + unsent edit");
+        state.record_chat_delivered(&key_a, cmd3);
+        assert_eq!(state.draft_for(&key_a), "first + unsent edit");
     }
 
     #[test]
