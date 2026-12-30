@@ -298,7 +298,6 @@ impl ConnectionInner {
     }
 
     fn fail_pending(&self, err_kind: fn() -> ClientError) {
-        self.conn_epoch.fetch_add(1, Ordering::AcqRel);
         let rpcs = std::mem::take(&mut *self.pending_rpcs.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         for (_, tx) in rpcs {
             let _ = tx.send(Err(err_kind()));
@@ -335,15 +334,18 @@ impl ConnectionInner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
-        for sub in self
-            .saved_subs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
         {
-            *sub.current_sub_id
+            let saved = self
+                .saved_subs
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Increment conn_epoch under `saved_subs` so claim and replay stay serialized.
+            self.conn_epoch.fetch_add(1, Ordering::AcqRel);
+            for sub in saved.values() {
+                *sub.current_sub_id
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            }
         }
     }
 
@@ -1186,18 +1188,21 @@ impl HostConnection {
             Err(_) => return Err(ClientError::Timeout),
         };
 
-        let same_epoch = self.inner.conn_epoch.load(Ordering::Acquire) == expected_epoch;
-        let still_active = same_epoch
-            && self
+        let still_active = {
+            let mut saved = self
                 .inner
                 .saved_subs
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get_mut(&local_key)
-                .is_some_and(|sub| {
-                    sub.claimed = true;
-                    true
-                });
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.inner.conn_epoch.load(Ordering::Acquire) == expected_epoch
+                && let Some(sub) = saved.get_mut(&local_key)
+            {
+                sub.claimed = true;
+                true
+            } else {
+                false
+            }
+        };
         if !still_active {
             return Err(ClientError::Disconnected);
         }
@@ -1331,6 +1336,11 @@ async fn run_connection_loop(
                         .into_iter()
                         .map(SomadClientFrame::Subscribe)
                         .collect();
+                    let (out_tx, out_rx) = mpsc::channel(inner.endpoint.outbox_capacity.max(16));
+                    *inner
+                        .outbox
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(out_tx);
                     inner
                         .state_tx
                         .send_replace(ConnectionState::Connected(Box::new(ready.hello.clone())));
@@ -1338,11 +1348,6 @@ async fn run_connection_loop(
                         .events_tx
                         .send(ConnectionEvent::Connected(ready.hello.clone()));
                     attempt = 0;
-                    let (out_tx, out_rx) = mpsc::channel(inner.endpoint.outbox_capacity.max(16));
-                    *inner
-                        .outbox
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(out_tx);
                     (ready, out_rx, resubscribes)
                 }
                 Err(err) => {
