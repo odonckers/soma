@@ -30,15 +30,41 @@ class CheckBoundariesTest(unittest.TestCase):
     def test_allowed_sdk_and_protocol_edges_pass(self) -> None:
         metadata = make_metadata(
             {
+                "soma-trackers": [{"name": "synapse"}],
                 "soma-client": [{"name": "synapse"}],
                 "engram-client": [{"name": "synapse"}],
-                "somad": [{"name": "engram-client"}, {"name": "synapse"}],
+                "somad": [
+                    {"name": "engram-client"},
+                    {"name": "soma-trackers"},
+                    {"name": "synapse"},
+                ],
                 "engram": [{"name": "synapse"}],
                 "soma-desktop": [{"name": "soma-client"}, {"name": "synapse"}],
                 "soma-tui": [{"name": "soma-client"}, {"name": "synapse"}],
             }
         )
         self.assertEqual(check_metadata(metadata), [])
+
+    def test_soma_trackers_is_leaf_consumed_only_by_somad(self) -> None:
+        metadata = make_metadata(
+            {
+                "soma-trackers": [
+                    {"name": "somad"},
+                    {"name": "engram"},
+                    {"name": "soma-client"},
+                ],
+                "soma-desktop": [{"name": "soma-trackers"}],
+                "soma-tui": [{"name": "soma-trackers"}],
+                "engram": [{"name": "soma-trackers"}],
+                "soma-client": [{"name": "soma-trackers"}],
+                "heme": [{"name": "soma-trackers"}],
+            }
+        )
+        violations = check_metadata(metadata)
+        self.assertEqual(len(violations), 8)
+        self.assertTrue(any("soma-trackers -> somad" in v for v in violations))
+        self.assertTrue(any("soma-desktop -> soma-trackers" in v for v in violations))
+        self.assertTrue(any("engram -> soma-trackers" in v for v in violations))
 
     def test_client_cannot_depend_on_somad_even_when_aliased(self) -> None:
         metadata = make_metadata(

@@ -13,9 +13,10 @@ from typing import Any
 # any unlisted workspace member fails closed.
 ALLOWED_DEPS: dict[str, frozenset[str]] = {
     "synapse": frozenset(),
+    "soma-trackers": frozenset({"synapse"}),
     "soma-client": frozenset({"synapse"}),
     "engram-client": frozenset({"synapse"}),
-    "somad": frozenset({"synapse", "engram-client"}),
+    "somad": frozenset({"synapse", "engram-client", "soma-trackers"}),
     "engram": frozenset({"synapse"}),
     "heme": frozenset(),
     "soma-desktop": frozenset({"soma-client", "synapse"}),

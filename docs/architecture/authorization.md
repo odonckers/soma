@@ -5,7 +5,7 @@
 | **Spec ID** | `SOMA-SPEC-AUTHZ` |
 | **Version** | `1.0.0` |
 | **Status** | Living Specification |
-| **Governing ADRs** | [ADR-0005](../adr/0005-engram-dual-scope-documents-and-vaults.md), [ADR-0006](../adr/0006-circles-vaults-obo-federated-authorization.md), [ADR-0008](../adr/0008-cognitect-adrs-and-openid-living-specifications.md), [ADR-0009](../adr/0009-glass-box-xdg-and-zero-friction-ux.md) |
+| **Governing ADRs** | [ADR-0005](../adr/0005-engram-dual-scope-documents-and-vaults.md), [ADR-0006](../adr/0006-circles-vaults-obo-federated-authorization.md), [ADR-0008](../adr/0008-cognitect-adrs-and-openid-living-specifications.md), [ADR-0009](../adr/0009-glass-box-xdg-and-zero-friction-ux.md), [ADR-0010](../adr/0010-interoperable-task-backends.md) |
 | **Normative References** | RFC 2119, RFC 8174, [`.ael/system.k`](../../.ael/system.k), [synapse.md](../protocol/synapse.md), [onboarding-discovery.md](onboarding-discovery.md) |
 
 This document defines Soma's unified authorization, memory-scoping, and cross-stack federation model. It enables a single self-hostable stack—**Soma Node** (`soma` / `somad`) and **Engram** (`engram` / `engramd`)—to scale from **personal** workstations to **families** and **organizations** with deny-by-default security and zero runtime backdoors.
@@ -21,6 +21,7 @@ This document defines Soma's unified authorization, memory-scoping, and cross-st
   - [1.4 Bot Capability Tiers & Directional Topology (`somad`)](#14-bot-capability-tiers--directional-topology-somad)
   - [1.5 Vaults (`VaultId` in `engramd`)](#15-vaults-vaultid-in-engramd)
   - [1.6 Trust Boundaries (`TB-1` – `TB-4`)](#16-trust-boundaries-tb-1--tb-4)
+  - [1.7 External Trackers (`TrackerId` & `TrackerPerm` in `somad`)](#17-external-trackers-trackerid--trackerperm-in-somad)
 - [2. Concrete TOML Configuration Schema & Progressive Topologies](#2-concrete-toml-configuration-schema--progressive-topologies)
   - [2.1 `somad.toml` Field-Level Schema](#21-somadtoml-field-level-schema)
   - [2.2 `engram.toml` Field-Level Schema](#22-engramtoml-field-level-schema)
@@ -28,6 +29,7 @@ This document defines Soma's unified authorization, memory-scoping, and cross-st
   - [2.4 Worked Example A — Personal Workstation (`mode = "personal"`)](#24-worked-example-a--personal-workstation-mode--personal)
   - [2.5 Worked Example B — Family Household Stack (`mode = "standard"`)](#25-worked-example-b--family-household-stack-mode--standard)
   - [2.6 Worked Example C — Organization & Federated Topology (`mode = "organization"`)](#26-worked-example-c--organization--federated-topology-mode--organization)
+  - [2.7 Declarative External Tracker Bindings (GitHub, GitLab, Redmine, Stdio Plugins)](#27-declarative-external-tracker-bindings-github-gitlab-redmine-stdio-plugins)
 - [3. OBO Effective-Scope Evaluation, Hop Limits, & `engramd` Enforcement](#3-obo-effective-scope-evaluation-hop-limits--engramd-enforcement)
   - [3.1 Authoritative `AuthContext` vs. Display `Origin`](#31-authoritative-authcontext-vs-display-origin)
   - [3.2 Monotonic Effective-Scope Lattice Equations](#32-monotonic-effective-scope-lattice-equations)
@@ -40,6 +42,8 @@ This document defines Soma's unified authorization, memory-scoping, and cross-st
   - [4.2 Default Narrowest-Scope Auto-Capture & Hard Refusals](#42-default-narrowest-scope-auto-capture--hard-refusals)
   - [4.3 Per-Audience Consolidation ("Dreaming") Invariant](#43-per-audience-consolidation-dreaming-invariant)
   - [4.4 Shared-Vault Promotion & Declassification Gate](#44-shared-vault-promotion--declassification-gate)
+  - [4.5 External Tracker Secret Hygiene, Env Scrubbing, & Log Redaction (`INV-TRACKER-SECRET-HYGIENE`)](#45-external-tracker-secret-hygiene-env-scrubbing--log-redaction-inv-tracker-secret-hygiene)
+  - [4.6 Inbound External Tracker `T4_UntrustedExternal` Quarantine (`INV-TRACKER-UNTRUSTED-TAINT`)](#46-inbound-external-tracker-t4_untrustedexternal-quarantine-inv-tracker-untrusted-taint)
 - [5. Cross-Stack Federation & Scoped Peer Grants](#5-cross-stack-federation--scoped-peer-grants)
   - [5.1 Out-of-Band Enrollment & Pairwise `PeerTls` Handshake](#51-out-of-band-enrollment--pairwise-peertls-handshake)
   - [5.2 Bilateral Attenuated Peer Grants](#52-bilateral-attenuated-peer-grants)
@@ -62,9 +66,9 @@ The key words **"MUST"**, **"MUST NOT"**, **"REQUIRED"**, **"SHALL"**, **"SHALL 
 
 ### 1.1 Architectural Split: Single-Owner State & Signed Capability Envelope
 
-Authorization enforces a strict **single-owner split** aligned with `.ael/system.k` crate boundaries (`somad -> {synapse, engram-client}`, `engram -> {synapse}`, `soma-desktop/soma-tui -> {soma-client, synapse}`):
+Authorization enforces a strict **single-owner split** aligned with `.ael/system.k` crate boundaries (`somad -> {synapse, engram-client, soma-trackers}`, `soma-trackers -> {synapse}`, `engram -> {synapse}`, `soma-desktop/soma-tui -> {soma-client, synapse}`):
 
-1. **`somad`** exclusively owns `[principals]`, `[circles]`, `[bots]` directional policies, live channel viewer membership, multi-hop On-Behalf-Of (OBO) evaluation, single-flight human approvals, and `[peers]` federated grants.
+1. **`somad`** exclusively owns `[principals]`, `[circles]`, `[bots]` directional policies, `[trackers]` external tracker bindings and `0600`/Keychain secret loading, live channel viewer membership, multi-hop On-Behalf-Of (OBO) evaluation (`EffectiveTier`, `EffVaultPerms`, `EffTrackerPerms`), single-flight human approvals, and `[peers]` federated grants.
 2. **`engramd`** exclusively owns `[vaults]` (`mounted_dir`, `workspace_docs`, `agent_mind`, `shared_mind`), record-level `audience`/`taint`/`source_refs` metadata, and pre-retrieval index-level admission filtering.
 3. On every turn or document gateway call, `somad` computes the attenuated intersection scope and mints a short-lived (`<= 60s`), turn-bound Ed25519-signed `ScopeAssertion` (attaching `ApprovalAttestation` when human sign-off occurred). `engramd` verifies the issuer signature, `policy_generation` floor, and TTL, then intersects the assertion a **second time** with local `[vaults.<slug>]` ceilings (`read_only`, `max_classification`, `allowed_issuers`) and per-record `audience` **inside the posting scan**.
 
@@ -203,6 +207,20 @@ Minds are **never merged on disk**; priming slices each authorized vault within 
 | `TB-2` | `somad` ↔ External Harness | Loopback MCP + isolated worktree; `<memories>` framed as inert evidence (`Priming H3` in [priming.md](../legacy/botd/specs/priming.md)); zero direct disk access to `0700`/`0600` daemon stores. |
 | `TB-3` | `somad` ↔ `engramd` | `engram-client` over Synapse Unix socket or mTLS carrying Ed25519-signed `ScopeAssertion`. |
 | `TB-4` | `somad` Host A ↔ `somad` Host B | `PeerTls` mTLS 1.3, ALPN `synapse-peer/1`, pinned leaf SPKI + RFC 9266 `EXPORTER-Channel-Binding` Ed25519 transcript proof + bilateral grant check ([peer.md](../legacy/botd/specs/peer.md)). |
+| `TB-5` | `somad` ↔ External Trackers & Stdio Plugins | Compiled `crates/soma-trackers` HTTPS (`rustls`) adapters for GitHub, GitLab, and Redmine + Stage 2 `env_clear()` stdio plugins (`tracker-provider-frame`). Evaluated strictly after `EffTrackerPerms` OBO admission; inbound unmapped authors carry `T4_UntrustedExternal` ([ADR-0010](../adr/0010-interoperable-task-backends.md)). |
+
+### 1.7 External Trackers (`TrackerId` & `TrackerPerm` in `somad`)
+
+Every external task backend declared in `somad.toml` is a named **Tracker** (`tracker:<alias>`, backed by an immutable UUIDv4/v7 `id`) bound per project via `[projects.<slug>.tracker]` ([ADR-0010](../adr/0010-interoperable-task-backends.md)). Only the project-owning `somad` communicates with the upstream tracker or holds its credentials; clients and federated peers consume `somad`'s pre-filtered Synapse projection.
+
+#### Tracker Permissions (`TrackerPerm`)
+
+| Permission | Implied Closure | Allowed Operations | Constraints |
+| --- | --- | --- | --- |
+| `read` | `{read}` | View projected issues/public comments (`GetIssue`, `ListProjects`, `Subscribe(Project \| Issue)`) and trigger coalesced conditional refresh (`sync_project`). | Absence of `read` returns indistinguishable `ErrorCode::NotFound`. Withholds confidential `visibility: "internal"` comments unless `write` (or `private_notes_circles` membership) is also held. |
+| `comment` | `{read, comment}` | Post public issue comments upstream (`AddComment { visibility: "public" }`). | Bot turns additionally require `EffectiveTier >= act` (plus `ask_before` sign-off if `"tracker_comment"` is gated). |
+| `write` | `{read, comment, write}` | Create, edit, and transition issues upstream (`CreateIssue`, `UpdateIssue`, `TransitionIssue`), update mapped relations/assignees, and read/write confidential `visibility: "internal"` notes (when `capabilities.private_notes == true`). | Bot turns additionally require `EffectiveTier >= act` (plus `ask_before` sign-off if `"tracker_write"` is gated). |
+| `admin` | `{read, comment, write, admin}` | Rebind project tracker configuration, rotate secret references, clear conflict locks, and inspect `Settings → Infrastructure → Trackers` diagnostics. | Restricted strictly to local `human` principals (`actor.kind == Human` and `peer_ceiling.is_none()`). |
 
 ---
 
@@ -218,8 +236,8 @@ On all Unix platforms—**including macOS** (never `~/Library/Application Suppor
 | --- | --- | --- |
 | `$XDG_CONFIG_HOME/soma` | `~/.config/soma` | `somad.toml`, `engram.toml`, Profiles, Spaces, policies (TOML) |
 | `$XDG_DATA_HOME/soma` | `~/.local/share/soma` | Engram Markdown Vaults, memories, `workspace_docs` |
-| `$XDG_STATE_HOME/soma` | `~/.local/state/soma` | `owner.json` (`0600`), clocks, working-self state, audit logs (JSONL) |
-| `$XDG_CACHE_HOME/soma` | `~/.cache/soma` | Disposable rebuildable search/priming indexes |
+| `$XDG_STATE_HOME/soma` | `~/.local/state/soma` | `owner.json` (`0600`), clocks, working-self state, durable tracker ID/alias maps & outbox receipts, audit logs (JSONL) |
+| `$XDG_CACHE_HOME/soma` | `~/.cache/soma` | Disposable rebuildable search/priming indexes and conditional HTTP `ETag`/cursor caches (`trackers/`) |
 | `$XDG_RUNTIME_DIR/soma` | `0700` `~/.local/state/soma/run` (fallback when unset) | Unix sockets (`somad.sock`), spawn locks (`desktop-spawn.lock`) |
 
 Private keys and secrets MUST remain owner-only (`0600`) or use OS Keychain references.
@@ -247,16 +265,19 @@ Private keys and secrets MUST remain owner-only (`0600`) or use OS Keychain refe
 | `[audit].path` | path | optional | JSONL ledger path (`0600`). |
 | `[audit].hash_chained` | `bool` | `true` | Chains each record to the previous SHA-256 entry digest. |
 | `[audit].log_admissions` / `log_denials` | `bool` | `true` | Records admitted and denied decisions (never raw message bodies). |
-| `[principals.<slug>]` | table | — | Declares `id` (UUID), `kind` (`"human"` \| `"bot"`), optional `oidc_issuer` + `oidc_sub`. |
+| `[principals.<slug>]` | table | — | Declares `id` (UUID), `kind` (`"human"` \| `"bot"`), optional `oidc_issuer` + `oidc_sub`, optional `external` tracker identity bindings (by immutable upstream user ID), and optional `tracker_secrets` (`per_principal` `0600`/Keychain refs). |
 | `[circles.<slug>]` | table | — | `members` (principal refs) and/or `includes` (child `circle:<slug>` refs). |
+| `[trackers.<alias>]` | table | `{}` | External tracker endpoint (`id` UUID, `kind = "soma" \| "github" \| "gitlab" \| "redmine" \| "plugin"`, target repo/project/command, `auth_kind`, `secret = { keychain \| file }` with **zero** inline plaintext tokens, `poll_active_secs`, `poll_idle_secs`, optional `webhook_secret`). |
 | `[[grants.bot]]` | array table | `[]` | `subjects`, `targets`, `tier` (`"observe" \| "chat" \| "act" \| "approve"`). |
 | `[[grants.vault]]` | array table | `[]` | `subjects`, `vaults`, `perms` (`read`, `prime`, `write`, `admin`). |
+| `[[grants.tracker]]` | array table | `[]` | `subjects`, `trackers` (`tracker:<alias>`), `perms` (`read`, `comment`, `write`, `admin`). |
 | `[harnesses]` | table | `{}` | Top-level harness defaults (`default`, `provider`, `providers.<kind>`, `profiles.<name>`). Layer 1 of the 3-layer provider override model (`command`, prepended `args`, key-wise merged `env`). |
 | `[profiles.<slug>]` | table | `{}` | Forward-compatible `OOS-24` middle layer (`id`, `display_name`, `harness`, `provider`, `providers.<kind>`). Layer 2 of the 3-layer provider override model. |
-| `[bots.<slug>]` | table | — | `id` (UUID), `contact`, `internal_senders` (UUIDs), `tier_ceiling` (max `"act"`), `vaults` map, optional `profile`, `harness`, and `provider` (`{ command, args, env }`, Layer 3). Persisted atomically at mode `0600` under `$XDG_CONFIG_HOME/soma/somad.toml` (`ADR-0009`). |
+| `[bots.<slug>]` | table | — | `id` (UUID), `contact`, `internal_senders` (UUIDs), `tier_ceiling` (max `"act"`), `vaults` map, optional `trackers` ceiling map (max `"write"`), optional `profile`, `harness`, and `provider` (`{ command, args, env }`, Layer 3). Persisted atomically at mode `0600` under `$XDG_CONFIG_HOME/soma/somad.toml` (`ADR-0009`). |
 | `[bots.<slug>.policy]` | table | `{}` | `upward`, `lateral`, `downward`, `cross_server`, `approvers`, `ask_before`, optional `max_hops`. |
+| `[projects.<slug>.tracker]` | table | optional | Binds project to `use = "tracker:<alias>"`, `write_mode = "write_through" \| "offline_outbox"`, `status_mapping`, `auto_start_on_external_transition = false`, `post_run_summary_comment = false`, optional `private_notes_circles`. Omit for built-in Soma WAL (`kind = "soma"`). |
 | `[peers.<alias>]` | table | — | `host_id`, `daemon_name`, `endpoint`, `tls_spki_sha256`, `ed25519_pubkey_sha256`, `enrollment_id`, `grant_revision`. |
-| `[[peers.<alias>.inbound_grants]]` | array table | `[]` | `id`, `allowed_callers`, `target_bots`, `allowed_actions`, `max_tier`, `max_hops`, `vault_ceiling` (default `{}`), `expires_at`. |
+| `[[peers.<alias>.inbound_grants]]` | array table | `[]` | `id`, `allowed_callers`, `target_bots`, `allowed_actions`, `max_tier`, `max_hops`, `vault_ceiling` (default `{}`), `tracker_ceiling` (default `{}`, max `"write"`), `expires_at`. |
 | `[[peers.<alias>.outbound_grants]]` | array table | `[]` | `id`, `allowed_initiators`, `sending_bots`, `remote_targets`, `allowed_actions`, `max_hops`, `expires_at`. |
 
 ### 2.2 `engram.toml` Field-Level Schema
@@ -282,9 +303,10 @@ Private keys and secrets MUST remain owner-only (`0600`) or use OS Keychain refe
 - `circles.owner = { members = ["human:owner"] }`
 - `grants.bot`: `circle:owner -> <all non-internal local bots>` at `tier = "approve"`
 - `grants.vault`: `circle:owner -> <all local vaults>` at `perms = ["read", "prime", "write", "admin"]` (still clamped by `read_only = true` in `engramd`)
+- `grants.tracker`: `circle:owner -> <all local trackers>` at `perms = ["read", "comment", "write", "admin"]` (still clamped by `CredentialCeiling(t)`)
 - Per-bot `vault:mind-<bot_uuid>` (`agent_mind`): `{read, prime, write}` for that bot + `{read, write, admin}` for `circle:owner`
 
-In `mode = "standard"` and `mode = "organization"`, **zero** implicit `grants.bot` or `grants.vault` entries are synthesized beyond each bot's private `agent_mind`; any omitted edge is **denied**.
+In `mode = "standard"` and `mode = "organization"`, **zero** implicit `grants.bot`, `grants.vault`, or `grants.tracker` entries are synthesized beyond each bot's private `agent_mind`; any omitted edge is **denied**.
 
 ### 2.4 Worked Example A — Personal Workstation (`mode = "personal"`)
 
@@ -700,6 +722,86 @@ required_approver_circles = ["circle:team-platform"]
 allowed_issuers = ["019412c0-0000-7000-8000-000000000001"]
 ```
 
+### 2.7 Declarative External Tracker Bindings (GitHub, GitLab, Redmine, Stdio Plugins)
+
+```toml
+# somad.toml excerpt — external tracker endpoints, immutable principal mappings, and OBO grants (ADR-0010)
+[principals.dana.external]
+github_id = 4819201
+github_login = "dana-acme"
+gitlab_id = 90314
+gitlab_username = "dana"
+redmine_id = 14
+
+[trackers.soma-gh]
+id = "019412c0-0000-7000-8000-000000000301"
+kind = "github"
+repo = "odonckers/soma"
+auth_kind = "github_app"
+app_id = 104928
+installation_id = 5529104
+secret = { keychain = "sh.soma.tracker/soma-gh-app-key" }
+poll_active_secs = 20
+poll_idle_secs = 180
+
+[trackers.core-gitlab]
+id = "019412c0-0000-7000-8000-000000000302"
+kind = "gitlab"
+base_url = "https://gitlab.acme.example"
+project_path = "platform/core"
+auth_kind = "project_access_token"
+secret = { file = "secrets/gitlab-core.token" }
+webhook_secret = { file = "secrets/gitlab-core.webhook" }
+poll_active_secs = 20
+poll_idle_secs = 180
+
+[trackers.ops-redmine]
+id = "019412c0-0000-7000-8000-000000000303"
+kind = "redmine"
+base_url = "https://redmine.acme.internal"
+project_identifier = "infra-ops"
+auth_kind = "api_key"
+secret = { file = "secrets/redmine-ops.key" }
+
+[trackers.linear-plugin]
+id = "019412c0-0000-7000-8000-000000000304"
+kind = "plugin"
+command = "/usr/local/bin/soma-tracker-linear"
+args = ["--team", "ENG"]
+auth_kind = "bearer_token"
+secret = { keychain = "sh.soma.tracker/linear-eng" }
+
+[[grants.tracker]]
+subjects = ["circle:team-platform"]
+trackers = ["tracker:soma-gh", "tracker:core-gitlab", "tracker:ops-redmine", "tracker:linear-plugin"]
+perms = ["read", "comment", "write", "admin"]
+
+[[grants.tracker]]
+subjects = ["circle:external-contractors"]
+trackers = ["tracker:core-gitlab"]
+perms = ["read", "comment"]
+
+[bots.kit]
+id = "019412c0-0000-7000-8000-000000000025"
+contact = "private"
+tier_ceiling = "act"
+trackers = { "tracker:soma-gh" = ["read", "comment", "write"], "tracker:core-gitlab" = ["read", "comment", "write"] }
+
+[projects.core-platform]
+workspace = "acme"
+key_prefix = "GL"
+name = "Core Platform"
+execution_mode = "worktree"
+
+[projects.core-platform.tracker]
+use = "tracker:core-gitlab"
+write_mode = "write_through"
+status_mapping = "scoped_labels"
+auto_start_on_external_transition = false
+post_run_summary_comment = false
+private_notes_circles = ["circle:team-platform"]
+```
+
 ---
 
 ## 3. OBO Effective-Scope Evaluation, Hop Limits, & `engramd` Enforcement
@@ -750,6 +852,29 @@ where `Norm(P)` enforces:
 
 1. `prime ∈ P => read ∈ P` (strips `prime` when `read` is absent).
 2. `v.read_only => P ⊆ {read, prime}`.
+
+#### External Tracker Effective Permissions (`INV-TRACKER-OBO`)
+
+At policy compilation (`CompiledPolicy`), each granted `TrackerPerm` set is upward-closed under implication (`admin -> {read, comment, write, admin}` for `human` grants; `write -> {read, comment, write}`; `comment -> {read, comment}`; `[bots.<slug>].trackers` ceilings forbid `admin`). On every query, subscription, sync, or mutation touching project `P` bound to `t = tracker:<alias>`:
+
+```text
+EffTrackerPerms(t) = NormTracker(
+    Grants(A)[t]
+    ∩ ⋂_{d in D} Grants(d)[t]
+    ∩ ⋂_{u in V} Grants(u)[t]
+    ∩ WsTrackerCeiling(W, t)
+    ∩ PeerTrackerCeiling(G_peer, t)
+    ∩ CredentialCeiling(t)
+)
+```
+
+where:
+
+1. Empty or unknown `V` evaluates `EffTrackerPerms(t) = ∅` (fail closed).
+2. `WsTrackerCeiling(W, t)` admits `{read, comment, write, admin}` iff `W == Some(P.workspace_id)`, and `∅` otherwise (`ErrorCode::NotFound` across workspaces).
+3. `PeerTrackerCeiling(G_peer, t)` reads `inbound_grant.tracker_ceiling[t]` (defaulting to `∅` across `PeerTls` when omitted and stripping `admin`).
+4. `CredentialCeiling(t)` clamps to the configured credential's maximum capability (e.g., `{read}` for read-only tokens, or `∅` in `per_principal` mode when the originating human principal has no configured `tracker_secrets[t]`).
+5. `NormTracker(P)` strips `admin` whenever `A.kind != Human` or `G_peer.is_some()`, and enforces `write ∈ P => comment ∈ P => read ∈ P`. Furthermore, any **bot** turn (`A.kind == Bot`) performing an outbound tracker mutation (`comment` or `write`) MUST also satisfy `EffectiveTier(A, D, V, A) >= act` (plus human `ApprovalAttestation` when `"tracker_comment"` or `"tracker_write"` is listed in `A.policy.ask_before`). If `EffTrackerPerms(t)` lacks the required permission, `somad` MUST reject the request (`NotFound` when `read` is absent, `Forbidden` otherwise) **before** loading any secret or opening an upstream connection.
 
 ### 3.3 Family Worked Evaluation Proof Table
 
@@ -890,6 +1015,35 @@ Promoting or writing from `vault_a` to `vault_b` evaluates the rules below **str
 
 Sign-off must be given by a local `human` holding `read` on `vault_a` and `write` on `vault_b` who satisfies **both** the initiating bot's `approvers` Circle **and** `vault_b.required_approver_circles` (when configured). Upon approval, `somad` attaches `ApprovalAttestation` (`payload_sha256`-bound), and `engramd` records `declassified_by = { principal_id, approval_id, approved_at, reason }` (omitting private back-pointers into `vault_a`).
 
+### 4.5 External Tracker Secret Hygiene, Env Scrubbing, & Log Redaction (`INV-TRACKER-SECRET-HYGIENE`)
+
+External tracker credentials (GitHub App installation keys, GitHub PATs, GitLab PATs / Project Access Tokens / OAuth tokens, Redmine API keys, and third-party plugin tokens) obey four mandatory confinement rules ([ADR-0010](../adr/0010-interoperable-task-backends.md)):
+
+1. **Zero Inline Secrets in TOML & `0600` / Keychain Loading:**
+   - `somad.toml` (`deny_unknown_fields`) MUST accept only `secret = { keychain = "<service>/<account>" }` or `secret = { file = "<path>" }` (and matching `webhook_secret` references)—never raw inline token strings.
+   - Secret files MUST be opened with `O_NOFOLLOW`, verified as regular files owned by the daemon's effective UID, and rejected fail-closed if group/other permission bits are non-zero (`(st_mode & 0o077) != 0`, requiring `0600` or `0400`).
+   - Supports `credential_mode = "service_obo"` (default: e.g., GitHub App private key minting short-lived single-repo `ghs_` tokens in memory, GitLab Project Access Token, or Redmine API key / `X-Redmine-Switch-User`) and `credential_mode = "per_principal"` (`[principals.<slug>.tracker_secrets]`, where `somad` possesses zero shared write credential for unmapped users).
+2. **Child Coding-Harness Environment Scrubbing:**
+   - `build_harness_command` (`crates/somad/src/harness/mod.rs`) calls `env_clear()` and MUST NOT export `GITHUB_TOKEN`, `GH_TOKEN`, `GITLAB_TOKEN`, `GLAB_TOKEN`, `REDMINE_API_KEY`, or any loaded tracker credential into child coding-harness environments. Harnesses interact with issues solely over `LocalUnixScoped` Synapse sockets mediated by `EffTrackerPerms`.
+3. **Stdin-Only Plugin Credential Delivery:**
+   - Stage 2 `StdioTrackerProvider` child processes MUST spawned via direct `argv` (never `sh -c`) with `env_clear()` and MUST receive their scoped credential exclusively inside the initial `describe` frame on `stdin` ([synapse.md](../protocol/synapse.md) §8.3)—never via CLI `argv` flags or global environment variables.
+4. **Deterministic Prefix & Dynamic-Value Redaction:**
+   - `redact_secrets` (`crates/somad/src/harness/mod.rs`) MUST scrub known tracker token prefixes (`ghp_`, `ghs_`, `gho_`, `ghu_`, `github_pat_`, `glpat-`, `gloas-`, `gldt-`, alongside existing `sdt_`, `sbt_`, `spt_`, `sk-ant-`, `sk-`) **and** exact in-memory loaded tracker secret values before writing any run log line, plugin `stderr` diagnostic, `TrackerHealth.diagnostic`, WAL event, or Synapse error frame.
+
+### 4.6 Inbound External Tracker `T4_UntrustedExternal` Quarantine (`INV-TRACKER-UNTRUSTED-TAINT`)
+
+External issue trackers—especially public or multi-org GitHub and GitLab repositories—accept issues, comments, and edits from arbitrary external accounts. To block prompt-injection auto-execution, account-rename squatting, and shared-mind poisoning:
+
+1. **Immutable External Identity Resolution:**
+   - Inbound external authors MUST be matched against `[principals.<slug>.external]` strictly by **immutable upstream account identifier** (e.g., numeric `github_id`, numeric `gitlab_id`, numeric `redmine_id`, or verified plugin `immutable_user_id`), never by mutable login handle, display name, or unverified email string alone.
+2. **Mandatory `T4_UntrustedExternal` Tagging:**
+   - Any inbound issue, description edit, comment, or status/label change authored by an unmapped upstream account—or by a mapped local principal who does not currently hold `TrackerPerm::Write` on that tracker—MUST be stamped `IntegrityTier::T4UntrustedExternal` (`T4_UntrustedExternal`, wire `"t4_untrusted_external"`).
+3. **Zero Auto-Dispatch & Zero Approval Satisfaction:**
+   - Records or transitions stamped `T4_UntrustedExternal` MUST NEVER auto-start an agent run (`starts_run_on_enter`, `@bot` mentions, or wakeups; `auto_start_on_external_transition` defaults to `false`, and even when opted in to `true` for trusted internal trackers, `T4_UntrustedExternal` events are hard-blocked from starting runs) and MUST NEVER satisfy `BotCapTier::Approve` or `ApprovalAttestation` (`INV-AUTH-02`).
+4. **Confidential Note Audience Clamping & Turn Taint Propagation:**
+   - Inbound confidential comments (`GitLab` `internal = true`, `Redmine` `private_notes = true`) carry `restricted_source = true` and restrict `conf_audience` to principals holding `TrackerPerm::Write` (or `private_notes_circles`).
+   - Whenever an authorized local human subsequently starts or resumes a bot turn on an issue whose projected title, description, or visible comment history contains any `T4_UntrustedExternal` record, `somad` MUST fold that record into the turn's `TaintLabel` via `TaintLabel::observe_input` **before** priming or harness execution, lowering `integrity_tier` to `T4_UntrustedExternal` so Engram's Section 4.2 / 4.4 gates block unapproved promotion into `skill`, `trait`, or shared Vaults.
+
 ---
 
 ## 5. Cross-Stack Federation & Scoped Peer Grants
@@ -906,7 +1060,7 @@ Every cross-stack message or handoff must satisfy **both** sender `outbound_gran
 1. Exact pinned `(HostId, PrincipalKind, Uuid)` caller and target match (no wildcards; `contact = "internal"` bots excluded).
 2. Action present in `allowed_actions` (`message`, `hand_off`, `escalate`, `accept_result`). Local execution (`start_worker`, `return_result`) is authorized separately on the receiver.
 3. `max_tier <= act`, `1 <= hops <= max_hops`, and `now < expires_at` (exclusive UTC deadline; mandatory in `mode = "organization"`).
-4. `vault_ceiling` defaults to `{}` (zero local vault access unless explicitly enumerated per vault).
+4. `vault_ceiling` defaults to `{}` (zero local vault access unless explicitly enumerated per vault) and `tracker_ceiling` defaults to `{}` (zero local external tracker access unless explicitly enumerated per tracker, capped at `"write"`).
 
 The receiver commits the task and deduplication receipt atomically under `UUIDv5(sender_host_id, sender_command_id)`, re-verifying `(enrollment_id, grant_revision, policy_generation, now)` under the store writer lock and again before emitting the acceptance receipt. Peer-tainted threads are withheld from ordinary non-operator subscribers ([peer.md](../legacy/botd/specs/peer.md)).
 
@@ -944,6 +1098,8 @@ Live tear-down sequence (in exact order):
 | `T7` | Cross-stack peer over-trust & remote approval spoofing | Compromised peer host injects Circle members, reads local vaults, or spoofs `approve`. | Pinned mTLS + RFC 9266 proof, bilateral grants, `vault_ceiling = {}` default, local human-only `approve`. | `INV-AUTH-02`, `INV-AUTH-09` |
 | `T8` | Mounted-dir symlink / `..` path traversal escape | Crafted doc path or symlink escapes a `mounted_dir` vault root or writes to a `read_only` mount. | `O_NOFOLLOW` resolution confined to vault root, reject `..`, hard clamp `read_only => {read, prime}`. | `INV-AUTH-04` |
 | `T9` | Provider override hijack, shell injection, or secret leak | Untrusted caller mutates `bots.<slug>.provider`, supplies relative `./claude` inside a worktree, injects shell metacharacters or `LD_*`/`DYLD_*`/`BASH_ENV`, leaks `env` secrets, or reuses `--resume` across profiles. | Direct `argv` spawn (never `sh -c`), reject relative paths with separators, `LocalUnixOwner` + owner/`approve`-only Synapse mutation, write-only `env` redaction (`env_keys` only on wire/WAL), `0600` TOML persistence, and SHA-256 `provider_fingerprint` check in `can_resume`. | `INV-AUTH-02`, `per_bot_provider_override_isolation` |
+| `T10` | Confused-deputy external tracker mutation & token leak | Low-privilege Circle member or `PeerTls` peer prompts a shared bot to mutate a private GitHub/GitLab/Redmine project, or a child coding harness / `ps` table exfiltrates `ghp_`/`ghs_`/`glpat-` tokens. | `EffTrackerPerms` OBO intersection (`peer_ceiling` defaults to `{}`), bot `EffectiveTier >= act` gate, `0600`/Keychain-only secrets, `env_clear()` harness scrubbing, stdin-only plugin auth, and `redact_secrets`. | `INV-TRACKER-OBO`, `INV-TRACKER-SECRET-HYGIENE` |
+| `T11` | Public-repo prompt-injection auto-run & handle squatting | External attacker opens a GitHub/GitLab issue containing `@soren` / `/approve` or renames an external account to match a local user's handle to trigger worktree execution or poison Engram minds. | Match `[principals.<slug>.external]` strictly by immutable numeric/node user ID; stamp unmapped/unauthorized inputs `T4_UntrustedExternal` (zero auto-run, zero approval, monotonic `TaintLabel` join blocking unapproved shared-mind/skill promotion). | `INV-TRACKER-UNTRUSTED-TAINT`, `INV-AUTH-02`, `INV-AUTH-05` |
 
 ### 6.2 Residual Boundaries
 
@@ -967,6 +1123,9 @@ This specification does **not** prevent:
 | `INV-AUTH-08` | `internal_bot_isolation` | `somad` | `contact = "internal"` bots remain invisible to directory/resolve queries and accept traffic solely from literal `internal_senders` UUIDs. | Contact visibility & non-sender rejection test |
 | `INV-AUTH-09` | `bilateral_peer_attenuation` | `somad` | Cross-host operations require live matching outbound + inbound grants on pinned mTLS enrollments with `vault_ceiling = {}` default. | Bilateral mismatch, expiry, and `vault_ceiling` test |
 | `INV-AUTH-10` | `atomic_revocation_fail_closed` | `somad`, `engram` | Revocation is not acknowledged until `engramd` durably persists `min_policy_generation >= new_gen`; `somad` replays `pending_invalidation` across restarts; `engramd` fails closed when issuer freshness is unknown; uncertain `fsync` forces offline fail-closed state. | Live revocation tear-down, delayed invalidation delivery, restart between step 1 and step 5, & fault-injected `fsync` test |
+| `INV-TRACKER-OBO` | `tracker_obo_monotonic_intersection` | `somad`, `synapse` | Effective external tracker permissions never exceed `actor ∩ delegators ∩ viewers ∩ workspace ∩ peer_ceiling ∩ credential_ceiling` (`PeerTls` defaults to `∅`; bot outbound mutations require `EffectiveTier >= act`) before loading secrets or issuing upstream calls. | Multi-hop OBO attenuation, cross-workspace `NotFound`, `PeerTls` empty-ceiling, and confidential-note visibility tests |
+| `INV-TRACKER-SECRET-HYGIENE` | `tracker_secret_hygiene` | `somad`, `soma_trackers` | `somad.toml` rejects inline tracker secrets (`0600` `O_NOFOLLOW` regular file or OS Keychain only); child harnesses receive zero tracker env vars; stdio plugins receive credentials only over `stdin` `describe`; `redact_secrets` scrubs `ghp_`/`ghs_`/`gho_`/`ghu_`/`github_pat_`/`glpat-`/`gloas-`/`gldt-` and loaded secret values. | `0644`/symlink secret-file rejection, harness env dump inspection, plugin `argv` check, and log/WAL redaction tests |
+| `INV-TRACKER-UNTRUSTED-TAINT` | `tracker_untrusted_external_taint` | `somad` | Inbound tracker records from unmapped (by immutable ID) or unauthorized authors carry `IntegrityTier::T4UntrustedExternal`, never auto-start runs or satisfy approvals, and taint human-started turns via `TaintLabel::observe_input`. | Public-issue `@bot`/`/approve` rejection, username-rename squat rejection, and `T4_UntrustedExternal` Engram promotion block test |
 
 ### 6.4 Ready-to-Encode `.ael/system.k` Specification
 
@@ -1094,12 +1253,14 @@ atomic_revocation_fail_closed = ael.Invariant("atomic_revocation_fail_closed") {
 | `OOS-15` (this spec PR) | `docs/architecture/authorization.md` + `README.md` | `git diff --check`, relative link & GFM anchor verification, Python `tomllib.loads()` on all 6 TOML examples, UUID validity & acyclic `[circles]` DAG check, `cargo fmt`/`clippy`/`check`/`test` green. |
 | `OOS-6` (`somad`) | TOML loader, `mode = "personal"` compiler, Circle DAG validator, OBO evaluator, hop/worker guards, `ScopeAssertion` Ed25519 minter, `PeerTls` bilateral grants, atomic revocation ledger. | Bind and pass `INV-AUTH-01`, `INV-AUTH-02`, `INV-AUTH-05`, `INV-AUTH-07`, `INV-AUTH-08`, `INV-AUTH-09`, `INV-AUTH-10`; run `ael check --yes --strict`. |
 | `OOS-8` (`engramd`) | `[vaults]` loader, `ScopeAssertion` verifier, 4-stage `admit_record` index filter, `O_NOFOLLOW` mount confinement, taint/secret scanner, per-audience dreaming, `ApprovalAttestation` promotion gate. | Bind and pass `INV-AUTH-01`, `INV-AUTH-03`, `INV-AUTH-04`, `INV-AUTH-05`, `INV-AUTH-06`, `INV-AUTH-10`; run `ael check --yes --strict`. |
+| `ADR-0010` Stage 1 & 2 (`somad` + `soma-trackers`) | `EffTrackerPerms` OBO compiler/evaluator, `0600`/Keychain secret loader, `ghp_`/`ghs_`/`github_pat_`/`glpat-` log redaction, immutable external-ID principal matching, `T4_UntrustedExternal` inbound quarantine, and `StdioTrackerProvider` stdin auth confinement. | Bind concrete Rust verifiers for `INV-TRACKER-OBO`, `INV-TRACKER-SECRET-HYGIENE`, and `INV-TRACKER-UNTRUSTED-TAINT`, remove `.ael/changes/interoperable_trackers_stage0.k`, and pass `ael check --yes --strict`. |
 
 ---
 
 ## 8. Security Considerations
 
-- **Deny-by-Default & Fail-Closed Validation:** Unknown TOML fields, invalid UUIDs, cyclic `[circles]` DAGs, expired assertions, and uncertain revocation `fsync` states MUST fail closed.
-- **Monotonic OBO Attenuation:** No caller, bot, worker, or peer grant MAY widen effective authority beyond `actor ∩ delegators ∩ viewers ∩ peer_ceiling`.
-- **Single-Owner State & Revocation Floor:** `somad` MUST remain the sole owner of principals, Circles, and peer grants; `engramd` MUST persist its `min_policy_generation` floor before revocation completes.
-- **Detailed Threat Model:** Specific attack surfaces, trust boundaries (`TB-1`–`TB-4`), and `.ael/` invariant bindings are enumerated in [Section 6](#6-threat-model--ael-invariants).
+- **Deny-by-Default & Fail-Closed Validation:** Unknown TOML fields, inline plaintext tracker secrets, non-`0600`/symlinked secret files, invalid UUIDs, cyclic `[circles]` DAGs, expired assertions, and uncertain revocation `fsync` states MUST fail closed.
+- **Monotonic OBO Attenuation:** No caller, bot, worker, or peer grant MAY widen effective authority beyond `actor ∩ delegators ∩ viewers ∩ peer_ceiling` across bots (`EffectiveTier`), Engram Vaults (`EffVaultPerms`), or external task trackers (`EffTrackerPerms`).
+- **External Tracker Quarantine & Secret Confinement (`ADR-0010`):** Child coding harnesses MUST NEVER inherit tracker tokens; Stage 2 stdio plugins MUST receive credentials only over `stdin` `describe` frames; and unmapped external tracker inputs MUST be quarantined at `T4_UntrustedExternal` with zero auto-run or approval authority.
+- **Single-Owner State & Revocation Floor:** `somad` MUST remain the sole owner of principals, Circles, external tracker bindings, and peer grants; `engramd` MUST persist its `min_policy_generation` floor before revocation completes.
+- **Detailed Threat Model:** Specific attack surfaces, trust boundaries (`TB-1`–`TB-5`), and `.ael/` invariant bindings are enumerated in [Section 6](#6-threat-model--ael-invariants).

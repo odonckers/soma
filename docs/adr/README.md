@@ -25,6 +25,7 @@ Use [TEMPLATE.md](TEMPLATE.md) when proposing a new ADR. Documentation integrity
 | [ADR-0007](0007-apple-first-local-node-and-tailscale-networking.md) | Apple-First Local-Node Desktop Invariant and Tailscale Networking | `accepted` | 2026-12-30 |
 | [ADR-0008](0008-cognitect-adrs-and-openid-living-specifications.md) | Cognitect ADRs and OpenID-Style Living Specifications | `accepted` | 2026-12-30 |
 | [ADR-0009](0009-glass-box-xdg-and-zero-friction-ux.md) | Glass-Box XDG Configuration and Zero-Friction Progressive Disclosure | `accepted` | 2026-12-30 |
+| [ADR-0010](0010-interoperable-task-backends.md) | Interoperable Common Tracker Protocol and Staged Adapter Architecture | `accepted` | 2026-12-30 |
 
 ## Superseded / Deprecated ADRs
 
