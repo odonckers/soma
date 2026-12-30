@@ -499,7 +499,7 @@ impl SomaDesktopApp {
                 if let Some(pending) = self.state.create_issue_pending.as_mut()
                     && pending.command_id == command_id
                 {
-                    if unknown_outcome || pending.unknown_outcome {
+                    if unknown_outcome {
                         pending.unknown_outcome = true;
                     } else {
                         self.state.create_issue_pending = None;
@@ -3231,10 +3231,12 @@ impl SomaDesktopApp {
                 );
             if !allowed.is_empty() {
                 let rev = issue.revision;
+                let from_status = issue.status.clone();
                 let mut btns = div().flex().gap(px(SPACE_4));
                 for (target, _label, _starts_run) in allowed {
                     let t_label = format!("→ {target}");
                     let t_key = target.clone();
+                    let from_key = from_status.clone();
                     btns = btns.child(
                         toolbar_button(
                             SharedString::from(format!("mv-{}-{target}", issue.key.as_str())),
@@ -3243,18 +3245,18 @@ impl SomaDesktopApp {
                             scale,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if !this.state.synced {
+                            if this.state.synced {
+                                let _ = this.send_command(BridgeCommand::PreviewTransition {
+                                    issue_id,
+                                    base_revision: rev,
+                                    from_status: from_key.clone(),
+                                    to_status: t_key.clone(),
+                                });
+                            } else {
                                 this.state.status_banner = Some(
                                     "Reconnect sync in progress — wait before moving issues."
                                         .to_owned(),
                                 );
-                            } else if !this.state.request_move_issue(issue_id, &t_key) {
-                                let _ = this.send_command(BridgeCommand::TransitionIssue {
-                                    command_id: soma_client::new_command_id(),
-                                    issue_id,
-                                    base_revision: rev,
-                                    to_status: t_key.clone(),
-                                });
                             }
                             cx.notify();
                         })),

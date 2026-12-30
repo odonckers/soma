@@ -544,7 +544,7 @@ async fn sync_and_stream(
                                 command_id,
                                 error: "Reconnect sync in progress — issue creation blocked until synced."
                                     .to_owned(),
-                                unknown_outcome: false,
+                                unknown_outcome: true,
                             });
                             continue;
                         }
