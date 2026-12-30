@@ -1434,4 +1434,17 @@ fn pass12_project_lead_thread_binding_requires_authorized_session() {
         [BackendCmd::SendChat { thread_id, text, .. }]
             if *thread_id == tid_b && text == "hello lead"
     ));
+
+    // Pressing `r` in Project Chat subscribes to the project's lead thread (tid_b),
+    // NOT the ordinary chat's active_thread_id (tid_a).
+    app.active_thread_id = Some(tid_a);
+    let refresh_cmds = handle_key(&mut app, key(KeyCode::Char('r')));
+    assert!(refresh_cmds.iter().any(|c| matches!(
+        c,
+        BackendCmd::SelectThread { thread_id } if *thread_id == tid_b
+    )));
+    assert!(!refresh_cmds.iter().any(|c| matches!(
+        c,
+        BackendCmd::SelectThread { thread_id } if *thread_id == tid_a
+    )));
 }

@@ -457,9 +457,17 @@ async fn bootstrap_initial(
             )
             .await;
 
+        let mut lead_thread_ids = Vec::new();
         if let Ok(projects) = conn.list_projects(ws_id).await {
             if reset_epoch.load(Ordering::Acquire) != epoch {
                 return;
+            }
+            for proj in &projects {
+                if let Some(tid) = proj.lead_thread_id
+                    && !lead_thread_ids.contains(&tid)
+                {
+                    lead_thread_ids.push(tid);
+                }
             }
             let _ = tx.send(BackendMsg::WorkspaceListed {
                 epoch,
@@ -490,9 +498,22 @@ async fn bootstrap_initial(
             }
         }
 
-        if let Ok(sessions) = conn.list_sessions(Some(ws_id), 50).await {
+        if let Ok(mut sessions) = conn.list_sessions(Some(ws_id), 50).await {
             if reset_epoch.load(Ordering::Acquire) != epoch {
                 return;
+            }
+            // Resolve any configured project lead threads beyond the first page via an
+            // authorized single-thread lookup so large session lists never break binding.
+            for tid in lead_thread_ids {
+                if sessions.iter().any(|s| s.thread_id == tid) {
+                    continue;
+                }
+                if let Ok((session, _)) = conn.get_thread_history(tid, None, 1).await {
+                    if reset_epoch.load(Ordering::Acquire) != epoch {
+                        return;
+                    }
+                    sessions.push(session);
+                }
             }
             // Send metadata only with request epoch so stale refreshes never leak after reset.
             let _ = tx.send(BackendMsg::SessionsListed {

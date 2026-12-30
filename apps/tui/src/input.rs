@@ -260,7 +260,13 @@ fn activate_nav_item(app: &mut App, item: NavItem) -> Vec<BackendCmd> {
             app.inspector = InspectorView::IssuesCompanion;
             app.inspector_open = true;
             if let Some(pid) = app.active_project_id {
-                return vec![BackendCmd::SelectProject { project_id: pid }];
+                let mut cmds = vec![BackendCmd::SelectProject { project_id: pid }];
+                if let Some(session) = app.active_session() {
+                    cmds.push(BackendCmd::SelectThread {
+                        thread_id: session.thread_id,
+                    });
+                }
+                return cmds;
             }
         }
         NavItem::AllProjects => {
@@ -681,8 +687,10 @@ fn handle_chat_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
                     text,
                 });
             }
-            if let Some(tid) = app.active_thread_id {
-                cmds.push(BackendCmd::SelectThread { thread_id: tid });
+            if let Some(session) = app.active_session() {
+                cmds.push(BackendCmd::SelectThread {
+                    thread_id: session.thread_id,
+                });
             }
             return cmds;
         }
