@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use synapse::ids::{
-    ApprovalId, CommandId, DocId, HostId, IssueId, ProjectId, RunId, SessionId, ThreadId,
+    ApprovalId, BotId, CommandId, DocId, HostId, IssueId, ProjectId, RunId, SessionId, ThreadId,
     WorkspaceId,
 };
 use synapse::somad::{
@@ -202,6 +202,39 @@ pub fn now_rfc3339_utc_plus(secs: u64) -> String {
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if month <= 2 { y + 1 } else { y };
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+/// Returns `true` if `item` currently has an unexpired snooze relative to `now_utc`.
+#[must_use]
+pub fn is_snooze_active(item: &InboxItem, now_utc: &str) -> bool {
+    item.snoozed_until
+        .as_ref()
+        .is_some_and(|ts| ts.as_str() > now_utc)
+}
+
+/// Target opened when activating a Command Palette entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaletteTarget {
+    Destination(Destination),
+    Issue {
+        project_id: ProjectId,
+        issue_id: IssueId,
+    },
+    Doc {
+        doc_id: DocId,
+    },
+    Bot {
+        bot_id: BotId,
+    },
+}
+
+/// Captures the original revision when warning before a run-starting transition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingMoveWarning {
+    pub issue_id: IssueId,
+    pub base_revision: u64,
+    pub to_status: String,
+    pub message: String,
 }
 
 /// Returns `true` if `approval` is marked expired or its `expires_at` timestamp is in the past.
@@ -593,7 +626,7 @@ pub struct DesktopState {
     pub inbox_tab: InboxTab,
     pub inbox_deferred_updates: usize,
     pub inbox_selected_issue: Option<IssueId>,
-    pub inbox_scroll_offset: usize,
+    pub inbox_scroll_offsets: [usize; 3],
     pub inbox_undo: Option<InboxUndoEntry>,
     pub inbox_return_anchor: Option<IssueId>,
 
@@ -607,7 +640,7 @@ pub struct DesktopState {
     pub selected_issue_id: Option<IssueId>,
     pub inspector_issue_id: Option<IssueId>,
     pub issue_detail_opened_from_companion: bool,
-    pub pending_move_warning: Option<(IssueId, String, String)>,
+    pub pending_move_warning: Option<PendingMoveWarning>,
 
     pub builtin_view: BuiltinView,
     pub roster_tab: RosterTab,
@@ -684,7 +717,7 @@ impl Default for DesktopState {
             inbox_tab: InboxTab::Inbox,
             inbox_deferred_updates: 0,
             inbox_selected_issue: None,
-            inbox_scroll_offset: 0,
+            inbox_scroll_offsets: [0; 3],
             inbox_undo: None,
             inbox_return_anchor: None,
 
@@ -781,7 +814,7 @@ impl DesktopState {
         self.squads.clear();
         self.autopilots.clear();
         self.inbox_items.clear();
-        self.inbox_scroll_offset = 0;
+        self.inbox_scroll_offsets = [0; 3];
         self.project_filter_priority = None;
         self.project_filter_status = None;
         self.selected_doc_id = None;
@@ -940,14 +973,15 @@ impl DesktopState {
             .and_then(|wf| wf.columns.iter().find(|c| c.key == to_status))
             .is_some_and(|c| c.starts_run_on_enter);
         if starts_run {
-            self.pending_move_warning = Some((
+            self.pending_move_warning = Some(PendingMoveWarning {
                 issue_id,
-                to_status.to_owned(),
-                format!(
+                base_revision: issue.revision,
+                to_status: to_status.to_owned(),
+                message: format!(
                     "Moving {} to `{to_status}` will start an agent run.",
                     issue.key.as_str()
                 ),
-            ));
+            });
             return true;
         }
         self.pending_move_warning = None;
@@ -1064,12 +1098,33 @@ impl DesktopState {
         self.inbox_items.values().filter(|i| i.unread).count()
     }
 
+    /// Returns the scroll offset for the active Inbox tab.
+    #[must_use]
+    pub const fn inbox_offset(&self) -> usize {
+        let idx = match self.inbox_tab {
+            InboxTab::Inbox => 0,
+            InboxTab::Snoozed => 1,
+            InboxTab::Archived => 2,
+        };
+        self.inbox_scroll_offsets[idx]
+    }
+
+    /// Sets the scroll offset for the active Inbox tab.
+    pub const fn set_inbox_offset(&mut self, offset: usize) {
+        let idx = match self.inbox_tab {
+            InboxTab::Inbox => 0,
+            InboxTab::Snoozed => 1,
+            InboxTab::Archived => 2,
+        };
+        self.inbox_scroll_offsets[idx] = offset;
+    }
+
     /// Ranks Command Palette (`⌘K`) jumps by exact scoped ID, title prefix, then recency.
     #[must_use]
     #[allow(clippy::too_many_lines)]
-    pub fn search_command_palette(&self, query: &str) -> Vec<(String, String, Destination)> {
+    pub fn search_command_palette(&self, query: &str) -> Vec<(String, String, PaletteTarget)> {
         let q = query.trim().to_ascii_lowercase();
-        let mut results: Vec<(u8, String, String, Destination)> = Vec::new();
+        let mut results: Vec<(u8, String, String, PaletteTarget)> = Vec::new();
 
         let nav_items = [
             ("Inbox", "Grouped triage", Destination::Inbox),
@@ -1107,7 +1162,12 @@ impl DesktopState {
             } else {
                 continue;
             };
-            results.push((rank, title.to_owned(), sub.to_owned(), dest));
+            results.push((
+                rank,
+                title.to_owned(),
+                sub.to_owned(),
+                PaletteTarget::Destination(dest),
+            ));
         }
 
         for proj in &self.projects {
@@ -1127,7 +1187,7 @@ impl DesktopState {
                 rank,
                 format!("# {}", proj.name),
                 proj.key_prefix.clone(),
-                Destination::Project(proj.project_id),
+                PaletteTarget::Destination(Destination::Project(proj.project_id)),
             ));
         }
 
@@ -1148,7 +1208,10 @@ impl DesktopState {
                     rank,
                     format!("{}  {}", issue.key.as_str(), issue.title),
                     format!("Issue · {}", issue.status),
-                    Destination::Project(issue.project_id),
+                    PaletteTarget::Issue {
+                        project_id: issue.project_id,
+                        issue_id: issue.issue_id,
+                    },
                 ));
             }
             for doc in &self.docs {
@@ -1166,7 +1229,7 @@ impl DesktopState {
                     rank,
                     doc.title.clone(),
                     format!("Doc · rev {}", doc.revision),
-                    Destination::DocsVaults,
+                    PaletteTarget::Doc { doc_id: doc.doc_id },
                 ));
             }
             for bot in &self.bots {
@@ -1185,7 +1248,7 @@ impl DesktopState {
                     rank,
                     bot.display_name.clone(),
                     format!("Bot · {}", bot.address.as_str()),
-                    Destination::AgentsSquads,
+                    PaletteTarget::Bot { bot_id: bot.bot_id },
                 ));
             }
         }
@@ -1193,7 +1256,7 @@ impl DesktopState {
         results.sort_by_key(|(rank, title, _, _)| (*rank, title.clone()));
         results
             .into_iter()
-            .map(|(_, title, sub, dest)| (title, sub, dest))
+            .map(|(_, title, sub, target)| (title, sub, target))
             .collect()
     }
 }

@@ -17,8 +17,9 @@ use crate::bridge::{BridgeCommand, BridgeEvent, SomaBridge};
 use crate::node::NodeLifecycleState;
 use crate::state::{
     AutopilotTab, BuiltinView, ChatDeliveryState, DesktopState, Destination, DocsRoot, DraftKey,
-    InboxTab, InfraPage, IssueViewMode, PendingDecisionChoice, ProjectCompanionView, QuitFocus,
-    RosterTab, SettingsSection, is_approval_expired, priority_label, project_progress_percent,
+    InboxTab, InfraPage, IssueViewMode, PaletteTarget, PendingDecisionChoice, PendingMoveWarning,
+    ProjectCompanionView, QuitFocus, RosterTab, SettingsSection, is_approval_expired,
+    is_snooze_active, now_rfc3339_utc, priority_label, project_progress_percent,
 };
 use crate::tokens::{
     CONTROL_RADIUS_PT, INSPECTOR_WIDTH_PT, MIN_HIT_AREA_PT, PaneLayout, ROW_HEIGHT_PT,
@@ -172,12 +173,24 @@ impl SomaDesktopApp {
             }
             BridgeEvent::TransitionPreview {
                 issue_id,
+                base_revision,
+                from_status,
                 to_status,
                 starts_run,
                 allowed,
                 reason,
             } => {
-                if !allowed {
+                let current_rev = self.state.issues.get(&issue_id).map(|i| i.revision);
+                let current_status = self.state.issues.get(&issue_id).map(|i| i.status.as_str());
+                if current_rev != Some(base_revision)
+                    || current_status != Some(from_status.as_str())
+                {
+                    self.state.pending_move_warning = None;
+                    self.state.status_banner = Some(
+                        "Issue changed since you clicked — please review and choose a move again."
+                            .to_owned(),
+                    );
+                } else if !allowed {
                     self.state.pending_move_warning = None;
                     self.state.status_banner = Some(format!(
                         "Cannot move issue to `{to_status}`: {}",
@@ -190,34 +203,36 @@ impl SomaDesktopApp {
                         .get(&issue_id)
                         .map_or("issue", |i| i.key.as_str());
                     let extra = reason.map_or_else(String::new, |r| format!(" ({r})"));
-                    self.state.pending_move_warning = Some((
+                    self.state.pending_move_warning = Some(PendingMoveWarning {
                         issue_id,
-                        to_status.clone(),
-                        format!(
+                        base_revision,
+                        to_status: to_status.clone(),
+                        message: format!(
                             "Moving {key_label} to `{to_status}` will start an agent run{extra}."
                         ),
-                    ));
-                } else if let Some(rev) = self.state.issues.get(&issue_id).map(|i| i.revision) {
+                    });
+                } else {
                     self.state.pending_move_warning = None;
                     let _ = self.send_command(BridgeCommand::TransitionIssue {
                         command_id: soma_client::new_command_id(),
                         issue_id,
-                        base_revision: rev,
+                        base_revision,
                         to_status,
                     });
                 }
             }
             BridgeEvent::DocLoaded { doc } => {
-                self.state.selected_doc_id = Some(doc.doc_id);
-                let body = format!(
-                    "Title: {}\nDoc ID: {}\nRevision: {}\nScope: {:?}\nUpdated: {}\n\n(Gateway doc summary loaded via Engram doc gateway.)",
-                    doc.title,
-                    doc.doc_id,
-                    doc.revision,
-                    doc.scope,
-                    doc.updated_at.as_str()
-                );
-                self.state.doc_cache.insert(doc.doc_id, body);
+                if self.state.selected_doc_id == Some(doc.doc_id) {
+                    let body = format!(
+                        "Title: {}\nDoc ID: {}\nRevision: {}\nScope: {:?}\nUpdated: {}\n\n(Gateway doc summary loaded via Engram doc gateway.)",
+                        doc.title,
+                        doc.doc_id,
+                        doc.revision,
+                        doc.scope,
+                        doc.updated_at.as_str()
+                    );
+                    self.state.doc_cache.insert(doc.doc_id, body);
+                }
             }
             BridgeEvent::LiveEvent(ev) => match ev {
                 SomadEvent::IssueUpdated { issue } => {
@@ -758,10 +773,7 @@ impl SomaDesktopApp {
                     return;
                 }
             }
-            let chat_visible = (self.state.destination == Destination::Chat
-                || (matches!(self.state.destination, Destination::Project(_))
-                    && self.state.project_companion == ProjectCompanionView::Overview
-                    && !self.state.focused_board_list))
+            let chat_visible = self.state.destination == Destination::Chat
                 && (self.state.layout() == PaneLayout::ThreePane
                     || self.state.inspector_issue_id.is_none());
             match key {
@@ -775,14 +787,22 @@ impl SomaDesktopApp {
                     }
                     cx.notify();
                 }
+                "enter" if self.state.destination == Destination::Inbox && !chat_visible => {
+                    if let Some(issue_id) = self.state.inbox_selected_issue {
+                        self.state.inbox_return_anchor = Some(issue_id);
+                        self.open_issue_and_subscribe(issue_id, false);
+                        cx.notify();
+                    }
+                }
                 "down" | "j" if self.state.destination == Destination::Inbox && !chat_visible => {
+                    let now_utc = now_rfc3339_utc();
                     let ids: Vec<IssueId> = self
                         .state
                         .inbox_items
                         .values()
                         .filter(|i| match self.state.inbox_tab {
-                            InboxTab::Inbox => !i.archived && i.snoozed_until.is_none(),
-                            InboxTab::Snoozed => !i.archived && i.snoozed_until.is_some(),
+                            InboxTab::Inbox => !i.archived && !is_snooze_active(i, &now_utc),
+                            InboxTab::Snoozed => !i.archived && is_snooze_active(i, &now_utc),
                             InboxTab::Archived => i.archived,
                         })
                         .map(|i| i.issue_id)
@@ -794,20 +814,22 @@ impl SomaDesktopApp {
                             .and_then(|cur| ids.iter().position(|id| *id == cur))
                             .map_or(0, |i| (i + 1).min(ids.len() - 1));
                         self.state.inbox_selected_issue = Some(ids[next_idx]);
-                        if next_idx >= self.state.inbox_scroll_offset + 10 {
-                            self.state.inbox_scroll_offset = next_idx.saturating_sub(9);
+                        let offset = self.state.inbox_offset();
+                        if next_idx >= offset + 12 {
+                            self.state.set_inbox_offset((next_idx / 12) * 12);
                         }
                         cx.notify();
                     }
                 }
                 "up" | "k" if self.state.destination == Destination::Inbox && !chat_visible => {
+                    let now_utc = now_rfc3339_utc();
                     let ids: Vec<IssueId> = self
                         .state
                         .inbox_items
                         .values()
                         .filter(|i| match self.state.inbox_tab {
-                            InboxTab::Inbox => !i.archived && i.snoozed_until.is_none(),
-                            InboxTab::Snoozed => !i.archived && i.snoozed_until.is_some(),
+                            InboxTab::Inbox => !i.archived && !is_snooze_active(i, &now_utc),
+                            InboxTab::Snoozed => !i.archived && is_snooze_active(i, &now_utc),
                             InboxTab::Archived => i.archived,
                         })
                         .map(|i| i.issue_id)
@@ -819,8 +841,9 @@ impl SomaDesktopApp {
                             .and_then(|cur| ids.iter().position(|id| *id == cur))
                             .map_or(0, |i| i.saturating_sub(1));
                         self.state.inbox_selected_issue = Some(ids[next_idx]);
-                        if next_idx < self.state.inbox_scroll_offset {
-                            self.state.inbox_scroll_offset = next_idx;
+                        let offset = self.state.inbox_offset();
+                        if next_idx < offset {
+                            self.state.set_inbox_offset((next_idx / 12) * 12);
                         }
                         cx.notify();
                     }
@@ -1142,8 +1165,11 @@ impl SomaDesktopApp {
             );
         }
 
-        if let Some((issue_id, to_status, warning)) = self.state.pending_move_warning.clone() {
-            let rev = self.state.issues.get(&issue_id).map_or(0, |i| i.revision);
+        if let Some(pending) = self.state.pending_move_warning.clone() {
+            let issue_id = pending.issue_id;
+            let rev = pending.base_revision;
+            let to_status = pending.to_status;
+            let warning = pending.message;
             container = container.child(
                 div()
                     .p(px(SPACE_12))
@@ -1331,13 +1357,14 @@ impl SomaDesktopApp {
                 ),
         );
 
+        let now_utc = now_rfc3339_utc();
         let items: Vec<_> = self
             .state
             .inbox_items
             .values()
             .filter(|i| match self.state.inbox_tab {
-                InboxTab::Inbox => !i.archived && i.snoozed_until.is_none(),
-                InboxTab::Snoozed => !i.archived && i.snoozed_until.is_some(),
+                InboxTab::Inbox => !i.archived && !is_snooze_active(i, &now_utc),
+                InboxTab::Snoozed => !i.archived && is_snooze_active(i, &now_utc),
                 InboxTab::Archived => i.archived,
             })
             .collect();
@@ -1352,7 +1379,8 @@ impl SomaDesktopApp {
         } else {
             let total = items.len();
             let page_size = 12usize;
-            let offset = self.state.inbox_scroll_offset.min(total.saturating_sub(1));
+            let max_offset = (total.saturating_sub(1) / page_size) * page_size;
+            let offset = self.state.inbox_offset().min(max_offset);
             let end = (offset + page_size).min(total);
             if total > page_size {
                 root = root.child(
@@ -1365,7 +1393,7 @@ impl SomaDesktopApp {
                                 .text_size(px(scaled_pt(TYPE_META_PT, scale)))
                                 .text_color(color(p.secondary))
                                 .child(format!(
-                                    "Showing {}–{} of {total} (j/k or arrows to navigate)",
+                                    "Showing {}–{} of {total} (j/k or arrows, Return to open)",
                                     offset + 1,
                                     end
                                 )),
@@ -1376,17 +1404,17 @@ impl SomaDesktopApp {
                                 .gap(px(SPACE_4))
                                 .child(toolbar_button("inbox-prev", "Up", p, scale).on_click(
                                     cx.listener(move |this, _, _, cx| {
-                                        this.state.inbox_scroll_offset = this
-                                            .state
-                                            .inbox_scroll_offset
-                                            .saturating_sub(page_size);
+                                        let next =
+                                            this.state.inbox_offset().saturating_sub(page_size);
+                                        this.state.set_inbox_offset(next);
                                         cx.notify();
                                     }),
                                 ))
                                 .child(toolbar_button("inbox-next", "Down", p, scale).on_click(
                                     cx.listener(move |this, _, _, cx| {
-                                        if this.state.inbox_scroll_offset + page_size < total {
-                                            this.state.inbox_scroll_offset += page_size;
+                                        let cur = this.state.inbox_offset();
+                                        if cur + page_size < total {
+                                            this.state.set_inbox_offset(cur + page_size);
                                         }
                                         cx.notify();
                                     }),
@@ -1985,6 +2013,7 @@ impl SomaDesktopApp {
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.state.docs_root = DocsRoot::MountedDirs;
+                                this.state.selected_doc_id = None;
                                 cx.notify();
                             })),
                         )
@@ -1998,6 +2027,7 @@ impl SomaDesktopApp {
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.state.docs_root = DocsRoot::WorkspaceDocs;
+                                this.state.selected_doc_id = None;
                                 cx.notify();
                             })),
                         )
@@ -2011,6 +2041,7 @@ impl SomaDesktopApp {
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.state.docs_root = DocsRoot::OnlyMe;
+                                this.state.selected_doc_id = None;
                                 cx.notify();
                             })),
                         ),
@@ -2065,7 +2096,7 @@ impl SomaDesktopApp {
             return root.child(empty_state("No documents", detail, p, scale));
         }
 
-        for doc in filtered {
+        for doc in &filtered {
             let doc_id = doc.doc_id;
             let ws_id = self.state.active_workspace_id;
             let selected = self.state.selected_doc_id == Some(doc_id);
@@ -2092,6 +2123,7 @@ impl SomaDesktopApp {
             );
         }
         if let Some(doc_id) = self.state.selected_doc_id
+            && filtered.iter().any(|d| d.doc_id == doc_id)
             && let Some(body) = self.state.doc_cache.get(&doc_id)
         {
             root = root.child(info_card("Document Inspector", body, p, scale));
@@ -2305,20 +2337,23 @@ impl SomaDesktopApp {
     ) -> impl IntoElement {
         let project = self.state.projects.iter().find(|pr| pr.project_id == pid);
         let project_name = project.map_or("Project", |pr| pr.name.as_str());
-        let proj_issues: Vec<_> = self
+        let all_proj_issues: Vec<_> = self
             .state
             .issues
             .values()
+            .filter(|i| i.project_id == pid)
+            .collect();
+        let proj_issues: Vec<_> = all_proj_issues
+            .iter()
+            .copied()
             .filter(|i| {
-                i.project_id == pid
-                    && self
-                        .state
-                        .project_filter_priority
-                        .is_none_or(|pr| i.priority == pr)
+                self.state
+                    .project_filter_priority
+                    .is_none_or(|pr| i.priority == pr)
             })
             .collect();
         let wf = self.state.workflows.get(&pid);
-        let progress_label = project_progress_percent(&proj_issues, wf)
+        let progress_label = project_progress_percent(&all_proj_issues, wf)
             .map_or_else(|| "—".to_owned(), |pct| format!("{pct}%"));
 
         let mut root = div().flex().flex_col().gap(px(SPACE_12));
@@ -2386,93 +2421,22 @@ impl SomaDesktopApp {
 
         if self.state.project_companion == ProjectCompanionView::Overview {
             let res_count = project.map_or(0, |pr| pr.resources.len());
-            root = root.child(info_card(
-                "Project Overview",
-                &format!(
-                    "{} issue(s) · Progress: {progress_label} · {res_count} resource(s)",
-                    proj_issues.len()
-                ),
-                p,
-                scale,
-            ));
-            if let Some(session) = self
-                .state
-                .active_session_id
-                .and_then(|sid| self.state.sessions.iter().find(|s| s.session_id == sid))
-                .or_else(|| self.state.sessions.first())
-            {
-                let host_id = self
-                    .state
-                    .hosts
-                    .first()
-                    .map_or_else(HostId::new_v4, |h| h.host_id);
-                let draft_key = DraftKey {
-                    account_id: self.state.account_id.clone(),
-                    host_id,
-                    workspace_id: self.state.active_workspace_id,
-                    session_id: session.session_id,
-                    thread_id: session.thread_id,
-                };
-                let draft_text = self.state.draft_for(&draft_key).to_owned();
-                let send_text = draft_text.clone();
-                let send_key = draft_key.clone();
-                let thread_id = session.thread_id;
-                root = root.child(
-                    div()
-                        .p(px(SPACE_12))
-                        .rounded(px(CONTROL_RADIUS_PT))
-                        .bg(color(p.panel))
-                        .border_1()
-                        .border_color(color(p.border_strong))
-                        .flex()
-                        .flex_col()
-                        .gap(px(SPACE_8))
-                        .child(section_label("Lead Agent Chat", p, scale))
-                        .child(
-                            div()
-                                .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
-                                .text_color(color(p.text))
-                                .child(if draft_text.is_empty() {
-                                    "Type here to draft a message to Lead Agent...".to_owned()
-                                } else {
-                                    draft_text
-                                }),
-                        )
-                        .child(
-                            toolbar_button("proj-chat-send", "Send (⌘Return)", p, scale).on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    if !this.state.synced {
-                                        this.state.status_banner = Some(
-                                            "Reconnect sync in progress — wait before sending."
-                                                .to_owned(),
-                                        );
-                                    } else if !send_text.is_empty()
-                                        && let Some(command_id) =
-                                            this.state.begin_chat_send(send_key.clone())
-                                        && let Err(err) =
-                                            this.send_command(BridgeCommand::SendChatMessage {
-                                                command_id,
-                                                thread_id,
-                                                text: send_text.clone(),
-                                            })
-                                    {
-                                        this.state.record_chat_unknown_receipt(
-                                            &send_key, command_id, err,
-                                        );
-                                    }
-                                    cx.notify();
-                                }),
-                            ),
-                        ),
-                );
-            } else {
-                root = root.child(info_card(
+            root = root
+                .child(info_card(
+                    "Project Overview",
+                    &format!(
+                        "{} issue(s) · Progress: {progress_label} · {res_count} resource(s)",
+                        all_proj_issues.len()
+                    ),
+                    p,
+                    scale,
+                ))
+                .child(info_card(
                     "Lead Agent Chat",
-                    "No active project chat session available yet.",
+                    "No verified project thread binding is exposed by Synapse yet; sending is disabled here so messages cannot route to an unrelated session. Use Chat in the sidebar for standing sessions.",
                     p,
                     scale,
                 ));
-            }
             return root;
         }
 
@@ -2592,9 +2556,12 @@ impl SomaDesktopApp {
                                 .child(format!("{} {}", issue.key.as_str(), issue.title)),
                         );
                     if !allowed.is_empty() {
+                        let base_revision = issue.revision;
+                        let from_status = issue.status.clone();
                         let mut mv_row = div().flex().flex_wrap().gap(px(SPACE_4));
                         for (target, _label, _starts_run) in allowed {
                             let t_key = target.clone();
+                            let from_key = from_status.clone();
                             mv_row = mv_row.child(
                                 toolbar_button(
                                     SharedString::from(format!(
@@ -2611,6 +2578,8 @@ impl SomaDesktopApp {
                                             let _ = this.send_command(
                                                 BridgeCommand::PreviewTransition {
                                                     issue_id,
+                                                    base_revision,
+                                                    from_status: from_key.clone(),
                                                     to_status: t_key.clone(),
                                                 },
                                             );
@@ -3402,11 +3371,19 @@ impl SomaDesktopApp {
                                 .child(format!("— {} events unavailable —", b.unavailable_count())),
                         );
                     }
+                    let anchor_opt = if b.follow_tail {
+                        None
+                    } else {
+                        b.scroll_anchor_seq
+                    };
                     let mut visible: Vec<_> = if !query.is_empty() {
-                        b.search(&query).into_iter().rev().take(20).collect()
-                    } else if !b.follow_tail
-                        && let Some(anchor) = b.scroll_anchor_seq
-                    {
+                        b.search(&query)
+                            .into_iter()
+                            .filter(|l| anchor_opt.is_none_or(|a| l.run_seq <= a))
+                            .rev()
+                            .take(20)
+                            .collect()
+                    } else if let Some(anchor) = anchor_opt {
                         b.lines
                             .iter()
                             .filter(|l| l.run_seq <= anchor)
@@ -3581,7 +3558,7 @@ impl SomaDesktopApp {
                         }),
                 );
 
-            for (title, sub, dest) in matches.into_iter().take(8) {
+            for (title, sub, target) in matches.into_iter().take(8) {
                 list = list.child(
                     div()
                         .id(SharedString::from(format!("cmd-item-{title}")))
@@ -3593,7 +3570,30 @@ impl SomaDesktopApp {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.close_detail_and_unsubscribe();
                             this.state.approval_review.dismiss();
-                            this.state.destination = dest;
+                            match target.clone() {
+                                PaletteTarget::Destination(dest) => {
+                                    this.state.destination = dest;
+                                }
+                                PaletteTarget::Issue {
+                                    project_id,
+                                    issue_id,
+                                } => {
+                                    this.state.destination = Destination::Project(project_id);
+                                    this.open_issue_and_subscribe(issue_id, true);
+                                }
+                                PaletteTarget::Doc { doc_id } => {
+                                    this.state.destination = Destination::DocsVaults;
+                                    this.state.selected_doc_id = Some(doc_id);
+                                    let _ = this.send_command(BridgeCommand::LoadDoc {
+                                        doc_id,
+                                        workspace_id: this.state.active_workspace_id,
+                                    });
+                                }
+                                PaletteTarget::Bot { .. } => {
+                                    this.state.destination = Destination::AgentsSquads;
+                                    this.state.roster_tab = RosterTab::Agents;
+                                }
+                            }
                             this.state.show_command_palette = false;
                             this.state.command_query.clear();
                             cx.notify();

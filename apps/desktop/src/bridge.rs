@@ -46,6 +46,8 @@ pub enum BridgeCommand {
     },
     PreviewTransition {
         issue_id: IssueId,
+        base_revision: u64,
+        from_status: String,
         to_status: String,
     },
     LoadDoc {
@@ -104,6 +106,8 @@ pub enum BridgeEvent {
     },
     TransitionPreview {
         issue_id: IssueId,
+        base_revision: u64,
+        from_status: String,
         to_status: String,
         starts_run: bool,
         allowed: bool,
@@ -512,20 +516,44 @@ async fn sync_and_stream(
                             let _ = tx.send(BridgeEvent::Error(format!("Issue move failed: {err}")));
                         }
                     }
-                    BridgeCommand::PreviewTransition { issue_id, to_status } => {
+                    BridgeCommand::PreviewTransition {
+                        issue_id,
+                        base_revision,
+                        from_status,
+                        to_status,
+                    } => {
                         match conn.preview_transition(issue_id, to_status.clone()).await {
                             Ok(preview) => {
-                                let _ = tx.send(BridgeEvent::TransitionPreview {
-                                    issue_id,
-                                    to_status,
-                                    starts_run: preview.starts_run,
-                                    allowed: true,
-                                    reason: preview.handoff_bot.map(|b| format!("Hands off to bot {b}")),
-                                });
+                                if preview.from_status == from_status {
+                                    let _ = tx.send(BridgeEvent::TransitionPreview {
+                                        issue_id,
+                                        base_revision,
+                                        from_status: preview.from_status,
+                                        to_status,
+                                        starts_run: preview.starts_run,
+                                        allowed: true,
+                                        reason: preview.handoff_bot.map(|b| format!("Hands off to bot {b}")),
+                                    });
+                                } else {
+                                    let _ = tx.send(BridgeEvent::TransitionPreview {
+                                        issue_id,
+                                        base_revision,
+                                        from_status,
+                                        to_status,
+                                        starts_run: false,
+                                        allowed: false,
+                                        reason: Some(format!(
+                                            "issue moved to `{}` since you clicked; choose a new move",
+                                            preview.from_status
+                                        )),
+                                    });
+                                }
                             }
                             Err(err) => {
                                 let _ = tx.send(BridgeEvent::TransitionPreview {
                                     issue_id,
+                                    base_revision,
+                                    from_status,
                                     to_status,
                                     starts_run: false,
                                     allowed: false,
