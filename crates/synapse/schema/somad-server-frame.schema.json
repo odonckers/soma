@@ -1275,6 +1275,16 @@
         "key_prefix": {
           "type": "string"
         },
+        "lead_thread_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThreadId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "name": {
           "type": "string"
         },

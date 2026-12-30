@@ -605,6 +605,7 @@ fn handle_rpc(id: RequestId, req: SomadRequest, state: &MockState) -> SomadServe
                 execution_mode: ExecutionMode::Worktree,
                 resources: vec![],
                 saved_views: vec![],
+                lead_thread_id: None,
                 revision: 1,
             }],
         },
