@@ -2095,7 +2095,12 @@ impl SomadNode {
         alias: &str,
     ) -> Result<crate::transport::peer_tls::RevokeOutcome, String> {
         use crate::transport::peer_tls::RevokeOutcome;
-        let Some(peer) = self.peers.get(alias).await else {
+        let Some(peer) = self
+            .peers
+            .reload_and_get(alias)
+            .await
+            .map_err(|_| "revocation failed reading peer registry".to_owned())?
+        else {
             return Err(format!("peer '{alias}' not found"));
         };
         let eid = peer.enrollment_id;
@@ -2112,7 +2117,7 @@ impl SomadNode {
                 return Ok(RevokeOutcome::OfflineFailClosed);
             }
         };
-        if self.peers.remove_and_persist(alias).await.is_err() {
+        if self.peers.remove_enrollment_and_persist(eid).await.is_err() {
             self.peers.mark_offline_fail_closed();
             return Ok(RevokeOutcome::OfflineFailClosed);
         }

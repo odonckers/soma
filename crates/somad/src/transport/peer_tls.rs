@@ -207,6 +207,16 @@ impl PeerRegistry {
         self.entries.lock().await.get(alias).cloned()
     }
 
+    /// Reloads fresh `peers.json` under the cross-process lock, refreshes the in-memory cache,
+    /// and returns the current enrollment record for `alias`.
+    pub async fn reload_and_get(
+        &self,
+        alias: &str,
+    ) -> std::io::Result<Option<PeerEnrollmentRecord>> {
+        self.mutate_locked(|map| (map.get(alias).cloned(), false))
+            .await
+    }
+
     pub async fn get_by_enrollment(&self, enrollment_id: Uuid) -> Option<PeerEnrollmentRecord> {
         self.entries
             .lock()

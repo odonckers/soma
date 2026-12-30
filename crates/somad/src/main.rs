@@ -508,8 +508,12 @@ async fn handle_peer_action(
                         "revocation failed fsync; peer subsystem offline fail-closed".to_owned()
                     })?
             };
-            // Step 2: remove peer enrollment from peers.json.
-            if registry.remove_and_persist(&alias).await.is_err() {
+            // Step 2: remove only the selected peer enrollment ID from peers.json.
+            if registry
+                .remove_enrollment_and_persist(peer.enrollment_id)
+                .await
+                .is_err()
+            {
                 registry.mark_offline_fail_closed();
                 let _ = state_lock.unlock();
                 return Err("revocation failed fsync; peer subsystem offline fail-closed".into());
