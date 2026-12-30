@@ -40,7 +40,7 @@ Keep the square artboard intact. For standalone marks, leave another **one eight
 
 ### App icon choices
 
-Desktop and iOS should offer these [five palettes](docs/design/assets/brand/soma-a-colorways.png) in the icon picker. A preference changes only the launcher icon. Keep the primary mark in Canopy and use the [same monochrome template](assets/brand/soma-monochrome.svg) for every menu bar.
+Start with **Canopy** on Desktop and iOS. Offer Midnight, Ember, Porcelain and Florid as the four alternate icons. [Compare all five palettes](docs/design/assets/brand/soma-a-colorways.png). A preference changes only the launcher icon. Keep the primary mark in Canopy and use the [same monochrome template](assets/brand/soma-monochrome.svg) for every menu bar.
 
 | Palette | Full-bleed 1024 × 1024 source |
 | --- | --- |
@@ -81,11 +81,17 @@ Authoritative token definitions and contrast tables live in [`docs/design/soma-c
 
 ### WCAG 2.1 Contrast Floor
 
-All opaque foreground/background pairs meet or exceed WCAG 2.1 AA floors (measured with unrounded sRGB relative luminance):
+These measurements use the light (`#FFFFFF`) and dark (`#191B20`) canvases above. Check thresholds using unrounded sRGB relative luminance. The table rounds only for display.
 
-- **Normal text:** **`≥ 4.5:1`** (minimum across Soma's opaque token sets: `5.38:1` light, `5.56:1` dark; `text` hits `13.50:1` light / `10.01:1` dark).
-- **Essential graphics, control borders, and focus rings:** **`≥ 3.0:1`** (minimum opaque: `3.55:1` light, `3.49:1` dark).
-- **Composited vibrancy layers** must also measure `≥ 4.5:1` for normal text and `≥ 3.0:1` for controls/focus rings.
+| Foreground | Minimum | Light | Dark |
+| --- | --- | --- | --- |
+| Normal text | 4.5:1 | 17.23:1 | 15.93:1 |
+| Secondary text | 4.5:1 | 6.87:1 | 9.59:1 |
+| Focus ring | 3:1 | 6.87:1 | 8.85:1 |
+| Essential outline (`border_strong`) | 3:1 | 4.53:1 | 5.56:1 |
+| Menu template | 3:1 | 17.23:1 | 17.23:1 |
+
+The template uses solid `#191B20` on white and white on dark. Canopy’s gradients vary in contrast. Use the template for essential symbols and reserve the lighter `border` token for decorative dividers. On vibrancy, selection fills or other backgrounds, check the final composite against the same thresholds.
 
 ### Typography, Spacing & Radii
 
