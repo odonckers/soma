@@ -3335,6 +3335,9 @@ impl SomaDesktopApp {
                             }))
                             .child(
                                 div()
+                                    .id("proj-chat-draft-scroll")
+                                    .max_h(px(160.0))
+                                    .overflow_y_scroll()
                                     .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
                                     .text_color(color(if draft.is_empty() {
                                         p.secondary
@@ -3349,6 +3352,7 @@ impl SomaDesktopApp {
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .flex()
                                     .items_center()
                                     .justify_between()
