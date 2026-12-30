@@ -363,11 +363,29 @@ impl DocStore {
     }
 
     fn load_sidecar(&self, doc_id: DocId) -> DocMetaSidecar {
+        self.load_sidecar_strict(doc_id).unwrap_or_default()
+    }
+
+    fn load_sidecar_strict(&self, doc_id: DocId) -> Result<DocMetaSidecar, StoreError> {
         let path = self.sidecar_path(doc_id);
-        fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        let raw = match fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(DocMetaSidecar::default());
+            }
+            Err(e) => {
+                return Err(StoreError::new(
+                    ErrorCode::Internal,
+                    format!("read sidecar {}: {e}", path.display()),
+                ));
+            }
+        };
+        serde_json::from_str(&raw).map_err(|e| {
+            StoreError::new(
+                ErrorCode::Malformed,
+                format!("corrupt sidecar {}: {e}", path.display()),
+            )
+        })
     }
 
     fn save_sidecar(&self, doc_id: DocId, sidecar: &DocMetaSidecar) -> Result<(), StoreError> {
@@ -425,14 +443,15 @@ impl DocStore {
     }
 
     /// Walks a mounted directory safely (skipping symlinks) and returns `(RelativeDocPath, DocRecord)`.
+    /// Propagates sidecar read/parse/write failures instead of discarding history or publishing unpersisted revisions.
     fn read_mounted_docs(
         &self,
         cfg: &EngramConfig,
         mount_id: MountId,
         prefix: Option<&RelativeDocPath>,
-    ) -> Vec<(RelativeDocPath, DocRecord)> {
+    ) -> Result<Vec<(RelativeDocPath, DocRecord)>, StoreError> {
         let Some((_, vcfg, root)) = Self::find_mount_vault(cfg, mount_id) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let mut rel_paths = Vec::new();
         walk_dir_no_symlinks(root, "", &mut rel_paths);
@@ -467,7 +486,7 @@ impl DocStore {
             let doc_id = mounted_doc_id(mount_id, &rel);
             let title = extract_title(&body, rel.as_str());
             let sha = sha256_hex(body.as_bytes());
-            let mut sidecar = self.load_sidecar(doc_id);
+            let mut sidecar = self.load_sidecar_strict(doc_id)?;
             let rev = match sidecar.revisions.last() {
                 Some(last) if last.entry.content_sha256 == sha => last.entry.revision,
                 Some(last) => {
@@ -484,7 +503,7 @@ impl DocStore {
                         markdown_body: body.clone(),
                         front_matter: BTreeMap::new(),
                     });
-                    let _ = self.save_sidecar(doc_id, &sidecar);
+                    self.save_sidecar(doc_id, &sidecar)?;
                     next_rev
                 }
                 None => {
@@ -500,7 +519,7 @@ impl DocStore {
                         markdown_body: body.clone(),
                         front_matter: BTreeMap::new(),
                     });
-                    let _ = self.save_sidecar(doc_id, &sidecar);
+                    self.save_sidecar(doc_id, &sidecar)?;
                     1
                 }
             };
@@ -522,7 +541,7 @@ impl DocStore {
                 },
             ));
         }
-        out
+        Ok(out)
     }
 
     /// Returns the owning `WorkspaceId` for a workspace document, if `doc_id` is one.
@@ -717,8 +736,10 @@ impl DocStore {
         let mut out = Vec::new();
         match query {
             DocScopeQuery::Mounted { mount_id, prefix } => {
-                if allowed_mounts.contains(mount_id) {
-                    for (_, doc) in self.read_mounted_docs(cfg, *mount_id, prefix.as_ref()) {
+                if allowed_mounts.contains(mount_id)
+                    && let Ok(docs) = self.read_mounted_docs(cfg, *mount_id, prefix.as_ref())
+                {
+                    for (_, doc) in docs {
                         out.push(doc_to_summary(&doc));
                     }
                 }
@@ -746,8 +767,10 @@ impl DocStore {
             }
             DocScopeQuery::AllAccessible { workspace_id } => {
                 for mount_id in allowed_mounts {
-                    for (_, doc) in self.read_mounted_docs(cfg, *mount_id, None) {
-                        out.push(doc_to_summary(&doc));
+                    if let Ok(docs) = self.read_mounted_docs(cfg, *mount_id, None) {
+                        for (_, doc) in docs {
+                            out.push(doc_to_summary(&doc));
+                        }
                     }
                 }
                 if let Some(ws) = workspace_id
@@ -857,7 +880,7 @@ impl DocStore {
             return Ok(d.record.clone());
         }
         for mount_id in allowed_mounts {
-            for (_, doc) in self.read_mounted_docs(cfg, *mount_id, None) {
+            for (_, doc) in self.read_mounted_docs(cfg, *mount_id, None)? {
                 if doc.doc_id == doc_id {
                     return Ok(doc);
                 }
@@ -903,6 +926,9 @@ impl DocStore {
                         "mounted directory is read-only",
                     ));
                 }
+                let doc_id = mounted_doc_id(mount_id, relative_path);
+                let prev_sidecar = self.snapshot_sidecar(doc_id)?;
+                let mut sidecar = self.load_sidecar_strict(doc_id)?;
                 let mut f =
                     open_confined_mount_path_inner(root, relative_path, false, true, true, true)?;
                 let meta = f.metadata().map_err(|e| {
@@ -923,9 +949,6 @@ impl DocStore {
                     );
                     return Err(StoreError::new(ErrorCode::Internal, e.to_string()));
                 }
-                let doc_id = mounted_doc_id(mount_id, relative_path);
-                let prev_sidecar = self.snapshot_sidecar(doc_id)?;
-                let mut sidecar = self.load_sidecar(doc_id);
                 let next_rev = sidecar
                     .revisions
                     .last()
@@ -1121,8 +1144,9 @@ impl DocStore {
         let title = new_title.unwrap_or(existing.title);
 
         let prev_sidecar = self.snapshot_sidecar(doc_id)?;
-        let mut sidecar = self.load_sidecar(doc_id);
-        let mut mounted_write_target: Option<(&Path, &RelativeDocPath, Vec<u8>)> = None;
+        let mut sidecar = self.load_sidecar_strict(doc_id)?;
+        let mut mounted_write_target: Option<(&Path, &RelativeDocPath, File, u64, u64, String)> =
+            None;
 
         if let DocumentScope::Mounted {
             mount_id,
@@ -1138,6 +1162,9 @@ impl DocStore {
                 ));
             }
             let mut f = open_confined_mount_path(root, relative_path, false, true, false)?;
+            let meta = f
+                .metadata()
+                .map_err(|e| StoreError::new(ErrorCode::Internal, format!("stat failed: {e}")))?;
             let mut on_disk = String::new();
             f.read_to_string(&mut on_disk)
                 .map_err(|e| StoreError::new(ErrorCode::Internal, e.to_string()))?;
@@ -1154,7 +1181,7 @@ impl DocStore {
                     "mounted document was modified externally since last revision",
                 ));
             }
-            mounted_write_target = Some((root, relative_path, on_disk.into_bytes()));
+            mounted_write_target = Some((root, relative_path, f, meta.dev(), meta.ino(), disk_sha));
         }
 
         let updated = DocRecord {
@@ -1185,27 +1212,46 @@ impl DocStore {
         // write failure leaves the document completely untouched.
         self.save_sidecar(doc_id, &sidecar)?;
 
-        if let Some((root, relative_path, prev_bytes)) = mounted_write_target {
-            let write_res = open_confined_mount_path(root, relative_path, false, true, false)
-                .and_then(|mut f| {
-                    f.seek(std::io::SeekFrom::Start(0))
-                        .and_then(|_| f.set_len(0))
-                        .and_then(|()| f.write_all(markdown_body.as_bytes()))
-                        .and_then(|()| f.sync_all())
-                        .map_err(|e| StoreError::new(ErrorCode::Internal, e.to_string()))
-                });
-            if let Err(e) = write_res {
-                let _ = open_confined_mount_path(root, relative_path, false, true, false).map(
-                    |mut f| {
-                        let _ = f
-                            .seek(std::io::SeekFrom::Start(0))
-                            .and_then(|_| f.set_len(0))
-                            .and_then(|()| f.write_all(&prev_bytes))
-                            .and_then(|()| f.sync_all());
-                    },
-                );
+        if let Some((root, relative_path, mut f, orig_dev, orig_ino, disk_sha)) =
+            mounted_write_target
+        {
+            // Recheck BOTH path identity (catches atomic rename replacement) AND content
+            // SHA-256 on the open descriptor (catches in-place edits) before truncating.
+            let still_same_path =
+                open_confined_mount_path(root, relative_path, false, false, false)
+                    .and_then(|cf| {
+                        cf.metadata()
+                            .map_err(|e| StoreError::new(ErrorCode::Internal, e.to_string()))
+                    })
+                    .is_ok_and(|cm| cm.is_file() && cm.dev() == orig_dev && cm.ino() == orig_ino);
+            if !still_same_path {
                 self.restore_sidecar(doc_id, prev_sidecar);
-                return Err(e);
+                return Err(StoreError::new(
+                    ErrorCode::RevisionConflict,
+                    "mounted document was replaced concurrently",
+                ));
+            }
+            let mut cur_bytes = Vec::new();
+            let same_content = f
+                .seek(std::io::SeekFrom::Start(0))
+                .and_then(|_| f.read_to_end(&mut cur_bytes))
+                .is_ok()
+                && sha256_hex(&cur_bytes) == disk_sha;
+            if !same_content {
+                self.restore_sidecar(doc_id, prev_sidecar);
+                return Err(StoreError::new(
+                    ErrorCode::RevisionConflict,
+                    "mounted document was modified concurrently",
+                ));
+            }
+            if let Err(e) = f
+                .seek(std::io::SeekFrom::Start(0))
+                .and_then(|_| f.set_len(0))
+                .and_then(|()| f.write_all(markdown_body.as_bytes()))
+                .and_then(|()| f.sync_all())
+            {
+                self.restore_sidecar(doc_id, prev_sidecar);
+                return Err(StoreError::new(ErrorCode::Internal, e.to_string()));
             }
         }
 
