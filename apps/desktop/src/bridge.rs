@@ -599,6 +599,15 @@ async fn sync_and_stream(
                         synced_flag.store(false, Ordering::Release);
                         epoch.fetch_add(1, Ordering::AcqRel);
                         let _ = tx.send(BridgeEvent::Reconnected(Box::new(hello)));
+                        for (_, sub) in std::mem::take(&mut issue_subs) {
+                            let _ = sub.unsubscribe().await;
+                        }
+                        for (_, sub) in std::mem::take(&mut run_log_subs) {
+                            let _ = sub.unsubscribe().await;
+                        }
+                        for (_, sub) in std::mem::take(&mut thread_subs) {
+                            let _ = sub.unsubscribe().await;
+                        }
                         unsubscribe_all(&mut subs).await;
                         let (new_subs, new_threads) = fetch_and_send_snapshot(&conn, tx).await;
                         subs = new_subs;
@@ -609,6 +618,15 @@ async fn sync_and_stream(
                         synced_flag.store(false, Ordering::Release);
                         epoch.fetch_add(1, Ordering::AcqRel);
                         let _ = tx.send(BridgeEvent::StateReset);
+                        for (_, sub) in std::mem::take(&mut issue_subs) {
+                            let _ = sub.unsubscribe().await;
+                        }
+                        for (_, sub) in std::mem::take(&mut run_log_subs) {
+                            let _ = sub.unsubscribe().await;
+                        }
+                        for (_, sub) in std::mem::take(&mut thread_subs) {
+                            let _ = sub.unsubscribe().await;
+                        }
                         unsubscribe_all(&mut subs).await;
                         let (new_subs, new_threads) = fetch_and_send_snapshot(&conn, tx).await;
                         subs = new_subs;

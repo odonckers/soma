@@ -374,6 +374,21 @@ impl RunLogBuffer {
         true
     }
 
+    /// Replaces the buffer with an authoritative server snapshot, reconciling
+    /// `evicted_through`, cached rows, and gap ranges without double-counting.
+    pub fn replace_snapshot(&mut self, lines: Vec<RunLogLine>, evicted_through: u64) {
+        self.lines.clear();
+        self.seen_seqs.clear();
+        self.missing_ranges.clear();
+        self.highest_seq = evicted_through;
+        self.evicted_count = evicted_through;
+        for line in lines {
+            if line.run_seq > evicted_through {
+                self.push(line);
+            }
+        }
+    }
+
     pub fn pause_at(&mut self, anchor_seq: u64) {
         self.follow_tail = false;
         self.scroll_anchor_seq = Some(anchor_seq);

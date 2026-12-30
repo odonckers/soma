@@ -159,10 +159,7 @@ impl SomaDesktopApp {
                 self.state.runs.insert(run_id, run);
                 self.recompute_active_runs();
                 let buf = self.state.run_logs.entry(run_id).or_default();
-                buf.evicted_count = buf.evicted_count.max(evicted_through);
-                for line in lines {
-                    buf.push(line);
-                }
+                buf.replace_snapshot(lines, evicted_through);
             }
             BridgeEvent::LiveEvent(ev) => match ev {
                 SomadEvent::IssueUpdated { issue } => {
@@ -397,10 +394,7 @@ impl SomaDesktopApp {
                 self.state.runs.insert(run_id, run);
                 self.recompute_active_runs();
                 let buf = self.state.run_logs.entry(run_id).or_default();
-                buf.evicted_count = buf.evicted_count.max(evicted_through);
-                for line in lines {
-                    buf.push(line);
-                }
+                buf.replace_snapshot(lines, evicted_through);
             }
             SomadSnapshot::Inbox { items } => {
                 self.state.inbox_items = items.into_iter().map(|i| (i.issue_id, i)).collect();
@@ -451,6 +445,9 @@ impl SomaDesktopApp {
             match key {
                 "k" => {
                     self.state.show_command_palette = !self.state.show_command_palette;
+                    if self.state.show_command_palette {
+                        self.state.command_query.clear();
+                    }
                     self.state.show_help_overlay = false;
                     cx.notify();
                     return;
@@ -1354,18 +1351,35 @@ impl SomaDesktopApp {
                 };
                 buttons = buttons
                     .child(
-                        toolbar_button("approval-back", "Back", p, scale).on_click(cx.listener(
-                            |this, _, _, cx| {
+                        toolbar_button("approval-back", "Back", p, scale)
+                            .border_color(color(
+                                if self.state.approval_review.focus
+                                    == crate::state::ApprovalFocus::ConfirmBack
+                                {
+                                    p.focus_ring
+                                } else {
+                                    p.border_strong
+                                },
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 this.state.approval_review.confirming = None;
                                 this.state.approval_review.focus =
                                     crate::state::ApprovalFocus::NeutralDefer;
                                 cx.notify();
-                            },
-                        )),
+                            })),
                     )
                     .child(
-                        toolbar_button("approval-confirm", label, p, scale).on_click(cx.listener(
-                            move |this, click: &gpui::ClickEvent, _, cx| {
+                        toolbar_button("approval-confirm", label, p, scale)
+                            .border_color(color(
+                                if self.state.approval_review.focus
+                                    == crate::state::ApprovalFocus::ConfirmSubmit
+                                {
+                                    p.focus_ring
+                                } else {
+                                    p.border_strong
+                                },
+                            ))
+                            .on_click(cx.listener(move |this, click: &gpui::ClickEvent, _, cx| {
                                 // Ignore carried-over double-clicks so a fresh activation is required.
                                 if click.click_count() != 1 {
                                     return;
@@ -1398,8 +1412,7 @@ impl SomaDesktopApp {
                                     }
                                 }
                                 cx.notify();
-                            },
-                        )),
+                            })),
                     );
             } else {
                 buttons = buttons.child(
@@ -2759,6 +2772,36 @@ impl SomaDesktopApp {
                                 div()
                                     .flex()
                                     .gap(px(SPACE_4))
+                                    .child(toolbar_button("log-older", "Older", p, scale).on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            if let Some(b) = this.state.run_logs.get_mut(&run_id) {
+                                                let cur = b
+                                                    .scroll_anchor_seq
+                                                    .or_else(|| b.lines.back().map(|l| l.run_seq))
+                                                    .unwrap_or(0);
+                                                let min_seq =
+                                                    b.lines.front().map_or(0, |l| l.run_seq);
+                                                b.pause_at(cur.saturating_sub(10).max(min_seq));
+                                            }
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(toolbar_button("log-newer", "Newer", p, scale).on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            if let Some(b) = this.state.run_logs.get_mut(&run_id) {
+                                                let max_seq =
+                                                    b.lines.back().map_or(0, |l| l.run_seq);
+                                                let cur = b.scroll_anchor_seq.unwrap_or(max_seq);
+                                                let next = cur.saturating_add(10).min(max_seq);
+                                                if next >= max_seq {
+                                                    b.resume_tail();
+                                                } else {
+                                                    b.pause_at(next);
+                                                }
+                                            }
+                                            cx.notify();
+                                        }),
+                                    ))
                                     .child(
                                         toolbar_button(
                                             "toggle-log-follow",
@@ -2974,7 +3017,23 @@ impl SomaDesktopApp {
                 .flex()
                 .flex_col()
                 .gap(px(SPACE_8))
-                .child(heading("Command Palette (⌘K)", p, scale));
+                .child(heading("Command Palette (⌘K)", p, scale))
+                .child(
+                    div()
+                        .px(px(SPACE_12))
+                        .py(px(SPACE_8))
+                        .rounded(px(CONTROL_RADIUS_PT))
+                        .bg(color(p.canvas))
+                        .border_1()
+                        .border_color(color(p.focus_ring))
+                        .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
+                        .text_color(color(p.text))
+                        .child(if self.state.command_query.is_empty() {
+                            "Type to filter…".to_owned()
+                        } else {
+                            self.state.command_query.clone()
+                        }),
+                );
 
             for (title, sub, dest) in matches.into_iter().take(8) {
                 list = list.child(
@@ -2990,6 +3049,7 @@ impl SomaDesktopApp {
                             this.state.approval_review.dismiss();
                             this.state.destination = dest;
                             this.state.show_command_palette = false;
+                            this.state.command_query.clear();
                             cx.notify();
                         }))
                         .child(
