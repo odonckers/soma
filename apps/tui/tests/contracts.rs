@@ -1154,3 +1154,65 @@ fn vex_second_pass_regressions_all_fixed() {
         Some(ModalOverlay::CommentCompose { text, .. }) if text == "reply to issue"
     ));
 }
+
+#[test]
+fn pass9_workspace_epoch_guard_and_quit_flush() {
+    // 1. Late untagged SomadSnapshot::Workspace after VisibilityRevoked is rejected.
+    let (mut app, ..) = seeded_app();
+    let workspace = app.workspaces[0].clone();
+    let mut projects = app.projects.clone();
+    projects[0].name = "PriorProject".to_owned();
+    let cmds = handle_key(&mut app, key(KeyCode::Char('R')));
+    assert!(matches!(
+        cmds.as_slice(),
+        [BackendCmd::RefreshAll { epoch: 0 }]
+    ));
+    app.apply_resync(ResyncReason::VisibilityRevoked, None);
+    assert!(app.workspaces.is_empty() && app.projects.is_empty());
+    apply_backend_msg(
+        &mut app,
+        BackendMsg::Snapshot(SomadSnapshot::Workspace {
+            workspace: workspace.clone(),
+            projects: projects.clone(),
+        }),
+    );
+    assert!(app.workspaces.is_empty() && app.projects.is_empty());
+
+    // 2. Late epoch-tagged WorkspaceListed is rejected even after a second R.
+    let cmds2 = handle_key(&mut app, key(KeyCode::Char('R')));
+    assert!(matches!(
+        cmds2.as_slice(),
+        [BackendCmd::RefreshAll { epoch: 1 }]
+    ));
+    apply_backend_msg(
+        &mut app,
+        BackendMsg::WorkspaceListed {
+            epoch: 0,
+            workspace: workspace.clone(),
+            projects: projects.clone(),
+        },
+    );
+    assert!(app.workspaces.is_empty() && app.projects.is_empty());
+    apply_backend_msg(
+        &mut app,
+        BackendMsg::WorkspaceListed {
+            epoch: 1,
+            workspace,
+            projects,
+        },
+    );
+    assert_eq!(app.workspaces.len(), 1);
+    assert_eq!(app.projects.len(), 1);
+
+    // 3. Quitting with Ctrl-C or q while an inbox archive undo is pending flushes it
+    //    and records pending_archive_ids so exit waits for the ack.
+    let (mut app, ..) = seeded_app();
+    assert!(handle_key(&mut app, key(KeyCode::Char('e'))).is_empty());
+    let quit_cmds = handle_key(&mut app, ctrl('c'));
+    assert!(!app.running);
+    assert!(matches!(
+        quit_cmds.as_slice(),
+        [BackendCmd::ApplyInboxMutation { .. }]
+    ));
+    assert_eq!(app.pending_archive_ids.len(), 1);
+}

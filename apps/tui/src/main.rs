@@ -7,7 +7,7 @@ use tokio::sync::mpsc;
 
 use soma_tui::apply_backend_msg;
 use soma_tui::cli::Cli;
-use soma_tui::client::{BackendMsg, spawn_backend};
+use soma_tui::client::{BackendCmd, BackendMsg, spawn_backend};
 use soma_tui::input::{handle_key, handle_paste};
 use soma_tui::render::render;
 use soma_tui::state::App;
@@ -53,9 +53,47 @@ fn main() -> io::Result<()> {
         );
 
         let res = run_loop(&mut guard, &mut app, theme, &cmd_tx, &mut msg_rx);
+        if res.is_ok() {
+            flush_pending_archives_on_exit(&mut app, &cmd_tx, &mut msg_rx).await;
+        }
         let _ = guard.restore();
+        if let Some((ref text, true)) = app.status_banner
+            && text.starts_with("Inbox update failed:")
+        {
+            eprintln!("{APP_NAME}: {text}");
+        } else if !app.pending_archive_ids.is_empty() {
+            eprintln!("{APP_NAME}: timed out waiting for pending archive confirmation");
+        }
         res
     })
+}
+
+async fn flush_pending_archives_on_exit(
+    app: &mut App,
+    cmd_tx: &mpsc::UnboundedSender<BackendCmd>,
+    msg_rx: &mut mpsc::UnboundedReceiver<BackendMsg>,
+) {
+    if let Some(cmd) = app.force_flush_pending_archive() {
+        let _ = cmd_tx.send(cmd);
+    }
+    if app.pending_archive_ids.is_empty() {
+        return;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !app.pending_archive_ids.is_empty() {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        match tokio::time::timeout(deadline - now, msg_rx.recv()).await {
+            Ok(Some(msg)) => {
+                for follow in apply_backend_msg(app, msg) {
+                    let _ = cmd_tx.send(follow);
+                }
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
 }
 
 fn run_loop(

@@ -61,7 +61,26 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
             app.purge_cached_content(&reason);
         }
         BackendMsg::Snapshot(snap) => {
+            // Reject late untagged workspace snapshots arriving after revocation
+            // when no refresh is authorized for the current reset epoch.
+            if matches!(snap, synapse::somad::SomadSnapshot::Workspace { .. })
+                && app.pending_refresh_epoch != Some(app.reset_epoch)
+            {
+                return Vec::new();
+            }
             app.apply_snapshot(snap);
+        }
+        BackendMsg::WorkspaceListed {
+            epoch,
+            workspace,
+            projects,
+        } => {
+            if epoch == app.reset_epoch {
+                app.apply_snapshot(synapse::somad::SomadSnapshot::Workspace {
+                    workspace,
+                    projects,
+                });
+            }
         }
         BackendMsg::SessionsListed { epoch, sessions } => {
             // Discard stale session list replies from a prior reset epoch (even after a second R).

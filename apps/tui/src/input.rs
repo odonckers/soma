@@ -1530,7 +1530,7 @@ fn apply_palette_action(app: &mut App, action: &PaletteAction) -> Vec<BackendCmd
         }
         PaletteAction::Quit => {
             app.running = false;
-            Vec::new()
+            app.force_flush_pending_archive().into_iter().collect()
         }
     }
 }

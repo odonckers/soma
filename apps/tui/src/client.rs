@@ -1,6 +1,8 @@
 //! Async `soma-client` bridge feeding live Synapse events and RPC results into `App`.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use soma_client::{
     ClientError, ConnectionEvent, HostConnection, HostEndpoint, SubscriptionHandle, new_command_id,
@@ -14,8 +16,9 @@ use synapse::ids::{
 use synapse::replay::ResyncReason;
 use synapse::somad::{
     ApprovalDecision, ApprovalRecord, GatewayDocSummary, HandoffDirection, InboxItem,
-    InboxMutation, IssueComment, IssuePriority, IssueRecord, PeerHandoffRecord, SomadEvent,
-    SomadSnapshot, SomadSubscriptionTarget, TransitionPreview, TurnDeltaFrame,
+    InboxMutation, IssueComment, IssuePriority, IssueRecord, PeerHandoffRecord, ProjectRecord,
+    SomadEvent, SomadSnapshot, SomadSubscriptionTarget, TransitionPreview, TurnDeltaFrame,
+    WorkspaceRecord,
 };
 use tokio::sync::mpsc;
 
@@ -128,6 +131,13 @@ pub enum BackendMsg {
         reason: String,
     },
     Snapshot(SomadSnapshot),
+    /// Workspace/project list result tagged with request epoch so stale refreshes
+    /// cannot repopulate revoked workspace data.
+    WorkspaceListed {
+        epoch: u64,
+        workspace: WorkspaceRecord,
+        projects: Vec<ProjectRecord>,
+    },
     /// Session list metadata update (does NOT wipe cached thread history, #5).
     SessionsListed {
         epoch: u64,
@@ -237,9 +247,11 @@ pub fn spawn_backend(
         }
 
         // Forward live connection events to the UI loop.
+        let reset_epoch = Arc::new(AtomicU64::new(0));
         let mut events = conn.subscribe_events();
         let evt_tx = tx.clone();
         let conn_for_credits = conn.clone();
+        let evt_epoch = Arc::clone(&reset_epoch);
         let forward_task = tokio::spawn(async move {
             loop {
                 match events.recv().await {
@@ -271,6 +283,7 @@ pub fn spawn_backend(
                         previous_host_id,
                         new_host_id,
                     }) => {
+                        evt_epoch.fetch_add(1, Ordering::AcqRel);
                         let _ = evt_tx.send(BackendMsg::StateReset {
                             reason: format!(
                                 "Server identity changed ({previous_host_id} -> {new_host_id}); cached state cleared"
@@ -294,6 +307,9 @@ pub fn spawn_backend(
                     Ok(ConnectionEvent::Resync {
                         reason, high_water, ..
                     }) => {
+                        if reason == ResyncReason::VisibilityRevoked {
+                            evt_epoch.fetch_add(1, Ordering::AcqRel);
+                        }
                         let _ = evt_tx.send(BackendMsg::Resync { reason, high_water });
                     }
                     Ok(ConnectionEvent::SubscriptionError { error, .. }) => {
@@ -323,12 +339,13 @@ pub fn spawn_backend(
             &tx,
             preferred_workspace.as_deref(),
             0,
+            &reset_epoch,
             &mut active_subs,
         )
         .await;
 
         while let Some(cmd) = cmd_rx.recv().await {
-            handle_cmd(&conn, &tx, cmd, &mut active_subs).await;
+            handle_cmd(&conn, &tx, cmd, &reset_epoch, &mut active_subs).await;
         }
 
         forward_task.abort();
@@ -361,13 +378,18 @@ async fn replace_sub(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 async fn bootstrap_initial(
     conn: &HostConnection,
     tx: &mpsc::UnboundedSender<BackendMsg>,
     preferred_ws: Option<&str>,
     epoch: u64,
+    reset_epoch: &AtomicU64,
     subs: &mut ActiveSubs,
 ) {
+    if reset_epoch.load(Ordering::Acquire) != epoch {
+        return;
+    }
     let _ = conn
         .subscribe(SomadSubscriptionTarget::Directory, None, 0)
         .await;
@@ -388,6 +410,9 @@ async fn bootstrap_initial(
             return;
         }
     };
+    if reset_epoch.load(Ordering::Acquire) != epoch {
+        return;
+    }
 
     let selected_ws = preferred_ws
         .and_then(|pref| {
@@ -419,10 +444,14 @@ async fn bootstrap_initial(
             .await;
 
         if let Ok(projects) = conn.list_projects(ws_id).await {
-            let _ = tx.send(BackendMsg::Snapshot(SomadSnapshot::Workspace {
+            if reset_epoch.load(Ordering::Acquire) != epoch {
+                return;
+            }
+            let _ = tx.send(BackendMsg::WorkspaceListed {
+                epoch,
                 workspace: ws.clone(),
                 projects: projects.clone(),
-            }));
+            });
             if let Some(proj) = projects.first() {
                 let _ = replace_sub(
                     conn,
@@ -437,6 +466,9 @@ async fn bootstrap_initial(
         }
 
         if let Ok(sessions) = conn.list_sessions(Some(ws_id), 50).await {
+            if reset_epoch.load(Ordering::Acquire) != epoch {
+                return;
+            }
             // Send metadata only with request epoch so stale refreshes never leak after reset.
             let _ = tx.send(BackendMsg::SessionsListed {
                 epoch,
@@ -457,6 +489,9 @@ async fn bootstrap_initial(
             }
         }
 
+        if reset_epoch.load(Ordering::Acquire) != epoch {
+            return;
+        }
         load_docs(conn, tx, Some(ws_id)).await;
     }
 }
@@ -466,14 +501,16 @@ async fn handle_cmd(
     conn: &HostConnection,
     tx: &mpsc::UnboundedSender<BackendMsg>,
     cmd: BackendCmd,
+    reset_epoch: &AtomicU64,
     subs: &mut ActiveSubs,
 ) {
     match cmd {
         BackendCmd::RefreshAll { epoch } => {
-            bootstrap_initial(conn, tx, None, epoch, subs).await;
+            bootstrap_initial(conn, tx, None, epoch, reset_epoch, subs).await;
         }
         BackendCmd::Reconnect => {
-            bootstrap_initial(conn, tx, None, 0, subs).await;
+            let epoch = reset_epoch.load(Ordering::Acquire);
+            bootstrap_initial(conn, tx, None, epoch, reset_epoch, subs).await;
         }
         BackendCmd::SelectWorkspace { workspace_id } => {
             let _ = replace_sub(
