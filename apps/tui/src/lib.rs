@@ -1,0 +1,215 @@
+//! Keyboard-first Ratatui terminal client for Soma over `soma-client` / Synapse.
+
+pub mod cli;
+pub mod client;
+pub mod input;
+pub mod render;
+pub mod state;
+pub mod terminal;
+pub mod theme;
+
+use client::{ApprovalSendOutcome, BackendCmd, BackendMsg, ChatSendOutcome};
+use state::{App, ConnBadge, DeliveryState, ModalOverlay};
+
+/// Applies a single [`BackendMsg`] into [`App`], returning any follow-up commands.
+#[allow(clippy::too_many_lines)]
+pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
+    match msg {
+        BackendMsg::Connected {
+            host_name,
+            host_id,
+            principal,
+            role,
+            capabilities,
+        } => {
+            app.conn = ConnBadge::Connected {
+                host_name,
+                host_id,
+                principal,
+                role,
+            };
+            app.negotiated_capabilities = capabilities;
+            app.status_banner = None;
+        }
+        BackendMsg::Reconnecting {
+            attempt,
+            last_error,
+        } => {
+            app.conn = ConnBadge::Reconnecting {
+                attempt,
+                last_error: last_error.clone(),
+            };
+            app.set_banner(
+                format!("Reconnecting (attempt {attempt}): {last_error}"),
+                false,
+            );
+        }
+        BackendMsg::Denied { reason } => {
+            app.conn = ConnBadge::Denied {
+                reason: reason.clone(),
+            };
+            app.set_banner(format!("Denied: {reason}"), true);
+        }
+        BackendMsg::Offline { reason } => {
+            app.conn = ConnBadge::Offline {
+                reason: reason.clone(),
+            };
+            app.set_banner(format!("Offline: {reason}"), true);
+        }
+        BackendMsg::StateReset { reason } => {
+            app.purge_cached_content(&reason);
+        }
+        BackendMsg::Snapshot(snap) => {
+            app.apply_snapshot(snap);
+        }
+        BackendMsg::Event { sequence, event } => {
+            app.apply_event(sequence, event);
+        }
+        BackendMsg::TurnDelta(delta) => {
+            app.apply_turn_delta(&delta);
+        }
+        BackendMsg::Resync { reason, high_water } => {
+            app.apply_resync(reason, high_water);
+        }
+        BackendMsg::TransitionPreview(preview) => {
+            if let Some(ModalOverlay::Move(m)) = &mut app.modal
+                && m.issue_id == preview.issue_id
+            {
+                m.preview = Some(preview);
+                m.loading_preview = false;
+            }
+        }
+        BackendMsg::TransitionDone(Ok(issue)) => {
+            let key = issue.key.as_str().to_owned();
+            let status = issue.status.clone();
+            app.issues.insert(issue.issue_id, issue);
+            app.set_banner(format!("Moved {key} -> {status}"), false);
+        }
+        BackendMsg::TransitionDone(Err(err)) => {
+            app.set_banner(format!("Move failed: {err}"), true);
+        }
+        BackendMsg::CreateIssueDone(Ok(issue)) => {
+            let key = issue.key.as_str().to_owned();
+            app.selected_issue_id = Some(issue.issue_id);
+            app.issues.insert(issue.issue_id, issue);
+            app.set_banner(format!("Created {key}"), false);
+        }
+        BackendMsg::CreateIssueDone(Err(err)) => {
+            app.set_banner(format!("Create failed: {err}"), true);
+        }
+        BackendMsg::CommentDone(Ok(comment)) => {
+            let list = app.comments_by_issue.entry(comment.issue_id).or_default();
+            if !list.iter().any(|c| c.comment_id == comment.comment_id) {
+                list.push(comment);
+            }
+            app.set_banner("Comment posted", false);
+        }
+        BackendMsg::CommentDone(Err(err)) => {
+            app.set_banner(format!("Comment failed: {err}"), true);
+        }
+        BackendMsg::HandoffDone(Ok(handoff)) => {
+            app.handoffs.insert(handoff.handoff_id, handoff);
+            app.set_banner("Peer handoff updated", false);
+        }
+        BackendMsg::HandoffDone(Err(err)) => {
+            app.set_banner(format!("Handoff failed: {err}"), true);
+        }
+        BackendMsg::InboxMutationDone(Ok(item)) => {
+            app.inbox.insert(item.issue_id, item);
+        }
+        BackendMsg::InboxMutationDone(Err(err)) => {
+            app.set_banner(format!("Inbox update failed: {err}"), true);
+        }
+        BackendMsg::ChatResult {
+            key,
+            command_id,
+            text,
+            result,
+        } => match result {
+            ChatSendOutcome::Accepted { turn_id, sequence } => {
+                // Clear draft only if unchanged since send.
+                if app.drafts.get(&key).is_some_and(|d| d == &text) {
+                    app.drafts.remove(&key);
+                }
+                app.deliveries
+                    .insert(key, DeliveryState::Delivered { turn_id, sequence });
+                app.set_banner("Message delivered", false);
+            }
+            ChatSendOutcome::Rejected(message) => {
+                app.deliveries.insert(
+                    key,
+                    DeliveryState::Rejected {
+                        message: message.clone(),
+                    },
+                );
+                app.set_banner(format!("Send rejected (draft preserved): {message}"), true);
+            }
+            ChatSendOutcome::Unknown(message) => {
+                app.deliveries.insert(
+                    key,
+                    DeliveryState::Unknown {
+                        command_id,
+                        text,
+                        message: message.clone(),
+                    },
+                );
+                app.set_banner(
+                    format!("Unknown delivery (draft preserved): {message}"),
+                    true,
+                );
+            }
+        },
+        BackendMsg::ApprovalResult {
+            approval_id,
+            outcome,
+        } => match outcome {
+            ApprovalSendOutcome::Decided(record) => {
+                app.approvals.insert(approval_id, record);
+                app.approval_locks.remove(&approval_id);
+                app.set_banner("Approval decision recorded", false);
+            }
+            ApprovalSendOutcome::Rejected(msg) => {
+                app.approval_locks.remove(&approval_id);
+                app.set_banner(format!("Approval rejected: {msg}"), true);
+                return vec![BackendCmd::RefreshApproval { approval_id }];
+            }
+            ApprovalSendOutcome::Unknown(msg) => {
+                if let Some(lock) = app.approval_locks.get_mut(&approval_id) {
+                    lock.in_flight = false;
+                    lock.unknown_outcome = true;
+                    lock.message = Some(msg.clone());
+                }
+                app.set_banner(msg, true);
+                return vec![BackendCmd::RefreshApproval { approval_id }];
+            }
+        },
+        BackendMsg::ApprovalRefreshed {
+            approval_id,
+            result: Ok(record),
+        } => {
+            let decided = record.state != synapse::somad::ApprovalState::Pending;
+            app.approvals.insert(approval_id, record);
+            if decided {
+                app.approval_locks.remove(&approval_id);
+            }
+        }
+        BackendMsg::ApprovalRefreshed {
+            result: Err(err), ..
+        } => {
+            app.set_banner(format!("Refresh approval failed: {err}"), true);
+        }
+        BackendMsg::DocsLoaded {
+            mounts,
+            docs,
+            unavailable,
+        } => {
+            app.doc_mounts = mounts;
+            app.docs = docs;
+            app.docs_unavailable = unavailable;
+        }
+        BackendMsg::Error(err) => {
+            app.set_banner(err, true);
+        }
+    }
+    Vec::new()
+}

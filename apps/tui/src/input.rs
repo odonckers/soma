@@ -1,0 +1,1345 @@
+//! Keyboard and paste input handling with strict precedence (§5.1):
+//! Modal > Compose / Editor > Filter > Focused Pane > Global.
+
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use synapse::somad::{
+    ApprovalDecision, ApprovalState, HandoffDirection, InboxMutation, IssuePriority,
+};
+
+use crate::client::{BackendCmd, fresh_cmd_id};
+use crate::state::{
+    App, ApprovalFocus, ApprovalLock, ConfirmFocus, CreateIssueModal, DeliveryState, FocusPane,
+    HandoffModal, InboxTab, InboxUndo, InspectorView, IssuesLayout, MainView, ModalOverlay,
+    NavItem, PaletteAction, TransitionModal, ViewsFilter,
+};
+
+/// Handles a single terminal key event, returning any backend commands to dispatch.
+#[allow(clippy::too_many_lines)]
+pub fn handle_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
+    // Ctrl-C always exits cleanly.
+    if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c' | 'C'))
+    {
+        app.running = false;
+        return Vec::new();
+    }
+
+    // 1. Modal overlay has highest precedence.
+    if app.modal.is_some() {
+        return handle_modal_key(app, key);
+    }
+
+    // 2. Active composer (multi-line editor: Return=newline, Ctrl-G=send, Esc=exit).
+    if app.compose_active {
+        return handle_compose_key(app, key);
+    }
+
+    // 3. Active filter input.
+    if app.filter_active {
+        return handle_filter_key(app, key);
+    }
+
+    // 4. Approval review screen (strictly neutral & repeat-safe).
+    if app.approval_review.is_some() {
+        return handle_approval_review_key(app, key);
+    }
+
+    // Ignore release events in browse mode.
+    if key.kind == KeyEventKind::Release {
+        return Vec::new();
+    }
+
+    // Global keys valid in browse mode.
+    match key.code {
+        KeyCode::Char('q') => {
+            app.running = false;
+            return Vec::new();
+        }
+        KeyCode::Char(':') => {
+            app.modal = Some(ModalOverlay::Palette {
+                query: String::new(),
+                cursor: 0,
+                invoking_focus: app.focus,
+            });
+            return Vec::new();
+        }
+        KeyCode::Char('?') => {
+            app.modal = Some(ModalOverlay::Help);
+            return Vec::new();
+        }
+        KeyCode::Char('g') => {
+            app.modal = Some(ModalOverlay::GoChord);
+            return Vec::new();
+        }
+        KeyCode::Char('i') => {
+            app.inspector_open = !app.inspector_open;
+            if !app.inspector_open && app.focus == FocusPane::Inspector {
+                app.focus = FocusPane::Main;
+            }
+            return Vec::new();
+        }
+        KeyCode::Tab => {
+            app.focus = match app.focus {
+                FocusPane::Sidebar => FocusPane::Main,
+                FocusPane::Main => {
+                    if app.inspector_open {
+                        FocusPane::Inspector
+                    } else {
+                        FocusPane::Sidebar
+                    }
+                }
+                FocusPane::Inspector => FocusPane::Sidebar,
+            };
+            return Vec::new();
+        }
+        KeyCode::BackTab => {
+            app.focus = match app.focus {
+                FocusPane::Sidebar => {
+                    if app.inspector_open {
+                        FocusPane::Inspector
+                    } else {
+                        FocusPane::Main
+                    }
+                }
+                FocusPane::Main => FocusPane::Sidebar,
+                FocusPane::Inspector => FocusPane::Main,
+            };
+            return Vec::new();
+        }
+        KeyCode::Esc => {
+            return handle_browse_esc(app);
+        }
+        KeyCode::Char('/') => {
+            app.filter_active = true;
+            return Vec::new();
+        }
+        KeyCode::Char('c') => {
+            if let Some(proj) = app.active_project() {
+                app.modal = Some(ModalOverlay::CreateIssue(CreateIssueModal {
+                    project_id: proj.project_id,
+                    title: String::new(),
+                    description: String::new(),
+                    priority: IssuePriority::Medium,
+                    parent_id: None,
+                    stage: None,
+                    active_field: 0,
+                    error: None,
+                }));
+            } else {
+                app.set_banner("No active project for issue creation", true);
+            }
+            return Vec::new();
+        }
+        KeyCode::Char('R') => {
+            return vec![BackendCmd::RefreshAll];
+        }
+        _ => {}
+    }
+
+    // Pane-scoped navigation and actions.
+    match app.focus {
+        FocusPane::Sidebar => handle_sidebar_key(app, key),
+        FocusPane::Inspector => handle_inspector_key(app, key),
+        FocusPane::Main => handle_main_key(app, key),
+    }
+}
+
+/// Inserts bracketed paste text inertly without triggering shortcuts or Send (§5.3).
+pub fn handle_paste(app: &mut App, text: &str) {
+    let cleaned = text.replace("\r\n", "\n").replace('\r', "\n");
+    if let Some(modal) = &mut app.modal {
+        match modal {
+            ModalOverlay::Palette { query, cursor, .. } => {
+                query.push_str(&cleaned.replace('\n', " "));
+                *cursor = 0;
+            }
+            ModalOverlay::CommentCompose { text: buf, .. } => {
+                buf.push_str(&cleaned);
+            }
+            ModalOverlay::CreateIssue(m) => {
+                if m.active_field == 0 {
+                    m.title.push_str(&cleaned.replace('\n', " "));
+                } else if m.active_field == 1 {
+                    m.description.push_str(&cleaned);
+                }
+            }
+            ModalOverlay::CreateHandoff(m) => {
+                if m.active_field == 0 {
+                    m.to_address.push_str(&cleaned.replace('\n', " "));
+                }
+            }
+            ModalOverlay::Help | ModalOverlay::Move(_) | ModalOverlay::GoChord => {}
+        }
+        return;
+    }
+    if app.compose_active {
+        app.insert_draft_text(&cleaned);
+        return;
+    }
+    if app.filter_active {
+        app.filter_query.push_str(&cleaned.replace('\n', " "));
+    }
+}
+
+fn handle_browse_esc(app: &mut App) -> Vec<BackendCmd> {
+    if !app.filter_query.is_empty() {
+        app.filter_query.clear();
+        return Vec::new();
+    }
+    if app.pop_nav_snapshot() {
+        return Vec::new();
+    }
+    if matches!(
+        app.inspector,
+        InspectorView::IssueDetail { .. } | InspectorView::RunLog { .. }
+    ) {
+        app.inspector = InspectorView::IssuesCompanion;
+        return Vec::new();
+    }
+    Vec::new()
+}
+
+fn handle_sidebar_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
+    match key.code {
+        KeyCode::Up | KeyCode::Char('k') => {
+            app.sidebar_cursor = app.sidebar_cursor.saturating_sub(1);
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            if app.sidebar_cursor + 1 < NavItem::ALL.len() {
+                app.sidebar_cursor += 1;
+            }
+        }
+        KeyCode::Enter => {
+            let item = NavItem::ALL[app.sidebar_cursor];
+            return activate_nav_item(app, item);
+        }
+        _ => {}
+    }
+    Vec::new()
+}
+
+fn activate_nav_item(app: &mut App, item: NavItem) -> Vec<BackendCmd> {
+    app.focus = FocusPane::Main;
+    match item {
+        NavItem::Inbox => {
+            app.main_view = MainView::Inbox;
+        }
+        NavItem::Approvals => {
+            app.main_view = MainView::Approvals;
+        }
+        NavItem::Chat => {
+            app.main_view = MainView::Chat;
+        }
+        NavItem::Docs => {
+            app.main_view = MainView::Docs;
+            return vec![BackendCmd::LoadDocs {
+                workspace_id: app.active_workspace_id,
+            }];
+        }
+        NavItem::Views => {
+            app.main_view = MainView::Views;
+        }
+        NavItem::PinnedProjects => {
+            app.main_view = MainView::ProjectChat;
+            app.inspector = InspectorView::IssuesCompanion;
+            app.inspector_open = true;
+            if let Some(pid) = app.active_project_id {
+                return vec![BackendCmd::SelectProject { project_id: pid }];
+            }
+        }
+        NavItem::AllProjects => {
+            app.main_view = MainView::Projects;
+        }
+        NavItem::AgentsSquads => {
+            app.main_view = MainView::AgentsSquads;
+        }
+        NavItem::Autopilot => {
+            app.main_view = MainView::Autopilot;
+        }
+        NavItem::Settings => {
+            app.main_view = MainView::Settings;
+        }
+    }
+    Vec::new()
+}
+
+fn handle_main_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
+    match app.main_view {
+        MainView::Inbox => handle_inbox_key(app, key),
+        MainView::Approvals => handle_approvals_list_key(app, key),
+        MainView::ProjectChat | MainView::Chat => handle_chat_key(app, key),
+        MainView::FocusedIssues | MainView::Views => handle_issues_key(app, key, false),
+        MainView::Projects => handle_projects_key(app, key),
+        MainView::Docs => handle_docs_key(app, key),
+        MainView::AgentsSquads => {
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    app.agents_cursor = app.agents_cursor.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j')
+                    if app.agents_cursor + 1 < app.bots.len() + app.squads.len() =>
+                {
+                    app.agents_cursor += 1;
+                }
+                _ => {}
+            }
+            Vec::new()
+        }
+        MainView::Autopilot => {
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    app.autopilot_cursor = app.autopilot_cursor.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j')
+                    if app.autopilot_cursor + 1 < app.autopilots.len() =>
+                {
+                    app.autopilot_cursor += 1;
+                }
+                _ => {}
+            }
+            Vec::new()
+        }
+        MainView::Settings => Vec::new(),
+    }
+}
+
+fn handle_inspector_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
+    match app.inspector.clone() {
+        InspectorView::IssuesCompanion => handle_issues_key(app, key, true),
+        InspectorView::OverviewCompanion => {
+            if key.code == KeyCode::Char('v') {
+                app.inspector = InspectorView::IssuesCompanion;
+            }
+            Vec::new()
+        }
+        InspectorView::IssueDetail { issue_id, .. } => handle_issue_detail_key(app, key, issue_id),
+        InspectorView::RunLog { run_id, .. } => handle_run_log_key(app, key, run_id),
+        InspectorView::ApprovalReview { .. } => handle_approval_review_key(app, key),
+    }
+}
+
+fn handle_inbox_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
+    let items: Vec<_> = app.filtered_inbox_items().into_iter().cloned().collect();
+    match key.code {
+        KeyCode::Up | KeyCode::Char('k') => {
+            app.inbox_cursor = app.inbox_cursor.saturating_sub(1);
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            if app.inbox_cursor + 1 < items.len() {
+                app.inbox_cursor += 1;
+            }
+        }
+        KeyCode::Left | KeyCode::Char('h')
+            if key.modifiers.is_empty() && key.code == KeyCode::Left =>
+        {
+            let idx = InboxTab::ALL
+                .iter()
+                .position(|t| *t == app.inbox_tab)
+                .unwrap_or(0);
+            app.inbox_tab = InboxTab::ALL[idx.saturating_sub(1)];
+            app.inbox_cursor = 0;
+        }
+        KeyCode::Right => {
+            let idx = InboxTab::ALL
+                .iter()
+                .position(|t| *t == app.inbox_tab)
+                .unwrap_or(0);
+            app.inbox_tab = InboxTab::ALL[(idx + 1).min(InboxTab::ALL.len() - 1)];
+            app.inbox_cursor = 0;
+        }
+        KeyCode::Enter => {
+            if let Some(item) = items.get(app.inbox_cursor) {
+                app.push_nav_snapshot();
+                app.inspector = InspectorView::IssueDetail {
+                    issue_id: item.issue_id,
+                    from_companion: false,
+                };
+                app.inspector_open = true;
+                app.focus = FocusPane::Inspector;
+                app.record_recency(item.issue_id.to_string());
+                return vec![BackendCmd::SelectIssue {
+                    issue_id: item.issue_id,
+                }];
+            }
+        }
+        KeyCode::Char('u') => {
+            if let Some(item) = items.get(app.inbox_cursor) {
+                let mutation = if item.unread {
+                    InboxMutation::MarkRead {
+                        issue_id: item.issue_id,
+                        through_sequence: item.latest_sequence,
+                    }
+                } else {
+                    InboxMutation::MarkUnread {
+                        issue_id: item.issue_id,
+                    }
+                };
+                return vec![BackendCmd::ApplyInboxMutation {
+                    command_id: fresh_cmd_id(),
+                    mutation,
+                }];
+            }
+        }
+        KeyCode::Char('e' | 'd') => {
+            if let Some(item) = items.get(app.inbox_cursor) {
+                app.inbox_undo = Some(InboxUndo {
+                    issue_id: item.issue_id,
+                    previous: item.clone(),
+                    at: Instant::now(),
+                });
+                return vec![BackendCmd::ApplyInboxMutation {
+                    command_id: fresh_cmd_id(),
+                    mutation: InboxMutation::Archive {
+                        issue_id: item.issue_id,
+                    },
+                }];
+            }
+        }
+        KeyCode::Char('z') => {
+            if let Some(undo) = app.inbox_undo.take()
+                && undo.at.elapsed() <= Duration::from_secs(10)
+            {
+                app.inbox.insert(undo.issue_id, undo.previous);
+                app.set_banner("Restored inbox item", false);
+            }
+        }
+        _ => {}
+    }
+    Vec::new()
+}
+
+fn handle_approvals_list_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
+    let list: Vec<_> = app.approvals.values().cloned().collect();
+    match key.code {
+        KeyCode::Up | KeyCode::Char('k') => {
+            app.approval_cursor = app.approval_cursor.saturating_sub(1);
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            if app.approval_cursor + 1 < list.len() {
+                app.approval_cursor += 1;
+            }
+        }
+        KeyCode::Enter => {
+            if let Some(a) = list.get(app.approval_cursor) {
+                app.push_nav_snapshot();
+                app.open_approval_review(a.approval_id);
+                return vec![BackendCmd::RefreshApproval {
+                    approval_id: a.approval_id,
+                }];
+            }
+        }
+        _ => {}
+    }
+    Vec::new()
+}
+
+#[allow(clippy::too_many_lines)]
+fn handle_approval_review_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
+    let Some(review) = app.approval_review.clone() else {
+        return Vec::new();
+    };
+    if key.kind == KeyEventKind::Release {
+        return Vec::new();
+    }
+
+    // Esc handling (§8.2):
+    // - Before submit: defers without deciding, returns focus untouched.
+    // - After submit (in flight): hides sheet while KEEPING approval_locks intact!
+    if key.code == KeyCode::Esc {
+        app.approval_review = None;
+        app.pop_nav_snapshot();
+        return Vec::new();
+    }
+
+    // Two-step confirmation dialog (Back focused first; ignore key-repeat!).
+    if let Some((decision, cfocus)) = review.confirm {
+        match key.code {
+            KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Tab
+            | KeyCode::BackTab
+            | KeyCode::Char('h' | 'l') => {
+                if let Some(r) = &mut app.approval_review {
+                    let next = if cfocus == ConfirmFocus::Back {
+                        ConfirmFocus::Confirm
+                    } else {
+                        ConfirmFocus::Back
+                    };
+                    r.confirm = Some((decision, next));
+                }
+            }
+            KeyCode::Enter => {
+                // Held Enter / repeat NEVER activates Confirm (§8.2 & §10.3).
+                if key.kind == KeyEventKind::Repeat {
+                    return Vec::new();
+                }
+                if cfocus == ConfirmFocus::Back {
+                    if let Some(r) = &mut app.approval_review {
+                        r.confirm = None;
+                    }
+                    return Vec::new();
+                }
+                // Revalidate host, identity, scope, revision, expiry, and viewport size.
+                match app.revalidate_approval(&review) {
+                    Ok(current) => {
+                        let cmd_id = fresh_cmd_id();
+                        app.approval_locks.insert(
+                            current.approval_id,
+                            ApprovalLock {
+                                command_id: cmd_id,
+                                decision,
+                                base_revision: current.revision,
+                                in_flight: true,
+                                unknown_outcome: false,
+                                message: Some("Submitting decision…".to_owned()),
+                            },
+                        );
+                        if let Some(r) = &mut app.approval_review {
+                            r.confirm = None;
+                        }
+                        return vec![BackendCmd::DecideApproval {
+                            command_id: cmd_id,
+                            approval_id: current.approval_id,
+                            base_revision: current.revision,
+                            decision,
+                        }];
+                    }
+                    Err(reason) => {
+                        if let Some(r) = &mut app.approval_review {
+                            r.stale_reason = Some(reason.clone());
+                            r.confirm = None;
+                        }
+                        app.set_banner(reason, true);
+                    }
+                }
+            }
+            _ => {}
+        }
+        return Vec::new();
+    }
+
+    // Main review controls: Defer (neutral) / Approve / Deny.
+    let locked = app
+        .approval_locks
+        .get(&review.approval_id)
+        .is_some_and(|l| l.in_flight || l.unknown_outcome);
+    let expired_or_decided = app
+        .approvals
+        .get(&review.approval_id)
+        .is_none_or(|a| a.state != ApprovalState::Pending || App::is_approval_expired(a));
+
+    match key.code {
+        KeyCode::Left | KeyCode::Char('h') | KeyCode::BackTab => {
+            if let Some(r) = &mut app.approval_review {
+                r.focus = match r.focus {
+                    ApprovalFocus::Defer => ApprovalFocus::Deny,
+                    ApprovalFocus::Approve => ApprovalFocus::Defer,
+                    ApprovalFocus::Deny => ApprovalFocus::Approve,
+                };
+            }
+        }
+        KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
+            if let Some(r) = &mut app.approval_review {
+                r.focus = match r.focus {
+                    ApprovalFocus::Defer => ApprovalFocus::Approve,
+                    ApprovalFocus::Approve => ApprovalFocus::Deny,
+                    ApprovalFocus::Deny => ApprovalFocus::Defer,
+                };
+            }
+        }
+        KeyCode::Enter if key.kind != KeyEventKind::Repeat => match review.focus {
+            ApprovalFocus::Defer => {
+                app.approval_review = None;
+                app.pop_nav_snapshot();
+            }
+            ApprovalFocus::Approve | ApprovalFocus::Deny => {
+                if app.is_undersized() {
+                    app.set_banner("Resize >= 60x16 to confirm decision", true);
+                } else if locked {
+                    app.set_banner("Decision pending reconciliation", true);
+                } else if expired_or_decided {
+                    app.set_banner("Approval is expired or already decided", true);
+                } else {
+                    let decision = if review.focus == ApprovalFocus::Approve {
+                        ApprovalDecision::Approve
+                    } else {
+                        ApprovalDecision::Deny
+                    };
+                    if let Some(r) = &mut app.approval_review {
+                        r.confirm = Some((decision, ConfirmFocus::Back));
+                    }
+                }
+            }
+        },
+        _ => {}
+    }
+    Vec::new()
+}
+
+fn handle_chat_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
+    match key.code {
+        KeyCode::Char('e') => {
+            app.compose_active = true;
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            app.chat_scroll = app.chat_scroll.saturating_add(1);
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            app.chat_scroll = app.chat_scroll.saturating_sub(1);
+        }
+        KeyCode::Char('n') => {
+            // Cycle active session cleanly while preserving per-target drafts.
+            if !app.sessions.is_empty() {
+                let idx = app
+                    .active_thread_id
+                    .and_then(|tid| app.sessions.iter().position(|s| s.thread_id == tid))
+                    .unwrap_or(0);
+                let next = (idx + 1) % app.sessions.len();
+                let tid = app.sessions[next].thread_id;
+                app.active_thread_id = Some(tid);
+                return vec![BackendCmd::SelectThread { thread_id: tid }];
+            }
+        }
+        KeyCode::Char('o') => {
+            app.main_view = MainView::FocusedIssues;
+            app.focus = FocusPane::Main;
+        }
+        KeyCode::Char('r') => {
+            // Reconcile unknown delivery by fetching thread history.
+            if let Some(tid) = app.active_thread_id {
+                return vec![BackendCmd::SelectThread { thread_id: tid }];
+            }
+        }
+        _ => {}
+    }
+    Vec::new()
+}
+
+fn handle_compose_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
+    if key.kind == KeyEventKind::Release {
+        return Vec::new();
+    }
+    if key.code == KeyCode::Esc {
+        app.compose_active = false;
+        return Vec::new();
+    }
+    // Ctrl-G submits compose (§5.2 & §6.6).
+    if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('g' | 'G'))
+    {
+        return submit_current_chat_draft(app);
+    }
+    match key.code {
+        // Return ALWAYS inserts a newline in multi-line compose (§5.2).
+        KeyCode::Enter => {
+            app.insert_draft_text("\n");
+        }
+        KeyCode::Backspace => {
+            app.pop_draft_grapheme();
+        }
+        KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            let mut buf = [0u8; 4];
+            app.insert_draft_text(ch.encode_utf8(&mut buf));
+        }
+        _ => {}
+    }
+    Vec::new()
+}
+
+fn submit_current_chat_draft(app: &mut App) -> Vec<BackendCmd> {
+    let Some(key) = app.current_draft_key() else {
+        app.set_banner("No active session to send message", true);
+        return Vec::new();
+    };
+    let text = app.drafts.get(&key).cloned().unwrap_or_default();
+    if text.trim().is_empty() {
+        return Vec::new();
+    }
+    // Prevent blind resend when previous acknowledgement is unknown (§6.6).
+    if matches!(
+        app.deliveries.get(&key),
+        Some(DeliveryState::Sending { .. })
+    ) {
+        app.set_banner("Message already in flight", true);
+        return Vec::new();
+    }
+    if let Some(DeliveryState::Unknown { .. }) = app.deliveries.get(&key) {
+        app.set_banner(
+            "Previous delivery outcome unknown; reconcile (r) before resending",
+            true,
+        );
+        return Vec::new();
+    }
+    let cmd_id = fresh_cmd_id();
+    app.deliveries.insert(
+        key.clone(),
+        DeliveryState::Sending {
+            command_id: cmd_id,
+            text: text.clone(),
+        },
+    );
+    app.compose_active = false;
+    vec![BackendCmd::SendChat {
+        key: key.clone(),
+        command_id: cmd_id,
+        thread_id: key.thread_id,
+        text,
+    }]
+}
+
+fn handle_filter_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
+    if key.kind == KeyEventKind::Release {
+        return Vec::new();
+    }
+    match key.code {
+        KeyCode::Esc | KeyCode::Enter => {
+            app.filter_active = false;
+        }
+        KeyCode::Backspace => {
+            app.filter_query.pop();
+        }
+        KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            app.filter_query.push(ch);
+            app.issue_cursor = 0;
+            app.inbox_cursor = 0;
+        }
+        _ => {}
+    }
+    Vec::new()
+}
+
+fn handle_issues_key(app: &mut App, key: KeyEvent, in_companion: bool) -> Vec<BackendCmd> {
+    let list: Vec<_> = app.filtered_issues().into_iter().cloned().collect();
+    match key.code {
+        KeyCode::Char('v') => {
+            app.sync_selected_issue_from_cursor();
+            app.issues_layout = app.issues_layout.toggle();
+            app.restore_issue_cursor_from_selected();
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            app.issue_cursor = app.issue_cursor.saturating_sub(1);
+            app.sync_selected_issue_from_cursor();
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            if app.issue_cursor + 1 < list.len() {
+                app.issue_cursor += 1;
+                app.sync_selected_issue_from_cursor();
+            }
+        }
+        KeyCode::Left | KeyCode::Char('h') => {
+            if app.issues_layout == IssuesLayout::Board {
+                app.selected_lane = app.selected_lane.saturating_sub(1);
+            } else if app.main_view == MainView::Views {
+                let idx = ViewsFilter::ALL
+                    .iter()
+                    .position(|f| *f == app.views_filter)
+                    .unwrap_or(0);
+                app.views_filter = ViewsFilter::ALL[idx.saturating_sub(1)];
+            }
+        }
+        KeyCode::Right | KeyCode::Char('l') => {
+            if app.issues_layout == IssuesLayout::Board {
+                if let Some(pid) = app.active_project_id {
+                    let count = app.workflow_columns(pid).len();
+                    if app.selected_lane + 1 < count {
+                        app.selected_lane += 1;
+                    }
+                }
+            } else if app.main_view == MainView::Views {
+                let idx = ViewsFilter::ALL
+                    .iter()
+                    .position(|f| *f == app.views_filter)
+                    .unwrap_or(0);
+                app.views_filter = ViewsFilter::ALL[(idx + 1).min(ViewsFilter::ALL.len() - 1)];
+            }
+        }
+        KeyCode::Char('o') if in_companion => {
+            app.push_nav_snapshot();
+            app.main_view = MainView::FocusedIssues;
+            app.focus = FocusPane::Main;
+        }
+        KeyCode::Char('m') => {
+            if let Some(issue) = list.get(app.issue_cursor) {
+                let targets = app.workflow_columns(issue.project_id);
+                if targets.is_empty() {
+                    app.set_banner("No workflow columns configured", true);
+                    return Vec::new();
+                }
+                let first_status = targets[0].key.clone();
+                let iid = issue.issue_id;
+                app.modal = Some(ModalOverlay::Move(TransitionModal {
+                    issue_id: iid,
+                    base_revision: issue.revision,
+                    targets,
+                    cursor: 0,
+                    preview: None,
+                    loading_preview: true,
+                    focus_confirm: false,
+                    error: None,
+                }));
+                return vec![BackendCmd::PreviewTransition {
+                    issue_id: iid,
+                    to_status: first_status,
+                }];
+            }
+        }
+        KeyCode::Enter => {
+            if let Some(issue) = list.get(app.issue_cursor) {
+                let iid = issue.issue_id;
+                app.selected_issue_id = Some(iid);
+                app.push_nav_snapshot();
+                app.inspector = InspectorView::IssueDetail {
+                    issue_id: iid,
+                    from_companion: in_companion,
+                };
+                app.inspector_open = true;
+                app.focus = FocusPane::Inspector;
+                app.record_recency(iid.to_string());
+                return vec![BackendCmd::SelectIssue { issue_id: iid }];
+            }
+        }
+        _ => {}
+    }
+    Vec::new()
+}
+
+fn handle_issue_detail_key(
+    app: &mut App,
+    key: KeyEvent,
+    issue_id: synapse::ids::IssueId,
+) -> Vec<BackendCmd> {
+    match key.code {
+        KeyCode::Char('e') => {
+            app.modal = Some(ModalOverlay::CommentCompose {
+                issue_id,
+                parent_comment_id: None,
+                text: String::new(),
+                error: None,
+            });
+        }
+        KeyCode::Char('m') => {
+            if let Some(issue) = app.issues.get(&issue_id).cloned() {
+                let targets = app.workflow_columns(issue.project_id);
+                if let Some(first) = targets.first().cloned() {
+                    app.modal = Some(ModalOverlay::Move(TransitionModal {
+                        issue_id,
+                        base_revision: issue.revision,
+                        targets,
+                        cursor: 0,
+                        preview: None,
+                        loading_preview: true,
+                        focus_confirm: false,
+                        error: None,
+                    }));
+                    return vec![BackendCmd::PreviewTransition {
+                        issue_id,
+                        to_status: first.key,
+                    }];
+                }
+            }
+        }
+        KeyCode::Char('l') => {
+            if let Some(run) = app
+                .runs_by_issue
+                .get(&issue_id)
+                .and_then(|m| m.values().last())
+            {
+                let rid = run.run_id;
+                let from_companion = matches!(
+                    app.inspector,
+                    InspectorView::IssueDetail {
+                        from_companion: true,
+                        ..
+                    }
+                );
+                app.push_nav_snapshot();
+                app.inspector = InspectorView::RunLog {
+                    run_id: rid,
+                    issue_id,
+                    from_companion,
+                };
+                return vec![BackendCmd::SelectRunLog { run_id: rid }];
+            }
+        }
+        KeyCode::Char('p') => {
+            app.modal = Some(ModalOverlay::CreateHandoff(HandoffModal {
+                issue_id,
+                to_address: String::new(),
+                direction: HandoffDirection::CrossServer,
+                active_field: 0,
+                error: None,
+            }));
+        }
+        KeyCode::Char('a') => {
+            // Accept first pending peer handoff for this issue if authorized.
+            if let Some(handoff) = app
+                .handoffs
+                .values()
+                .find(|h| h.issue_id == issue_id && h.review_challenge_id.is_some())
+                .cloned()
+                && let Some(challenge_id) = handoff.review_challenge_id
+            {
+                return vec![BackendCmd::ReviewPeerHandoff {
+                    command_id: fresh_cmd_id(),
+                    handoff_id: handoff.handoff_id,
+                    challenge_id,
+                    accept: true,
+                }];
+            }
+        }
+        KeyCode::Esc => {
+            app.pop_nav_snapshot();
+        }
+        _ => {}
+    }
+    Vec::new()
+}
+
+fn handle_run_log_key(
+    app: &mut App,
+    key: KeyEvent,
+    run_id: synapse::ids::RunId,
+) -> Vec<BackendCmd> {
+    match key.code {
+        KeyCode::Up | KeyCode::Char('k') => {
+            if let Some(log) = app.run_logs.get_mut(&run_id) {
+                log.scroll_up(1);
+            }
+        }
+        KeyCode::PageUp => {
+            if let Some(log) = app.run_logs.get_mut(&run_id) {
+                log.scroll_up(10);
+            }
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            if let Some(log) = app.run_logs.get_mut(&run_id) {
+                log.scroll_down(1);
+            }
+        }
+        KeyCode::PageDown => {
+            if let Some(log) = app.run_logs.get_mut(&run_id) {
+                log.scroll_down(10);
+            }
+        }
+        KeyCode::Char('f') => {
+            if let Some(log) = app.run_logs.get_mut(&run_id) {
+                log.resume_follow();
+            }
+        }
+        KeyCode::Esc => {
+            app.pop_nav_snapshot();
+        }
+        _ => {}
+    }
+    Vec::new()
+}
+
+fn handle_projects_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
+    match key.code {
+        KeyCode::Up | KeyCode::Char('k') => {
+            app.projects_cursor = app.projects_cursor.saturating_sub(1);
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            if app.projects_cursor + 1 < app.projects.len() {
+                app.projects_cursor += 1;
+            }
+        }
+        KeyCode::Enter => {
+            if let Some(proj) = app.projects.get(app.projects_cursor).cloned() {
+                app.active_project_id = Some(proj.project_id);
+                app.main_view = MainView::ProjectChat;
+                app.inspector = InspectorView::IssuesCompanion;
+                app.inspector_open = true;
+                app.record_recency(proj.project_id.to_string());
+                return vec![BackendCmd::SelectProject {
+                    project_id: proj.project_id,
+                }];
+            }
+        }
+        _ => {}
+    }
+    Vec::new()
+}
+
+fn handle_docs_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
+    match key.code {
+        KeyCode::Up | KeyCode::Char('k') => {
+            app.docs_cursor = app.docs_cursor.saturating_sub(1);
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            if app.docs_cursor + 1 < app.docs.len() {
+                app.docs_cursor += 1;
+            }
+        }
+        KeyCode::Char('r') => {
+            return vec![BackendCmd::LoadDocs {
+                workspace_id: app.active_workspace_id,
+            }];
+        }
+        _ => {}
+    }
+    Vec::new()
+}
+
+#[allow(clippy::too_many_lines)]
+fn handle_modal_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
+    if key.kind == KeyEventKind::Release {
+        return Vec::new();
+    }
+    let Some(modal) = app.modal.clone() else {
+        return Vec::new();
+    };
+
+    match modal {
+        ModalOverlay::Help => {
+            if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?')) {
+                app.modal = None;
+            }
+            Vec::new()
+        }
+        ModalOverlay::GoChord => {
+            app.modal = None;
+            match key.code {
+                KeyCode::Char('i') => activate_nav_item(app, NavItem::Inbox),
+                KeyCode::Char('a') => activate_nav_item(app, NavItem::Approvals),
+                KeyCode::Char('c') => activate_nav_item(app, NavItem::Chat),
+                KeyCode::Char('d') => activate_nav_item(app, NavItem::Docs),
+                KeyCode::Char('m') => {
+                    app.views_filter = ViewsFilter::MyIssues;
+                    activate_nav_item(app, NavItem::Views)
+                }
+                KeyCode::Char('t') => {
+                    app.views_filter = ViewsFilter::AllIssues;
+                    activate_nav_item(app, NavItem::Views)
+                }
+                KeyCode::Char('p') => activate_nav_item(app, NavItem::AllProjects),
+                KeyCode::Char('s') => activate_nav_item(app, NavItem::AgentsSquads),
+                KeyCode::Char('u') => activate_nav_item(app, NavItem::Autopilot),
+                KeyCode::Char(',') => activate_nav_item(app, NavItem::Settings),
+                _ => Vec::new(),
+            }
+        }
+        ModalOverlay::Palette {
+            mut query,
+            mut cursor,
+            invoking_focus,
+        } => {
+            let entries = app.palette_entries(&query);
+            match key.code {
+                KeyCode::Esc => {
+                    app.modal = None;
+                    app.focus = invoking_focus;
+                }
+                KeyCode::Up => {
+                    cursor = cursor.saturating_sub(1);
+                    app.modal = Some(ModalOverlay::Palette {
+                        query,
+                        cursor,
+                        invoking_focus,
+                    });
+                }
+                KeyCode::Down => {
+                    if cursor + 1 < entries.len() {
+                        cursor += 1;
+                    }
+                    app.modal = Some(ModalOverlay::Palette {
+                        query,
+                        cursor,
+                        invoking_focus,
+                    });
+                }
+                KeyCode::Backspace => {
+                    query.pop();
+                    app.modal = Some(ModalOverlay::Palette {
+                        query,
+                        cursor: 0,
+                        invoking_focus,
+                    });
+                }
+                KeyCode::Enter => {
+                    app.modal = None;
+                    if let Some(entry) = entries.get(cursor) {
+                        return apply_palette_action(app, &entry.action);
+                    }
+                }
+                KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    query.push(ch);
+                    app.modal = Some(ModalOverlay::Palette {
+                        query,
+                        cursor: 0,
+                        invoking_focus,
+                    });
+                }
+                _ => {}
+            }
+            Vec::new()
+        }
+        ModalOverlay::Move(mut m) => match key.code {
+            // Cancelling a run-start warning dispatches NOTHING (§6.4).
+            KeyCode::Esc => {
+                app.modal = None;
+                Vec::new()
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                m.cursor = m.cursor.saturating_sub(1);
+                m.focus_confirm = false;
+                m.loading_preview = true;
+                m.preview = None;
+                let to = m.targets[m.cursor].key.clone();
+                let iid = m.issue_id;
+                app.modal = Some(ModalOverlay::Move(m));
+                vec![BackendCmd::PreviewTransition {
+                    issue_id: iid,
+                    to_status: to,
+                }]
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if m.cursor + 1 < m.targets.len() {
+                    m.cursor += 1;
+                }
+                m.focus_confirm = false;
+                m.loading_preview = true;
+                m.preview = None;
+                let to = m.targets[m.cursor].key.clone();
+                let iid = m.issue_id;
+                app.modal = Some(ModalOverlay::Move(m));
+                vec![BackendCmd::PreviewTransition {
+                    issue_id: iid,
+                    to_status: to,
+                }]
+            }
+            KeyCode::Enter => {
+                let target = m.targets[m.cursor].clone();
+                let needs_warn =
+                    m.preview.as_ref().is_some_and(|p| p.starts_run) || target.starts_run_on_enter;
+                if needs_warn && !m.focus_confirm {
+                    m.focus_confirm = true;
+                    app.modal = Some(ModalOverlay::Move(m));
+                    return Vec::new();
+                }
+                app.modal = None;
+                vec![BackendCmd::TransitionIssue {
+                    command_id: fresh_cmd_id(),
+                    issue_id: m.issue_id,
+                    base_revision: m.base_revision,
+                    to_status: target.key,
+                }]
+            }
+            _ => Vec::new(),
+        },
+        ModalOverlay::CreateIssue(mut m) => {
+            if key.code == KeyCode::Esc {
+                app.modal = None;
+                return Vec::new();
+            }
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                && matches!(key.code, KeyCode::Char('g' | 'G'))
+            {
+                if m.title.trim().is_empty() {
+                    m.error = Some("Title is required".to_owned());
+                    app.modal = Some(ModalOverlay::CreateIssue(m));
+                    return Vec::new();
+                }
+                app.modal = None;
+                return vec![BackendCmd::CreateIssue {
+                    command_id: fresh_cmd_id(),
+                    project_id: m.project_id,
+                    title: m.title.trim().to_owned(),
+                    description: m.description,
+                    priority: m.priority,
+                    parent_id: m.parent_id,
+                    stage: m.stage,
+                }];
+            }
+            match key.code {
+                KeyCode::Tab => {
+                    m.active_field = (m.active_field + 1) % 3;
+                }
+                KeyCode::Backspace => match m.active_field {
+                    0 => {
+                        m.title.pop();
+                    }
+                    1 => {
+                        m.description.pop();
+                    }
+                    _ => {}
+                },
+                KeyCode::Enter if m.active_field == 1 => {
+                    m.description.push('\n');
+                }
+                KeyCode::Left | KeyCode::Right if m.active_field == 2 => {
+                    m.priority = match m.priority {
+                        IssuePriority::Urgent => IssuePriority::High,
+                        IssuePriority::High => IssuePriority::Medium,
+                        IssuePriority::Medium => IssuePriority::Low,
+                        IssuePriority::Low => IssuePriority::None,
+                        IssuePriority::None => IssuePriority::Urgent,
+                    };
+                }
+                KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    match m.active_field {
+                        0 => m.title.push(ch),
+                        1 => m.description.push(ch),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            app.modal = Some(ModalOverlay::CreateIssue(m));
+            Vec::new()
+        }
+        ModalOverlay::CommentCompose {
+            issue_id,
+            parent_comment_id,
+            mut text,
+            mut error,
+        } => {
+            if key.code == KeyCode::Esc {
+                app.modal = None;
+                return Vec::new();
+            }
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                && matches!(key.code, KeyCode::Char('g' | 'G'))
+            {
+                if text.trim().is_empty() {
+                    error = Some("Comment cannot be empty".to_owned());
+                    app.modal = Some(ModalOverlay::CommentCompose {
+                        issue_id,
+                        parent_comment_id,
+                        text,
+                        error,
+                    });
+                    return Vec::new();
+                }
+                app.modal = None;
+                return vec![BackendCmd::AddComment {
+                    command_id: fresh_cmd_id(),
+                    issue_id,
+                    parent_comment_id,
+                    body: text,
+                }];
+            }
+            match key.code {
+                KeyCode::Enter => text.push('\n'),
+                KeyCode::Backspace => {
+                    text.pop();
+                }
+                KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    text.push(ch);
+                }
+                _ => {}
+            }
+            app.modal = Some(ModalOverlay::CommentCompose {
+                issue_id,
+                parent_comment_id,
+                text,
+                error,
+            });
+            Vec::new()
+        }
+        ModalOverlay::CreateHandoff(mut m) => {
+            if key.code == KeyCode::Esc {
+                app.modal = None;
+                return Vec::new();
+            }
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                && matches!(key.code, KeyCode::Char('g' | 'G'))
+            {
+                match crate::state::App::parse_qualified_address(&m.to_address) {
+                    Ok(to) => {
+                        app.modal = None;
+                        return vec![BackendCmd::CreatePeerHandoff {
+                            command_id: fresh_cmd_id(),
+                            direction: m.direction,
+                            to,
+                            issue_id: m.issue_id,
+                        }];
+                    }
+                    Err(err) => {
+                        m.error = Some(err);
+                    }
+                }
+            }
+            match key.code {
+                KeyCode::Tab => m.active_field = (m.active_field + 1) % 2,
+                KeyCode::Backspace if m.active_field == 0 => {
+                    m.to_address.pop();
+                }
+                KeyCode::Left | KeyCode::Right if m.active_field == 1 => {
+                    m.direction = match m.direction {
+                        HandoffDirection::CrossServer => HandoffDirection::Lateral,
+                        HandoffDirection::Lateral => HandoffDirection::Downward,
+                        HandoffDirection::Downward => HandoffDirection::Upward,
+                        HandoffDirection::Upward => HandoffDirection::CrossServer,
+                    };
+                }
+                KeyCode::Char(ch)
+                    if m.active_field == 0 && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    m.to_address.push(ch);
+                }
+                _ => {}
+            }
+            app.modal = Some(ModalOverlay::CreateHandoff(m));
+            Vec::new()
+        }
+    }
+}
+
+fn apply_palette_action(app: &mut App, action: &PaletteAction) -> Vec<BackendCmd> {
+    match *action {
+        PaletteAction::Nav(view) => {
+            app.main_view = view;
+            app.focus = FocusPane::Main;
+            Vec::new()
+        }
+        PaletteAction::OpenWorkspace(wid) => {
+            app.active_workspace_id = Some(wid);
+            vec![BackendCmd::SelectWorkspace { workspace_id: wid }]
+        }
+        PaletteAction::OpenProject(pid) => {
+            app.active_project_id = Some(pid);
+            app.main_view = MainView::ProjectChat;
+            app.inspector = InspectorView::IssuesCompanion;
+            app.inspector_open = true;
+            app.record_recency(pid.to_string());
+            vec![BackendCmd::SelectProject { project_id: pid }]
+        }
+        PaletteAction::OpenIssue(iid) => {
+            app.push_nav_snapshot();
+            app.selected_issue_id = Some(iid);
+            app.inspector = InspectorView::IssueDetail {
+                issue_id: iid,
+                from_companion: false,
+            };
+            app.inspector_open = true;
+            app.focus = FocusPane::Inspector;
+            app.record_recency(iid.to_string());
+            vec![BackendCmd::SelectIssue { issue_id: iid }]
+        }
+        PaletteAction::OpenSession(tid) => {
+            app.active_thread_id = Some(tid);
+            app.main_view = MainView::Chat;
+            app.focus = FocusPane::Main;
+            app.record_recency(tid.to_string());
+            vec![BackendCmd::SelectThread { thread_id: tid }]
+        }
+        PaletteAction::OpenApproval(aid) => {
+            app.push_nav_snapshot();
+            app.open_approval_review(aid);
+            vec![BackendCmd::RefreshApproval { approval_id: aid }]
+        }
+        PaletteAction::SetIssuesLayout(layout) => {
+            app.issues_layout = layout;
+            Vec::new()
+        }
+        PaletteAction::ToggleInspector => {
+            app.inspector_open = !app.inspector_open;
+            Vec::new()
+        }
+        PaletteAction::Quit => {
+            app.running = false;
+            Vec::new()
+        }
+    }
+}
