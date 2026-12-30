@@ -9,7 +9,7 @@ use std::io::{Read, Seek, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{AtFlags, Mode, OFlags, linkat, openat, statat, unlinkat};
+use rustix::fs::{AtFlags, Dir, Mode, OFlags, linkat, openat, statat, unlinkat};
 use serde::{Deserialize, Serialize};
 use synapse::engram::{
     DocComment, DocFolder, DocRecord, DocRevisionEntry, DocScopeQuery, DocSearchHit, DocSummary,
@@ -85,6 +85,47 @@ fn is_supported_mounted_doc_path(rel_str: &str) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
 }
 
+/// Verifies that `dir_fd` contains a directory entry whose raw byte name matches `expected`
+/// exactly. Prevents case-insensitive or Unicode-normalizing filesystems (e.g. macOS APFS)
+/// from creating a document under a different directory spelling than the one used to derive
+/// its deterministic `DocId`.
+fn verify_exact_dir_entry(dir_fd: &rustix::fd::OwnedFd, expected: &str) -> Result<(), StoreError> {
+    let dup_fd = openat(
+        dir_fd,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        StoreError::new(
+            ErrorCode::Internal,
+            format!("failed to open parent directory for spelling check: {e}"),
+        )
+    })?;
+    let dir = Dir::new(dup_fd).map_err(|e| {
+        StoreError::new(
+            ErrorCode::Internal,
+            format!("failed to iterate parent directory for spelling check: {e}"),
+        )
+    })?;
+    let target = expected.as_bytes();
+    for entry_res in dir {
+        let entry = entry_res.map_err(|e| {
+            StoreError::new(
+                ErrorCode::Internal,
+                format!("failed to read parent directory entry: {e}"),
+            )
+        })?;
+        if entry.file_name().to_bytes() == target {
+            return Ok(());
+        }
+    }
+    Err(StoreError::new(
+        ErrorCode::Malformed,
+        format!("path segment '{expected}' does not match existing directory entry spelling"),
+    ))
+}
+
 /// Walks parent directory segments of `relative_path` inside `root` without following symlinks,
 /// returning the confined parent directory descriptor and the leaf file name.
 fn open_confined_mount_parent<'a>(
@@ -124,7 +165,10 @@ fn open_confined_mount_parent<'a>(
             Mode::empty(),
         );
         cur_dir = match opened {
-            Ok(fd) => fd,
+            Ok(fd) => {
+                verify_exact_dir_entry(&cur_dir, dir_seg)?;
+                fd
+            }
             Err(e) if create_parents && e == rustix::io::Errno::NOENT => {
                 rustix::fs::mkdirat(&cur_dir, *dir_seg, Mode::from_raw_mode(0o700)).map_err(
                     |me| {
@@ -309,7 +353,10 @@ pub fn open_confined_mount_path_inner(
             Mode::empty(),
         );
         cur_dir = match opened {
-            Ok(fd) => fd,
+            Ok(fd) => {
+                verify_exact_dir_entry(&cur_dir, dir_seg)?;
+                fd
+            }
             Err(e) if create_parents && e == rustix::io::Errno::NOENT => {
                 rustix::fs::mkdirat(&cur_dir, *dir_seg, Mode::from_raw_mode(0o700)).map_err(
                     |me| {
