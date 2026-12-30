@@ -665,6 +665,60 @@ E.
             errs = "\n".join(validate_repo(root))
             self.assertIn("missing active ADR-0002 in Governing ADRs", errs)
 
+    def test_governing_adrs_rejects_unlinked_title_and_fragment_entries(self) -> None:
+        def setup_superseded(root: Path) -> None:
+            _make_valid_repo(root)
+            _write(
+                root,
+                "docs/adr/0002-next.md",
+                (root / "docs/adr/0001-initial.md").read_text(encoding="utf-8")
+                .replace("ADR-0001", "ADR-0002")
+                .replace("supersedes: []", "supersedes: [ADR-0001]"),
+            )
+            p1 = root / "docs/adr/0001-initial.md"
+            p1.write_text(
+                p1.read_text(encoding="utf-8")
+                .replace("status: accepted", "status: superseded")
+                .replace("superseded_by: null", "superseded_by: ADR-0002")
+                .replace(
+                    "## Status",
+                    "> [!WARNING] SUPERSEDED by ADR-0002 — Do not implement from this record.\n\n## Status",
+                ),
+                encoding="utf-8",
+            )
+            _write(root, ".ael/system.k", "# cites ADR-0002\n")
+            _write(
+                root,
+                "docs/adr/README.md",
+                "# ADRs\n\n## Active ADRs\n\n- [ADR-0002](0002-next.md)\n\n"
+                "## Superseded / Deprecated ADRs\n\n- [ADR-0001](0001-initial.md) (superseded by ADR-0002)\n",
+            )
+            for rel in LIVING_SPECS:
+                p = root / rel
+                p.write_text(
+                    p.read_text(encoding="utf-8")
+                    .replace("ADR-0001", "ADR-0002")
+                    .replace("0001-initial.md", "0002-next.md"),
+                    encoding="utf-8",
+                )
+
+        for replacement, expected in [
+            ("ADR-0001, [ADR-0002](../adr/0002-next.md)", "must be a single rendered ADR link"),
+            ("ADR-9999, [ADR-0002](../adr/0002-next.md)", "must be a single rendered ADR link"),
+            ("[Initial Decision](../adr/0001-initial.md), [ADR-0002](../adr/0002-next.md)", "must be an exact ADR-NNNN ID"),
+            ("[ADR-0002](#1-overview)", "must point to an ADR file, not a local fragment"),
+        ]:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                setup_superseded(root)
+                p = root / LIVING_SPECS[0]
+                p.write_text(
+                    p.read_text(encoding="utf-8").replace("[ADR-0002](../adr/0002-next.md)", replacement, 1),
+                    encoding="utf-8",
+                )
+                errs = "\n".join(validate_repo(root))
+                self.assertIn(expected, errs)
+
 
 if __name__ == "__main__":
     unittest.main()

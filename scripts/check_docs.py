@@ -758,39 +758,59 @@ def _validate_living_specs(root: Path, adrs: dict[str, dict[str, Any]], errors: 
             seen_spec_ids.add(spec_id)
 
         gov_raw = meta.get("Governing ADRs", "")
-        gov_links = _extract_rendered_links(gov_raw, ref_defs, rel, errors, strict_refs=True)
         governing_id_set: set[str] = set()
         root_res = root.resolve()
-        for label, raw_dest in gov_links:
-            label_ids = re.findall(r"ADR-\d{4}", label.replace("`", ""))
-            governing_id_set.update(label_ids)
+        for entry in gov_raw.split(","):
+            item = entry.strip()
+            if not item:
+                continue
+            item_links = _extract_rendered_links(item, ref_defs, rel, errors, strict_refs=True)
+            if len(item_links) != 1:
+                errors.append(f"{rel}: Governing ADRs entry '{item}' must be a single rendered ADR link")
+                continue
+            # Ensure the entire entry is the link itself (no unlinked trailing/leading text).
+            label, raw_dest = item_links[0]
+            if not item.startswith("["):
+                errors.append(f"{rel}: Governing ADRs entry '{item}' contains unlinked text")
+                continue
+            clean_label = label.strip().strip("`").strip()
+            if not ADR_ID_RE.match(clean_label):
+                errors.append(
+                    f"{rel}: Governing ADR link label '{label}' must be an exact ADR-NNNN ID"
+                )
+                continue
             parts = raw_dest.strip().split()
             if not parts:
                 errors.append(f"{rel}: Governing ADR link [{label}] has empty destination")
                 continue
-            raw_target = parts[0].split("#", 1)[0]
-            if not label_ids or not raw_target:
+            path_part = parts[0].split("#", 1)[0]
+            if not path_part:
+                errors.append(
+                    f"{rel}: Governing ADR link [{label}]({parts[0]}) must point to an ADR file, not a local fragment"
+                )
                 continue
-            dest = (spec_path.parent / raw_target).resolve()
+            if clean_label not in adrs:
+                errors.append(f"{rel}: Governing ADRs references unknown '{clean_label}'")
+                continue
+            dest = (spec_path.parent / path_part).resolve()
             try:
                 dest_rel = dest.relative_to(root_res).as_posix()
             except ValueError:
-                dest_rel = raw_target
-            for lid in label_ids:
-                if lid in adrs and dest_rel != adrs[lid]["path"]:
-                    errors.append(
-                        f"{rel}: Governing ADR link [{label}]({raw_target}) resolves to '{dest_rel}', "
-                        f"expected '{adrs[lid]['path']}'"
-                    )
+                dest_rel = path_part
+            if dest_rel != adrs[clean_label]["path"]:
+                errors.append(
+                    f"{rel}: Governing ADR link [{label}]({path_part}) resolves to '{dest_rel}', "
+                    f"expected '{adrs[clean_label]['path']}'"
+                )
+                continue
+            if adrs[clean_label]["status"] not in ACTIVE_STATUSES:
+                errors.append(
+                    f"{rel}: Governing ADRs cannot cite {adrs[clean_label]['status']} '{clean_label}'"
+                )
+                continue
+            governing_id_set.add(clean_label)
 
         governing_ids = sorted(governing_id_set)
-        for gid in governing_ids:
-            if gid not in adrs:
-                errors.append(f"{rel}: Governing ADRs references unknown '{gid}'")
-            elif adrs[gid]["status"] not in ACTIVE_STATUSES:
-                errors.append(
-                    f"{rel}: Governing ADRs cannot cite {adrs[gid]['status']} '{gid}'"
-                )
 
         # Bidirectional symmetry: adr.id in spec.governing_adrs <=> (active and rel in adr.affects)
         for adr_id, adr in sorted(adrs.items()):
