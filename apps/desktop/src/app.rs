@@ -6,7 +6,7 @@ use gpui::{
     App, AppContext, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
-use synapse::ids::HostId;
+use synapse::ids::{HostId, IssueId};
 use synapse::somad::{
     ApprovalDecision, ApprovalState, InboxMutation, RunState, SomadEvent, SomadSnapshot,
 };
@@ -39,6 +39,16 @@ impl SomaDesktopApp {
             bridge,
             focus_handle: None,
         }
+    }
+
+    fn open_issue_and_subscribe(&mut self, issue_id: IssueId, from_companion: bool) {
+        if let Some(prev) = self.state.inspector_issue_id
+            && prev != issue_id
+        {
+            self.close_detail_and_unsubscribe();
+        }
+        self.state.open_issue_detail(issue_id, from_companion);
+        let _ = self.send_command(BridgeCommand::SubscribeIssue { issue_id });
     }
 
     fn close_detail_and_unsubscribe(&mut self) {
@@ -392,7 +402,19 @@ impl SomaDesktopApp {
                 self.state.approvals = approvals.into_iter().map(|a| (a.approval_id, a)).collect();
             }
             SomadSnapshot::Thread { session, turns } => {
-                self.state.thread_turns.insert(session.thread_id, turns);
+                let entry = self
+                    .state
+                    .thread_turns
+                    .entry(session.thread_id)
+                    .or_default();
+                for turn in turns {
+                    if !entry
+                        .iter()
+                        .any(|t| t.turn_id == turn.turn_id && t.item_id == turn.item_id)
+                    {
+                        entry.push(turn);
+                    }
+                }
                 if !self
                     .state
                     .sessions
@@ -505,6 +527,60 @@ impl SomaDesktopApp {
                 }
                 _ => {}
             }
+        }
+
+        if key == "tab" && self.state.show_quit_sheet {
+            self.state.quit_focus = match self.state.quit_focus {
+                QuitFocus::Cancel => QuitFocus::DetachKeepRunning,
+                _ => QuitFocus::Cancel,
+            };
+            cx.notify();
+            return;
+        }
+
+        if key == "enter" && self.state.show_quit_sheet {
+            match self.state.quit_focus {
+                QuitFocus::Cancel => {
+                    self.state.show_quit_sheet = false;
+                    cx.notify();
+                }
+                QuitFocus::DetachKeepRunning => {
+                    if let Some(b) = self.bridge.as_mut() {
+                        b.detach_managed();
+                    }
+                    cx.quit();
+                }
+                QuitFocus::StopInterruptRuns => {
+                    if let Some(b) = self.bridge.as_mut() {
+                        b.stop_managed();
+                    }
+                    cx.quit();
+                }
+            }
+            return;
+        }
+
+        if key == "tab" && self.state.approval_review.open_approval_id.is_some() {
+            self.state.approval_review.focus = if self.state.approval_review.confirming.is_some() {
+                match self.state.approval_review.focus {
+                    crate::state::ApprovalFocus::ConfirmBack => {
+                        crate::state::ApprovalFocus::ConfirmSubmit
+                    }
+                    _ => crate::state::ApprovalFocus::ConfirmBack,
+                }
+            } else {
+                match self.state.approval_review.focus {
+                    crate::state::ApprovalFocus::NeutralDefer => {
+                        crate::state::ApprovalFocus::ApproveButton
+                    }
+                    crate::state::ApprovalFocus::ApproveButton => {
+                        crate::state::ApprovalFocus::DenyButton
+                    }
+                    _ => crate::state::ApprovalFocus::NeutralDefer,
+                }
+            };
+            cx.notify();
+            return;
         }
 
         if key == "escape" {
@@ -764,6 +840,7 @@ impl SomaDesktopApp {
             nav = nav.child(
                 sidebar_row(id, label, badge, active, p, scale).on_click(cx.listener(
                     move |this, _, _, cx| {
+                        this.close_detail_and_unsubscribe();
                         this.state.destination = dest;
                         cx.notify();
                     },
@@ -792,6 +869,7 @@ impl SomaDesktopApp {
                 let label = format!("# {}", proj.name);
                 nav = nav.child(sidebar_row(&id, &label, None, active, p, scale).on_click(
                     cx.listener(move |this, _, _, cx| {
+                        this.close_detail_and_unsubscribe();
                         this.state.destination = Destination::Project(pid);
                         this.state.focused_board_list = false;
                         cx.notify();
@@ -813,6 +891,7 @@ impl SomaDesktopApp {
             nav = nav.child(
                 sidebar_row(id, label, None, active, p, scale).on_click(cx.listener(
                     move |this, _, _, cx| {
+                        this.close_detail_and_unsubscribe();
                         this.state.destination = dest;
                         cx.notify();
                     },
@@ -1808,9 +1887,7 @@ impl SomaDesktopApp {
                             .border_color(color(p.border))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.state.open_issue_detail(issue_id, false);
-                                let _ =
-                                    this.send_command(BridgeCommand::SubscribeIssue { issue_id });
+                                this.open_issue_and_subscribe(issue_id, false);
                                 cx.notify();
                             }))
                             .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
@@ -1968,7 +2045,12 @@ impl SomaDesktopApp {
         }
 
         let lanes = self.state.ordered_workflow_lanes(pid);
-        if self.state.companion_issue_mode == IssueViewMode::Board && !lanes.is_empty() {
+        let active_issue_mode = if self.state.focused_board_list {
+            self.state.focused_issue_mode
+        } else {
+            self.state.companion_issue_mode
+        };
+        if active_issue_mode == IssueViewMode::Board && !lanes.is_empty() {
             let mut board = div().flex().flex_row().gap(px(SPACE_12));
             for (key, label, starts_run) in &lanes {
                 let mut lane = div()
@@ -2000,9 +2082,7 @@ impl SomaDesktopApp {
                             .border_color(color(p.border))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.state.open_issue_detail(issue_id, true);
-                                let _ =
-                                    this.send_command(BridgeCommand::SubscribeIssue { issue_id });
+                                this.open_issue_and_subscribe(issue_id, true);
                                 cx.notify();
                             }))
                             .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
@@ -2696,6 +2776,14 @@ impl SomaDesktopApp {
                             ),
                     );
                 if let Some(b) = buf {
+                    if b.evicted_count > 0 {
+                        log_box = log_box.child(
+                            div()
+                                .text_size(px(scaled_pt(TYPE_MONO_PT, scale)))
+                                .text_color(color(p.secondary))
+                                .child(format!("— {} earlier events evicted —", b.evicted_count)),
+                        );
+                    }
                     if b.unavailable_count() > 0 {
                         log_box = log_box.child(
                             div()

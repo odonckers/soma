@@ -362,11 +362,8 @@ impl RunLogBuffer {
         }
 
         while self.lines.len() > self.capacity {
-            if let Some(evicted) = self.lines.pop_front() {
+            if self.lines.pop_front().is_some() {
                 self.evicted_count += 1;
-                if self.scroll_anchor_seq == Some(evicted.run_seq) {
-                    self.scroll_anchor_seq = self.lines.front().map(|l| l.run_seq);
-                }
             }
         }
         self.peak_buffered = self.peak_buffered.max(self.lines.len());

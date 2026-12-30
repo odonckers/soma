@@ -328,6 +328,18 @@ async fn fetch_and_send_snapshot(
                 turns,
             }));
         }
+        if let Ok(sub) = conn
+            .subscribe(
+                SomadSubscriptionTarget::Thread {
+                    thread_id: s.thread_id,
+                },
+                None,
+                0,
+            )
+            .await
+        {
+            subs.push(sub);
+        }
     }
 
     let _ = tx.send(BridgeEvent::SyncSnapshot {
