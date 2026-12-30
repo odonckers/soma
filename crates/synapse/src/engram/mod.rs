@@ -13,7 +13,14 @@
 //!    `+++` TOML-front-matter import/export.
 //! 4. Budgeted early-turn Priming ([`priming`]).
 
+pub mod authz;
 pub mod priming;
+
+pub use authz::{
+    ApprovalAttestation, DataClassification, IntegrityTier, MemoryCues, ScopeAssertion,
+    SensitiveTag, SourceRef, TaintLabel, VaultId, VaultKind, VaultPerm,
+    issuer_heartbeat_signing_bytes, normalize_vault_perms, policy_invalidation_signing_bytes,
+};
 
 use std::collections::BTreeMap;
 
@@ -27,14 +34,15 @@ use crate::envelopes::{
 use crate::error::ErrorFrame;
 use crate::handshake::{ClientHello, ServerHello};
 use crate::ids::{
-    CommandId, DocId, FolderId, ItemId, MemoryId, MountId, RelativeDocPath, RequestId, Sequence,
-    SubscriptionId, Timestamp, WorkspaceId,
+    CommandId, DaemonName, DocId, FolderId, HostId, ItemId, MemoryId, MountId, RelativeDocPath,
+    RequestId, Sequence, SubscriptionId, Timestamp, WorkspaceId,
 };
 use crate::visibility::{DocumentScope, MindScope, Origin, WorkspaceDocVisibility};
 
 use self::priming::{PrimeAnswer, PrimeRequest};
 
 /// Top-level frame sent by a client connected to `engramd`.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "frame", rename_all = "snake_case")]
 pub enum EngramClientFrame {
@@ -42,6 +50,12 @@ pub enum EngramClientFrame {
     Hello(ClientHello),
     /// Typed RPC request.
     Request(RequestEnvelope<EngramRequest>),
+    /// Typed RPC request carrying an Ed25519-signed `ScopeAssertion` envelope.
+    ScopedRequest {
+        id: RequestId,
+        assertion: Box<ScopeAssertion>,
+        body: Box<EngramRequest>,
+    },
     /// Establish a live subscription against `engramd` state.
     Subscribe(EngramSubscribeRequest),
     /// Close an active subscription.
@@ -98,6 +112,8 @@ pub struct EngramSubscribeRequest {
     pub target: EngramSubscriptionTarget,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<Sequence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_assertion: Option<Box<ScopeAssertion>>,
 }
 
 /// Descriptor for an always-accessible mounted Markdown directory on `engramd`.
@@ -269,6 +285,7 @@ pub struct WorkingSelfRecord {
 }
 
 /// Typed RPC requests accepted by `engramd`.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "method", rename_all = "snake_case")]
 pub enum EngramRequest {
@@ -380,6 +397,22 @@ pub enum EngramRequest {
         valid_to: Option<Timestamp>,
         #[serde(default)]
         payload: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vault_id: Option<VaultId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        subject_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "MemoryCues::is_empty")]
+        cues: MemoryCues,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        outcome_signals: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        triggers: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        derived_from: Vec<MemoryId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        classification: Option<DataClassification>,
     },
     Recall {
         query: String,
@@ -444,6 +477,33 @@ pub enum EngramRequest {
     },
     GetActiveClock {
         mind: MindScope,
+    },
+    // --- Operational, Working-Self, Clock, & Revocation ---
+    Health,
+    SetWorkingSelf {
+        command_id: CommandId,
+        mind: MindScope,
+        goals: Vec<String>,
+    },
+    AdvanceActiveClock {
+        command_id: CommandId,
+        mind: MindScope,
+        calendar_day: String,
+    },
+    InvalidatePolicyGeneration {
+        command_id: CommandId,
+        issuer_host_id: HostId,
+        issuer_pubkey: String,
+        min_generation: u64,
+        issued_at: Timestamp,
+        ed25519_sig: String,
+    },
+    IssuerHeartbeat {
+        issuer_host_id: HostId,
+        issuer_pubkey: String,
+        policy_generation: u64,
+        issued_at: Timestamp,
+        ed25519_sig: String,
     },
 }
 
@@ -514,6 +574,22 @@ pub enum EngramResponse {
     ActiveClock {
         mind: MindScope,
         active_day: String,
+    },
+    Health {
+        status: String,
+        server_name: DaemonName,
+        version: String,
+        policy_version: String,
+        vault_count: u32,
+        min_policy_generations: BTreeMap<HostId, u64>,
+    },
+    PolicyGenerationInvalidated {
+        issuer_host_id: HostId,
+        min_generation: u64,
+    },
+    IssuerHeartbeatAck {
+        issuer_host_id: HostId,
+        min_policy_generation: u64,
     },
 }
 

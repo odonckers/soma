@@ -1045,6 +1045,93 @@
             "mind",
             "active_day"
           ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "min_policy_generations": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              }
+            },
+            "policy_version": {
+              "type": "string"
+            },
+            "result": {
+              "type": "string",
+              "const": "health"
+            },
+            "server_name": {
+              "$ref": "#/$defs/DaemonName"
+            },
+            "status": {
+              "type": "string"
+            },
+            "vault_count": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "version": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "result",
+            "status",
+            "server_name",
+            "version",
+            "policy_version",
+            "vault_count",
+            "min_policy_generations"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "issuer_host_id": {
+              "$ref": "#/$defs/HostId"
+            },
+            "min_generation": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "result": {
+              "type": "string",
+              "const": "policy_generation_invalidated"
+            }
+          },
+          "required": [
+            "result",
+            "issuer_host_id",
+            "min_generation"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "issuer_host_id": {
+              "$ref": "#/$defs/HostId"
+            },
+            "min_policy_generation": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "result": {
+              "type": "string",
+              "const": "issuer_heartbeat_ack"
+            }
+          },
+          "required": [
+            "result",
+            "issuer_host_id",
+            "min_policy_generation"
+          ]
         }
       ]
     },

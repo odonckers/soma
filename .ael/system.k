@@ -202,7 +202,15 @@ engram = ael.Component("engram") {
             reason = "engram must not depend on client applications."
         }
     ]
-    preserves = [ref.invariant("unsafe_code_forbidden")]
+    preserves = [
+        ref.invariant("unsafe_code_forbidden"),
+        ref.invariant("obo_monotonic_intersection"),
+        ref.invariant("engram_pre_retrieval_filter"),
+        ref.invariant("workspace_and_mount_confinement"),
+        ref.invariant("narrowest_writeback_and_promotion_gate"),
+        ref.invariant("per_audience_consolidation"),
+        ref.invariant("atomic_revocation_fail_closed"),
+    ]
 }
 
 # Harness
@@ -308,7 +316,11 @@ synapse_engram = ael.Interface("synapse_engram") {
     mechanism = "wire"
     compatibility = "synapse 0.1.x"
     delivery = "Unix socket and authenticated TCP/TLS"
-    preserves = [ref.invariant("synapse_domain_split"), ref.invariant("workspace_doc_isolation")]
+    preserves = [
+        ref.invariant("synapse_domain_split"),
+        ref.invariant("workspace_doc_isolation"),
+        ref.invariant("engram_pre_retrieval_filter"),
+    ]
 }
 
 # ==============================================================================
@@ -431,6 +443,27 @@ atomic_revocation_fail_closed = ael.Invariant("atomic_revocation_fail_closed") {
     statement = "Revocations monotonically increment durable policy_generation (u64) and grant_revision, persist engramd's generation floor, invalidate caches and sockets immediately, and fail closed on uncertain fsync."
     category = "safety"
     scope = [ref.component("somad"), ref.component("engram")]
+}
+
+engram_pre_retrieval_filter = ael.Invariant("engram_pre_retrieval_filter") {
+    title = "Engram pre-retrieval index filter"
+    statement = "Vault, audience, and source_refs admission execute inside the posting scan before scoring and budget packing, with prime => read and indistinguishable NotFound refusals."
+    category = "security"
+    scope = [ref.component("engram"), ref.interface("synapse_engram")]
+}
+
+workspace_and_mount_confinement = ael.Invariant("workspace_and_mount_confinement") {
+    title = "Workspace and mount confinement"
+    statement = "workspace_docs enforce workspace_id equality; mounted_dir resolves with O_NOFOLLOW under its root and enforces read_only."
+    category = "security"
+    scope = [ref.component("engram")]
+}
+
+per_audience_consolidation = ael.Invariant("per_audience_consolidation") {
+    title = "Per-audience consolidation isolation"
+    statement = "Dreaming partitions strictly by (vault_id, audience_hash) and propagates joined taint labels and derived_from references."
+    category = "consistency"
+    scope = [ref.component("engram")]
 }
 
 # ==============================================================================
@@ -595,6 +628,8 @@ impl.Bind(ref.invariant("obo_monotonic_intersection")) {
     verified_by = [
         impl.symbol("evaluate_effective_scope", file = "crates/somad/src/authz.rs"),
         impl.file("crates/somad/tests/authorization_and_topology.rs"),
+        impl.symbol("intersect_vault_scope", file = "crates/engram/src/authz.rs"),
+        impl.file("crates/engram/tests/security_and_authz.rs"),
     ]
 }
 
@@ -609,6 +644,8 @@ impl.Bind(ref.invariant("narrowest_writeback_and_promotion_gate")) {
     verified_by = [
         impl.symbol("evaluate_promotion_gate", file = "crates/somad/src/authz.rs"),
         impl.file("crates/somad/tests/authorization_and_topology.rs"),
+        impl.symbol("evaluate_writeback_gate", file = "crates/engram/src/authz.rs"),
+        impl.file("crates/engram/tests/security_and_authz.rs"),
     ]
 }
 
@@ -637,6 +674,29 @@ impl.Bind(ref.invariant("atomic_revocation_fail_closed")) {
     verified_by = [
         impl.symbol("revoke_enrollment", file = "crates/somad/src/transport/peer_tls.rs"),
         impl.file("crates/somad/tests/wire_and_store.rs"),
+        impl.symbol("invalidate_policy_generation", file = "crates/engram/src/authz.rs"),
+        impl.file("crates/engram/tests/security_and_authz.rs"),
+    ]
+}
+
+impl.Bind(ref.invariant("engram_pre_retrieval_filter")) {
+    verified_by = [
+        impl.symbol("admit_record", file = "crates/engram/src/authz.rs"),
+        impl.file("crates/engram/tests/security_and_authz.rs"),
+    ]
+}
+
+impl.Bind(ref.invariant("workspace_and_mount_confinement")) {
+    verified_by = [
+        impl.symbol("open_confined_mount_path", file = "crates/engram/src/store/docs.rs"),
+        impl.file("crates/engram/tests/security_and_authz.rs"),
+    ]
+}
+
+impl.Bind(ref.invariant("per_audience_consolidation")) {
+    verified_by = [
+        impl.symbol("run_dream_consolidation", file = "crates/engram/src/memory_model.rs"),
+        impl.file("crates/engram/tests/security_and_authz.rs"),
     ]
 }
 

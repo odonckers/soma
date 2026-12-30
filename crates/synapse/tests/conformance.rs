@@ -1105,6 +1105,7 @@ fn full_top_level_round_trip_and_previous_null_wire_matrix() {
                 },
             },
             after: None,
+            scope_assertion: None,
         }),
         EngramClientFrame::Unsubscribe {
             id: RequestId(13),
@@ -1392,6 +1393,212 @@ fn remaining_top_level_frame_variants_round_trip() {
             false,
         ))
     );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn engram_authz_scoped_request_and_ops_round_trip() {
+    use synapse::engram::{
+        ApprovalAttestation, DataClassification, EngramRequest, EngramResponse,
+        EngramSubscribeRequest, EngramSubscriptionTarget, IntegrityTier, MemoryCues, MemoryKind,
+        ScopeAssertion, SensitiveTag, TaintLabel, VaultId, VaultKind, VaultPerm,
+        issuer_heartbeat_signing_bytes, normalize_vault_perms, policy_invalidation_signing_bytes,
+    };
+
+    let mut perms = BTreeSet::new();
+    perms.insert(VaultPerm::Prime);
+    perms.insert(VaultPerm::Write);
+    let normalized = normalize_vault_perms(&perms, false);
+    assert!(!normalized.contains(&VaultPerm::Prime));
+    assert!(normalized.contains(&VaultPerm::Write));
+
+    perms.insert(VaultPerm::Read);
+    perms.insert(VaultPerm::Admin);
+    let ro = normalize_vault_perms(&perms, true);
+    assert_eq!(ro, BTreeSet::from([VaultPerm::Read, VaultPerm::Prime]));
+
+    assert!(IntegrityTier::T4UntrustedExternal < IntegrityTier::T3ToolOrDoc);
+    assert!(IntegrityTier::T3ToolOrDoc < IntegrityTier::T2Agent);
+    assert!(IntegrityTier::T2Agent < IntegrityTier::T1VerifiedHuman);
+    assert!(IntegrityTier::T1VerifiedHuman < IntegrityTier::T0Operator);
+
+    let vault_id = VaultId::new_v4();
+    let host_id = HostId::new_v4();
+    let ts = Timestamp::parse("2026-12-29T20:00:00Z").unwrap();
+    let exp = Timestamp::parse("2026-12-29T20:00:30Z").unwrap();
+    let assertion = ScopeAssertion {
+        assertion_id: uuid::Uuid::new_v4(),
+        issuer_host_id: host_id,
+        issuer_pubkey: "a".repeat(64),
+        turn_id: synapse::ids::TurnId::new_v4(),
+        actor: Principal {
+            subject: PrincipalSubject::Bot {
+                id: BotId::new_v4(),
+            },
+            display_name: Some("hearth".to_owned()),
+        },
+        delegators: vec![Principal {
+            subject: PrincipalSubject::Person {
+                id: PersonId::new_v4(),
+            },
+            display_name: Some("maya".to_owned()),
+        }],
+        channel_viewers: BTreeSet::from(["person:maya".to_owned()]),
+        workspace_id: Some(WorkspaceId::new_v4()),
+        vault_grants: BTreeMap::from([(vault_id, ro)]),
+        max_classification: DataClassification::Confidential,
+        policy_generation: 3,
+        issued_at: ts.clone(),
+        expires_at: exp,
+        taint: Some(TaintLabel {
+            conf_audience: BTreeSet::from(["person:maya".to_owned()]),
+            integrity_tier: IntegrityTier::T1VerifiedHuman,
+            sensitive_tags: BTreeSet::from([SensitiveTag::RestrictedSource]),
+        }),
+        approval: Some(ApprovalAttestation {
+            approval_id: uuid::Uuid::new_v4(),
+            approver_principal_id: "person:maya".to_owned(),
+            gate: "promote_memory".to_owned(),
+            payload_sha256: "b".repeat(64),
+            approved_at: ts.clone(),
+            reason: Some("reviewed".to_owned()),
+            issuer_host_id: host_id,
+            issuer_pubkey: "a".repeat(64),
+            ed25519_sig: "c".repeat(128),
+        }),
+        ed25519_sig: "d".repeat(128),
+    };
+    assert!(
+        assertion
+            .canonical_signing_bytes()
+            .starts_with(b"soma-scope-assertion-v1:")
+    );
+    assert!(
+        assertion
+            .approval
+            .as_ref()
+            .unwrap()
+            .canonical_signing_bytes()
+            .starts_with(b"soma-approval-attestation-v1:")
+    );
+    assert!(
+        policy_invalidation_signing_bytes(&host_id, &"a".repeat(64), 4, &ts)
+            .starts_with(b"soma-policy-invalidation-v1:")
+    );
+    assert!(
+        issuer_heartbeat_signing_bytes(&host_id, &"a".repeat(64), 4, &ts)
+            .starts_with(b"soma-issuer-heartbeat-v1:")
+    );
+    let _ = VaultKind::MountedDir;
+
+    let scoped = EngramClientFrame::ScopedRequest {
+        id: RequestId(42),
+        assertion: Box::new(assertion.clone()),
+        body: Box::new(EngramRequest::Remember {
+            command_id: CommandId::new_v7(),
+            kind: MemoryKind::Fact,
+            mind: MindScope::Agent {
+                id: "hearth".to_owned(),
+            },
+            content: "fact".to_owned(),
+            source_type: "turn".to_owned(),
+            source_trust: "t1_verified_human".to_owned(),
+            valid_to: None,
+            payload: BTreeMap::new(),
+            vault_id: Some(vault_id),
+            channel_id: Some("ch-1".to_owned()),
+            subject_ids: vec!["person:maya".to_owned()],
+            cues: MemoryCues {
+                who: vec!["maya".to_owned()],
+                where_ctx: vec!["home".to_owned()],
+                task: vec!["plan".to_owned()],
+                entities: vec!["calendar".to_owned()],
+                topic: vec!["schedule".to_owned()],
+            },
+            outcome_signals: vec!["positive".to_owned()],
+            triggers: vec!["when planning".to_owned()],
+            derived_from: Vec::new(),
+            classification: Some(DataClassification::Internal),
+        }),
+    };
+    let wire = encode_frame(&scoped, MAX_FRAME_BYTES).unwrap();
+    let (decoded, used) = decode_frame::<EngramClientFrame>(&wire, MAX_FRAME_BYTES).unwrap();
+    assert_eq!(used, wire.len());
+    assert_eq!(decoded, scoped);
+
+    let sub = EngramClientFrame::Subscribe(EngramSubscribeRequest {
+        id: RequestId(43),
+        target: EngramSubscriptionTarget::Memories {
+            mind: MindScope::Person,
+        },
+        after: Some(Sequence(1)),
+        scope_assertion: Some(Box::new(assertion)),
+    });
+    let json = serde_json::to_string(&sub).unwrap();
+    assert_eq!(
+        serde_json::from_str::<EngramClientFrame>(&json).unwrap(),
+        sub
+    );
+
+    let health = EngramResponse::Health {
+        status: "ok".to_owned(),
+        server_name: DaemonName::parse("engram-local").unwrap(),
+        version: "0.1.0".to_owned(),
+        policy_version: "1".to_owned(),
+        vault_count: 2,
+        min_policy_generations: BTreeMap::from([(host_id, 3)]),
+    };
+    let h_json = serde_json::to_string(&health).unwrap();
+    assert_eq!(
+        serde_json::from_str::<EngramResponse>(&h_json).unwrap(),
+        health
+    );
+
+    for req in [
+        EngramRequest::Health,
+        EngramRequest::SetWorkingSelf {
+            command_id: CommandId::new_v7(),
+            mind: MindScope::Person,
+            goals: vec!["ship engram".to_owned()],
+        },
+        EngramRequest::AdvanceActiveClock {
+            command_id: CommandId::new_v7(),
+            mind: MindScope::Person,
+            calendar_day: "2026-12-29".to_owned(),
+        },
+        EngramRequest::InvalidatePolicyGeneration {
+            command_id: CommandId::new_v7(),
+            issuer_host_id: host_id,
+            issuer_pubkey: "a".repeat(64),
+            min_generation: 5,
+            issued_at: ts.clone(),
+            ed25519_sig: "e".repeat(128),
+        },
+        EngramRequest::IssuerHeartbeat {
+            issuer_host_id: host_id,
+            issuer_pubkey: "a".repeat(64),
+            policy_generation: 5,
+            issued_at: ts,
+            ed25519_sig: "f".repeat(128),
+        },
+    ] {
+        let j = serde_json::to_string(&req).unwrap();
+        assert_eq!(serde_json::from_str::<EngramRequest>(&j).unwrap(), req);
+    }
+
+    for resp in [
+        EngramResponse::PolicyGenerationInvalidated {
+            issuer_host_id: host_id,
+            min_generation: 5,
+        },
+        EngramResponse::IssuerHeartbeatAck {
+            issuer_host_id: host_id,
+            min_policy_generation: 5,
+        },
+    ] {
+        let j = serde_json::to_string(&resp).unwrap();
+        assert_eq!(serde_json::from_str::<EngramResponse>(&j).unwrap(), resp);
+    }
 }
 
 #[test]
