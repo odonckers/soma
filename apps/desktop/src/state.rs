@@ -672,6 +672,7 @@ pub struct DesktopState {
     pub inspector_open: bool,
     pub show_command_palette: bool,
     pub command_query: String,
+    pub command_focus: usize,
     pub show_help_overlay: bool,
     pub show_quit_sheet: bool,
     pub quit_focus: QuitFocus,
@@ -770,6 +771,7 @@ impl Default for DesktopState {
             inspector_open: true,
             show_command_palette: false,
             command_query: String::new(),
+            command_focus: 0,
             show_help_overlay: false,
             show_quit_sheet: false,
             quit_focus: QuitFocus::Cancel,
@@ -989,6 +991,17 @@ impl DesktopState {
         {
             self.inbox_selected_issue = Some(anchor);
         }
+    }
+
+    /// Returns `true` if `issue` sits in a workflow lane categorized as `in_progress`.
+    #[must_use]
+    pub fn is_issue_in_progress(&self, issue: &IssueRecord) -> bool {
+        if let Some(wf) = self.workflows.get(&issue.project_id)
+            && let Some(col) = wf.columns.iter().find(|c| c.key == issue.status)
+        {
+            return col.category == "in_progress";
+        }
+        issue.status == "in_progress"
     }
 
     /// Returns allowed next workflow transitions for `issue_id` from its project workflow.

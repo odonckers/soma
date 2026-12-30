@@ -181,6 +181,58 @@ impl SomaDesktopApp {
         }
     }
 
+    fn activate_palette_target(&mut self, target: &PaletteTarget) {
+        self.close_detail_and_unsubscribe();
+        self.state.approval_review.dismiss();
+        match *target {
+            PaletteTarget::Destination(dest) => {
+                if let Destination::Project(pid) = dest
+                    && let Some(proj) = self.state.projects.iter().find(|p| p.project_id == pid)
+                {
+                    self.state.active_workspace_id = Some(proj.workspace_id);
+                }
+                self.state.destination = dest;
+            }
+            PaletteTarget::Issue {
+                project_id,
+                issue_id,
+            } => {
+                if let Some(proj) = self
+                    .state
+                    .projects
+                    .iter()
+                    .find(|p| p.project_id == project_id)
+                {
+                    self.state.active_workspace_id = Some(proj.workspace_id);
+                }
+                self.state.destination = Destination::Project(project_id);
+                self.open_issue_and_subscribe(issue_id, true);
+            }
+            PaletteTarget::Doc { doc_id } => {
+                if let Some(doc) = self.state.docs.iter().find(|d| d.doc_id == doc_id) {
+                    self.state.docs_root = match &doc.scope {
+                        DocumentScope::Mounted { .. } => DocsRoot::MountedDirs,
+                        DocumentScope::Workspace { .. } => DocsRoot::WorkspaceDocs,
+                    };
+                }
+                self.state.destination = Destination::DocsVaults;
+                self.state.selected_doc_id = Some(doc_id);
+                let _ = self.send_command(BridgeCommand::LoadDoc {
+                    doc_id,
+                    workspace_id: self.state.active_workspace_id,
+                });
+            }
+            PaletteTarget::Bot { bot_id } => {
+                self.state.destination = Destination::AgentsSquads;
+                self.state.roster_tab = RosterTab::Agents;
+                self.state.selected_bot_id = Some(bot_id);
+            }
+        }
+        self.state.show_command_palette = false;
+        self.state.command_query.clear();
+        self.state.command_focus = 0;
+    }
+
     fn send_command(&self, cmd: BridgeCommand) -> Result<(), String> {
         self.bridge
             .as_ref()
@@ -683,6 +735,7 @@ impl SomaDesktopApp {
                     self.state.show_command_palette = !self.state.show_command_palette;
                     if self.state.show_command_palette {
                         self.state.command_query.clear();
+                        self.state.command_focus = 0;
                     }
                     self.state.show_help_overlay = false;
                     cx.notify();
@@ -915,17 +968,56 @@ impl SomaDesktopApp {
         }
 
         if !mods.platform && !mods.control && self.state.show_command_palette {
-            if key == "backspace" {
-                self.state.command_query.pop();
-                cx.notify();
-                return;
+            let matches = self.state.search_command_palette(&self.state.command_query);
+            let visible_len = matches.len().min(8);
+            match key {
+                "tab" if mods.shift => {
+                    if visible_len > 0 {
+                        self.state.command_focus =
+                            (self.state.command_focus + visible_len - 1) % visible_len;
+                    }
+                    cx.notify();
+                    return;
+                }
+                "tab" | "down" => {
+                    if visible_len > 0 {
+                        self.state.command_focus = (self.state.command_focus + 1) % visible_len;
+                    }
+                    cx.notify();
+                    return;
+                }
+                "up" => {
+                    if visible_len > 0 {
+                        self.state.command_focus =
+                            (self.state.command_focus + visible_len - 1) % visible_len;
+                    }
+                    cx.notify();
+                    return;
+                }
+                "enter" if !event.is_held => {
+                    let idx = self.state.command_focus.min(visible_len.saturating_sub(1));
+                    if let Some((_, _, target)) = matches.into_iter().nth(idx) {
+                        self.activate_palette_target(&target);
+                    }
+                    cx.notify();
+                    return;
+                }
+                "backspace" => {
+                    self.state.command_query.pop();
+                    self.state.command_focus = 0;
+                    cx.notify();
+                    return;
+                }
+                _ => {
+                    if let Some(ch) = event.keystroke.key_char.as_deref() {
+                        self.state.command_query.push_str(ch);
+                        self.state.command_focus = 0;
+                        cx.notify();
+                        return;
+                    }
+                    return;
+                }
             }
-            if let Some(ch) = event.keystroke.key_char.as_deref() {
-                self.state.command_query.push_str(ch);
-                cx.notify();
-                return;
-            }
-            return;
         }
 
         if !mods.platform
@@ -1081,7 +1173,9 @@ impl SomaDesktopApp {
                             Destination::Views => self.state.selected_issue_id.filter(|id| {
                                 self.state.issues.get(id).is_some_and(|iss| {
                                     match self.state.builtin_view {
-                                        BuiltinView::Working => iss.status == "in_progress",
+                                        BuiltinView::Working => {
+                                            self.state.is_issue_in_progress(iss)
+                                        }
                                         BuiltinView::MyIssues => iss
                                             .properties
                                             .get("assignee")
@@ -1250,8 +1344,9 @@ impl SomaDesktopApp {
     fn breadcrumb(&self) -> String {
         let ws = self
             .state
-            .workspaces
-            .first()
+            .active_workspace_id
+            .and_then(|wid| self.state.workspaces.iter().find(|w| w.workspace_id == wid))
+            .or_else(|| self.state.workspaces.first())
             .map_or("default", |w| w.display_name.as_str());
         let dest = match self.state.destination {
             Destination::Inbox => "Inbox".to_owned(),
@@ -1444,6 +1539,7 @@ impl SomaDesktopApp {
         } else {
             for proj in &self.state.projects {
                 let pid = proj.project_id;
+                let ws_id = proj.workspace_id;
                 let active = self.state.destination == Destination::Project(pid);
                 let id = format!("nav-proj-{}", proj.key_prefix);
                 let label = format!("# {}", proj.name);
@@ -1451,6 +1547,7 @@ impl SomaDesktopApp {
                     cx.listener(move |this, _, _, cx| {
                         this.close_detail_and_unsubscribe();
                         this.state.approval_review.dismiss();
+                        this.state.active_workspace_id = Some(ws_id);
                         this.state.destination = Destination::Project(pid);
                         this.state.focused_board_list = false;
                         cx.notify();
@@ -2752,7 +2849,7 @@ impl SomaDesktopApp {
             .issues
             .values()
             .filter(|i| match self.state.builtin_view {
-                BuiltinView::Working => i.status == "in_progress",
+                BuiltinView::Working => self.state.is_issue_in_progress(i),
                 BuiltinView::MyIssues => i
                     .properties
                     .get("assignee")
@@ -4158,55 +4255,20 @@ impl SomaDesktopApp {
                         }),
                 );
 
-            for (title, sub, target) in matches.into_iter().take(8) {
+            for (idx, (title, sub, target)) in matches.into_iter().take(8).enumerate() {
+                let focused = idx == self.state.command_focus;
                 list = list.child(
                     div()
                         .id(SharedString::from(format!("cmd-item-{title}")))
                         .px(px(SPACE_12))
                         .py(px(SPACE_8))
                         .rounded(px(CONTROL_RADIUS_PT))
-                        .bg(color(p.panel))
+                        .bg(color(if focused { p.selection } else { p.panel }))
+                        .border_1()
+                        .border_color(color(if focused { p.focus_ring } else { p.panel }))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.close_detail_and_unsubscribe();
-                            this.state.approval_review.dismiss();
-                            match target.clone() {
-                                PaletteTarget::Destination(dest) => {
-                                    this.state.destination = dest;
-                                }
-                                PaletteTarget::Issue {
-                                    project_id,
-                                    issue_id,
-                                } => {
-                                    this.state.destination = Destination::Project(project_id);
-                                    this.open_issue_and_subscribe(issue_id, true);
-                                }
-                                PaletteTarget::Doc { doc_id } => {
-                                    if let Some(doc) =
-                                        this.state.docs.iter().find(|d| d.doc_id == doc_id)
-                                    {
-                                        this.state.docs_root = match &doc.scope {
-                                            DocumentScope::Mounted { .. } => DocsRoot::MountedDirs,
-                                            DocumentScope::Workspace { .. } => {
-                                                DocsRoot::WorkspaceDocs
-                                            }
-                                        };
-                                    }
-                                    this.state.destination = Destination::DocsVaults;
-                                    this.state.selected_doc_id = Some(doc_id);
-                                    let _ = this.send_command(BridgeCommand::LoadDoc {
-                                        doc_id,
-                                        workspace_id: this.state.active_workspace_id,
-                                    });
-                                }
-                                PaletteTarget::Bot { bot_id } => {
-                                    this.state.destination = Destination::AgentsSquads;
-                                    this.state.roster_tab = RosterTab::Agents;
-                                    this.state.selected_bot_id = Some(bot_id);
-                                }
-                            }
-                            this.state.show_command_palette = false;
-                            this.state.command_query.clear();
+                            this.activate_palette_target(&target);
                             cx.notify();
                         }))
                         .child(

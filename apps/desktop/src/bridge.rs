@@ -348,8 +348,13 @@ async fn fetch_and_send_snapshot(
         if let Ok(ws_autos) = conn.list_autopilots(ws.workspace_id).await {
             autopilots.extend(ws_autos);
         }
-        if let Ok(ws_sessions) = conn.list_sessions(Some(ws.workspace_id), 50).await {
-            sessions.extend(ws_sessions);
+    }
+    if let Ok(all_sessions) = conn.list_sessions(None, 50).await {
+        let mut seen = std::collections::BTreeSet::new();
+        for s in all_sessions {
+            if seen.insert(s.session_id) {
+                sessions.push(s);
+            }
         }
     }
 
@@ -822,10 +827,13 @@ async fn sync_and_stream(
                             if let Ok(ws_autos) = conn.list_autopilots(ws.workspace_id).await {
                                 autopilots.extend(ws_autos);
                             }
-                            if let Ok(ws_sessions) =
-                                conn.list_sessions(Some(ws.workspace_id), 50).await
-                            {
-                                sessions.extend(ws_sessions);
+                        }
+                        if let Ok(all_sessions) = conn.list_sessions(None, 50).await {
+                            let mut seen = std::collections::BTreeSet::new();
+                            for s in all_sessions {
+                                if seen.insert(s.session_id) {
+                                    sessions.push(s);
+                                }
                             }
                         }
                         for s in &sessions {
