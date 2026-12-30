@@ -115,17 +115,22 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
             return Vec::new();
         }
         KeyCode::Char('c') => {
-            if let Some(proj) = app.active_project() {
-                app.modal = Some(ModalOverlay::CreateIssue(CreateIssueModal {
-                    project_id: proj.project_id,
-                    title: String::new(),
-                    description: String::new(),
-                    priority: IssuePriority::Medium,
-                    parent_id: None,
-                    stage: None,
-                    active_field: 0,
-                    error: None,
-                }));
+            if let Some(proj) = app.active_project().cloned() {
+                let form = app
+                    .create_issue_drafts
+                    .get(&proj.project_id)
+                    .cloned()
+                    .unwrap_or(CreateIssueModal {
+                        project_id: proj.project_id,
+                        title: String::new(),
+                        description: String::new(),
+                        priority: IssuePriority::Medium,
+                        parent_id: None,
+                        stage: None,
+                        active_field: 0,
+                        error: None,
+                    });
+                app.modal = Some(ModalOverlay::CreateIssue(form));
             } else {
                 app.set_banner("No active project for issue creation", true);
             }
@@ -537,6 +542,26 @@ fn handle_approval_review_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
         .is_none_or(|a| a.state != ApprovalState::Pending || App::is_approval_expired(a));
 
     match key.code {
+        KeyCode::PageDown => {
+            if let Some(r) = &mut app.approval_review {
+                r.impact_scroll = r.impact_scroll.saturating_add(4);
+            }
+        }
+        KeyCode::PageUp => {
+            if let Some(r) = &mut app.approval_review {
+                r.impact_scroll = r.impact_scroll.saturating_sub(4);
+            }
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            if let Some(r) = &mut app.approval_review {
+                r.impact_scroll = r.impact_scroll.saturating_add(1);
+            }
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            if let Some(r) = &mut app.approval_review {
+                r.impact_scroll = r.impact_scroll.saturating_sub(1);
+            }
+        }
         KeyCode::Left | KeyCode::Char('h') | KeyCode::BackTab => {
             if let Some(r) = &mut app.approval_review {
                 r.focus = match r.focus {
@@ -587,7 +612,11 @@ fn handle_approval_review_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
 fn handle_chat_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
     match key.code {
         KeyCode::Char('e') => {
-            app.compose_active = true;
+            if app.active_session().is_none() {
+                app.set_banner("No verified session mapped for this project", true);
+            } else {
+                app.compose_active = true;
+            }
         }
         KeyCode::Up | KeyCode::Char('k') => {
             app.chat_scroll = app.chat_scroll.saturating_add(1);
@@ -1209,6 +1238,7 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
         },
         ModalOverlay::CreateIssue(mut m) => {
             if key.code == KeyCode::Esc {
+                app.create_issue_drafts.insert(m.project_id, m);
                 app.modal = None;
                 return Vec::new();
             }
@@ -1217,9 +1247,11 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
             {
                 if m.title.trim().is_empty() {
                     m.error = Some("Title is required".to_owned());
+                    app.create_issue_drafts.insert(m.project_id, m.clone());
                     app.modal = Some(ModalOverlay::CreateIssue(m));
                     return Vec::new();
                 }
+                app.create_issue_drafts.insert(m.project_id, m.clone());
                 app.modal = None;
                 return vec![BackendCmd::CreateIssue {
                     command_id: fresh_cmd_id(),
@@ -1265,6 +1297,7 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
                 }
                 _ => {}
             }
+            app.create_issue_drafts.insert(m.project_id, m.clone());
             app.modal = Some(ModalOverlay::CreateIssue(m));
             Vec::new()
         }
@@ -1293,7 +1326,11 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
                     });
                     return Vec::new();
                 }
-                let cmd_id = fresh_cmd_id();
+                let id_key = (issue_id, parent_comment_id, text.clone());
+                let cmd_id = *app
+                    .comment_cmd_ids
+                    .entry(id_key)
+                    .or_insert_with(fresh_cmd_id);
                 app.comment_drafts
                     .insert((issue_id, parent_comment_id), text.clone());
                 app.pending_comments

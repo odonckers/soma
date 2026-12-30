@@ -1044,8 +1044,29 @@ fn render_approval_review(
     if lines.len() < body_budget {
         let impact_rows = body_budget.saturating_sub(lines.len());
         let wrapped = wrap_lines(&format!("Impact: {}", a.consequences), w.saturating_sub(2));
-        for l in wrapped.into_iter().take(impact_rows) {
-            lines.push(Line::from(format!(" {l}")));
+        let scroll = app.approval_review.as_ref().map_or(0, |r| r.impact_scroll);
+        if wrapped.len() > impact_rows && impact_rows >= 2 {
+            let show_rows = impact_rows - 1;
+            let max_scroll = wrapped.len().saturating_sub(show_rows);
+            let start = scroll.min(max_scroll);
+            for l in wrapped.into_iter().skip(start).take(show_rows) {
+                lines.push(Line::from(format!(" {l}")));
+            }
+            let more = if start < max_scroll {
+                " [PgUp/PgDn: more impact below]"
+            } else {
+                " [end of impact · PgUp: scroll up]"
+            };
+            lines.push(Line::from(Span::styled(
+                theme.fit_exact(more, w),
+                theme.muted(),
+            )));
+        } else {
+            let max_scroll = wrapped.len().saturating_sub(impact_rows);
+            let start = scroll.min(max_scroll);
+            for l in wrapped.into_iter().skip(start).take(impact_rows) {
+                lines.push(Line::from(format!(" {l}")));
+            }
         }
     }
     lines.extend(footer);

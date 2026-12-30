@@ -96,22 +96,28 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
         }
         BackendMsg::CreateIssueDone(Ok(issue)) => {
             let key = issue.key.as_str().to_owned();
+            app.create_issue_drafts.remove(&issue.project_id);
             app.selected_issue_id = Some(issue.issue_id);
             app.issues.insert(issue.issue_id, issue);
             app.set_banner(format!("Created {key}"), false);
         }
         BackendMsg::CreateIssueDone(Err(err)) => {
-            app.set_banner(format!("Create failed: {err}"), true);
+            app.set_banner(format!("Create failed (form preserved): {err}"), true);
         }
         BackendMsg::CommentDone {
             command_id,
             result: Ok(comment),
         } => {
-            if let Some((iid, parent_id, sent_text)) = app.pending_comments.remove(&command_id)
-                && app
-                    .comment_drafts
-                    .get(&(iid, parent_id))
-                    .is_some_and(|d| d == &sent_text)
+            // Discard stale responses from before a StateReset / VisibilityRevoked (#2).
+            let Some((iid, parent_id, sent_text)) = app.pending_comments.remove(&command_id) else {
+                return Vec::new();
+            };
+            app.comment_cmd_ids
+                .remove(&(iid, parent_id, sent_text.clone()));
+            if app
+                .comment_drafts
+                .get(&(iid, parent_id))
+                .is_some_and(|d| d == &sent_text)
             {
                 app.comment_drafts.remove(&(iid, parent_id));
             }
@@ -125,9 +131,11 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
             command_id,
             result: Err(err),
         } => {
-            // Preserve the comment draft in `comment_drafts` so reopening with `e` restores it (#7).
-            let _ = app.pending_comments.remove(&command_id);
-            app.set_banner(format!("Comment failed (draft preserved): {err}"), true);
+            // Keep `comment_drafts` AND `comment_cmd_ids` intact so retry reuses the same
+            // CommandId for server-side deduplication (#4). Ignore if cleared by reset (#2).
+            if app.pending_comments.remove(&command_id).is_some() {
+                app.set_banner(format!("Comment failed (draft preserved): {err}"), true);
+            }
         }
         BackendMsg::HandoffDone(Ok(handoff)) => {
             app.handoffs.insert(handoff.handoff_id, handoff);

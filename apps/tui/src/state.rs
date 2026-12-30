@@ -286,6 +286,7 @@ pub struct ApprovalReviewState {
     pub focus: ApprovalFocus,
     pub confirm: Option<(ApprovalDecision, ConfirmFocus)>,
     pub stale_reason: Option<String>,
+    pub impact_scroll: usize,
 }
 
 /// Single-flight lock preserved across Esc dismissal and reopening until reconciled (§8.2).
@@ -709,6 +710,10 @@ pub struct App {
     /// Issue comment reply drafts preserved across cancel/rejection (§5.3).
     pub comment_drafts: BTreeMap<(IssueId, Option<ItemId>), String>,
     pub pending_comments: BTreeMap<CommandId, (IssueId, Option<ItemId>, String)>,
+    /// Preserved `CommandId` per `(issue_id, parent_comment_id, body)` for idempotent retry (#4).
+    pub comment_cmd_ids: BTreeMap<(IssueId, Option<ItemId>, String), CommandId>,
+    /// Preserved `CreateIssue` modal form per project across cancel/rejection (#7).
+    pub create_issue_drafts: BTreeMap<ProjectId, CreateIssueModal>,
 
     // Gap / reconnect notice
     pub stream_gap_notice: Option<String>,
@@ -796,6 +801,8 @@ impl App {
             deliveries: BTreeMap::new(),
             comment_drafts: BTreeMap::new(),
             pending_comments: BTreeMap::new(),
+            comment_cmd_ids: BTreeMap::new(),
+            create_issue_drafts: BTreeMap::new(),
             stream_gap_notice: None,
             last_search_latency_ms: None,
             search_latencies_ms: Vec::new(),
@@ -1013,7 +1020,17 @@ impl App {
                     || i.status.to_ascii_lowercase().contains(&q)
             })
             .collect();
-        items.sort_by(|a, b| a.key.as_str().cmp(b.key.as_str()));
+        items.sort_by(|a, b| {
+            let pos = |issue: &IssueRecord| -> u32 {
+                self.workflows
+                    .get(&issue.project_id)
+                    .and_then(|wf| wf.columns.iter().find(|c| c.key == issue.status))
+                    .map_or(u32::MAX, |c| c.position)
+            };
+            pos(a)
+                .cmp(&pos(b))
+                .then_with(|| a.key.as_str().cmp(b.key.as_str()))
+        });
         items
     }
 
@@ -1072,6 +1089,8 @@ impl App {
         self.selected_lane = snap.selected_lane;
         self.filter_query = snap.filter_query;
         self.issues_layout = snap.layout;
+        // Re-anchor cursor to `selected_issue_id` so live inserts never retarget actions (#6).
+        self.restore_issue_cursor_from_selected();
         true
     }
 
@@ -1236,6 +1255,7 @@ impl App {
             focus: ApprovalFocus::Defer,
             confirm: None,
             stale_reason: None,
+            impact_scroll: 0,
         };
         self.approval_review = Some(state);
         self.main_view = MainView::Approvals;
@@ -1536,8 +1556,19 @@ impl App {
         self.stream_gap_notice = Some(format!("Resync ({reason:?}) at seq {hw}"));
     }
 
-    /// Purges all cached issues, comments, docs, turns, drafts, editors, undo records, and locks.
+    /// Purges all identity-bound cached records, drafts, editors, undo records, and locks.
     pub fn purge_cached_content(&mut self, reason: &str) {
+        self.hosts.clear();
+        self.bots.clear();
+        self.workspaces.clear();
+        self.active_workspace_id = None;
+        self.projects.clear();
+        self.pinned_project_ids.clear();
+        self.active_project_id = None;
+        self.workflows.clear();
+        self.squads.clear();
+        self.autopilots.clear();
+        self.activity.clear();
         self.issues.clear();
         self.comments_by_issue.clear();
         self.runs_by_issue.clear();
@@ -1553,6 +1584,8 @@ impl App {
         self.deliveries.clear();
         self.comment_drafts.clear();
         self.pending_comments.clear();
+        self.comment_cmd_ids.clear();
+        self.create_issue_drafts.clear();
         self.approvals.clear();
         self.approval_locks.clear();
         self.approval_review = None;
@@ -1595,11 +1628,12 @@ impl App {
     }
 
     /// Reconciles any `DeliveryState::Unknown` entry on `thread_id` ONLY against
-    /// a post-send, non-bot turn (`sequence > sent_after_seq`) (#2).
+    /// a post-send turn authored by the same principal/account (`sequence > sent_after_seq`) (#1).
     pub fn reconcile_unknown_deliveries(&mut self, thread_id: ThreadId) {
         let Some(turns) = self.turns_by_thread.get(&thread_id) else {
             return;
         };
+        let principal = self.active_principal().to_owned();
         let keys: Vec<DraftKey> = self
             .deliveries
             .iter()
@@ -1620,6 +1654,7 @@ impl App {
                             t.origin.principal.subject,
                             synapse::visibility::PrincipalSubject::Bot { .. }
                         )
+                        && (t.origin.author == key.account_id || t.origin.author == principal)
                         && t.text == text
                 })
             {
