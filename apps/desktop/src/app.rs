@@ -56,6 +56,8 @@ pub struct SomaDesktopApp {
     pub bridge: Option<SomaBridge>,
     pub focus_handle: Option<FocusHandle>,
     active_snooze_ids: std::collections::BTreeSet<IssueId>,
+    draft_scroll_handle: gpui::ScrollHandle,
+    scroll_draft_to_tail: std::cell::Cell<bool>,
 }
 
 impl SomaDesktopApp {
@@ -65,6 +67,8 @@ impl SomaDesktopApp {
             bridge,
             focus_handle: None,
             active_snooze_ids: std::collections::BTreeSet::new(),
+            draft_scroll_handle: gpui::ScrollHandle::new(),
+            scroll_draft_to_tail: std::cell::Cell::new(false),
         }
     }
 
@@ -1385,16 +1389,25 @@ impl SomaDesktopApp {
                             let mut buf = self.state.draft_for(&draft_key).to_owned();
                             buf.pop();
                             self.state.set_draft(draft_key, buf);
+                            if project_chat_visible {
+                                self.scroll_draft_to_tail.set(true);
+                            }
                             cx.notify();
                         } else if key == "enter" {
                             let mut buf = self.state.draft_for(&draft_key).to_owned();
                             buf.push('\n');
                             self.state.set_draft(draft_key, buf);
+                            if project_chat_visible {
+                                self.scroll_draft_to_tail.set(true);
+                            }
                             cx.notify();
                         } else if let Some(ch) = event.keystroke.key_char.as_deref() {
                             let mut buf = self.state.draft_for(&draft_key).to_owned();
                             buf.push_str(ch);
                             self.state.set_draft(draft_key, buf);
+                            if project_chat_visible {
+                                self.scroll_draft_to_tail.set(true);
+                            }
                             cx.notify();
                         }
                     }
@@ -3285,6 +3298,9 @@ impl SomaDesktopApp {
                         transcript = transcript.child(info_card(author, &turn.text, p, scale));
                     }
                 }
+                if self.scroll_draft_to_tail.replace(false) {
+                    self.draft_scroll_handle.scroll_to_bottom();
+                }
                 let composer_border = if self.state.compose_focused {
                     p.accent
                 } else {
@@ -3336,6 +3352,7 @@ impl SomaDesktopApp {
                             .child(
                                 div()
                                     .id("proj-chat-draft-scroll")
+                                    .track_scroll(&self.draft_scroll_handle)
                                     .max_h(px(160.0))
                                     .overflow_y_scroll()
                                     .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
