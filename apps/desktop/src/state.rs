@@ -288,9 +288,10 @@ pub struct PendingCreateIssue {
     pub unknown_outcome: bool,
 }
 
-/// Captures the original revision when warning before a run-starting transition.
+/// Captures the original revision and sync epoch when warning before a run-starting transition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingMoveWarning {
+    pub epoch: u64,
     pub issue_id: IssueId,
     pub base_revision: u64,
     pub to_status: String,
@@ -1055,6 +1056,7 @@ impl DesktopState {
             .is_some_and(|c| c.starts_run_on_enter);
         if starts_run {
             self.pending_move_warning = Some(PendingMoveWarning {
+                epoch: 0,
                 issue_id,
                 base_revision: issue.revision,
                 to_status: to_status.to_owned(),

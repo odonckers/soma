@@ -138,6 +138,7 @@ impl SomaDesktopApp {
                 Some("Reconnect sync in progress — wait before creating.".to_owned());
             return;
         }
+        let is_retry = self.state.create_issue_pending.is_some();
         let command_id = match self.state.create_issue_pending.as_ref() {
             Some(pending) if !pending.unknown_outcome => {
                 self.state.status_banner =
@@ -160,7 +161,7 @@ impl SomaDesktopApp {
             command_id,
             project_id,
             title: title.clone(),
-            unknown_outcome: false,
+            unknown_outcome: is_retry,
         });
         if let Err(err) = self.send_command(BridgeCommand::CreateIssue {
             command_id,
@@ -169,7 +170,13 @@ impl SomaDesktopApp {
             description: String::new(),
             priority: synapse::somad::IssuePriority::Medium,
         }) {
-            self.state.create_issue_pending = None;
+            if is_retry {
+                if let Some(pending) = self.state.create_issue_pending.as_mut() {
+                    pending.unknown_outcome = true;
+                }
+            } else {
+                self.state.create_issue_pending = None;
+            }
             self.state.status_banner = Some(err);
         }
     }
@@ -299,6 +306,7 @@ impl SomaDesktopApp {
                         .map_or("issue", |i| i.key.as_str());
                     let extra = reason.map_or_else(String::new, |r| format!(" ({r})"));
                     self.state.pending_move_warning = Some(PendingMoveWarning {
+                        epoch,
                         issue_id,
                         base_revision,
                         to_status: to_status.clone(),
@@ -460,7 +468,14 @@ impl SomaDesktopApp {
             BridgeEvent::CreateIssueSucceeded {
                 command_id, issue, ..
             } => {
-                self.state.issues.insert(issue.issue_id, issue);
+                if self
+                    .state
+                    .issues
+                    .get(&issue.issue_id)
+                    .is_none_or(|cur| issue.revision >= cur.revision)
+                {
+                    self.state.issues.insert(issue.issue_id, issue);
+                }
                 if let Some(pending) = self.state.create_issue_pending.as_ref()
                     && pending.command_id == command_id
                 {
@@ -484,7 +499,7 @@ impl SomaDesktopApp {
                 if let Some(pending) = self.state.create_issue_pending.as_mut()
                     && pending.command_id == command_id
                 {
-                    if unknown_outcome {
+                    if unknown_outcome || pending.unknown_outcome {
                         pending.unknown_outcome = true;
                     } else {
                         self.state.create_issue_pending = None;
@@ -499,6 +514,9 @@ impl SomaDesktopApp {
             }
             BridgeEvent::Reconnecting { attempt, reason } => {
                 self.state.synced = false;
+                self.state.pending_move_warning = None;
+                self.state.move_picker = None;
+                self.state.move_picker_focus = 0;
                 if let Some(ownership) = self.state.node.ownership() {
                     self.state.node = NodeLifecycleState::Disconnected {
                         ownership,
@@ -509,6 +527,9 @@ impl SomaDesktopApp {
             }
             BridgeEvent::Reconnected(hello) => {
                 self.state.synced = false;
+                self.state.pending_move_warning = None;
+                self.state.move_picker = None;
+                self.state.move_picker_focus = 0;
                 let (ownership, socket_path, pid) = match &self.state.node {
                     NodeLifecycleState::Connected {
                         ownership,
@@ -1656,12 +1677,27 @@ impl SomaDesktopApp {
                             .child(
                                 toolbar_button("confirm-move", "Move & start run", p, scale)
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        let _ = this.send_command(BridgeCommand::TransitionIssue {
-                                            command_id: soma_client::new_command_id(),
-                                            issue_id,
-                                            base_revision: rev,
-                                            to_status: to_status.clone(),
-                                        });
+                                        let current_epoch =
+                                            this.bridge.as_ref().map_or(0, SomaBridge::epoch);
+                                        let matches_epoch = this
+                                            .state
+                                            .pending_move_warning
+                                            .as_ref()
+                                            .is_some_and(|w| w.epoch == current_epoch);
+                                        if matches_epoch {
+                                            let _ =
+                                                this.send_command(BridgeCommand::TransitionIssue {
+                                                    command_id: soma_client::new_command_id(),
+                                                    issue_id,
+                                                    base_revision: rev,
+                                                    to_status: to_status.clone(),
+                                                });
+                                        } else {
+                                            this.state.status_banner = Some(
+                                                "Connection resynced — please choose a move again."
+                                                    .to_owned(),
+                                            );
+                                        }
                                         this.state.pending_move_warning = None;
                                         cx.notify();
                                     })),
