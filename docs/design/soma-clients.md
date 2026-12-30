@@ -5,8 +5,8 @@
 | **Spec ID** | `SOMA-SPEC-CLIENTS` |
 | **Version** | `1.0.0` |
 | **Status** | Living Specification |
-| **Governing ADRs** | [ADR-0003](../adr/0003-synapse-open-wire-protocol.md), [ADR-0004](../adr/0004-unified-soma-canonical-naming.md), [ADR-0005](../adr/0005-engram-dual-scope-documents-and-vaults.md), [ADR-0007](../adr/0007-apple-first-local-node-and-tailscale-networking.md), [ADR-0008](../adr/0008-cognitect-adrs-and-openid-living-specifications.md), [ADR-0009](../adr/0009-glass-box-xdg-and-zero-friction-ux.md), [ADR-0010](../adr/0010-interoperable-task-backends.md), [ADR-0011](../adr/0011-shared-terminology-and-context-aware-glossaries.md) |
-| **Normative References** | RFC 2119, RFC 8174, [`.ael/system.k`](../../.ael/system.k), [DESIGN.md](../../DESIGN.md), [synapse.md](../protocol/synapse.md), [authorization.md](../architecture/authorization.md), [onboarding-discovery.md](../architecture/onboarding-discovery.md), [terminology.md](../architecture/terminology.md) |
+| **Governing ADRs** | [ADR-0003](../adr/0003-synapse-open-wire-protocol.md), [ADR-0004](../adr/0004-unified-soma-canonical-naming.md), [ADR-0005](../adr/0005-engram-dual-scope-documents-and-vaults.md), [ADR-0007](../adr/0007-apple-first-local-node-and-tailscale-networking.md), [ADR-0008](../adr/0008-cognitect-adrs-and-openid-living-specifications.md), [ADR-0009](../adr/0009-glass-box-xdg-and-zero-friction-ux.md), [ADR-0010](../adr/0010-interoperable-task-backends.md), [ADR-0011](../adr/0011-shared-terminology-and-context-aware-glossaries.md), [ADR-0012](../adr/0012-profiles-spaces-and-bot-configurable-layout.md) |
+| **Normative References** | RFC 2119, RFC 8174, [`.ael/system.k`](../../.ael/system.k), [DESIGN.md](../../DESIGN.md), [synapse.md](../protocol/synapse.md), [authorization.md](../architecture/authorization.md), [onboarding-discovery.md](../architecture/onboarding-discovery.md), [terminology.md](../architecture/terminology.md), [profiles-spaces.md](../architecture/profiles-spaces.md) |
 
 Canonical Phase 3 design and interaction contract for **Soma Desktop** (`apps/desktop`, Rust + GPUI desktop client / macOS `Soma.app`) and **Soma TUI** (`soma` / `apps/tui`, Rust + Ratatui terminal client) in **soma**.
 
@@ -218,8 +218,8 @@ Combined fit thresholds:
 ### 3.8 State Restoration
 
 Keep **view state** separate from **draft storage**:
-- **View state** (`focus target`, `scroll offset`, `active filters`, `selected IDs`): keyed by `(account_id, local_node_id, workspace_id, object_id)`.
-- **Draft storage** (unsent compose text): keyed by `(account_id, host_id, workspace_id, session_id, thread_id)`, where `host_id` records the origin/provenance host for peer work.
+- **View state** (`focus target`, `scroll offset`, `active filters`, `selected IDs`): keyed by `(account_id, profile_id, local_node_id, workspace_id, object_id)`.
+- **Draft storage** (unsent compose text): keyed by `(account_id, profile_id, host_id, workspace_id, session_id, thread_id)`, where `host_id` records the origin/provenance host for peer work and `profile_id` isolates drafts across Profiles ([profiles-spaces.md](../architecture/profiles-spaces.md)).
 
 Switching accounts on the same local node and workspace never exposes or restores another account's private Lead Agent draft. Switching workspaces or reconnecting restores only the active account's exact anchor and conversation/reply draft rather than resetting to row 0.
 
@@ -308,7 +308,7 @@ Rank authorized jumps by exact scoped ID, title prefix, then recency. Show works
 | Pane / Overlay | Enter via | Focus return on close / `Esc` |
 |---|---|---|
 | **Sidebar / Switcher** | `⌘B` / `Tab` (Desktop), `g` / `Tab` (TUI) | Selecting destination focuses Main; closing drawer/switcher restores invoking button or prior pane & row |
-| **Main / Collection** | `Tab` or destination select | Restores saved selected ID and scroll offset per `(account_id, local_node_id, workspace_id, object_id)` |
+| **Main / Collection** | `Tab` or destination select | Restores saved selected ID and scroll offset per `(account_id, profile_id, local_node_id, workspace_id, object_id)` |
 | **Inspector / Companion** | `⌥⌘B` / `Tab` / `Return` (Desktop), `i` / `Tab` / `Return` (TUI) | If Issue Detail replaced the **Issues companion** (Chat in Main), `Esc` / `< Back` restores the **Issues companion** (scroll and focused row). If opened from focused Board/List in **Main**, returns focus to the exact invoking row/card in **Main** |
 | **Composer (`COMPOSE`)** | `e` / click | `Esc` exits compose without sending and focuses the enclosing thread/session |
 | **Command Palette (`⌘K` / `:`)** | `⌘K` / `:` | `Esc` restores invoking control ID without changing selection |
@@ -339,11 +339,16 @@ Every surface below obeys these **shared state rules** unless overridden inline:
 
 ### 6.1 Sidebar
 
-Canonical navigation order on **both** Soma Desktop and Soma TUI (mirrored identically in the TUI `22`-col sidebar and `g` switcher):
+Canonical navigation order on **both** Soma Desktop and Soma TUI (mirrored identically in the TUI `22`-col sidebar and `g` switcher). When the proposed `profiles_spaces` capability is negotiated ([profiles-spaces.md](../architecture/profiles-spaces.md), [ADR-0012](../adr/0012-profiles-spaces-and-bot-configurable-layout.md)), **Profile → Workspace → Space** and its team folders / standalone bots sit above the destination list while preserving the exact destination order below:
 
 ```text
-[Local Node / Workspace Switcher]   soma@local ▾  (● External | Peers: 2)
-[Quick Jump  ⌘K / :]                [New Issue  c]
+[Profile / Node Switcher]    Work ▾  (soma-local · ● External | Peers: 1)
+[Workspace Switcher]         ws: oos ▾  (2 local · ⇧⌘W / g w)
+[Space Switcher]             [AC] Acme Core ▾  (1/2)
+[Quick Jump  ⌘K / :]         [New Issue  c]
+──────────────────────────────────────────────────────────
+Team & Bots (Space)          ▾ [S] Soma Core (3)  → lead pinned first (clara)
+                               ○ dr-eggbot        → standalone (acme-nas)
 ──────────────────────────────────────────────────────────
 Inbox            (unread)     → Tabs: Inbox · Snoozed · Archived
 Approvals        (pending)    → Neutral-focus review sheet / queue
@@ -387,7 +392,7 @@ Acknowledge only through the last displayed event. A later update keeps the grou
 - **Companion pane (right):** Shared **Issues List**, **Issues Board** (single lane with neighbor counts at `360 pt` / `42` cells), or **Overview** (description injected into runs, status, priority, dates, progress bar, resources including **Engram Vaults** and **Circle** policies, and newest-first Activity feed). Pressing `v` inside the **Issues companion** toggles List ↔ Board **in place inside the Companion pane** without displacing Chat.
 - **Focused Board/List mode vs. companion toggle:** Explicitly expanding/opening **focused Board/List** (separate from pressing `v` in the companion) moves Board/List into the **Main** pane for full-width work. Opening an **Issue Detail** **replaces the companion pane** — **never requiring a fourth pane**. Closing Issue Detail with `Esc` / `< Back` restores the **Issues companion** (its scroll offset and focused row) when Chat is in Main, or returns focus to the invoking row/card in **Main** when opened from focused Board/List.
 - **Narrow viewports:** Stack vertically / switch in place (`Chat | Issues | Overview`) with explicit `< Back` controls.
-- **Preserved state:** Switching between `Chat`, `Issues` (List/Board), focused `Board/List`, and `Overview` preserves the active account's unsent **draft** (keyed by `(account_id, host_id, workspace_id, session_id, thread_id)`, including origin for peer work), **selection**, **active filters**, and **scroll offset**.
+- **Preserved state:** Switching between `Chat`, `Issues` (List/Board), focused `Board/List`, and `Overview` preserves the active account's unsent **draft** (keyed by `(account_id, profile_id, host_id, workspace_id, session_id, thread_id)`, including `profile_id` for Profile isolation and origin `host_id` for peer work), **selection**, **active filters**, and **scroll offset**. Switching Profiles (e.g., `Work` → `Personal` → `Work` with the same account, host, workspace, session, and thread) never leaks or overwrites either Profile's draft.
 - **Progress formula:** `done / (total − closed)` rounded down (100% strictly means every in-scope issue is done). When `total − closed == 0`, omit progress rather than dividing by zero. Project status stays independent from issue statuses.
 - **External tracker health strip (`TrackerHealth`):** When a project carries `tracker_binding` (`"external_trackers"` capability, [synapse.md](../protocol/synapse.md) §8.2), render a compact non-blocking header strip in `Issues` (Companion or focused Main) and `Overview`:
   - `online`: quiet `secondary` metadata (`GitHub · odonckers/soma · Synced 12s ago` + `Sync now` button / `⇧⌘R` / `R`).
@@ -401,7 +406,7 @@ Acknowledge only through the last displayed event. A later update keeps the grou
 | Layout | `≥ 1014 pt`: Sidebar · Chat (Main) · Issues (List or single-lane Board) or Overview (Companion). Pressing `v` in Companion toggles List ↔ Board beside Chat; entering focused Board/List moves it to Main. Issue Detail replaces Companion. `653–1013 pt`: Sidebar · in-place switcher w/ `< Back` | `120×36`: Sidebar (`22`) · Chat (Main, `54`) · Issues (List or 1-lane Board w/ neighbor counts) or Overview (Companion, `42`). Pressing `v` in Companion keeps Chat in Main; focused Board/List takes Main. Issue Detail replaces Companion. `< 120×36`: picker → stacked views w/ explicit `Esc` Back |
 | Entry | Sidebar Pinned/All Projects, `g p`, or `⌘K` | Navigation picker, `g p`, or `:project <name>` |
 | Primary action | Message Lead Agent in Chat, toggle Issues (List/Board) or Overview in Companion, enter focused Board/List, or open an issue | Same via `Tab` (wide), `Chat \| Issues \| Overview` switcher, and `v` |
-| Exit / Focus return | View state restores per `(account_id, local_node_id, workspace_id, project_id)`; private drafts restore strictly per `(account_id, host_id, workspace_id, session_id, thread_id)`. `Esc` / `< Back` from Issue Detail restores the replaced Issues companion (or Main row if opened from focused Board/List) | Same |
+| Exit / Focus return | View state restores per `(account_id, profile_id, local_node_id, workspace_id, project_id)`; private drafts restore strictly per `(account_id, profile_id, host_id, workspace_id, session_id, thread_id)`. `Esc` / `< Back` from Issue Detail restores the replaced Issues companion (or Main row if opened from focused Board/List) | Same |
 | Loading / Empty / Denied / Offline | Shared rules; empty filtered Issues offers `Clear filters` as primary button | Shared rules with `[NO MATCHES] Clear filters (x)` |
 
 ### 6.4 Board and List
@@ -449,7 +454,7 @@ When an issue belongs to an externally bound project (`external_ref != null` und
      - When `capabilities.private_notes == false` (e.g., GitHub Issues), the `Internal note` toggle MUST be disabled with an explicit lock reason (`GitHub Issues has no private comments — posts are public to repo readers`) so confidential notes are never posted publicly by mistake.
    - Runs, live logs, worktrees, approvals, and wakeups carry an explicit `Local Soma overlay` indicator when `post_run_summary_comment == false` (Soma-quiet default).
 3. **Conflict & Offline Draft Preservation (`revision_conflict` & `offline_outbox`):**
-   - **Write-through rejection (`Unavailable` / `TimedOut`) & unknown create outcome:** Preserve the user's unsent title, description, comment draft, or status move target intact in local draft storage (`(account_id, host_id, workspace_id, project_id, issue_id_or_command_id)`) and display an inline banner distinguishing a rejected write (safe to retry) from an unknown outcome (e.g., lost acknowledgement after `CreateIssue` or restart with an `in_flight` `ExternalCreateIntent`, where the client has no new `issue_id` yet). Unknown create outcomes MUST NOT offer a blind repost button; clients load pending intents via `list_create_intents`, reconcile via `sync_project` (matching the per-intent `correlation_marker`), and execute explicit operator choices over Synapse `resolve_create_intent` (`attach_existing`, `confirm_not_created_and_retry`, `discard`).
+   - **Write-through rejection (`Unavailable` / `TimedOut`) & unknown create outcome:** Preserve the user's unsent title, description, comment draft, or status move target intact in local draft storage (`(account_id, profile_id, host_id, workspace_id, project_id, issue_id_or_command_id)`) and display an inline banner distinguishing a rejected write (safe to retry) from an unknown outcome (e.g., lost acknowledgement after `CreateIssue` or restart with an `in_flight` `ExternalCreateIntent`, where the client has no new `issue_id` yet). Unknown create outcomes MUST NOT offer a blind repost button; clients load pending intents via `list_create_intents`, reconcile via `sync_project` (matching the per-intent `correlation_marker`), and execute explicit operator choices over Synapse `resolve_create_intent` (`attach_existing`, `confirm_not_created_and_retry`, `discard`).
    - **Upstream `revision_conflict`:** Never overwrite concurrent upstream edits or discard the user's draft. Freeze the unsent draft in place and present an inline `CONFLICT` comparison (`Upstream latest` vs. `Your draft`) with three explicit keyboard-accessible choices (`Back` / `Keep draft editing` focused first): `Apply mine on latest` (re-submitting against the refreshed `revision`), `Discard draft & keep upstream`, and `Copy my draft`.
    - **Opt-in `offline_outbox` state (`sync_state`):** Queued local edits/comments render an explicit `warning` `[PENDING PUSH]` pill (`sync_state == "pending_push"`), never claim upstream delivery, and show `Run held until upstream confirms` if a transition awaits upstream flush; upstream flush conflicts render `danger` `[CONFLICT]` (`sync_state == "conflict"`) routing into the same comparison flow.
 4. **Manual `Sync now` Interaction Contract:**
@@ -459,7 +464,7 @@ When an issue belongs to an externally bound project (`external_ref != null` und
 
 ### 6.6 Chat and Sessions
 
-Key drafts by `(account, host, workspace, session, thread)`. Keep the recipient, reply parent, and **explicit audience label** directly above the composer (e.g., `Private 1:1 · Only you & <agent>`, `Project: soma · Private Lead Agent`, `Shared · circle:family`, or `Peer-tainted · <peer>`). Distinguish `sending`, `delivered`, `failed`, and `unknown receipt`. Offer retry only after confirming failure. Never copy text into another target or expose revoked content.
+Key drafts by `(account_id, profile_id, host_id, workspace_id, session_id, thread_id)` so typing an unsent draft in `Work` and opening `Personal` with the same account, host, workspace, session, and thread shows an empty composer, and switching back to `Work` restores the draft intact. Keep the recipient, reply parent, and **explicit audience label** directly above the composer (e.g., `Private 1:1 · Only you & <agent>`, `Project: soma · Private Lead Agent`, `Shared · circle:family`, or `Peer-tainted · <peer>`). Distinguish `sending`, `delivered`, `failed`, and `unknown receipt`. Offer retry only after confirming failure. Never copy text into another target or expose revoked content.
 
 | Property | Soma Desktop (GPUI) | Soma TUI (Ratatui) |
 |---|---|---|
@@ -607,7 +612,7 @@ Soma Desktop **always** operates against a local **Soma Node** (`soma`) on the s
 Native iOS (`OOS-19`) reverses the local-node topology: **iOS always connects to an external Soma Node over Tailscale** (Rex-style, zero hosted relay infrastructure, no bundled node). The following visual and interaction invariants carry forward directly from this specification into `OOS-19`:
 
 - **Scope & audience labels** directly above every composer and Vault/Doc header (`Private`, `Circle`, `Workspace`, `Peer-tainted`).
-- **Draft isolation** keyed by `(account, host, workspace, session, thread)` with explicit unknown-receipt handling.
+- **Draft isolation** keyed by `(account_id, profile_id, host_id, workspace_id, session_id, thread_id)` with explicit unknown-receipt handling.
 - **Accessible, color-independent status** (labels + symbols + unrounded WCAG 2.1 contrast `≥ 4.5:1` text, `≥ 3.0:1` essential graphics).
 - **Neutral two-step approval** (zero focus theft, neutral landing, Back-first confirmation, single-flight lock through reconnect, human-only gate).
 - **Server-enforced Engram/Vault access** and immediate cache purge on `VisibilityRevoked`.

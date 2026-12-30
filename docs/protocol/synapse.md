@@ -5,8 +5,8 @@
 | **Spec ID** | `SOMA-SPEC-SYNAPSE` |
 | **Version** | `0.1.0` |
 | **Status** | Living Specification |
-| **Governing ADRs** | [ADR-0003](../adr/0003-synapse-open-wire-protocol.md), [ADR-0004](../adr/0004-unified-soma-canonical-naming.md), [ADR-0005](../adr/0005-engram-dual-scope-documents-and-vaults.md), [ADR-0006](../adr/0006-circles-vaults-obo-federated-authorization.md), [ADR-0008](../adr/0008-cognitect-adrs-and-openid-living-specifications.md), [ADR-0009](../adr/0009-glass-box-xdg-and-zero-friction-ux.md), [ADR-0010](../adr/0010-interoperable-task-backends.md), [ADR-0011](../adr/0011-shared-terminology-and-context-aware-glossaries.md) |
-| **Normative References** | RFC 2119, RFC 8174, [`.ael/system.k`](../../.ael/system.k), [`crates/synapse/schema/`](../../crates/synapse/schema/), [authorization.md](../architecture/authorization.md), [onboarding-discovery.md](../architecture/onboarding-discovery.md), [terminology.md](../architecture/terminology.md), [soma-clients.md](../design/soma-clients.md) |
+| **Governing ADRs** | [ADR-0003](../adr/0003-synapse-open-wire-protocol.md), [ADR-0004](../adr/0004-unified-soma-canonical-naming.md), [ADR-0005](../adr/0005-engram-dual-scope-documents-and-vaults.md), [ADR-0006](../adr/0006-circles-vaults-obo-federated-authorization.md), [ADR-0008](../adr/0008-cognitect-adrs-and-openid-living-specifications.md), [ADR-0009](../adr/0009-glass-box-xdg-and-zero-friction-ux.md), [ADR-0010](../adr/0010-interoperable-task-backends.md), [ADR-0011](../adr/0011-shared-terminology-and-context-aware-glossaries.md), [ADR-0012](../adr/0012-profiles-spaces-and-bot-configurable-layout.md) |
+| **Normative References** | RFC 2119, RFC 8174, [`.ael/system.k`](../../.ael/system.k), [`crates/synapse/schema/`](../../crates/synapse/schema/), [authorization.md](../architecture/authorization.md), [onboarding-discovery.md](../architecture/onboarding-discovery.md), [terminology.md](../architecture/terminology.md), [profiles-spaces.md](../architecture/profiles-spaces.md), [soma-clients.md](../design/soma-clients.md) |
 
 Synapse (`WIRE_MAJOR = 1`, `PROTOCOL_VERSION = "0.1.0"`) is the open, versioned, client-agnostic wire protocol for the Soma ecosystem. It defines one transport-agnostic framed byte-stream protocol across both **`somad`** (live orchestration) and **`engramd`** (durable Markdown knowledge, dual-scope documents, memory, recall, and priming), so anyone can build replacement clients or servers.
 
@@ -637,6 +637,14 @@ Independent Stage 2 plugins MUST encode and decode these canonical shapes (all t
   }
 }
 ```
+
+---
+
+### 8.4 Proposed Profiles & Spaces Extension (`"profiles_spaces"`)
+
+> *Proposed Synapse v0.1+ negotiated extension ([ADR-0012](../adr/0012-profiles-spaces-and-bot-configurable-layout.md), [profiles-spaces.md](../architecture/profiles-spaces.md)). Unnegotiated callers MUST fail closed with `ErrorCode::UnsupportedCapability`. Shipped `bot_harness_overrides` (§8.1) remains strictly separate and preserves local-human `circle:owner`/direct-`approve` restrictions and write-only `env_keys` redaction.*
+
+The proposed `"profiles_spaces"` capability exposes `list_profiles`, `get_profile`, `create_profile`, `update_profile`, `delete_profile`, `list_spaces`, `create_space`, `update_space`, `reorder_spaces`, `delete_space`, `place_bot`, `reorder_team_folder`, `update_bot_persona`, and `Catalog` events carrying `profile_id`, `layout_revision`, and host-qualified `(target_host_id, bot_id | squad_id)`. Authorized bots holding `profile_layout:write` on a Profile MAY update safe Profile display metadata (`display_name`, `cue`, `accent_token`), Spaces, placements, and non-security persona metadata, but MUST be denied (`forbidden`) for `slug`, `allowed_hosts`, `allowed_vaults`, `vault_ceiling`, `harness`, `provider`, `providers`, `create_profile`, `delete_profile`, or rebinding `profile_id`. Profile execution-setting changes require `LocalUnixOwner` + `Operator` + authenticated local human + `circle:owner` (remote human owners fail closed with `forbidden`); direct bot `approve` applies only to bot-level RPCs (`get_bot_harness_config` / `set_bot_harness_config`) per §8.1.
 
 ---
 

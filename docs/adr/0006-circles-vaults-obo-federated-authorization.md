@@ -9,6 +9,7 @@ affects:
   - docs/architecture/authorization.md
   - docs/architecture/onboarding-discovery.md
   - docs/architecture/terminology.md
+  - docs/architecture/profiles-spaces.md
   - docs/protocol/synapse.md
   - .ael/system.k
 ---

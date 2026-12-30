@@ -5,8 +5,8 @@
 | **Spec ID** | `SOMA-SPEC-ONBOARDING` |
 | **Version** | `1.0.0` |
 | **Status** | Living Specification |
-| **Governing ADRs** | [ADR-0003](../adr/0003-synapse-open-wire-protocol.md), [ADR-0005](../adr/0005-engram-dual-scope-documents-and-vaults.md), [ADR-0006](../adr/0006-circles-vaults-obo-federated-authorization.md), [ADR-0007](../adr/0007-apple-first-local-node-and-tailscale-networking.md), [ADR-0008](../adr/0008-cognitect-adrs-and-openid-living-specifications.md), [ADR-0009](../adr/0009-glass-box-xdg-and-zero-friction-ux.md) |
-| **Normative References** | RFC 2119, RFC 8174, RFC 9266, [`.ael/system.k`](../../.ael/system.k), [authorization.md](authorization.md), [synapse.md](../protocol/synapse.md), [soma-clients.md](../design/soma-clients.md) |
+| **Governing ADRs** | [ADR-0003](../adr/0003-synapse-open-wire-protocol.md), [ADR-0005](../adr/0005-engram-dual-scope-documents-and-vaults.md), [ADR-0006](../adr/0006-circles-vaults-obo-federated-authorization.md), [ADR-0007](../adr/0007-apple-first-local-node-and-tailscale-networking.md), [ADR-0008](../adr/0008-cognitect-adrs-and-openid-living-specifications.md), [ADR-0009](../adr/0009-glass-box-xdg-and-zero-friction-ux.md), [ADR-0012](../adr/0012-profiles-spaces-and-bot-configurable-layout.md) |
+| **Normative References** | RFC 2119, RFC 8174, RFC 9266, [`.ael/system.k`](../../.ael/system.k), [authorization.md](authorization.md), [synapse.md](../protocol/synapse.md), [profiles-spaces.md](profiles-spaces.md), [soma-clients.md](../design/soma-clients.md) |
 
 This document specifies how a human joins a **personal**, **family**, or **organization** Soma stack, immediately receives transparent ownership and access over their authorized **Engram** Vaults and memory, and discovers a live **catalog of authorized bots, teams/squads, workspaces, and Spaces**—all strictly over **Synapse** (`synapse`) with zero client-only state or out-of-band endpoints.
 
@@ -604,7 +604,7 @@ Owning a local workstation, accepting a family/org invite, or having `read`/`wri
 
 ### 5.1 Alignment with `OOS-24` (Profiles & Spaces)
 
-`OOS-24` (`docs/architecture/profiles-spaces.md`, **pending on `main`**) defines the Arc/Ardia-inspired **Profile → Spaces → Team Folders / Standalone Bots** sidebar hierarchy. This specification plugs directly into it:
+`OOS-24` ([profiles-spaces.md](profiles-spaces.md), [ADR-0012](../adr/0012-profiles-spaces-and-bot-configurable-layout.md)) defines the Arc/Ardia-inspired **Profile → Spaces → Team Folders / Standalone Bots** sidebar hierarchy. This specification plugs directly into it:
 
 - **Profile Isolation:** Each Profile scopes which nodes, Circles, bots, and Vaults are active for `actor ∩ delegator` evaluation. View state is keyed by `(account_id, profile_id, local_node_id, workspace_id, object_id)`. Unsent composer drafts are keyed by `(account_id, profile_id, host_id, workspace_id, session_id, thread_id)`. Including `profile_id` ensures two Profiles under the same account viewing the same host, workspace, session, and thread remain strictly disjoint and never leak drafts, cached Vault hits, or bots across Profiles.
 - **Server-Owned Spaces:** Spaces and placements (`team_folder` vs `standalone`) are stored on `somad` and served over Synapse. Newly enrolled family or organization peers populate authorized Spaces automatically without requiring manual local sidebar setup.
@@ -655,9 +655,10 @@ stateDiagram-v2
   [*] --> Active
   Active --> Revoking : ResyncFrame(VisibilityRevoked) or higher issuer policy_generation
   Revoking --> Fenced : 1. Bump connection/profile client_fence_epoch (merge issuer gen via max only)
-  Fenced --> Purged : 2. Cancel in-flight RPCs & streams\n3. Purge views, context, cursors & queued writes
-  Purged --> Resnapshot : 4. Resubscribe with fresh snapshot (after = null)
-  Resnapshot --> Active : Snapshot applied, merge per-issuer policy_generation via max
+  Fenced --> Quarantined : 2. Cancel in-flight RPCs & streams\nImmediately hide unverified data, clear cursors & suspend sends
+  Quarantined --> Resnapshot : 3. Resubscribe with fresh snapshot (after = null)
+  Resnapshot --> Revalidate : 4. Snapshot applied (merge policy_generation via max)\nExact-resolve unlisted targets (e.g., private bots)
+  Revalidate --> Active : 5. Purge confirmed losses only, restore authorized drafts & focus
   Active --> StaleHidden : Disconnect / freshness lease expired
   StaleHidden --> Resnapshot : Reconnect + fresh ServerHello & authorization
 ```
@@ -668,14 +669,14 @@ Exact required client steps on revocation:
    - Because `crates/synapse/src/envelopes.rs` `ResyncFrame` carries only `{ subscription_id, reason, high_water }` (no `issuer_host_id` or `policy_generation`), and one-shot RPCs (`SearchDocs`, `GetDoc`, `ListVaults`, `GetCatalog`) use `RequestId` without a `SubscriptionId`, fencing MUST operate at two complementary layers:
      1. **Connection/Profile-wide `client_fence_epoch: u64`:** Stamped on **every** outbound RPC (`pending_rpcs[req_id].sent_at_fence_epoch`) and every subscription (`subs[sub_id].sent_at_fence_epoch`). Receiving `ResyncFrame { reason: VisibilityRevoked }` on *any* stream (or observing a higher `policy_generation` for any host) increments `client_fence_epoch` (never `policy_generation += 1`, which would overshoot `14 → 16` when two streams resync for one `14 → 15` server bump). Every delayed RPC reply or stream frame whose `sent_at_fence_epoch < client_fence_epoch` is **silently discarded** upon arrival.
      2. **Authoritative per-issuer epoch floor (`known_policy_generation: BTreeMap<HostId, u64>`):** Updated strictly via **idempotent monotonic merge** `known_policy_generation[issuer] = max(known_policy_generation[issuer], frame_gen)` from `hosts[].policy_generation` on snapshots, `(host_id, policy_generation)` on events, and `evaluated_epochs: BTreeMap<HostId, u64>` on `policy_epoch_fence` RPC responses. Any RPC response or event reporting an epoch `< known_policy_generation[issuer]` is dropped even if it raced ahead of `ResyncFrame`.
-2. **Cancel affected operations:** Abort in-flight searches, doc loads, priming calls, and stream subscriptions stamped below `client_fence_epoch`.
-3. **Purge all derived & cached state:**
-   - Remove revoked bots, squads, Spaces, workspaces, and Vault descriptors from UI trees and `⌘K` / `:` Quick Find indexes.
-   - Purge cached doc bodies, headings, search snippets, memory records, and in-memory priming `<memories>` buffers.
+2. **Cancel affected operations & immediately hide/suspend (quarantine, no speculative draft deletion):**
+   - Abort in-flight searches, doc loads, priming calls, and stream subscriptions stamped below `client_fence_epoch`.
+   - **Immediately hide** unverified UI trees, `⌘K` / `:` Quick Find entries, cached doc bodies, headings, search snippets, memory records, and in-memory priming `<memories>` buffers.
    - Clear persisted `CursorBinding` sequences for affected subscriptions (`after = null` on resync).
-   - Cancel and purge **queued offline writes** targeting revoked Vaults/bots (surface a clear non-secret notice: `"1 pending write was cancelled because access was revoked"`).
-   - Clear unsent composer drafts scoped to the revoked `(account_id, profile_id, host_id, workspace_id, session_id, thread_id)` so no revoked context remains displayed or re-sent.
-4. **Resnapshot:** Re-open subscriptions without a cursor (`after: None`) at the new `client_fence_epoch`. Every enrolled or contributing host MUST appear in `hosts[]` with its authoritative `policy_generation` — **even when that host has zero visible bots, squads, or Vaults**. Accept the fresh `SnapshotEnvelope` provided every entry in `hosts[]` satisfies `host.policy_generation >= known_policy_generation[host.host_id]`. Merge the fresh epochs via `max(...)` and apply focus recovery (§5.4) if the selected item disappeared.
+   - **Suspend** outbound sends and queued offline writes. Do **not** delete unsent composer drafts or queued writes yet, because `ResyncFrame` carries no per-entity revocation list.
+3. **Resnapshot:** Re-open subscriptions without a cursor (`after: None`) at the new `client_fence_epoch`. Every enrolled or contributing host MUST appear in `hosts[]` with its authoritative `policy_generation` — **even when that host has zero visible bots, squads, or Vaults**. Accept the fresh `SnapshotEnvelope` provided every entry in `hosts[]` satisfies `host.policy_generation >= known_policy_generation[host.host_id]`. Merge the fresh epochs via `max(...)`.
+4. **Revalidate unlisted targets (never treat `Catalog` absence as revocation):** Because authorized **private** bots are omitted from `Catalog` ([authorization.md](authorization.md) §1.2, §3.3 above), clients MUST NOT delete drafts based on `cached - catalog`. For any quarantined draft or queued write whose target is absent from the refreshed `Catalog`, revalidate it under the current `profile_id` and `client_fence_epoch` via exact resolve (`resolve_bot` / resource permission check). Keep unresolved targets **hidden** with sends **suspended**; preserve targets confirmed still authorized; mark denied/missing targets as confirmed revoked.
+5. **Selective purge & focus recovery:** Purge cached views, recall hits, queued offline writes (surface a clear non-secret notice: `"1 pending write was cancelled because access was revoked"`), and unsent composer drafts scoped to the confirmed-revoked `(account_id, profile_id, host_id, workspace_id, session_id, thread_id)`. Apply focus recovery (§5.4) if the selected item disappeared.
 
 ### 6.2 Durable Engram Acknowledgement (`authorization.md` §5.3)
 

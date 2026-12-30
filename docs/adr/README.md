@@ -9,6 +9,7 @@ Soma governs architecture documentation with a strict three-layer division of la
   - [Onboarding, Memory Ownership & Authorized Bot Discovery Specification](../architecture/onboarding-discovery.md) (`SOMA-SPEC-ONBOARDING`)
   - [Soma Desktop & Soma TUI Design and Interaction Specification](../design/soma-clients.md) (`SOMA-SPEC-CLIENTS`)
   - [Shared Terminology & Context-Aware Glossaries Specification](../architecture/terminology.md) (`SOMA-SPEC-TERMINOLOGY`)
+  - [Profiles, Spaces, Team-Folder Sidebar, and Bot-Configurable Layout Specification](../architecture/profiles-spaces.md) (`SOMA-SPEC-PROFILES-SPACES`)
 - **Executable Model (`.ael/system.k`)** — Structural boundaries, dependency bans, invariants, and code/test anchors enforced by `ael check`, citing `ADR-NNNN` IDs rather than duplicating rationale prose.
 
 Use [TEMPLATE.md](TEMPLATE.md) when proposing a new ADR. Documentation integrity, bidirectional supersession, `affects:` ↔ `Governing ADRs` symmetry, and relative links/anchors are enforced in CI by `python3 scripts/check_docs.py`.
@@ -28,6 +29,7 @@ Use [TEMPLATE.md](TEMPLATE.md) when proposing a new ADR. Documentation integrity
 | [ADR-0009](0009-glass-box-xdg-and-zero-friction-ux.md) | Glass-Box XDG Configuration and Zero-Friction Progressive Disclosure | `accepted` | 2026-12-30 |
 | [ADR-0010](0010-interoperable-task-backends.md) | Interoperable Common Tracker Protocol and Staged Adapter Architecture | `accepted` | 2026-12-30 |
 | [ADR-0011](0011-shared-terminology-and-context-aware-glossaries.md) | Shared Terminology and Context-Aware Glossaries in Engram Vaults | `accepted` | 2026-12-30 |
+| [ADR-0012](0012-profiles-spaces-and-bot-configurable-layout.md) | Arc/Ardia-Style Profiles, Spaces, Team-Folder Sidebar, and Bot-Configurable Layout | `accepted` | 2026-12-30 |
 
 ## Superseded / Deprecated ADRs
 
