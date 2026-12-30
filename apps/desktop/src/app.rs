@@ -3126,7 +3126,7 @@ impl SomaDesktopApp {
         let progress_label = project_progress_percent(&all_proj_issues, wf)
             .map_or_else(|| "—".to_owned(), |pct| format!("{pct}%"));
 
-        let mut root = div().flex().flex_col().gap(px(SPACE_12));
+        let mut root = div().flex().flex_col().flex_1().min_h_0().gap(px(SPACE_12));
         root = root.child(
             div()
                 .flex()
@@ -3259,7 +3259,14 @@ impl SomaDesktopApp {
                     .get(&thread_id)
                     .cloned()
                     .unwrap_or_default();
-                let mut transcript = div().flex().flex_col().gap(px(SPACE_8));
+                let mut transcript = div()
+                    .id("proj-chat-transcript")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .gap(px(SPACE_8));
                 if turns.is_empty() {
                     transcript = transcript.child(info_card(
                         &audience,
@@ -3313,6 +3320,7 @@ impl SomaDesktopApp {
                     .child(
                         div()
                             .id("proj-chat-composer")
+                            .flex_shrink_0()
                             .flex()
                             .flex_col()
                             .gap(px(SPACE_8))
