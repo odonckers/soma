@@ -39,10 +39,10 @@ All three variants share the exact same two vector paths so the negative-space `
 | Asset | Path | Purpose |
 | --- | --- | --- |
 | Primary logomark | [`assets/brand/soma-mark.svg`](assets/brand/soma-mark.svg) | Dual-tone cobalt/indigo vector mark for light (`#FFFFFF`) and dark (`#191B20`) canvases |
-| App icon | [`assets/brand/soma-app-icon.svg`](assets/brand/soma-app-icon.svg) | Full macOS/iOS app icon following the Apple HIG `824 × 824` optical squircle (`rx = 185.4`) on a `1024 × 1024` canvas |
+| App icon | [`assets/brand/soma-app-icon.svg`](assets/brand/soma-app-icon.svg) | Full-bleed, opaque, unmasked `1024 × 1024` macOS/iOS app icon source (no baked-in squircle mask or outer shadow) |
 | Monochrome template | [`assets/brand/soma-monochrome.svg`](assets/brand/soma-monochrome.svg) | Single-color, transparent, `currentColor`-tintable template for menu bars, trays, favicons, and monochrome UI |
-| Contact sheet proof | [`docs/design/assets/brand/soma-logo-contact-sheet.png`](docs/design/assets/brand/soma-logo-contact-sheet.png) | `1×` multi-size verification (`16`–`512 px`) on light, dark, and monochrome grounds plus `16`/`20 px` template tints |
-| App icon proof | [`docs/design/assets/brand/soma-app-icon-1024.png`](docs/design/assets/brand/soma-app-icon-1024.png) | `1024 × 1024` raster preview of `soma-app-icon.svg` |
+| Contact sheet proof | [`docs/design/assets/brand/soma-logo-contact-sheet.png`](docs/design/assets/brand/soma-logo-contact-sheet.png) | `1×` multi-size verification (`16`–`512 px`) on light, dark, and monochrome grounds, `16`/`20 px` template tints, full-bleed source sizes, and a labeled macOS squircle mask preview |
+| App icon proof | [`docs/design/assets/brand/soma-app-icon-1024.png`](docs/design/assets/brand/soma-app-icon-1024.png) | `1024 × 1024` full-bleed opaque raster render of `soma-app-icon.svg` |
 
 <img src="docs/design/assets/brand/soma-app-icon-1024.png" alt="Soma 1024×1024 App Icon Preview" width="256" />
 
@@ -50,13 +50,13 @@ All three variants share the exact same two vector paths so the negative-space `
 
 | Context | Recommended Asset | Notes |
 | --- | --- | --- |
-| macOS Dock, Spotlight, iOS Home Screen (`32`–`1024 px`) | `soma-app-icon.svg` | Already includes the Apple HIG optical squircle margin and layered drop shadow |
+| macOS Dock, Spotlight, iOS Home Screen (`32`–`1024 px`) | `soma-app-icon.svg` | Full-bleed, opaque, square source per Apple HIG; let macOS/iOS apply the system squircle mask and elevation |
 | Marketing heroes, docs, README headers, in-app about (`≥ 32 px`) | `soma-mark.svg` | Contrast-verified on both `#FFFFFF` and `#191B20` (all gradient stops `≥ 3.08:1` unrounded) |
 | macOS menu bar, system tray, favicons, monochrome badges (`16`–`24 px`) | `soma-monochrome.svg` | Transparent & tintable via `currentColor` (`#191B20`, `#FFFFFF`, `#0056BC`, `#84BEFF`, or OS template tint) |
 
 ### Clearspace & Minimum Sizes
 
-- **Clearspace:** Maintain unobstructed padding around the mark equal to at least **`1×` the mark's outer band thickness** (~`15%` of total mark width; built into the `80 px` canvas margin inside the `1024 × 1024` viewBox). Never place text or borders flush against the S-channel exits.
+- **Clearspace:** Maintain unobstructed padding around the `864 × 864` mark equal to at least **`1×` the mark's outer band thickness (`148 px` at `1024` scale, ~`17%` of mark width)**. Because `soma-mark.svg` and `soma-monochrome.svg` carry an **`80 px` built-in margin per side** inside the `1024 × 1024` viewBox, add at least **`68 px` extra clearance per side** (`148 − 80 = 68 px` at `1024` scale) beyond the SVG boundary so text or borders never crowd the S-channel exits.
 - **Minimum sizes:**
   - `soma-monochrome.svg`: **`16 × 16 px`** (menu bar / favicon / tray).
   - `soma-mark.svg`: **`16 × 16 px`** minimum (legible in verified proof); **`24 × 24 px`** or larger preferred for dual-tone clarity.
@@ -66,7 +66,7 @@ All three variants share the exact same two vector paths so the negative-space `
 
 - **Do** use `soma-monochrome.svg` as a true template image (`currentColor` / OS tint) in macOS menu bars and dark/light status strips.
 - **Do** keep both interlocking curves intact with uniform negative-space separation.
-- **Do** preserve the `1:1` aspect ratio and Apple HIG squircle proportions on `soma-app-icon.svg`.
+- **Do** preserve the `1:1` aspect ratio and keep `soma-app-icon.svg` full-bleed, opaque, and unmasked when importing into macOS/iOS asset catalogs (see the contact sheet for a labeled system-masked preview).
 - **Don't** stretch, skew, outline, or rotate the mark arbitrarily.
 - **Don't** recolor individual halves of `soma-monochrome.svg` or place `soma-mark.svg` on low-contrast mid-tone or busy photographic backgrounds without a calm backing surface.
 - **Don't** add glow halos, retro dither effects, extra shapes, or AI sparkle motifs.
