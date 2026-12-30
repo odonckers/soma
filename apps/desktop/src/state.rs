@@ -1,0 +1,1076 @@
+//! Pure, unit-testable Soma Desktop state model implementing `docs/design/soma-clients.md` §§5–8.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::time::{Duration, Instant};
+
+use synapse::ids::{
+    ApprovalId, CommandId, DocId, HostId, IssueId, ProjectId, RunId, SessionId, ThreadId,
+    WorkspaceId,
+};
+use synapse::somad::{
+    ApprovalRecord, ApprovalState, AutopilotRecord, BotDescriptor, GatewayDocSummary,
+    HostDescriptor, InboxItem, IssueComment, IssuePriority, IssueRecord, ProjectRecord,
+    RunLogLine, SessionRecord, SquadRecord, TaskRunRecord, WorkflowDefinition, WorkspaceRecord,
+};
+
+use crate::node::NodeLifecycleState;
+use crate::tokens::{PaneLayout, ThemeMode};
+
+/// Canonical top-level sidebar destinations (`docs/design/soma-clients.md` §6.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Destination {
+    Inbox,
+    Approvals,
+    Chat,
+    DocsVaults,
+    Views,
+    Project(ProjectId),
+    AgentsSquads,
+    Autopilot,
+    Settings,
+}
+
+/// Settings sub-sections (`docs/design/soma-clients.md` §6.12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsSection {
+    Account,
+    Workspace,
+    #[default]
+    Infrastructure,
+}
+
+/// Settings -> Infrastructure pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InfraPage {
+    #[default]
+    SomaNodes,
+    Circles,
+    Vaults,
+    PeerGrants,
+    TailscaleStatus,
+}
+
+/// Built-in Inbox tabs (`docs/design/soma-clients.md` §6.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InboxTab {
+    #[default]
+    Inbox,
+    Snoozed,
+    Archived,
+}
+
+/// Project companion content (`docs/design/soma-clients.md` §6.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProjectCompanionView {
+    #[default]
+    Issues,
+    Overview,
+}
+
+/// Issue collection display mode toggled with `v` (`docs/design/soma-clients.md` §6.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IssueViewMode {
+    #[default]
+    List,
+    Board,
+}
+
+impl IssueViewMode {
+    #[must_use]
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::List => Self::Board,
+            Self::Board => Self::List,
+        }
+    }
+}
+
+/// Built-in Views (`docs/design/soma-clients.md` §6.10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BuiltinView {
+    MyIssues,
+    Working,
+    #[default]
+    AllIssues,
+}
+
+/// Agents & Squads tabs (`docs/design/soma-clients.md` §6.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RosterTab {
+    #[default]
+    Agents,
+    Squads,
+    Skills,
+}
+
+/// Autopilot tabs (`docs/design/soma-clients.md` §6.11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AutopilotTab {
+    #[default]
+    SchedulesWebhooks,
+    IssueWakeups,
+}
+
+/// Docs / Vaults root buckets (`docs/design/soma-clients.md` §6.9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DocsRoot {
+    #[default]
+    MountedDirs,
+    WorkspaceDocs,
+    OnlyMe,
+}
+
+/// Key for restoring view state (selection, scroll, filters) per account/node/workspace/object.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ViewStateKey {
+    pub account_id: String,
+    pub local_node_id: String,
+    pub workspace_id: Option<WorkspaceId>,
+    pub object_id: String,
+}
+
+/// Key for isolating unsent drafts by account, origin host, workspace, session, and thread.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DraftKey {
+    pub account_id: String,
+    pub host_id: HostId,
+    pub workspace_id: Option<WorkspaceId>,
+    pub session_id: SessionId,
+    pub thread_id: ThreadId,
+}
+
+/// Delivery state for an outbound chat send (`docs/design/soma-clients.md` §6.6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatDeliveryState {
+    Idle,
+    Sending { command_id: CommandId },
+    Delivered { command_id: CommandId },
+    Failed { command_id: CommandId, reason: String },
+    UnknownReceipt { command_id: CommandId, reason: String },
+}
+
+/// Inbox undo record (10 s window, zero agent dispatch).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboxUndoEntry {
+    pub issue_id: IssueId,
+    pub previous_tab: InboxTab,
+    pub previous_unread: bool,
+    pub expires_at: Instant,
+}
+
+/// Exact project progress formula from `docs/design/soma-clients.md` §6.3:
+/// `done / (total - closed)` rounded down. Returns `None` when `total - closed == 0`.
+#[must_use]
+pub fn project_progress_percent(issues: &[&IssueRecord], closed_statuses: &BTreeSet<&str>) -> Option<u8> {
+    let total = issues.len();
+    let closed = issues
+        .iter()
+        .filter(|i| closed_statuses.contains(i.status.as_str()))
+        .count();
+    let in_scope = total.saturating_sub(closed);
+    if in_scope == 0 {
+        return None;
+    }
+    let done = issues.iter().filter(|i| i.status == "done").count();
+    #[allow(clippy::cast_possible_truncation)]
+    let pct = ((done * 100) / in_scope).min(100) as u8;
+    Some(pct)
+}
+
+/// Bounded live run log buffer with tail-follow, duplicate suppression, gap markers,
+/// inert text sanitization, and fast substring search (`docs/design/soma-clients.md` §8.1).
+#[derive(Debug, Clone)]
+pub struct RunLogBuffer {
+    pub capacity: usize,
+    pub lines: VecDeque<RunLogLine>,
+    seen_seqs: BTreeSet<u64>,
+    pub highest_seq: u64,
+    pub evicted_count: u64,
+    pub missing_ranges: Vec<(u64, u64)>,
+    pub follow_tail: bool,
+    pub unseen_while_paused: u64,
+    pub scroll_anchor_seq: Option<u64>,
+    pub peak_buffered: usize,
+}
+
+impl Default for RunLogBuffer {
+    fn default() -> Self {
+        Self::new(500)
+    }
+}
+
+impl RunLogBuffer {
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            lines: VecDeque::new(),
+            seen_seqs: BTreeSet::new(),
+            highest_seq: 0,
+            evicted_count: 0,
+            missing_ranges: Vec::new(),
+            follow_tail: true,
+            unseen_while_paused: 0,
+            scroll_anchor_seq: None,
+            peak_buffered: 0,
+        }
+    }
+
+    /// Strips ANSI/control sequences so remote log output renders strictly as inert text.
+    #[must_use]
+    pub fn sanitize_inert(raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len());
+        let mut chars = raw.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\x1b' {
+                if chars.peek() == Some(&'[') {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+            if ch.is_control() && ch != '\t' {
+                continue;
+            }
+            out.push(ch);
+        }
+        out
+    }
+
+    /// Appends a log line, suppressing duplicates (including evicted sequences),
+    /// detecting sequence gaps, and preserving detached reading anchors.
+    /// Returns `true` if the line was newly inserted.
+    pub fn push(&mut self, mut line: RunLogLine) -> bool {
+        if self.seen_seqs.contains(&line.run_seq) {
+            return false;
+        }
+        line.text = Self::sanitize_inert(&line.text);
+
+        if self.highest_seq > 0 && line.run_seq > self.highest_seq + 1 {
+            self.missing_ranges
+                .push((self.highest_seq + 1, line.run_seq - 1));
+        } else if line.run_seq <= self.highest_seq {
+            // Backfill: remove covered seq from missing_ranges.
+            self.missing_ranges = self
+                .missing_ranges
+                .iter()
+                .flat_map(|&(s, e)| {
+                    if line.run_seq < s || line.run_seq > e {
+                        vec![(s, e)]
+                    } else {
+                        let mut parts = Vec::new();
+                        if line.run_seq > s {
+                            parts.push((s, line.run_seq - 1));
+                        }
+                        if line.run_seq < e {
+                            parts.push((line.run_seq + 1, e));
+                        }
+                        parts
+                    }
+                })
+                .collect();
+        }
+
+        if line.run_seq > self.highest_seq {
+            self.highest_seq = line.run_seq;
+        }
+        self.seen_seqs.insert(line.run_seq);
+
+        if let Some(pos) = self.lines.iter().position(|l| l.run_seq > line.run_seq) {
+            self.lines.insert(pos, line);
+        } else {
+            self.lines.push_back(line);
+        }
+
+        while self.lines.len() > self.capacity {
+            if let Some(evicted) = self.lines.pop_front() {
+                self.evicted_count += 1;
+                if self.scroll_anchor_seq == Some(evicted.run_seq) {
+                    self.scroll_anchor_seq = self.lines.front().map(|l| l.run_seq);
+                }
+            }
+        }
+        self.peak_buffered = self.peak_buffered.max(self.lines.len());
+
+        if !self.follow_tail {
+            self.unseen_while_paused += 1;
+        }
+        true
+    }
+
+    pub fn pause_at(&mut self, anchor_seq: u64) {
+        self.follow_tail = false;
+        self.scroll_anchor_seq = Some(anchor_seq);
+    }
+
+    pub fn resume_tail(&mut self) {
+        self.follow_tail = true;
+        self.unseen_while_paused = 0;
+        self.scroll_anchor_seq = None;
+    }
+
+    #[must_use]
+    pub fn unavailable_count(&self) -> u64 {
+        self.missing_ranges
+            .iter()
+            .map(|&(s, e)| e.saturating_sub(s) + 1)
+            .sum()
+    }
+
+    #[must_use]
+    pub fn search(&self, query: &str) -> Vec<&RunLogLine> {
+        if query.is_empty() {
+            return self.lines.iter().collect();
+        }
+        let needle = query.to_ascii_lowercase();
+        self.lines
+            .iter()
+            .filter(|l| l.text.to_ascii_lowercase().contains(&needle))
+            .collect()
+    }
+}
+
+/// Neutral two-step approval review focus (`docs/design/soma-clients.md` §8.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ApprovalFocus {
+    /// Neutral initial control (Defer / Close) — never Approve or Deny.
+    #[default]
+    NeutralDefer,
+    ApproveButton,
+    DenyButton,
+    /// Two-step confirmation sheet always lands on `Back`.
+    ConfirmBack,
+    ConfirmSubmit,
+}
+
+/// Pending decision direction in the two-step confirmation step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingDecisionChoice {
+    Approve,
+    Deny,
+}
+
+/// Approval review state machine enforcing all six §8.2 safety invariants.
+#[derive(Debug, Clone, Default)]
+pub struct ApprovalReviewState {
+    pub open_approval_id: Option<ApprovalId>,
+    pub focus: ApprovalFocus,
+    pub confirming: Option<(PendingDecisionChoice, u64)>,
+    /// Single-flight pending locks persisted across `Esc` dismissal until reconciled.
+    pub in_flight: BTreeMap<ApprovalId, CommandId>,
+    pub last_error: Option<String>,
+}
+
+impl ApprovalReviewState {
+    /// Opens an approval sheet with neutral focus (never steals focus on arrival).
+    pub fn open(&mut self, approval_id: ApprovalId) {
+        self.open_approval_id = Some(approval_id);
+        self.focus = ApprovalFocus::NeutralDefer;
+        self.confirming = None;
+        self.last_error = None;
+    }
+
+    /// Starts step 2 confirmation, always landing focus on `Back`.
+    pub fn begin_confirm(&mut self, approval: &ApprovalRecord, choice: PendingDecisionChoice) -> bool {
+        if approval.state != ApprovalState::Pending || self.in_flight.contains_key(&approval.approval_id) {
+            return false;
+        }
+        self.confirming = Some((choice, approval.revision));
+        self.focus = ApprovalFocus::ConfirmBack;
+        true
+    }
+
+    /// Commits a decision only when on step 2 with matching revision and no in-flight lock.
+    /// Returns a fresh `CommandId` when submission is permitted.
+    pub fn submit(
+        &mut self,
+        approval: &ApprovalRecord,
+        explicit_confirm: bool,
+    ) -> Option<(CommandId, PendingDecisionChoice)> {
+        if !explicit_confirm {
+            return None;
+        }
+        if approval.state != ApprovalState::Pending || self.in_flight.contains_key(&approval.approval_id) {
+            return None;
+        }
+        let (choice, expected_rev) = self.confirming?;
+        if approval.revision != expected_rev {
+            self.confirming = None;
+            self.focus = ApprovalFocus::NeutralDefer;
+            self.last_error = Some("Approval revision changed; review refreshed state before deciding.".to_owned());
+            return None;
+        }
+        let cmd_id = CommandId::new_v7();
+        self.in_flight.insert(approval.approval_id, cmd_id);
+        self.confirming = None;
+        self.last_error = None;
+        Some((cmd_id, choice))
+    }
+
+    /// Handles `Esc`: hides sheet, preserves any `in_flight` lock across dismissal.
+    pub fn dismiss(&mut self) {
+        self.open_approval_id = None;
+        self.confirming = None;
+        self.focus = ApprovalFocus::NeutralDefer;
+    }
+
+    /// Reconciles an authoritative server state update, releasing any pending lock.
+    pub fn reconcile(&mut self, approval_id: ApprovalId) {
+        self.in_flight.remove(&approval_id);
+    }
+
+    #[must_use]
+    pub fn is_locked(&self, approval_id: ApprovalId) -> bool {
+        self.in_flight.contains_key(&approval_id)
+    }
+}
+
+/// Quit confirmation modal state (`docs/design/soma-clients.md` §8.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QuitFocus {
+    #[default]
+    Cancel,
+    DetachKeepRunning,
+    StopInterruptRuns,
+}
+
+/// Top-level in-memory state driving Soma Desktop views.
+pub struct DesktopState {
+    pub account_id: String,
+    pub theme: ThemeMode,
+    pub text_scale: f32,
+    pub reduce_transparency: bool,
+    pub reduce_motion: bool,
+    pub window_width_pt: f32,
+    pub sidebar_collapsed: bool,
+    pub inspector_open: bool,
+    pub show_command_palette: bool,
+    pub command_query: String,
+    pub show_help_overlay: bool,
+    pub show_quit_sheet: bool,
+    pub quit_focus: QuitFocus,
+    pub quit_supports_interrupt: bool,
+
+    pub node: NodeLifecycleState,
+    pub peer_count: usize,
+    pub engram_available: bool,
+    pub engram_status_note: Option<String>,
+    pub policy_generation: u64,
+
+    pub destination: Destination,
+    pub inbox_tab: InboxTab,
+    pub inbox_deferred_updates: usize,
+    pub inbox_selected_issue: Option<IssueId>,
+    pub inbox_undo: Option<InboxUndoEntry>,
+    pub inbox_return_anchor: Option<IssueId>,
+
+    pub project_companion: ProjectCompanionView,
+    pub companion_issue_mode: IssueViewMode,
+    pub focused_board_list: bool,
+    pub focused_issue_mode: IssueViewMode,
+    pub issue_filter: String,
+    pub selected_issue_id: Option<IssueId>,
+    pub inspector_issue_id: Option<IssueId>,
+    pub issue_detail_opened_from_companion: bool,
+    pub pending_move_warning: Option<(IssueId, String, String)>,
+
+    pub builtin_view: BuiltinView,
+    pub roster_tab: RosterTab,
+    pub autopilot_tab: AutopilotTab,
+    pub docs_root: DocsRoot,
+    pub selected_doc_id: Option<DocId>,
+    pub doc_cache: BTreeMap<DocId, String>,
+    pub doc_drafts: BTreeMap<DocId, String>,
+    pub revoked_notice: Option<String>,
+
+    pub settings_section: SettingsSection,
+    pub infra_page: InfraPage,
+
+    pub workspaces: Vec<WorkspaceRecord>,
+    pub active_workspace_id: Option<WorkspaceId>,
+    pub projects: Vec<ProjectRecord>,
+    pub workflows: BTreeMap<ProjectId, WorkflowDefinition>,
+    pub issues: BTreeMap<IssueId, IssueRecord>,
+    pub comments: BTreeMap<IssueId, Vec<IssueComment>>,
+    pub runs: BTreeMap<RunId, TaskRunRecord>,
+    pub run_logs: BTreeMap<RunId, RunLogBuffer>,
+    pub log_search_query: String,
+    pub hosts: Vec<HostDescriptor>,
+    pub bots: Vec<BotDescriptor>,
+    pub squads: Vec<SquadRecord>,
+    pub autopilots: Vec<AutopilotRecord>,
+    pub inbox_items: BTreeMap<IssueId, InboxItem>,
+    pub approvals: BTreeMap<ApprovalId, ApprovalRecord>,
+    pub sessions: Vec<SessionRecord>,
+    pub active_session_id: Option<SessionId>,
+    pub docs: Vec<GatewayDocSummary>,
+    pub mounts: Vec<String>,
+
+    pub drafts: BTreeMap<DraftKey, String>,
+    pub chat_delivery: BTreeMap<DraftKey, ChatDeliveryState>,
+    pub view_anchors: BTreeMap<ViewStateKey, String>,
+    pub approval_review: ApprovalReviewState,
+
+    pub status_banner: Option<String>,
+    pub active_run_count: usize,
+    pub last_synced_label: String,
+}
+
+impl Default for DesktopState {
+    fn default() -> Self {
+        Self {
+            account_id: "local-owner".to_owned(),
+            theme: ThemeMode::Light,
+            text_scale: 1.0,
+            reduce_transparency: false,
+            reduce_motion: false,
+            window_width_pt: 1440.0,
+            sidebar_collapsed: false,
+            inspector_open: true,
+            show_command_palette: false,
+            command_query: String::new(),
+            show_help_overlay: false,
+            show_quit_sheet: false,
+            quit_focus: QuitFocus::Cancel,
+            quit_supports_interrupt: true,
+
+            node: NodeLifecycleState::Probing,
+            peer_count: 0,
+            engram_available: false,
+            engram_status_note: None,
+            policy_generation: 0,
+
+            destination: Destination::Inbox,
+            inbox_tab: InboxTab::Inbox,
+            inbox_deferred_updates: 0,
+            inbox_selected_issue: None,
+            inbox_undo: None,
+            inbox_return_anchor: None,
+
+            project_companion: ProjectCompanionView::Issues,
+            companion_issue_mode: IssueViewMode::List,
+            focused_board_list: false,
+            focused_issue_mode: IssueViewMode::List,
+            issue_filter: String::new(),
+            selected_issue_id: None,
+            inspector_issue_id: None,
+            issue_detail_opened_from_companion: false,
+            pending_move_warning: None,
+
+            builtin_view: BuiltinView::AllIssues,
+            roster_tab: RosterTab::Agents,
+            autopilot_tab: AutopilotTab::SchedulesWebhooks,
+            docs_root: DocsRoot::WorkspaceDocs,
+            selected_doc_id: None,
+            doc_cache: BTreeMap::new(),
+            doc_drafts: BTreeMap::new(),
+            revoked_notice: None,
+
+            settings_section: SettingsSection::Infrastructure,
+            infra_page: InfraPage::SomaNodes,
+
+            workspaces: Vec::new(),
+            active_workspace_id: None,
+            projects: Vec::new(),
+            workflows: BTreeMap::new(),
+            issues: BTreeMap::new(),
+            comments: BTreeMap::new(),
+            runs: BTreeMap::new(),
+            run_logs: BTreeMap::new(),
+            log_search_query: String::new(),
+            hosts: Vec::new(),
+            bots: Vec::new(),
+            squads: Vec::new(),
+            autopilots: Vec::new(),
+            inbox_items: BTreeMap::new(),
+            approvals: BTreeMap::new(),
+            sessions: Vec::new(),
+            active_session_id: None,
+            docs: Vec::new(),
+            mounts: Vec::new(),
+
+            drafts: BTreeMap::new(),
+            chat_delivery: BTreeMap::new(),
+            view_anchors: BTreeMap::new(),
+            approval_review: ApprovalReviewState::default(),
+
+            status_banner: None,
+            active_run_count: 0,
+            last_synced_label: "Not synced yet".to_owned(),
+        }
+    }
+}
+
+impl DesktopState {
+    #[must_use]
+    pub fn layout(&self) -> PaneLayout {
+        PaneLayout::for_width(self.window_width_pt)
+    }
+
+    /// Returns the draft for `key`, strictly isolated by account, origin host, workspace, session, and thread.
+    #[must_use]
+    pub fn draft_for(&self, key: &DraftKey) -> &str {
+        self.drafts.get(key).map_or("", String::as_str)
+    }
+
+    pub fn set_draft(&mut self, key: DraftKey, text: impl Into<String>) {
+        self.drafts.insert(key, text.into());
+    }
+
+    /// Immediately purges cached document bodies, headings, search hits, and drafts
+    /// referencing revoked records (`docs/design/soma-clients.md` §6.9).
+    pub fn purge_revoked_doc(&mut self, doc_id: DocId) {
+        self.doc_cache.remove(&doc_id);
+        self.doc_drafts.remove(&doc_id);
+        self.docs.retain(|d| d.doc_id != doc_id);
+        if self.selected_doc_id == Some(doc_id) {
+            self.selected_doc_id = None;
+        }
+        self.revoked_notice = Some("Access revoked — cached content purged immediately.".to_owned());
+    }
+
+    /// Immediately purges all cached docs on a policy generation invalidation.
+    pub fn purge_all_docs_for_policy_change(&mut self, new_generation: u64) {
+        if new_generation <= self.policy_generation {
+            return;
+        }
+        self.policy_generation = new_generation;
+        self.doc_cache.clear();
+        self.doc_drafts.clear();
+        self.docs.clear();
+        self.selected_doc_id = None;
+        self.revoked_notice = Some(format!(
+            "Policy generation updated to {new_generation} — cached docs purged."
+        ));
+    }
+
+    /// Toggles `v` in place inside the Project companion when not focused, or in Main when focused.
+    pub fn toggle_issue_view_mode(&mut self) {
+        if matches!(self.destination, Destination::Project(_)) && !self.focused_board_list {
+            self.companion_issue_mode = self.companion_issue_mode.toggle();
+        } else {
+            self.focused_issue_mode = self.focused_issue_mode.toggle();
+        }
+    }
+
+    /// Opens an issue from either the Project companion or Main collection.
+    pub fn open_issue_detail(&mut self, issue_id: IssueId, from_companion: bool) {
+        self.inspector_issue_id = Some(issue_id);
+        self.selected_issue_id = Some(issue_id);
+        self.issue_detail_opened_from_companion = from_companion;
+        self.inspector_open = true;
+    }
+
+    /// Pops Issue Detail back to its exact invoking context.
+    pub fn close_issue_detail(&mut self) {
+        self.inspector_issue_id = None;
+        if let Some(anchor) = self.inbox_return_anchor.take()
+            && self.destination == Destination::Inbox
+        {
+            self.inbox_selected_issue = Some(anchor);
+        }
+    }
+
+    /// Returns workflow lanes in project-defined order (never alphabetical).
+    #[must_use]
+    pub fn ordered_workflow_lanes(&self, project_id: ProjectId) -> Vec<(String, String, bool)> {
+        if let Some(wf) = self.workflows.get(&project_id) {
+            let mut cols = wf.columns.clone();
+            cols.sort_by_key(|c| c.position);
+            return cols
+                .into_iter()
+                .map(|c| (c.key, c.label, c.starts_run_on_enter))
+                .collect();
+        }
+        Vec::new()
+    }
+
+    /// Prepares a move request, warning if the target workflow step starts an agent run.
+    pub fn request_move_issue(&mut self, issue_id: IssueId, to_status: &str) -> bool {
+        let Some(issue) = self.issues.get(&issue_id) else {
+            return false;
+        };
+        let starts_run = self
+            .workflows
+            .get(&issue.project_id)
+            .and_then(|wf| wf.columns.iter().find(|c| c.key == to_status))
+            .is_some_and(|c| c.starts_run_on_enter);
+        if starts_run {
+            self.pending_move_warning = Some((
+                issue_id,
+                to_status.to_owned(),
+                format!("Moving {} to `{to_status}` will start an agent run.", issue.key.as_str()),
+            ));
+            return true;
+        }
+        self.pending_move_warning = None;
+        false
+    }
+
+    /// Begins a chat send using a stable `CommandId`, reusing it if retrying a lost ack.
+    pub fn begin_chat_send(&mut self, key: DraftKey) -> CommandId {
+        if let Some(
+            ChatDeliveryState::UnknownReceipt { command_id, .. }
+            | ChatDeliveryState::Sending { command_id },
+        ) = self.chat_delivery.get(&key)
+        {
+            let existing = *command_id;
+            self.chat_delivery.insert(
+                key,
+                ChatDeliveryState::Sending {
+                    command_id: existing,
+                },
+            );
+            return existing;
+        }
+        let command_id = CommandId::new_v7();
+        self.chat_delivery
+            .insert(key, ChatDeliveryState::Sending { command_id });
+        command_id
+    }
+
+    pub fn record_chat_delivered(&mut self, key: &DraftKey, command_id: CommandId) {
+        self.chat_delivery
+            .insert(key.clone(), ChatDeliveryState::Delivered { command_id });
+        self.drafts.remove(key);
+    }
+
+    pub fn record_chat_unknown_receipt(
+        &mut self,
+        key: &DraftKey,
+        command_id: CommandId,
+        reason: impl Into<String>,
+    ) {
+        self.chat_delivery.insert(
+            key.clone(),
+            ChatDeliveryState::UnknownReceipt {
+                command_id,
+                reason: reason.into(),
+            },
+        );
+    }
+
+    pub fn record_inbox_undo(&mut self, issue_id: IssueId, prev_tab: InboxTab, prev_unread: bool) {
+        self.inbox_undo = Some(InboxUndoEntry {
+            issue_id,
+            previous_tab: prev_tab,
+            previous_unread: prev_unread,
+            expires_at: Instant::now() + Duration::from_secs(10),
+        });
+    }
+
+    pub fn pending_approvals_count(&self) -> usize {
+        self.approvals
+            .values()
+            .filter(|a| a.state == ApprovalState::Pending)
+            .count()
+    }
+
+    pub fn unread_inbox_count(&self) -> usize {
+        self.inbox_items.values().filter(|i| i.unread).count()
+    }
+
+    /// Ranks Command Palette (`⌘K`) jumps by exact scoped ID, title prefix, then recency.
+    #[must_use]
+    pub fn search_command_palette(&self, query: &str) -> Vec<(String, String, Destination)> {
+        let q = query.trim().to_ascii_lowercase();
+        let mut results: Vec<(u8, String, String, Destination)> = Vec::new();
+
+        let nav_items = [
+            ("Inbox", "Grouped triage", Destination::Inbox),
+            ("Approvals", "Human review queue", Destination::Approvals),
+            ("Chat", "Private 1:1 sessions", Destination::Chat),
+            ("Docs / Vaults", "Mounts & workspace docs", Destination::DocsVaults),
+            ("Views", "My Issues & All Issues", Destination::Views),
+            ("Agents & Squads", "Roster & capabilities", Destination::AgentsSquads),
+            ("Autopilot", "Schedules & wakeups", Destination::Autopilot),
+            ("Settings", "Account, Workspace, Infrastructure", Destination::Settings),
+        ];
+
+        for (title, sub, dest) in nav_items {
+            let t_low = title.to_ascii_lowercase();
+            let rank = if q.is_empty() {
+                3
+            } else if t_low == q {
+                0
+            } else if t_low.starts_with(&q) {
+                1
+            } else if t_low.contains(&q) || sub.to_ascii_lowercase().contains(&q) {
+                2
+            } else {
+                continue;
+            };
+            results.push((rank, title.to_owned(), sub.to_owned(), dest));
+        }
+
+        for proj in &self.projects {
+            let name_low = proj.name.to_ascii_lowercase();
+            let rank = if q.is_empty() {
+                3
+            } else if name_low == q || proj.key_prefix.to_ascii_lowercase() == q {
+                0
+            } else if name_low.starts_with(&q) {
+                1
+            } else if name_low.contains(&q) {
+                2
+            } else {
+                continue;
+            };
+            results.push((
+                rank,
+                format!("# {}", proj.name),
+                proj.key_prefix.clone(),
+                Destination::Project(proj.project_id),
+            ));
+        }
+
+        results.sort_by_key(|(rank, title, _, _)| (*rank, title.clone()));
+        results
+            .into_iter()
+            .map(|(_, title, sub, dest)| (title, sub, dest))
+            .collect()
+    }
+}
+
+/// Convenience helper for converting `IssuePriority` to a display badge label.
+#[must_use]
+pub const fn priority_label(priority: IssuePriority) -> &'static str {
+    match priority {
+        IssuePriority::Urgent => "Urgent",
+        IssuePriority::High => "High",
+        IssuePriority::Medium => "Medium",
+        IssuePriority::Low => "Low",
+        IssuePriority::None => "None",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use synapse::ids::{HostId, IssueKey, ItemId, QualifiedAddress, RunId, Timestamp};
+
+    fn make_approval(state: ApprovalState, revision: u64) -> ApprovalRecord {
+        ApprovalRecord {
+            approval_id: ApprovalId::new_v4(),
+            requester: QualifiedAddress::parse("kit@local").expect("addr"),
+            host_id: HostId::new_v4(),
+            requested_action: "deploy".to_owned(),
+            scope: "workspace:soma".to_owned(),
+            consequences: "Deploys release build".to_owned(),
+            state,
+            revision,
+            expires_at: Timestamp::parse("2030-01-01T00:00:00Z").expect("ts"),
+        }
+    }
+
+    #[test]
+    fn approval_safety_invariants_hold() {
+        let mut review = ApprovalReviewState::default();
+        let valid = make_approval(ApprovalState::Pending, 1);
+        review.open(valid.approval_id);
+        assert_eq!(review.focus, ApprovalFocus::NeutralDefer);
+
+        // Step 1 cannot submit directly without confirm.
+        assert!(review.submit(&valid, false).is_none());
+
+        // Step 2 lands on Back.
+        assert!(review.begin_confirm(&valid, PendingDecisionChoice::Approve));
+        assert_eq!(review.focus, ApprovalFocus::ConfirmBack);
+
+        // First confirm locks single-flight.
+        let (cmd, choice) = review.submit(&valid, true).expect("submit succeeds");
+        assert_eq!(choice, PendingDecisionChoice::Approve);
+        assert!(review.is_locked(valid.approval_id));
+
+        // Rapid double-submit blocked.
+        assert!(review.submit(&valid, true).is_none());
+
+        // Post-submit Esc preserves lock across dismissal and reopen.
+        review.dismiss();
+        assert!(review.is_locked(valid.approval_id));
+        review.open(valid.approval_id);
+        assert!(review.is_locked(valid.approval_id));
+
+        // Reconciliation clears lock.
+        review.reconcile(valid.approval_id);
+        assert!(!review.is_locked(valid.approval_id));
+        let _ = cmd;
+
+        // Expired approvals cannot start confirmation.
+        let expired = make_approval(ApprovalState::Expired, 1);
+        assert!(!review.begin_confirm(&expired, PendingDecisionChoice::Approve));
+
+        // Revision drift invalidates confirmation without submitting.
+        let mut drifted = make_approval(ApprovalState::Pending, 1);
+        assert!(review.begin_confirm(&drifted, PendingDecisionChoice::Deny));
+        drifted.revision = 2;
+        assert!(review.submit(&drifted, true).is_none());
+        assert!(review.last_error.is_some());
+    }
+
+    #[test]
+    fn draft_isolation_and_lost_ack_reuse_command_id() {
+        let mut state = DesktopState::default();
+        let host = HostId::new_v4();
+        let ws = WorkspaceId::new_v4();
+        let sess = SessionId::new_v4();
+        let thread = ThreadId::new_v4();
+
+        let key_a = DraftKey {
+            account_id: "alice".to_owned(),
+            host_id: host,
+            workspace_id: Some(ws),
+            session_id: sess,
+            thread_id: thread,
+        };
+        let key_b = DraftKey {
+            account_id: "bob".to_owned(),
+            ..key_a.clone()
+        };
+
+        state.set_draft(key_a.clone(), "Alice private draft");
+        assert_eq!(state.draft_for(&key_a), "Alice private draft");
+        assert_eq!(state.draft_for(&key_b), "");
+
+        let cmd1 = state.begin_chat_send(key_a.clone());
+        state.record_chat_unknown_receipt(&key_a, cmd1, "lost ack");
+        // Retrying an unknown receipt reuses the exact same CommandId.
+        let cmd2 = state.begin_chat_send(key_a.clone());
+        assert_eq!(cmd1, cmd2);
+        // Draft stays intact until delivered.
+        assert_eq!(state.draft_for(&key_a), "Alice private draft");
+
+        state.record_chat_delivered(&key_a, cmd2);
+        assert_eq!(state.draft_for(&key_a), "");
+    }
+
+    #[test]
+    fn run_log_buffer_caps_dedups_detects_gaps_and_searches_fast() {
+        let run_id = RunId::new_v4();
+        let mut buf = RunLogBuffer::new(500);
+        let ts = Timestamp::parse("2026-12-30T00:00:00Z").expect("ts");
+
+        let start = Instant::now();
+        for seq in 1..=6_000_u64 {
+            if seq == 5_555 {
+                continue; // inject gap
+            }
+            let text = if seq == 5_900 {
+                "\x1b[31mneedle-marker\x1b[0m line".to_owned()
+            } else {
+                format!("event {seq}")
+            };
+            buf.push(RunLogLine {
+                run_id,
+                run_seq: seq,
+                stream: "stdout".to_owned(),
+                text,
+                timestamp: ts.clone(),
+            });
+        }
+        assert_eq!(buf.lines.len(), 500);
+        assert_eq!(buf.peak_buffered, 500);
+        assert!(buf.evicted_count > 5_000);
+        assert_eq!(buf.unavailable_count(), 1);
+        assert!(!buf.push(RunLogLine {
+            run_id,
+            run_seq: 10, // already evicted duplicate
+            stream: "stdout".to_owned(),
+            text: "dup".to_owned(),
+            timestamp: ts.clone(),
+        }));
+        assert!(!buf.push(RunLogLine {
+            run_id,
+            run_seq: 5_900, // in-buffer duplicate
+            stream: "stdout".to_owned(),
+            text: "dup".to_owned(),
+            timestamp: ts,
+        }));
+
+        // ANSI stripped -> inert text.
+        let hits = buf.search("needle-marker");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].text, "needle-marker line");
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        // 20 searches each well under 100ms.
+        for _ in 0..20 {
+            let t = Instant::now();
+            let _ = buf.search("needle-marker");
+            assert!(t.elapsed() < Duration::from_millis(100));
+        }
+    }
+
+    #[test]
+    fn revocation_purges_cached_docs_and_drafts_immediately() {
+        let mut state = DesktopState::default();
+        let doc_id = DocId::new_v4();
+        state.selected_doc_id = Some(doc_id);
+        state.doc_cache.insert(doc_id, "secret body".to_owned());
+        state.doc_drafts.insert(doc_id, "unsent edit".to_owned());
+
+        state.purge_revoked_doc(doc_id);
+        assert!(state.doc_cache.is_empty());
+        assert!(state.doc_drafts.is_empty());
+        assert!(state.selected_doc_id.is_none());
+        assert!(state.revoked_notice.is_some());
+    }
+
+    #[test]
+    fn project_progress_omits_zero_denominator() {
+        let mut closed = BTreeSet::new();
+        closed.insert("cancelled");
+        assert_eq!(project_progress_percent(&[], &closed), None);
+
+        let cancelled = IssueRecord {
+            issue_id: IssueId::new_v4(),
+            project_id: ProjectId::new_v4(),
+            key: IssueKey::parse("OOS-1").expect("key"),
+            title: "Cancelled".to_owned(),
+            description: String::new(),
+            status: "cancelled".to_owned(),
+            priority: IssuePriority::Low,
+            parent_id: None,
+            stage: None,
+            blocked_by: Vec::new(),
+            revision: 1,
+            updated_at: Timestamp::parse("2026-12-30T00:00:00Z").expect("ts"),
+            properties: BTreeMap::new(),
+        };
+        assert_eq!(project_progress_percent(&[&cancelled], &closed), None);
+
+        let mut done = cancelled.clone();
+        done.status = "done".to_owned();
+        let mut open = cancelled.clone();
+        open.status = "in_progress".to_owned();
+        assert_eq!(
+            project_progress_percent(&[&done, &open, &cancelled], &closed),
+            Some(50)
+        );
+    }
+
+    #[test]
+    fn view_mode_toggle_keeps_companion_and_focused_independent() {
+        let mut state = DesktopState::default();
+        state.destination = Destination::Project(ProjectId::new_v4());
+        state.focused_board_list = false;
+        assert_eq!(state.companion_issue_mode, IssueViewMode::List);
+        state.toggle_issue_view_mode();
+        assert_eq!(state.companion_issue_mode, IssueViewMode::Board);
+        assert_eq!(state.focused_issue_mode, IssueViewMode::List);
+
+        state.focused_board_list = true;
+        state.toggle_issue_view_mode();
+        assert_eq!(state.focused_issue_mode, IssueViewMode::Board);
+        assert_eq!(state.companion_issue_mode, IssueViewMode::Board);
+    }
+
+    #[test]
+    fn dummy_item_id_compiles() {
+        let _ = ItemId::new_v4();
+    }
+}
