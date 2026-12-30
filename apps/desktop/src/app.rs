@@ -125,6 +125,55 @@ impl SomaDesktopApp {
         changed
     }
 
+    fn submit_create_issue(&mut self) {
+        let title = self.state.create_issue_title.trim().to_owned();
+        let Some(project_id) = self.state.create_issue_project_id else {
+            return;
+        };
+        if title.is_empty() {
+            return;
+        }
+        if !self.state.synced {
+            self.state.status_banner =
+                Some("Reconnect sync in progress — wait before creating.".to_owned());
+            return;
+        }
+        let command_id = match self.state.create_issue_pending.as_ref() {
+            Some(pending) if !pending.unknown_outcome => {
+                self.state.status_banner =
+                    Some("Issue creation already in flight — wait for reply.".to_owned());
+                return;
+            }
+            Some(pending) if pending.project_id == project_id && pending.title == title => {
+                pending.command_id
+            }
+            Some(_) => {
+                self.state.status_banner = Some(
+                    "Previous create has unknown outcome — verify before changing draft."
+                        .to_owned(),
+                );
+                return;
+            }
+            None => soma_client::new_command_id(),
+        };
+        self.state.create_issue_pending = Some(crate::state::PendingCreateIssue {
+            command_id,
+            project_id,
+            title: title.clone(),
+            unknown_outcome: false,
+        });
+        if let Err(err) = self.send_command(BridgeCommand::CreateIssue {
+            command_id,
+            project_id,
+            title,
+            description: String::new(),
+            priority: synapse::somad::IssuePriority::Medium,
+        }) {
+            self.state.create_issue_pending = None;
+            self.state.status_banner = Some(err);
+        }
+    }
+
     fn send_command(&self, cmd: BridgeCommand) -> Result<(), String> {
         self.bridge
             .as_ref()
@@ -210,6 +259,7 @@ impl SomaDesktopApp {
                 buf.replace_snapshot(lines, evicted_through);
             }
             BridgeEvent::TransitionPreview {
+                epoch,
                 issue_id,
                 base_revision,
                 from_status,
@@ -218,6 +268,13 @@ impl SomaDesktopApp {
                 allowed,
                 reason,
             } => {
+                let current_epoch = self.bridge.as_ref().map_or(epoch, SomaBridge::epoch);
+                if epoch != current_epoch {
+                    self.state.pending_move_warning = None;
+                    self.state.status_banner =
+                        Some("Connection resynced — please choose a move again.".to_owned());
+                    return;
+                }
                 let current_rev = self.state.issues.get(&issue_id).map(|i| i.revision);
                 let current_status = self.state.issues.get(&issue_id).map(|i| i.status.as_str());
                 if current_rev != Some(base_revision)
@@ -400,18 +457,39 @@ impl SomaDesktopApp {
                     }
                 }
             }
-            BridgeEvent::CreateIssueSucceeded { issue, .. } => {
+            BridgeEvent::CreateIssueSucceeded {
+                command_id, issue, ..
+            } => {
                 self.state.issues.insert(issue.issue_id, issue);
-                self.state.show_create_issue = false;
-                self.state.create_issue_title.clear();
-                self.state.create_issue_project_id = None;
-                self.state.status_banner = None;
+                if let Some(pending) = self.state.create_issue_pending.as_ref()
+                    && pending.command_id == command_id
+                {
+                    let matches_open_draft = self.state.show_create_issue
+                        && self.state.create_issue_project_id == Some(pending.project_id)
+                        && self.state.create_issue_title.trim() == pending.title;
+                    self.state.create_issue_pending = None;
+                    if matches_open_draft {
+                        self.state.show_create_issue = false;
+                        self.state.create_issue_title.clear();
+                        self.state.create_issue_project_id = None;
+                        self.state.status_banner = None;
+                    }
+                }
             }
             BridgeEvent::CreateIssueFailed {
+                command_id,
                 error,
                 unknown_outcome,
-                ..
             } => {
+                if let Some(pending) = self.state.create_issue_pending.as_mut()
+                    && pending.command_id == command_id
+                {
+                    if unknown_outcome {
+                        pending.unknown_outcome = true;
+                    } else {
+                        self.state.create_issue_pending = None;
+                    }
+                }
                 let kind = if unknown_outcome {
                     "outcome unknown — verify before retrying"
                 } else {
@@ -834,23 +912,7 @@ impl SomaDesktopApp {
                 return;
             }
             if key == "enter" && !event.is_held {
-                let title = self.state.create_issue_title.trim().to_owned();
-                let project_id = self.state.create_issue_project_id;
-                if !self.state.synced {
-                    self.state.status_banner =
-                        Some("Reconnect sync in progress — wait before creating.".to_owned());
-                } else if let Some(pid) = project_id
-                    && !title.is_empty()
-                    && let Err(err) = self.send_command(BridgeCommand::CreateIssue {
-                        command_id: soma_client::new_command_id(),
-                        project_id: pid,
-                        title,
-                        description: String::new(),
-                        priority: synapse::somad::IssuePriority::Medium,
-                    })
-                {
-                    self.state.status_banner = Some(err);
-                }
+                self.submit_create_issue();
                 cx.notify();
                 return;
             }
@@ -1475,26 +1537,7 @@ impl SomaDesktopApp {
                             .child(
                                 toolbar_button("create-submit", "Create (Return)", p, scale)
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        let title = this.state.create_issue_title.trim().to_owned();
-                                        let project_id = this.state.create_issue_project_id;
-                                        if !this.state.synced {
-                                            this.state.status_banner = Some(
-                                                "Reconnect sync in progress — wait before creating."
-                                                    .to_owned(),
-                                            );
-                                        } else if let Some(pid) = project_id
-                                            && !title.is_empty()
-                                            && let Err(err) =
-                                                this.send_command(BridgeCommand::CreateIssue {
-                                                    command_id: soma_client::new_command_id(),
-                                                    project_id: pid,
-                                                    title,
-                                                    description: String::new(),
-                                                    priority: synapse::somad::IssuePriority::Medium,
-                                                })
-                                        {
-                                            this.state.status_banner = Some(err);
-                                        }
+                                        this.submit_create_issue();
                                         cx.notify();
                                     })),
                             ),

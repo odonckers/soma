@@ -279,6 +279,15 @@ pub enum PaletteTarget {
     },
 }
 
+/// Tracks an in-flight or unknown-outcome issue creation for idempotent retries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingCreateIssue {
+    pub command_id: CommandId,
+    pub project_id: ProjectId,
+    pub title: String,
+    pub unknown_outcome: bool,
+}
+
 /// Captures the original revision when warning before a run-starting transition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingMoveWarning {
@@ -697,6 +706,7 @@ pub struct DesktopState {
     pub show_create_issue: bool,
     pub create_issue_title: String,
     pub create_issue_project_id: Option<ProjectId>,
+    pub create_issue_pending: Option<PendingCreateIssue>,
 
     pub builtin_view: BuiltinView,
     pub roster_tab: RosterTab,
@@ -794,6 +804,7 @@ impl Default for DesktopState {
             show_create_issue: false,
             create_issue_title: String::new(),
             create_issue_project_id: None,
+            create_issue_pending: None,
 
             builtin_view: BuiltinView::AllIssues,
             roster_tab: RosterTab::Agents,
@@ -904,6 +915,7 @@ impl DesktopState {
         self.show_create_issue = false;
         self.create_issue_title.clear();
         self.create_issue_project_id = None;
+        self.create_issue_pending = None;
         self.approval_review = ApprovalReviewState::default();
         self.active_run_count = None;
         self.synced = false;

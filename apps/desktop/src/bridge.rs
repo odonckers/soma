@@ -114,6 +114,7 @@ pub enum BridgeEvent {
         evicted_through: u64,
     },
     TransitionPreview {
+        epoch: u64,
         issue_id: IssueId,
         base_revision: u64,
         from_status: String,
@@ -251,6 +252,12 @@ impl SomaBridge {
             managed_proc,
             _runtime: runtime,
         })
+    }
+
+    /// Returns the current connection sync epoch.
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
     }
 
     /// Sends an outbound RPC/subscription command to the background runtime.
@@ -581,6 +588,7 @@ async fn sync_and_stream(
                     } => {
                         if stale_or_unsynced {
                             let _ = tx.send(BridgeEvent::TransitionPreview {
+                                epoch: cmd_epoch,
                                 issue_id,
                                 base_revision,
                                 from_status,
@@ -595,6 +603,7 @@ async fn sync_and_stream(
                             Ok(preview) => {
                                 if preview.from_status == from_status {
                                     let _ = tx.send(BridgeEvent::TransitionPreview {
+                                        epoch: cmd_epoch,
                                         issue_id,
                                         base_revision,
                                         from_status: preview.from_status,
@@ -605,6 +614,7 @@ async fn sync_and_stream(
                                     });
                                 } else {
                                     let _ = tx.send(BridgeEvent::TransitionPreview {
+                                        epoch: cmd_epoch,
                                         issue_id,
                                         base_revision,
                                         from_status,
@@ -620,6 +630,7 @@ async fn sync_and_stream(
                             }
                             Err(err) => {
                                 let _ = tx.send(BridgeEvent::TransitionPreview {
+                                    epoch: cmd_epoch,
                                     issue_id,
                                     base_revision,
                                     from_status,
