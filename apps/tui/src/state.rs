@@ -714,6 +714,10 @@ pub struct App {
     pub comment_cmd_ids: BTreeMap<(IssueId, Option<ItemId>, String), CommandId>,
     /// Preserved `CreateIssue` modal form per project across cancel/rejection (#7).
     pub create_issue_drafts: BTreeMap<ProjectId, CreateIssueModal>,
+    /// In-flight `CreateIssue` operations keyed by `CommandId` (cleared on reset, #2 & #4).
+    pub pending_creates: BTreeMap<CommandId, (ProjectId, String, String)>,
+    /// Preserved `CommandId` per `(project_id, title, description)` for idempotent retry (#4).
+    pub create_issue_cmd_ids: BTreeMap<(ProjectId, String, String), CommandId>,
 
     // Gap / reconnect notice
     pub stream_gap_notice: Option<String>,
@@ -803,6 +807,8 @@ impl App {
             pending_comments: BTreeMap::new(),
             comment_cmd_ids: BTreeMap::new(),
             create_issue_drafts: BTreeMap::new(),
+            pending_creates: BTreeMap::new(),
+            create_issue_cmd_ids: BTreeMap::new(),
             stream_gap_notice: None,
             last_search_latency_ms: None,
             search_latencies_ms: Vec::new(),
@@ -1352,6 +1358,7 @@ impl App {
                     self.projects.push(project.clone());
                 }
                 self.active_project_id.get_or_insert(project.project_id);
+                self.restore_issue_cursor_from_selected();
             }
             SomadSnapshot::Issue {
                 issue,
@@ -1431,6 +1438,7 @@ impl App {
             }
             SomadEvent::IssueUpdated { issue } => {
                 self.issues.insert(issue.issue_id, issue);
+                self.restore_issue_cursor_from_selected();
             }
             SomadEvent::CommentAdded { comment } => {
                 let list = self.comments_by_issue.entry(comment.issue_id).or_default();
@@ -1586,6 +1594,8 @@ impl App {
         self.pending_comments.clear();
         self.comment_cmd_ids.clear();
         self.create_issue_drafts.clear();
+        self.pending_creates.clear();
+        self.create_issue_cmd_ids.clear();
         self.approvals.clear();
         self.approval_locks.clear();
         self.approval_review = None;
@@ -1627,47 +1637,11 @@ impl App {
         }
     }
 
-    /// Reconciles any `DeliveryState::Unknown` entry on `thread_id` ONLY against
-    /// a post-send turn authored by the same principal/account (`sequence > sent_after_seq`) (#1).
-    pub fn reconcile_unknown_deliveries(&mut self, thread_id: ThreadId) {
-        let Some(turns) = self.turns_by_thread.get(&thread_id) else {
-            return;
-        };
-        let principal = self.active_principal().to_owned();
-        let keys: Vec<DraftKey> = self
-            .deliveries
-            .iter()
-            .filter_map(|(k, v)| match v {
-                DeliveryState::Unknown { .. } if k.thread_id == thread_id => Some(k.clone()),
-                _ => None,
-            })
-            .collect();
-        for key in keys {
-            if let Some(DeliveryState::Unknown {
-                text,
-                sent_after_seq,
-                ..
-            }) = self.deliveries.get(&key).cloned()
-                && let Some(matched) = turns.iter().rev().find(|t| {
-                    t.sequence > sent_after_seq
-                        && !matches!(
-                            t.origin.principal.subject,
-                            synapse::visibility::PrincipalSubject::Bot { .. }
-                        )
-                        && (t.origin.author == key.account_id || t.origin.author == principal)
-                        && t.text == text
-                })
-            {
-                let turn_id = matched.turn_id;
-                let sequence = matched.sequence;
-                if self.drafts.get(&key).is_some_and(|d| d == &text) {
-                    self.drafts.remove(&key);
-                }
-                self.deliveries
-                    .insert(key, DeliveryState::Delivered { turn_id, sequence });
-            }
-        }
-    }
+    /// Does NOT heuristically acknowledge `DeliveryState::Unknown` from passive events (#1):
+    /// `TurnCommitted` carries no `command_id`, so text/author/sequence cannot distinguish
+    /// two clients on the same owner and thread. Only an authoritative `CommandId` receipt
+    /// (`ChatSendOutcome::Accepted`) may clear `Unknown` and remove the draft.
+    pub fn reconcile_unknown_deliveries(&mut self, _thread_id: ThreadId) {}
 
     /// Returns visible issues belonging to the currently selected board lane.
     pub fn board_issues_in_selected_lane(&self) -> Vec<&IssueRecord> {

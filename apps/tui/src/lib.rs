@@ -95,13 +95,39 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
             app.set_banner(format!("Move failed: {err}"), true);
         }
         BackendMsg::CreateIssueDone(Ok(issue)) => {
+            // Discard stale CreateIssue replies arriving after StateReset / VisibilityRevoked (#2).
+            let Some(cmd_id) = app
+                .pending_creates
+                .iter()
+                .find(|(_, (pid, title, _))| *pid == issue.project_id && *title == issue.title)
+                .map(|(cid, _)| *cid)
+            else {
+                return Vec::new();
+            };
+            let Some((pid, submitted_title, submitted_desc)) = app.pending_creates.remove(&cmd_id)
+            else {
+                return Vec::new();
+            };
+            app.create_issue_cmd_ids.remove(&(
+                pid,
+                submitted_title.clone(),
+                submitted_desc.clone(),
+            ));
+            // Only clear the saved form if it still matches what was submitted (#4).
+            if app.create_issue_drafts.get(&pid).is_some_and(|draft| {
+                draft.title.trim() == submitted_title && draft.description == submitted_desc
+            }) {
+                app.create_issue_drafts.remove(&pid);
+            }
             let key = issue.key.as_str().to_owned();
-            app.create_issue_drafts.remove(&issue.project_id);
             app.selected_issue_id = Some(issue.issue_id);
             app.issues.insert(issue.issue_id, issue);
+            app.restore_issue_cursor_from_selected();
             app.set_banner(format!("Created {key}"), false);
         }
         BackendMsg::CreateIssueDone(Err(err)) => {
+            // Keep `create_issue_drafts` AND `create_issue_cmd_ids` intact for idempotent retry (#4).
+            app.pending_creates.clear();
             app.set_banner(format!("Create failed (form preserved): {err}"), true);
         }
         BackendMsg::CommentDone {

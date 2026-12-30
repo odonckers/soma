@@ -1251,12 +1251,22 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
                     app.modal = Some(ModalOverlay::CreateIssue(m));
                     return Vec::new();
                 }
+                let title_trimmed = m.title.trim().to_owned();
+                let id_key = (m.project_id, title_trimmed.clone(), m.description.clone());
+                let cmd_id = *app
+                    .create_issue_cmd_ids
+                    .entry(id_key)
+                    .or_insert_with(fresh_cmd_id);
+                app.pending_creates.insert(
+                    cmd_id,
+                    (m.project_id, title_trimmed.clone(), m.description.clone()),
+                );
                 app.create_issue_drafts.insert(m.project_id, m.clone());
                 app.modal = None;
                 return vec![BackendCmd::CreateIssue {
-                    command_id: fresh_cmd_id(),
+                    command_id: cmd_id,
                     project_id: m.project_id,
-                    title: m.title.trim().to_owned(),
+                    title: title_trimmed,
                     description: m.description,
                     priority: m.priority,
                     parent_id: m.parent_id,

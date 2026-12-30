@@ -726,7 +726,7 @@ fn vex_review_regressions_all_fixed() {
     apply_backend_msg(
         &mut app,
         BackendMsg::ChatResult {
-            key: dk,
+            key: dk.clone(),
             command_id: cmd_id,
             text: "hello world".to_owned(),
             result: ChatSendOutcome::Unknown("timeout".to_owned()),
@@ -751,6 +751,25 @@ fn vex_review_regressions_all_fixed() {
             item_id: ItemId::new_v4(),
             origin,
             text: "hello world".to_owned(),
+        },
+    );
+    // Passive TurnCommitted cannot prove which client/CommandId produced the turn;
+    // keep Unknown and draft until the authoritative CommandId receipt arrives.
+    assert!(matches!(
+        app.current_delivery(),
+        DeliveryState::Unknown { .. }
+    ));
+    assert_eq!(app.current_draft(), "hello world");
+    apply_backend_msg(
+        &mut app,
+        BackendMsg::ChatResult {
+            key: dk,
+            command_id: cmd_id,
+            text: "hello world".to_owned(),
+            result: ChatSendOutcome::Accepted {
+                turn_id: TurnId::new_v4(),
+                sequence: Sequence(2),
+            },
         },
     );
     assert!(!matches!(
