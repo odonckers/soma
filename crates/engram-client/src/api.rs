@@ -466,7 +466,9 @@ impl EngramClient {
         assertion: Option<&ScopeAssertion>,
         timeout_override: Option<Duration>,
     ) -> Result<PrimeAnswer, ClientError> {
-        let deadline = timeout_override.unwrap_or(self.config().deadlines.prime);
+        let total_budget = timeout_override.unwrap_or(self.config().deadlines.prime);
+        let start = tokio::time::Instant::now();
+        let deadline = start + total_budget;
         let server_id = self.server_hello().server.host_id.to_string();
         let actor_id = self.server_hello().visibility.principal_id.clone();
 
@@ -474,7 +476,7 @@ impl EngramClient {
             .call_with_deadline(
                 EngramRequest::Prime(request.clone()),
                 assertion,
-                deadline,
+                total_budget,
                 "prime",
             )
             .await?
@@ -487,10 +489,11 @@ impl EngramClient {
             }
         };
 
+        let channel_id = request.channel_id.clone();
         let cache_key = (
             server_id.clone(),
             actor_id.clone(),
-            request.channel_id.clone(),
+            channel_id.clone(),
             answer.standing.hash.clone(),
         );
 
@@ -500,13 +503,20 @@ impl EngramClient {
                 context_hash(st, &answer.cued.text, &answer.recent.text) == answer.context_hash
             });
             if !valid {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(ClientError::Timeout {
+                        operation: "prime_retry",
+                        elapsed_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    });
+                }
                 let mut retry_req = request;
                 retry_req.standing_hash = None;
                 let fresh = match self
                     .call_with_deadline(
                         EngramRequest::Prime(retry_req),
                         assertion,
-                        deadline,
+                        remaining,
                         "prime_retry",
                     )
                     .await?
@@ -519,7 +529,7 @@ impl EngramClient {
                     }
                 };
                 if let Some(st) = &fresh.standing.text {
-                    let fk = (server_id, actor_id, None, fresh.standing.hash.clone());
+                    let fk = (server_id, actor_id, channel_id, fresh.standing.hash.clone());
                     self.standing_cache().lock().await.insert(fk, st.clone());
                 }
                 return Ok(fresh);

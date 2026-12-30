@@ -19,7 +19,9 @@ use uuid::Uuid;
 use crate::authz::{EffectiveScope, admit_record};
 use crate::config::{EngramConfig, sha256_hex};
 use crate::index::IndexManager;
-use crate::memory_model::{ABSTENTION_FLOOR, ABSTENTION_MIN_CORPUS, rank_score, retrievability};
+use crate::memory_model::{
+    ABSTENTION_FLOOR, ABSTENTION_MIN_CORPUS, compute_goal_bias, rank_score, retrievability,
+};
 use crate::store::minds::StoredMemory;
 use crate::time::now_timestamp;
 
@@ -195,6 +197,37 @@ pub fn run_prime(
         }
     }
 
+    // Load persisted active-day clocks and working-self goals per mind present in admitted_records.
+    let mut mind_clocks: BTreeMap<synapse::visibility::MindScope, u64> = BTreeMap::new();
+    let mut mind_goals: BTreeMap<synapse::visibility::MindScope, Vec<String>> = BTreeMap::new();
+    for rec in &admitted_records {
+        if !mind_clocks.contains_key(&rec.meta.mind) {
+            let clock_path = state_dir.join("clocks").join(format!(
+                "{}.json",
+                crate::store::minds::mind_hash(&rec.meta.mind)
+            ));
+            let day_idx = std::fs::read_to_string(clock_path)
+                .ok()
+                .and_then(|s| {
+                    serde_json::from_str::<crate::store::minds::ActiveClockState>(&s).ok()
+                })
+                .map_or(0, |c| c.active_day_index);
+            mind_clocks.insert(rec.meta.mind.clone(), day_idx);
+
+            let ws_path = state_dir.join("working_self").join(format!(
+                "{}.json",
+                crate::store::minds::mind_hash(&rec.meta.mind)
+            ));
+            let goals = std::fs::read_to_string(ws_path)
+                .ok()
+                .and_then(|s| {
+                    serde_json::from_str::<crate::store::minds::WorkingSelfState>(&s).ok()
+                })
+                .map_or_else(Vec::new, |w| w.goals);
+            mind_goals.insert(rec.meta.mind.clone(), goals);
+        }
+    }
+
     let all_ids: Vec<MemoryId> = admitted_records.iter().map(|m| m.meta.id).collect();
     let refs = assign_unique_refs(&all_ids);
     let now_ts = now_timestamp();
@@ -258,8 +291,15 @@ pub fn run_prime(
             standing_cands.push(cand);
         } else if let Some(&rel) = cue_scores.get(&rec.meta.id) {
             if corpus_len < ABSTENTION_MIN_CORPUS || rel >= ABSTENTION_FLOOR {
-                let r = retrievability(1.0, rec.meta.stability_days);
-                let final_score = rank_score(rel, r, rec.meta.salience, 1.0);
+                let active_idx = mind_clocks.get(&rec.meta.mind).copied().unwrap_or(0);
+                #[allow(clippy::cast_precision_loss)]
+                let elapsed_days = (active_idx as f64).max(1.0);
+                let goals = mind_goals
+                    .get(&rec.meta.mind)
+                    .map_or(&[][..], Vec::as_slice);
+                let goal_bias = compute_goal_bias(goals, &rec.content, &rec.meta.cues);
+                let r = retrievability(elapsed_days, rec.meta.stability_days);
+                let final_score = rank_score(rel, r, rec.meta.salience, goal_bias);
                 cued_cands.push((final_score, cand));
             } else {
                 recent_cands.push((rec.meta.recorded_at.clone(), cand));

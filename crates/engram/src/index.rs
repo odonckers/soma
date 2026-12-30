@@ -106,7 +106,9 @@ impl VaultIndex {
 
     /// Computes BM25 + cue relevance scores ONLY over `admitted_ids`.
     ///
-    /// Unauthorized records are never scored or returned.
+    /// Both `doc_count`, `avg_doc_len`, and per-term `df`/`idf` are computed
+    /// strictly over `admitted_ids` so excluded records never shift scores or
+    /// leak existence via an IDF oracle.
     pub fn score_admitted(
         &self,
         query: &str,
@@ -117,31 +119,39 @@ impl VaultIndex {
             return BTreeMap::new();
         }
         #[allow(clippy::cast_precision_loss)]
-        let n = self.doc_count.max(1) as f64;
+        let n = admitted_ids.len() as f64;
+        let total_admitted_len: usize = admitted_ids
+            .iter()
+            .map(|id| self.doc_lengths.get(id).copied().unwrap_or(1))
+            .sum();
+        #[allow(clippy::cast_precision_loss)]
+        let avgdl = ((total_admitted_len as f64) / n).max(1.0);
         let k1 = 1.2_f64;
         let b = 0.75_f64;
-        let avgdl = self.avg_doc_len.max(1.0);
 
         let mut scores: BTreeMap<MemoryId, (f64, Vec<String>)> = BTreeMap::new();
 
         for tok in &q_tokens {
             if let Some(postings) = self.term_postings.get(tok) {
-                #[allow(clippy::cast_precision_loss)]
-                let df = postings.len() as f64;
-                let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
-                for (id, tf) in postings {
-                    if !admitted_ids.contains(id) {
-                        continue;
-                    }
+                let admitted_postings: Vec<(&MemoryId, &u32)> = postings
+                    .iter()
+                    .filter(|(id, _)| admitted_ids.contains(id))
+                    .collect();
+                if !admitted_postings.is_empty() {
                     #[allow(clippy::cast_precision_loss)]
-                    let dl = self.doc_lengths.get(id).copied().unwrap_or(1) as f64;
-                    let tf_f = f64::from(*tf);
-                    let denom = tf_f + k1 * (1.0 - b + b * dl / avgdl);
-                    let term_score = idf * (tf_f * (k1 + 1.0)) / denom;
-                    let entry = scores.entry(*id).or_insert_with(|| (0.0, Vec::new()));
-                    entry.0 += term_score;
-                    if !entry.1.contains(tok) {
-                        entry.1.push(tok.clone());
+                    let df = admitted_postings.len() as f64;
+                    let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
+                    for (id, tf) in admitted_postings {
+                        #[allow(clippy::cast_precision_loss)]
+                        let dl = self.doc_lengths.get(id).copied().unwrap_or(1) as f64;
+                        let tf_f = f64::from(*tf);
+                        let denom = tf_f + k1 * (1.0 - b + b * dl / avgdl);
+                        let term_score = idf * (tf_f * (k1 + 1.0)) / denom;
+                        let entry = scores.entry(*id).or_insert_with(|| (0.0, Vec::new()));
+                        entry.0 += term_score;
+                        if !entry.1.contains(tok) {
+                            entry.1.push(tok.clone());
+                        }
                     }
                 }
             }

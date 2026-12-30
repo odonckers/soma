@@ -42,7 +42,8 @@ use synapse::visibility::{MindScope, Principal, PrincipalSubject};
 use uuid::Uuid;
 
 fn tmp_dir(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("engram-test-{label}-{}", Uuid::now_v7()));
+    let short = &Uuid::now_v7().simple().to_string()[..8];
+    let dir = PathBuf::from(format!("/tmp/et-{label}-{short}"));
     fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -869,5 +870,203 @@ kind = "agent_mind"
         .unwrap();
     drop(core);
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[allow(clippy::too_many_lines, clippy::similar_names)]
+fn regression_workspace_grant_idf_oracle_idempotency_and_ranking() {
+    let dir = tmp_dir("regressions");
+    let mind_vault = VaultId::new_v4();
+    let ws_a = WorkspaceId::new_v4();
+    let ws_b = WorkspaceId::new_v4();
+    let ws_a_vault = VaultId::new_v4();
+    let ws_b_vault = VaultId::new_v4();
+    let cfg = EngramConfig::parse_toml(&format!(
+        r#"
+schema_version = 1
+mode = "personal"
+
+[server]
+id = "019412a0-0000-7000-8000-000000000002"
+name = "reg-engram"
+
+[vaults.mind]
+id = "{mind_vault}"
+kind = "agent_mind"
+
+[vaults.wsa]
+id = "{ws_a_vault}"
+kind = "workspace_docs"
+workspace_id = "{ws_a}"
+
+[vaults.wsb]
+id = "{ws_b_vault}"
+kind = "workspace_docs"
+workspace_id = "{ws_b}"
+"#
+    ))
+    .unwrap();
+    let mut core = EngramCore::open(cfg.clone(), dir.clone()).unwrap();
+    let owner = core.owner.as_ref().unwrap().clone();
+    let owner_scope = EffectiveScope::local_personal_owner(&cfg, &owner);
+
+    let EngramResponse::Doc { doc: doc_b } = core
+        .dispatch(
+            &owner_scope,
+            EngramRequest::DocCreate {
+                command_id: CommandId::new_v7(),
+                scope: synapse::visibility::DocumentScope::Workspace {
+                    workspace_id: ws_b,
+                    folder_id: None,
+                    visibility: synapse::visibility::WorkspaceDocVisibility::Workspace,
+                },
+                title: "WSB".to_owned(),
+                markdown_body: "secret b".to_owned(),
+                front_matter: BTreeMap::new(),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected Doc");
+    };
+    let scoped_a = EffectiveScope {
+        principal_id: "bot:a".to_owned(),
+        is_direct_person: false,
+        is_local_owner: false,
+        channel_viewers: BTreeSet::from(["bot:a".to_owned()]),
+        workspace_id: Some(ws_a),
+        vault_perms: BTreeMap::from([(ws_a_vault, BTreeSet::from([VaultPerm::Read]))]),
+        max_classification: DataClassification::Internal,
+        taint: TaintLabel::default(),
+        approval: None,
+        issuer_host_id: None,
+    };
+    assert_eq!(
+        core.dispatch(
+            &scoped_a,
+            EngramRequest::DocGet {
+                doc_id: doc_b.doc_id,
+                active_workspace: Some(ws_b),
+            },
+        )
+        .unwrap_err()
+        .0,
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        core.dispatch(
+            &scoped_a,
+            EngramRequest::DocCreate {
+                command_id: CommandId::new_v7(),
+                scope: synapse::visibility::DocumentScope::Workspace {
+                    workspace_id: ws_a,
+                    folder_id: None,
+                    visibility: synapse::visibility::WorkspaceDocVisibility::Workspace,
+                },
+                title: "nope".to_owned(),
+                markdown_body: "nope".to_owned(),
+                front_matter: BTreeMap::new(),
+            },
+        )
+        .unwrap_err()
+        .0,
+        ErrorCode::NotFound
+    );
+
+    let m1 = sample_memory(
+        mind_vault,
+        MemoryKind::Fact,
+        "alpha beta",
+        RecordAudience::VaultDefault,
+        DataClassification::Internal,
+        IntegrityTier::T2Agent,
+    );
+    let m2 = sample_memory(
+        mind_vault,
+        MemoryKind::Fact,
+        "gamma delta",
+        RecordAudience::VaultDefault,
+        DataClassification::Restricted,
+        IntegrityTier::T2Agent,
+    );
+    let idx_only_m1 = engram::index::VaultIndex::build(mind_vault, &[&m1], "fp1".to_owned());
+    let idx_both = engram::index::VaultIndex::build(mind_vault, &[&m1, &m2], "fp2".to_owned());
+    let admitted = BTreeSet::from([m1.meta.id]);
+    let s1 = idx_only_m1
+        .score_admitted("alpha", &admitted)
+        .get(&m1.meta.id)
+        .unwrap()
+        .0;
+    let s2 = idx_both
+        .score_admitted("alpha", &admitted)
+        .get(&m1.meta.id)
+        .unwrap()
+        .0;
+    assert!((s1 - s2).abs() < 1e-9, "IDF shifted: {s1} vs {s2}");
+
+    let cmd = CommandId::new_v7();
+    let req1 = EngramRequest::Remember {
+        command_id: cmd,
+        kind: MemoryKind::Fact,
+        mind: MindScope::Person,
+        content: "alpha".to_owned(),
+        source_type: "note".to_owned(),
+        source_trust: "owner".to_owned(),
+        valid_to: None,
+        payload: BTreeMap::new(),
+        vault_id: None,
+        channel_id: None,
+        subject_ids: Vec::new(),
+        cues: MemoryCues::default(),
+        outcome_signals: Vec::new(),
+        triggers: Vec::new(),
+        derived_from: Vec::new(),
+        classification: None,
+    };
+    core.dispatch(&owner_scope, req1.clone()).unwrap();
+    let mut req2 = req1;
+    if let EngramRequest::Remember { triggers, .. } = &mut req2 {
+        triggers.push("alarm".to_owned());
+    }
+    assert_eq!(
+        core.dispatch(&owner_scope, req2).unwrap_err().0,
+        ErrorCode::CommandIdTaken
+    );
+
+    let recall_score = |c: &mut EngramCore| -> u32 {
+        let EngramResponse::RecallHits { hits } = c
+            .dispatch(
+                &owner_scope,
+                EngramRequest::Recall {
+                    query: "alpha".to_owned(),
+                    mind: MindScope::Person,
+                    kinds: vec![MemoryKind::Fact],
+                    limit: 5,
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected RecallHits");
+        };
+        hits[0].score_micro
+    };
+    let base_score = recall_score(&mut core);
+    core.dispatch(
+        &owner_scope,
+        EngramRequest::SetWorkingSelf {
+            command_id: CommandId::new_v7(),
+            mind: MindScope::Person,
+            goals: vec!["prioritize alpha".to_owned()],
+        },
+    )
+    .unwrap();
+    let boosted_score = recall_score(&mut core);
+    assert!(
+        boosted_score > base_score,
+        "expected goal bias boost: {base_score} -> {boosted_score}"
+    );
+
+    drop(core);
     let _ = fs::remove_dir_all(&dir);
 }

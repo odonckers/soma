@@ -38,6 +38,7 @@ impl ManagedEngram {
         loop {
             if let Ok(meta) = std::fs::metadata(&socket_path)
                 && (meta.permissions().mode() & 0o777) == 0o600
+                && tokio::net::UnixStream::connect(&socket_path).await.is_ok()
             {
                 return Ok(Self { child, socket_path });
             }
@@ -60,10 +61,11 @@ impl ManagedEngram {
         &self.socket_path
     }
 
-    /// Terminates the managed `engram` process cleanly.
+    /// Terminates the managed `engram` process cleanly and removes its socket file.
     pub async fn shutdown(mut self) -> Result<(), String> {
         let _ = self.child.kill().await;
         let _ = self.child.wait().await;
+        let _ = std::fs::remove_file(&self.socket_path);
         Ok(())
     }
 }

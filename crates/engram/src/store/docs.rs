@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -52,6 +52,26 @@ pub fn open_confined_mount_path(
     read_only: bool,
     for_write: bool,
     create_parents: bool,
+) -> Result<File, StoreError> {
+    open_confined_mount_path_inner(
+        root,
+        relative_path,
+        read_only,
+        for_write,
+        create_parents,
+        false,
+    )
+}
+
+/// Opens a confined mount path with optional exclusive creation (`O_CREAT | O_EXCL`).
+#[allow(clippy::too_many_lines, clippy::fn_params_excessive_bools)]
+pub fn open_confined_mount_path_inner(
+    root: &Path,
+    relative_path: &RelativeDocPath,
+    read_only: bool,
+    for_write: bool,
+    create_parents: bool,
+    create_new: bool,
 ) -> Result<File, StoreError> {
     if for_write && read_only {
         return Err(StoreError::new(
@@ -126,7 +146,9 @@ pub fn open_confined_mount_path(
     }
 
     let leaf = segments[segments.len() - 1];
-    let flags = if for_write {
+    let flags = if for_write && create_new {
+        OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC
+    } else if for_write {
         OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC
     } else {
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC
@@ -137,10 +159,17 @@ pub fn open_confined_mount_path(
         Mode::empty()
     };
     let leaf_fd = openat(&cur_dir, leaf, flags, mode).map_err(|e| {
-        StoreError::new(
-            ErrorCode::NotFound,
-            format!("document missing or symlink rejected: {e}"),
-        )
+        if create_new && e == rustix::io::Errno::EXIST {
+            StoreError::new(
+                ErrorCode::RevisionConflict,
+                "document already exists on disk",
+            )
+        } else {
+            StoreError::new(
+                ErrorCode::NotFound,
+                format!("document missing or symlink rejected: {e}"),
+            )
+        }
     })?;
     let file = File::from(leaf_fd);
     let meta = file
@@ -579,7 +608,8 @@ impl DocStore {
                         "mounted directory is read-only",
                     ));
                 }
-                let mut f = open_confined_mount_path(root, relative_path, false, true, true)?;
+                let mut f =
+                    open_confined_mount_path_inner(root, relative_path, false, true, true, true)?;
                 f.set_len(0)
                     .and_then(|()| f.write_all(markdown_body.as_bytes()))
                     .and_then(|()| f.sync_all())
@@ -725,7 +755,25 @@ impl DocStore {
                 ));
             }
             let mut f = open_confined_mount_path(root, relative_path, false, true, false)?;
-            f.set_len(0)
+            let mut on_disk = String::new();
+            f.read_to_string(&mut on_disk)
+                .map_err(|e| StoreError::new(ErrorCode::Internal, e.to_string()))?;
+            let disk_sha = sha256_hex(on_disk.as_bytes());
+            let sidecar_check = self.load_sidecar(doc_id);
+            let Some(last_rev) = sidecar_check.revisions.last() else {
+                return Err(StoreError::new(
+                    ErrorCode::RevisionConflict,
+                    "mounted document has no revision baseline; reload before updating",
+                ));
+            };
+            if last_rev.entry.content_sha256 != disk_sha {
+                return Err(StoreError::new(
+                    ErrorCode::RevisionConflict,
+                    "mounted document was modified externally since last revision",
+                ));
+            }
+            f.seek(std::io::SeekFrom::Start(0))
+                .and_then(|_| f.set_len(0))
                 .and_then(|()| f.write_all(markdown_body.as_bytes()))
                 .and_then(|()| f.sync_all())
                 .map_err(|e| StoreError::new(ErrorCode::Internal, e.to_string()))?;

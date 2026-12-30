@@ -45,7 +45,7 @@ use crate::config::{
 };
 use crate::index::IndexManager;
 use crate::memory_model::{
-    format_supersession_change, initial_stability, rank_score, retrievability,
+    compute_goal_bias, format_supersession_change, initial_stability, rank_score, retrievability,
     run_dream_consolidation, should_demote_skill,
 };
 use crate::priming_engine::run_prime;
@@ -182,6 +182,274 @@ impl EngramCore {
             })
             .map(|v| MountId::from_uuid(v.id.as_uuid()))
             .collect()
+    }
+
+    /// Verifies that a configured `workspace_docs` vault exists for `workspace_id` and that
+    /// `scope` matches `workspace_id` and holds `required` permissions on that vault.
+    fn authorize_workspace_vault(
+        &self,
+        scope: &EffectiveScope,
+        workspace_id: synapse::ids::WorkspaceId,
+        required: &[VaultPerm],
+    ) -> Result<VaultId, (ErrorCode, String)> {
+        if let Some(bound) = scope.workspace_id
+            && bound != workspace_id
+        {
+            return Err((ErrorCode::NotFound, "workspace not found".to_owned()));
+        }
+        let Some(vcfg) =
+            self.config.vaults.values().find(|v| {
+                v.kind == VaultKind::WorkspaceDocs && v.workspace_id == Some(workspace_id)
+            })
+        else {
+            return Err((ErrorCode::NotFound, "workspace not found".to_owned()));
+        };
+        if !scope.has_vault_perms(vcfg.id, required) {
+            return Err((ErrorCode::NotFound, "workspace not found".to_owned()));
+        }
+        if required.contains(&VaultPerm::Write) && vcfg.read_only {
+            return Err((
+                ErrorCode::MountReadOnly,
+                "workspace vault is read-only".to_owned(),
+            ));
+        }
+        Ok(vcfg.id)
+    }
+
+    fn effective_doc_workspace(
+        &self,
+        scope: &EffectiveScope,
+        requested: Option<synapse::ids::WorkspaceId>,
+        required: &[VaultPerm],
+    ) -> Result<Option<synapse::ids::WorkspaceId>, (ErrorCode, String)> {
+        let ws_opt = match (scope.workspace_id, requested) {
+            (Some(bound), Some(req)) if bound != req => {
+                return Err((ErrorCode::NotFound, "document not found".to_owned()));
+            }
+            (Some(bound), _) => Some(bound),
+            (None, Some(req)) if scope.is_local_owner => Some(req),
+            (None, Some(_)) => {
+                return Err((ErrorCode::NotFound, "document not found".to_owned()));
+            }
+            (None, None) => None,
+        };
+        if let Some(ws) = ws_opt {
+            // Confirm vault grant exists for workspace_docs access.
+            if self
+                .config
+                .vaults
+                .values()
+                .any(|v| v.kind == VaultKind::WorkspaceDocs && v.workspace_id == Some(ws))
+            {
+                let _ = self.authorize_workspace_vault(scope, ws, required)?;
+                return Ok(Some(ws));
+            }
+            return Ok(None);
+        }
+        Ok(None)
+    }
+
+    fn subscription_is_visible(
+        &self,
+        scope: &EffectiveScope,
+        target: &EngramSubscriptionTarget,
+    ) -> bool {
+        match target {
+            EngramSubscriptionTarget::Docs { scope: qscope } => match qscope {
+                DocScopeQuery::Mounted { mount_id, .. } => {
+                    self.allowed_mounts_for(scope).contains(mount_id)
+                }
+                DocScopeQuery::Workspace { workspace_id, .. } => self
+                    .authorize_workspace_vault(scope, *workspace_id, &[VaultPerm::Read])
+                    .is_ok(),
+                DocScopeQuery::AllAccessible { workspace_id } => {
+                    let has_mount = !self.allowed_mounts_for(scope).is_empty();
+                    let ws_ok = workspace_id.is_some_and(|ws| {
+                        self.authorize_workspace_vault(scope, ws, &[VaultPerm::Read])
+                            .is_ok()
+                    });
+                    has_mount || ws_ok
+                }
+            },
+            EngramSubscriptionTarget::Memories { .. } => self.config.vaults.values().any(|v| {
+                matches!(v.kind, VaultKind::AgentMind | VaultKind::SharedMind)
+                    && scope.has_vault_perms(v.id, &[VaultPerm::Read])
+            }),
+        }
+    }
+
+    #[allow(clippy::too_many_lines, clippy::collapsible_match)]
+    fn event_matches_subscription(
+        &self,
+        scope: &EffectiveScope,
+        target: &EngramSubscriptionTarget,
+        event: &EngramEvent,
+    ) -> bool {
+        match (target, event) {
+            (
+                EngramSubscriptionTarget::Docs { scope: qscope },
+                EngramEvent::DocUpdated { summary },
+            ) => self.doc_scope_matches_query(scope, qscope, &summary.scope),
+            (
+                EngramSubscriptionTarget::Docs { scope: qscope },
+                EngramEvent::DocDeleted { scope: dscope, .. },
+            ) => self.doc_scope_matches_query(scope, qscope, dscope),
+            (
+                EngramSubscriptionTarget::Docs { scope: qscope },
+                EngramEvent::FolderUpdated { folder },
+            ) => match qscope {
+                DocScopeQuery::Workspace { workspace_id, .. }
+                | DocScopeQuery::AllAccessible {
+                    workspace_id: Some(workspace_id),
+                } => {
+                    *workspace_id == folder.workspace_id
+                        && self
+                            .authorize_workspace_vault(
+                                scope,
+                                folder.workspace_id,
+                                &[VaultPerm::Read],
+                            )
+                            .is_ok()
+                }
+                _ => false,
+            },
+            (
+                EngramSubscriptionTarget::Docs { scope: qscope },
+                EngramEvent::FolderDeleted { workspace_id, .. },
+            ) => match qscope {
+                DocScopeQuery::Workspace {
+                    workspace_id: qws, ..
+                }
+                | DocScopeQuery::AllAccessible {
+                    workspace_id: Some(qws),
+                } => {
+                    qws == workspace_id
+                        && self
+                            .authorize_workspace_vault(scope, *workspace_id, &[VaultPerm::Read])
+                            .is_ok()
+                }
+                _ => false,
+            },
+            (
+                EngramSubscriptionTarget::Docs { scope: qscope },
+                EngramEvent::DocCommentAdded { comment },
+            ) => {
+                let allowed = self.allowed_mounts_for(scope);
+                self.doc_store
+                    .get_doc(
+                        &self.config,
+                        comment.doc_id,
+                        &scope.principal_id,
+                        &scope.channel_viewers,
+                        scope.workspace_id,
+                        &allowed,
+                    )
+                    .is_ok_and(|doc| self.doc_scope_matches_query(scope, qscope, &doc.scope))
+            }
+            (
+                EngramSubscriptionTarget::Docs { scope: qscope },
+                EngramEvent::MountChanged { mount },
+            ) => match qscope {
+                DocScopeQuery::Mounted { mount_id, .. } => {
+                    *mount_id == mount.mount_id && self.allowed_mounts_for(scope).contains(mount_id)
+                }
+                DocScopeQuery::AllAccessible { .. } => {
+                    self.allowed_mounts_for(scope).contains(&mount.mount_id)
+                }
+                DocScopeQuery::Workspace { .. } => false,
+            },
+            (
+                EngramSubscriptionTarget::Memories { mind },
+                EngramEvent::MemoryUpdated { memory },
+            ) => {
+                if &memory.mind != mind {
+                    return false;
+                }
+                let Some(stored) = self.mind_store.find_by_id(memory.id) else {
+                    return false;
+                };
+                let vmax = self
+                    .config
+                    .vault_by_id(stored.meta.vault_id)
+                    .map_or(DataClassification::Internal, |(_, v)| v.max_classification);
+                let all_snapshot: Vec<StoredMemory> =
+                    self.mind_store.all_memories().cloned().collect();
+                let lookup_map: BTreeMap<(VaultId, MemoryId), crate::authz::RecordAuthMeta> =
+                    all_snapshot
+                        .iter()
+                        .map(|m| ((m.meta.vault_id, m.meta.id), m.auth_meta()))
+                        .collect();
+                let lookup = |vid: VaultId, mid: MemoryId| lookup_map.get(&(vid, mid)).cloned();
+                admit_record(
+                    scope,
+                    &stored.auth_meta(),
+                    &[VaultPerm::Read],
+                    vmax,
+                    &lookup,
+                )
+            }
+            (
+                EngramSubscriptionTarget::Memories { mind },
+                EngramEvent::MemoryForgotten { mind: emind, .. },
+            ) => emind == mind,
+            _ => false,
+        }
+    }
+
+    fn doc_scope_matches_query(
+        &self,
+        scope: &EffectiveScope,
+        query: &DocScopeQuery,
+        doc_scope: &synapse::visibility::DocumentScope,
+    ) -> bool {
+        match (query, doc_scope) {
+            (
+                DocScopeQuery::Mounted { mount_id, prefix },
+                synapse::visibility::DocumentScope::Mounted {
+                    mount_id: dm,
+                    relative_path,
+                },
+            ) => {
+                mount_id == dm
+                    && self.allowed_mounts_for(scope).contains(dm)
+                    && prefix
+                        .as_ref()
+                        .is_none_or(|p| relative_path.as_str().starts_with(p.as_str()))
+            }
+            (
+                DocScopeQuery::Workspace {
+                    workspace_id,
+                    folder_id,
+                },
+                synapse::visibility::DocumentScope::Workspace {
+                    workspace_id: dw,
+                    folder_id: df,
+                    ..
+                },
+            ) => {
+                workspace_id == dw
+                    && (folder_id.is_none() || folder_id == df)
+                    && self
+                        .authorize_workspace_vault(scope, *dw, &[VaultPerm::Read])
+                        .is_ok()
+            }
+            (
+                DocScopeQuery::AllAccessible { .. },
+                synapse::visibility::DocumentScope::Mounted { mount_id, .. },
+            ) => self.allowed_mounts_for(scope).contains(mount_id),
+            (
+                DocScopeQuery::AllAccessible { workspace_id },
+                synapse::visibility::DocumentScope::Workspace {
+                    workspace_id: dw, ..
+                },
+            ) => {
+                *workspace_id == Some(*dw)
+                    && self
+                        .authorize_workspace_vault(scope, *dw, &[VaultPerm::Read])
+                        .is_ok()
+            }
+            _ => false,
+        }
     }
 
     fn writable_mounts_for(&self, scope: &EffectiveScope) -> BTreeSet<MountId> {
@@ -349,7 +617,8 @@ impl EngramCore {
                 active_workspace,
             } => {
                 let allowed = self.allowed_mounts_for(scope);
-                let ws = active_workspace.or(scope.workspace_id);
+                let ws =
+                    self.effective_doc_workspace(scope, active_workspace, &[VaultPerm::Read])?;
                 let doc = self
                     .doc_store
                     .get_doc(
@@ -390,7 +659,12 @@ impl EngramCore {
                 markdown_body,
                 front_matter,
             } => {
-                let p_hash = CommandLedger::hash_params(&(&doc_scope, &title, &markdown_body));
+                let p_hash = CommandLedger::hash_params(&(
+                    &doc_scope,
+                    &title,
+                    &markdown_body,
+                    &front_matter,
+                ));
                 if let Some(cached) = self
                     .ledger
                     .lookup(command_id, &p_hash)
@@ -402,11 +676,12 @@ impl EngramCore {
                 let writable = self.writable_mounts_for(scope);
                 let active_ws = match &doc_scope {
                     synapse::visibility::DocumentScope::Workspace { workspace_id, .. } => {
-                        scope.workspace_id.or(if scope.is_local_owner {
-                            Some(*workspace_id)
-                        } else {
-                            None
-                        })
+                        let _ = self.authorize_workspace_vault(
+                            scope,
+                            *workspace_id,
+                            &[VaultPerm::Read, VaultPerm::Write],
+                        )?;
+                        Some(*workspace_id)
                     }
                     synapse::visibility::DocumentScope::Mounted { .. } => scope.workspace_id,
                 };
@@ -494,6 +769,16 @@ impl EngramCore {
                         "edited",
                     )
                     .map_err(|e| (e.code, e.message))?;
+                let summary = synapse::engram::DocSummary {
+                    doc_id: doc.doc_id,
+                    scope: doc.scope.clone(),
+                    title: doc.title.clone(),
+                    revision: doc.revision,
+                    content_sha256: doc.content_sha256.clone(),
+                    updated_at: doc.updated_at.clone(),
+                    updated_by: doc.updated_by.clone(),
+                };
+                let _ = self.emit_event(EngramEvent::DocUpdated { summary });
                 let resp = EngramResponse::Doc { doc };
                 self.ledger
                     .record(&self.state_dir, command_id, p_hash, resp.clone())
@@ -509,8 +794,13 @@ impl EngramCore {
                 markdown_body,
                 front_matter,
             } => {
-                let p_hash =
-                    CommandLedger::hash_params(&(&doc_id, base_revision, &title, &markdown_body));
+                let p_hash = CommandLedger::hash_params(&(
+                    &doc_id,
+                    base_revision,
+                    &title,
+                    &markdown_body,
+                    &front_matter,
+                ));
                 if let Some(cached) = self
                     .ledger
                     .lookup(command_id, &p_hash)
@@ -537,6 +827,16 @@ impl EngramCore {
                         "updated",
                     )
                     .map_err(|e| (e.code, e.message))?;
+                let summary = synapse::engram::DocSummary {
+                    doc_id: doc.doc_id,
+                    scope: doc.scope.clone(),
+                    title: doc.title.clone(),
+                    revision: doc.revision,
+                    content_sha256: doc.content_sha256.clone(),
+                    updated_at: doc.updated_at.clone(),
+                    updated_by: doc.updated_by.clone(),
+                };
+                let _ = self.emit_event(EngramEvent::DocUpdated { summary });
                 let resp = EngramResponse::Doc { doc };
                 self.ledger
                     .record(&self.state_dir, command_id, p_hash, resp.clone())
@@ -569,6 +869,16 @@ impl EngramCore {
                         scope.workspace_id,
                     )
                     .map_err(|e| (e.code, e.message))?;
+                let summary = synapse::engram::DocSummary {
+                    doc_id: doc.doc_id,
+                    scope: doc.scope.clone(),
+                    title: doc.title.clone(),
+                    revision: doc.revision,
+                    content_sha256: doc.content_sha256.clone(),
+                    updated_at: doc.updated_at.clone(),
+                    updated_by: doc.updated_by.clone(),
+                };
+                let _ = self.emit_event(EngramEvent::DocUpdated { summary });
                 let resp = EngramResponse::Doc { doc };
                 self.ledger
                     .record(&self.state_dir, command_id, p_hash, resp.clone())
@@ -623,6 +933,16 @@ impl EngramCore {
                         &allowed,
                     )
                     .map_err(|e| (e.code, e.message))?;
+                let summary = synapse::engram::DocSummary {
+                    doc_id: doc.doc_id,
+                    scope: doc.scope.clone(),
+                    title: doc.title.clone(),
+                    revision: doc.revision,
+                    content_sha256: doc.content_sha256.clone(),
+                    updated_at: doc.updated_at.clone(),
+                    updated_by: doc.updated_by.clone(),
+                };
+                let _ = self.emit_event(EngramEvent::DocUpdated { summary });
                 let resp = EngramResponse::Doc { doc };
                 self.ledger
                     .record(&self.state_dir, command_id, p_hash, resp.clone())
@@ -839,7 +1159,23 @@ impl EngramCore {
                 derived_from,
                 classification,
             } => {
-                let p_hash = CommandLedger::hash_params(&(&kind, &mind, &content, &vault_id));
+                let p_hash = CommandLedger::hash_params(&(
+                    &kind,
+                    &mind,
+                    &content,
+                    &source_type,
+                    &source_trust,
+                    &valid_to,
+                    &payload,
+                    &vault_id,
+                    &channel_id,
+                    &subject_ids,
+                    &cues,
+                    &outcome_signals,
+                    &triggers,
+                    &derived_from,
+                    &classification,
+                ));
                 if let Some(cached) = self
                     .ledger
                     .lookup(command_id, &p_hash)
@@ -963,6 +1299,10 @@ impl EngramCore {
                         by_vault.entry(m.meta.vault_id).or_default().push(m);
                     }
                 }
+                let clock = self.mind_store.get_active_clock(&mind);
+                #[allow(clippy::cast_precision_loss)]
+                let elapsed_days = (clock.active_day_index as f64).max(1.0);
+                let working_self = self.mind_store.get_working_self(&mind);
 
                 let mut hits = Vec::new();
                 for (vid, recs) in by_vault {
@@ -985,14 +1325,24 @@ impl EngramCore {
                     if admitted_ids.is_empty() {
                         continue;
                     }
-                    let idx = self
-                        .index_mgr
-                        .ensure_vault_index(&self.state_dir, vid, &recs);
+                    // Always index the COMPLETE vault so kind-filtered queries never persist a partial .idx.
+                    let full_vault_recs: Vec<&StoredMemory> = all_snapshot
+                        .iter()
+                        .filter(|m| m.meta.vault_id == vid)
+                        .collect();
+                    let idx =
+                        self.index_mgr
+                            .ensure_vault_index(&self.state_dir, vid, &full_vault_recs);
                     let scored = idx.score_admitted(&query, &admitted_ids);
                     for (id, (rel, cues)) in scored {
                         if let Some(rec) = admitted_map.get(&id) {
-                            let r = retrievability(1.0, rec.meta.stability_days);
-                            let rank = rank_score(rel, r, rec.meta.salience, 1.0);
+                            let goal_bias = compute_goal_bias(
+                                &working_self.goals,
+                                &rec.content,
+                                &rec.meta.cues,
+                            );
+                            let r = retrievability(elapsed_days, rec.meta.stability_days);
+                            let rank = rank_score(rel, r, rec.meta.salience, goal_bias);
                             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                             let score_micro = (rank * 500_000.0).clamp(0.0, 1_000_000.0) as u32;
                             hits.push(MemoryRecallHit {
@@ -1095,9 +1445,11 @@ impl EngramCore {
                 mem.meta.revision = mem.meta.revision.saturating_add(1);
                 let saved = self.mind_store.put(mem).map_err(|e| (e.code, e.message))?;
                 self.index_mgr.invalidate(saved.meta.vault_id);
-                let resp = EngramResponse::Memory {
-                    memory: saved.to_wire(),
-                };
+                let wire = saved.to_wire();
+                let _ = self.emit_event(EngramEvent::MemoryUpdated {
+                    memory: wire.clone(),
+                });
+                let resp = EngramResponse::Memory { memory: wire };
                 self.ledger
                     .record(&self.state_dir, command_id, p_hash, resp.clone())
                     .map_err(|e| (e.code, e.message))?;
@@ -1152,9 +1504,11 @@ impl EngramCore {
                     .put(new_mem)
                     .map_err(|e| (e.code, e.message))?;
                 self.index_mgr.invalidate(saved.meta.vault_id);
-                let resp = EngramResponse::Memory {
-                    memory: saved.to_wire(),
-                };
+                let wire = saved.to_wire();
+                let _ = self.emit_event(EngramEvent::MemoryUpdated {
+                    memory: wire.clone(),
+                });
+                let resp = EngramResponse::Memory { memory: wire };
                 self.ledger
                     .record(&self.state_dir, command_id, p_hash, resp.clone())
                     .map_err(|e| (e.code, e.message))?;
@@ -1183,9 +1537,11 @@ impl EngramCore {
                 mem.meta.pinned = pinned;
                 mem.meta.revision = mem.meta.revision.saturating_add(1);
                 let saved = self.mind_store.put(mem).map_err(|e| (e.code, e.message))?;
-                let resp = EngramResponse::Memory {
-                    memory: saved.to_wire(),
-                };
+                let wire = saved.to_wire();
+                let _ = self.emit_event(EngramEvent::MemoryUpdated {
+                    memory: wire.clone(),
+                });
+                let resp = EngramResponse::Memory { memory: wire };
                 self.ledger
                     .record(&self.state_dir, command_id, p_hash, resp.clone())
                     .map_err(|e| (e.code, e.message))?;
@@ -1355,7 +1711,11 @@ impl EngramCore {
                 self.index_mgr.invalidate(vid);
                 let mut memories = Vec::with_capacity(imported.len());
                 for m in imported {
-                    memories.push(m.to_wire());
+                    let wire = m.to_wire();
+                    let _ = self.emit_event(EngramEvent::MemoryUpdated {
+                        memory: wire.clone(),
+                    });
+                    memories.push(wire);
                 }
                 let resp = EngramResponse::Memories { memories };
                 self.ledger
@@ -1927,8 +2287,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     decoder.set_max_len(MAX_FRAME_BYTES);
 
     // Phase 2: Authenticated RPC & subscription loop.
-    let mut active_subs: BTreeMap<SubscriptionId, (EngramSubscriptionTarget, Option<Sequence>)> =
-        BTreeMap::new();
+    let mut active_subs: BTreeMap<SubscriptionId, ActiveSub> = BTreeMap::new();
     let mut next_sub_id: u64 = 1;
 
     loop {
@@ -1950,15 +2309,29 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                         active_subs.clear();
                     }
                     Ok(BroadcastItem::Event(ev)) => {
-                        for (sub_id, (_, last_seq)) in &mut active_subs {
+                        let matched: Vec<(SubscriptionId, Option<Sequence>)> = {
+                            let guard = core.lock().await;
+                            active_subs
+                                .iter_mut()
+                                .filter_map(|(sub_id, sub)| {
+                                    if guard.event_matches_subscription(&sub.scope, &sub.target, &ev.event) {
+                                        let prev = sub.last_delivered;
+                                        sub.last_delivered = Some(ev.sequence);
+                                        Some((*sub_id, prev))
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .collect()
+                        };
+                        for (sub_id, previous) in matched {
                             let env = EventEnvelope {
-                                subscription_id: *sub_id,
+                                subscription_id: sub_id,
                                 sequence: ev.sequence,
-                                previous: ev.previous,
+                                previous,
                                 body: ev.event.clone(),
                             };
                             let _ = write_frame_async(&mut writer, &EngramServerFrame::Event(env)).await;
-                            *last_seq = Some(ev.sequence);
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -2023,13 +2396,19 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     Ok(())
 }
 
+struct ActiveSub {
+    scope: EffectiveScope,
+    target: EngramSubscriptionTarget,
+    last_delivered: Option<Sequence>,
+}
+
 #[allow(clippy::too_many_lines, clippy::similar_names)]
 async fn handle_client_frame<W: AsyncWrite + Unpin>(
     core: &Arc<Mutex<EngramCore>>,
     base_scope: &EffectiveScope,
     frame: EngramClientFrame,
     writer: &mut W,
-    active_subs: &mut BTreeMap<SubscriptionId, (EngramSubscriptionTarget, Option<Sequence>)>,
+    active_subs: &mut BTreeMap<SubscriptionId, ActiveSub>,
     next_sub_id: &mut u64,
 ) -> Result<(), String> {
     match frame {
@@ -2116,11 +2495,12 @@ async fn handle_client_frame<W: AsyncWrite + Unpin>(
             } else {
                 base_scope.clone()
             };
+            let is_visible = guard.subscription_is_visible(&scope, &sub.target);
             let plan = evaluate_server_resume(
                 sub.after,
                 guard.event_log.min_retained(),
                 guard.event_log.high_water(),
-                true,
+                is_visible,
             );
             let sub_id = SubscriptionId(*next_sub_id);
             *next_sub_id += 1;
@@ -2139,7 +2519,14 @@ async fn handle_client_frame<W: AsyncWrite + Unpin>(
                     .await
                 }
                 ServerResumePlan::ReplayAfter(cursor) => {
-                    let events = guard.event_log.events_after(cursor);
+                    let events: Vec<StoredEvent> = guard
+                        .event_log
+                        .events_after(cursor)
+                        .into_iter()
+                        .filter(|ev| {
+                            guard.event_matches_subscription(&scope, &sub.target, &ev.event)
+                        })
+                        .collect();
                     drop(guard);
                     write_frame_async(
                         writer,
@@ -2154,19 +2541,27 @@ async fn handle_client_frame<W: AsyncWrite + Unpin>(
                     .await?;
                     let mut last = Some(cursor);
                     for ev in events {
+                        let previous = last;
                         last = Some(ev.sequence);
                         write_frame_async(
                             writer,
                             &EngramServerFrame::Event(EventEnvelope {
                                 subscription_id: sub_id,
                                 sequence: ev.sequence,
-                                previous: ev.previous,
+                                previous,
                                 body: ev.event,
                             }),
                         )
                         .await?;
                     }
-                    active_subs.insert(sub_id, (sub.target, last));
+                    active_subs.insert(
+                        sub_id,
+                        ActiveSub {
+                            scope,
+                            target: sub.target,
+                            last_delivered: last,
+                        },
+                    );
                     Ok(())
                 }
                 ServerResumePlan::SnapshotAt { snapshot_at, .. } => {
@@ -2192,7 +2587,14 @@ async fn handle_client_frame<W: AsyncWrite + Unpin>(
                         }),
                     )
                     .await?;
-                    active_subs.insert(sub_id, (sub.target, snapshot_at));
+                    active_subs.insert(
+                        sub_id,
+                        ActiveSub {
+                            scope,
+                            target: sub.target,
+                            last_delivered: snapshot_at,
+                        },
+                    );
                     Ok(())
                 }
             }

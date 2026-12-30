@@ -512,3 +512,184 @@ workspace_id = "{ws_id}"
     managed.shutdown().await.unwrap();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn coalesced_snapshot_and_shared_prime_deadline() {
+    let dir = tmp_dir("coalesced");
+    let sock = dir.join("c.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    fs::set_permissions(&sock, fs::Permissions::from_mode(0o600)).unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let mut decoder = FrameDecoder::new(MAX_HELLO_BYTES);
+        let mut buf = vec![0u8; 4096];
+        loop {
+            let n = reader.read(&mut buf).await.unwrap();
+            if n == 0 {
+                return;
+            }
+            decoder.push_one(&buf[..n]).unwrap();
+            if let Ok(Some(EngramClientFrame::Hello(_))) = decoder.try_next::<EngramClientFrame>() {
+                let sh = EngramServerFrame::Hello(sample_server_hello(
+                    HostId::new_v4(),
+                    LogId::new_v4(),
+                ));
+                writer
+                    .write_all(&encode_frame(&sh, MAX_HELLO_BYTES).unwrap())
+                    .await
+                    .unwrap();
+                break;
+            }
+        }
+        decoder.set_max_len(MAX_FRAME_BYTES);
+        loop {
+            match decoder.try_next::<EngramClientFrame>() {
+                Ok(Some(EngramClientFrame::Subscribe(sub))) => {
+                    use synapse::envelopes::{SnapshotEnvelope, SubscribedAck};
+                    let sid = synapse::ids::SubscriptionId(1);
+                    let pair = [
+                        encode_frame(
+                            &EngramServerFrame::Subscribed {
+                                id: sub.id,
+                                ack: SubscribedAck {
+                                    subscription_id: sid,
+                                    resumed: false,
+                                },
+                            },
+                            MAX_FRAME_BYTES,
+                        )
+                        .unwrap(),
+                        encode_frame(
+                            &EngramServerFrame::Snapshot(SnapshotEnvelope {
+                                subscription_id: sid,
+                                at_sequence: None,
+                                body: synapse::engram::EngramSnapshot::Memories {
+                                    mind: synapse::visibility::MindScope::Person,
+                                    memories: Vec::new(),
+                                },
+                            }),
+                            MAX_FRAME_BYTES,
+                        )
+                        .unwrap(),
+                    ]
+                    .concat();
+                    writer.write_all(&pair).await.unwrap();
+                }
+                Ok(Some(EngramClientFrame::Request(req))) => {
+                    let frame = match req.body {
+                        EngramRequest::Health => EngramServerFrame::Response(ResponseEnvelope {
+                            id: req.id,
+                            body: EngramResponse::Health {
+                                status: "ok".to_owned(),
+                                server_name: DaemonName::parse("loopback-engram").unwrap(),
+                                version: "0.1.0".to_owned(),
+                                policy_version: "1".to_owned(),
+                                vault_count: 1,
+                                min_policy_generations: BTreeMap::new(),
+                            },
+                        }),
+                        EngramRequest::Prime(_) => {
+                            tokio::time::sleep(Duration::from_millis(95)).await;
+                            let st = "<memories layer=\"standing\"></memories>".to_owned();
+                            let h = standing_hash(&st);
+                            let ctx = context_hash(&st, "", "");
+                            EngramServerFrame::Response(ResponseEnvelope {
+                                id: req.id,
+                                body: EngramResponse::Prime(PrimeAnswer {
+                                    standing: StandingLayer {
+                                        hash: h,
+                                        unchanged: true,
+                                        text: None,
+                                        items: None,
+                                    },
+                                    cued: RenderedLayer {
+                                        text: String::new(),
+                                        items: Vec::new(),
+                                    },
+                                    recent: RenderedLayer {
+                                        text: String::new(),
+                                        items: Vec::new(),
+                                    },
+                                    left_out: LeftOutCounts::default(),
+                                    token_estimate: TOKEN_ESTIMATE_RULE.to_owned(),
+                                    decision_id: DecisionId::new_v4(),
+                                    context_hash: ctx,
+                                    policy_version: "1".to_owned(),
+                                }),
+                            })
+                        }
+                        _ => continue,
+                    };
+                    if writer
+                        .write_all(&encode_frame(&frame, MAX_FRAME_BYTES).unwrap())
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    let n = match reader.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    if decoder.push(&buf[..n]).is_err() {
+                        return;
+                    }
+                }
+                Err(_) => return,
+            }
+        }
+    });
+
+    let client = EngramClient::connect(ClientConfig::unix(&sock))
+        .await
+        .unwrap();
+    let (_, mut rx) = client
+        .subscribe(
+            synapse::engram::EngramSubscriptionTarget::Memories {
+                mind: synapse::visibility::MindScope::Person,
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        rx.recv().await,
+        Some(engram_client::SubscriptionItem::Subscribed(_))
+    ));
+    client.health(None).await.unwrap();
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(engram_client::SubscriptionItem::Snapshot(_))
+    ));
+
+    let req = PrimeRequest {
+        channel_id: Some("ch-1".to_owned()),
+        event: PrimeEvent {
+            kind: PrimeEventKind::Message,
+            text: "hello".to_owned(),
+            subject_ids: Vec::new(),
+        },
+        budget: PrimeBudget::default(),
+        standing_hash: Some(standing_hash("<memories layer=\"standing\"></memories>")),
+    };
+    let t0 = Instant::now();
+    let outcome = prime_or_degrade(Some(&client), req, None, None)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, PrimeOutcome::Degraded { .. }));
+    assert!(
+        t0.elapsed() < Duration::from_millis(180),
+        "shared prime deadline overran: {:?}",
+        t0.elapsed()
+    );
+
+    drop(client);
+    let _ = server.await;
+    let _ = fs::remove_dir_all(&dir);
+}

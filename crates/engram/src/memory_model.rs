@@ -34,9 +34,47 @@ pub fn retrievability(elapsed_active_days: f64, stability_days: f64) -> f64 {
     (1.0 + (19.0 / 81.0) * (t / s)).powf(-0.5)
 }
 
-/// Composite rank score: $\text{relevance} \times (0.6 + 0.4 R + 0.3 \sigma) \times \text{goal\_bias}$.
+/// Composite rank score: `relevance * (0.6 + 0.4 * R + 0.3 * salience) * goal_bias`.
 pub fn rank_score(relevance: f64, r: f64, salience: f64, goal_bias: f64) -> f64 {
     relevance * (0.6 + 0.4 * r + 0.3 * salience.clamp(0.0, 1.0)) * goal_bias
+}
+
+/// Computes a deterministic goal bias multiplier (`1.0` when no goals match, `1.25` when any
+/// goal term appears in `content` or `cues`).
+pub fn compute_goal_bias(
+    goals: &[String],
+    content: &str,
+    cues: &synapse::engram::MemoryCues,
+) -> f64 {
+    if goals.is_empty() {
+        return 1.0;
+    }
+    let content_lc = content.to_ascii_lowercase();
+    for goal in goals {
+        for term in goal
+            .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+            .filter(|t| t.len() >= 3)
+        {
+            let tl = term.to_ascii_lowercase();
+            if content_lc.contains(&tl)
+                || cues
+                    .task
+                    .iter()
+                    .any(|c| c.to_ascii_lowercase().contains(&tl))
+                || cues
+                    .topic
+                    .iter()
+                    .any(|c| c.to_ascii_lowercase().contains(&tl))
+                || cues
+                    .entities
+                    .iter()
+                    .any(|c| c.to_ascii_lowercase().contains(&tl))
+            {
+                return 1.25;
+            }
+        }
+    }
+    1.0
 }
 
 /// Computes a bounded gist (`<= 240` chars) without deleting the underlying record.

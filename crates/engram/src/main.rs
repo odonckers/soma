@@ -65,6 +65,25 @@ fn load_config_and_state(config_path: &Path) -> Result<(EngramConfig, PathBuf), 
     Ok((cfg, state_dir))
 }
 
+fn clear_dir_except_lock(dir: &Path) -> std::io::Result<()> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name() == "store.lock" {
+            continue;
+        }
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(path)?;
+        } else {
+            fs::remove_file(path)?;
+        }
+    }
+    Ok(())
+}
+
 fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
@@ -138,9 +157,18 @@ async fn main() -> ExitCode {
             Err(e) => Err(e),
         },
         Command::Restore { config, from } => match load_config_and_state(&config) {
-            Ok((_cfg, state_dir)) => copy_dir_recursive(&from, &state_dir)
-                .map(|()| println!("restored {} -> {}", from.display(), state_dir.display()))
-                .map_err(|e| e.to_string()),
+            Ok((_cfg, state_dir)) => {
+                let lock = engram::store::StoreLock::acquire(&state_dir).map_err(|e| e.to_string());
+                match lock {
+                    Ok(_guard) => clear_dir_except_lock(&state_dir)
+                        .and_then(|()| copy_dir_recursive(&from, &state_dir))
+                        .map(|()| {
+                            println!("restored {} -> {}", from.display(), state_dir.display());
+                        })
+                        .map_err(|e| e.to_string()),
+                    Err(e) => Err(e),
+                }
+            }
             Err(e) => Err(e),
         },
         Command::Stdio { config } => match load_config_and_state(&config) {

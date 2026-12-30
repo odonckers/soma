@@ -107,6 +107,16 @@ pub enum SubscriptionItem {
 
 type PendingMap =
     Arc<Mutex<BTreeMap<RequestId, oneshot::Sender<Result<EngramServerFrame, ClientError>>>>>;
+type PendingSubMap = Arc<
+    Mutex<
+        BTreeMap<
+            RequestId,
+            oneshot::Sender<
+                Result<(SubscriptionId, mpsc::UnboundedReceiver<SubscriptionItem>), ClientError>,
+            >,
+        >,
+    >,
+>;
 type SubMap = Arc<Mutex<BTreeMap<SubscriptionId, mpsc::UnboundedSender<SubscriptionItem>>>>;
 type StandingCache = Arc<Mutex<BTreeMap<(String, String, Option<String>, String), String>>>;
 
@@ -118,6 +128,7 @@ pub struct EngramClient {
     peer_tls_fingerprint: Option<CertFingerprint>,
     outbound_tx: mpsc::UnboundedSender<EngramClientFrame>,
     pending: PendingMap,
+    pending_subs: PendingSubMap,
     subs: SubMap,
     next_id: Arc<AtomicU64>,
     standing_cache: StandingCache,
@@ -286,9 +297,11 @@ impl EngramClient {
         decoder.set_max_len(MAX_FRAME_BYTES);
         let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<EngramClientFrame>();
         let pending: PendingMap = Arc::new(Mutex::new(BTreeMap::new()));
+        let pending_subs: PendingSubMap = Arc::new(Mutex::new(BTreeMap::new()));
         let subs: SubMap = Arc::new(Mutex::new(BTreeMap::new()));
 
         let pending_reader = Arc::clone(&pending);
+        let pending_subs_reader = Arc::clone(&pending_subs);
         let subs_reader = Arc::clone(&subs);
         let outbound_pong = outbound_tx.downgrade();
         tokio::spawn(async move {
@@ -299,6 +312,10 @@ impl EngramClient {
                         Err(msg) => {
                             let mut p = pending_reader.lock().await;
                             for (_, tx) in std::mem::take(&mut *p) {
+                                let _ = tx.send(Err(ClientError::Transport(msg.clone())));
+                            }
+                            let mut ps = pending_subs_reader.lock().await;
+                            for (_, tx) in std::mem::take(&mut *ps) {
                                 let _ = tx.send(Err(ClientError::Transport(msg.clone())));
                             }
                             break;
@@ -319,8 +336,17 @@ impl EngramClient {
                             let _ = tx.send(Ok(frame));
                         }
                     }
-                    EngramServerFrame::Subscribed { id, .. }
-                    | EngramServerFrame::Unsubscribed { id, .. } => {
+                    EngramServerFrame::Subscribed { id, ack } => {
+                        // Register the stream channel BEFORE waking the caller so coalesced
+                        // Snapshot/Event frames arriving in the same read chunk are never dropped.
+                        let (sub_tx, sub_rx) = mpsc::unbounded_channel();
+                        let _ = sub_tx.send(SubscriptionItem::Subscribed(ack));
+                        subs_reader.lock().await.insert(ack.subscription_id, sub_tx);
+                        if let Some(tx) = pending_subs_reader.lock().await.remove(&id) {
+                            let _ = tx.send(Ok((ack.subscription_id, sub_rx)));
+                        }
+                    }
+                    EngramServerFrame::Unsubscribed { id, .. } => {
                         if let Some(tx) = pending_reader.lock().await.remove(&id) {
                             let _ = tx.send(Ok(frame));
                         }
@@ -329,10 +355,16 @@ impl EngramClient {
                         if let Some(id) = err.id {
                             if let Some(tx) = pending_reader.lock().await.remove(&id) {
                                 let _ = tx.send(Err(ClientError::Server(err.clone())));
+                            } else if let Some(tx) = pending_subs_reader.lock().await.remove(&id) {
+                                let _ = tx.send(Err(ClientError::Server(err.clone())));
                             }
                         } else {
                             let mut p = pending_reader.lock().await;
                             for (_, tx) in std::mem::take(&mut *p) {
+                                let _ = tx.send(Err(ClientError::Server(err.clone())));
+                            }
+                            let mut ps = pending_subs_reader.lock().await;
+                            for (_, tx) in std::mem::take(&mut *ps) {
                                 let _ = tx.send(Err(ClientError::Server(err.clone())));
                             }
                             break;
@@ -376,6 +408,7 @@ impl EngramClient {
             peer_tls_fingerprint,
             outbound_tx,
             pending,
+            pending_subs,
             subs,
             next_id: Arc::new(AtomicU64::new(1)),
             standing_cache: Arc::new(Mutex::new(BTreeMap::new())),
@@ -470,7 +503,7 @@ impl EngramClient {
     ) -> Result<(SubscriptionId, mpsc::UnboundedReceiver<SubscriptionItem>), ClientError> {
         let id = RequestId(self.next_id.fetch_add(1, Ordering::Relaxed));
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, tx);
+        self.pending_subs.lock().await.insert(id, tx);
 
         let frame = EngramClientFrame::Subscribe(EngramSubscribeRequest {
             id,
@@ -479,32 +512,24 @@ impl EngramClient {
             scope_assertion: assertion.map(|a| Box::new(a.clone())),
         });
         if self.outbound_tx.send(frame).is_err() {
-            self.pending.lock().await.remove(&id);
+            self.pending_subs.lock().await.remove(&id);
             return Err(ClientError::Transport("connection closed".to_owned()));
         }
 
-        let ack = match tokio::time::timeout(self.config.deadlines.rpc, rx).await {
-            Ok(Ok(Ok(EngramServerFrame::Subscribed { ack, .. }))) => ack,
-            Ok(Ok(Err(e))) => return Err(e),
+        match tokio::time::timeout(self.config.deadlines.rpc, rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(ClientError::Transport(
+                "subscribe channel dropped".to_owned(),
+            )),
             Err(_) => {
-                self.pending.lock().await.remove(&id);
-                return Err(ClientError::Timeout {
+                self.pending_subs.lock().await.remove(&id);
+                Err(ClientError::Timeout {
                     operation: "subscribe",
                     elapsed_ms: u64::try_from(self.config.deadlines.rpc.as_millis())
                         .unwrap_or(u64::MAX),
-                });
+                })
             }
-            _ => {
-                return Err(ClientError::Protocol(
-                    "unexpected subscribe reply".to_owned(),
-                ));
-            }
-        };
-
-        let (sub_tx, sub_rx) = mpsc::unbounded_channel();
-        let _ = sub_tx.send(SubscriptionItem::Subscribed(ack));
-        self.subs.lock().await.insert(ack.subscription_id, sub_tx);
-        Ok((ack.subscription_id, sub_rx))
+        }
     }
 
     /// Closes an active subscription.
