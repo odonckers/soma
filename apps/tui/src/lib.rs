@@ -29,6 +29,7 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
                 role,
             };
             app.negotiated_capabilities = capabilities;
+            app.pending_refresh_epoch = Some(app.reset_epoch);
             app.status_banner = None;
         }
         BackendMsg::Reconnecting {
@@ -63,7 +64,10 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
             app.apply_snapshot(snap);
         }
         BackendMsg::SessionsListed(sessions) => {
-            app.upsert_sessions(sessions);
+            // Discard stale session list replies from before StateReset / VisibilityRevoked.
+            if app.pending_refresh_epoch == Some(app.reset_epoch) {
+                app.upsert_sessions(sessions);
+            }
         }
         BackendMsg::Event { sequence, event } => {
             app.apply_event(sequence, event);
@@ -85,10 +89,12 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
                 m.loading_preview = false;
             }
         }
-        BackendMsg::TransitionDone(Ok(issue)) => {
-            // Discard stale TransitionDone arriving after VisibilityRevoked / StateReset.
-            if let Some(&cid) = app.pending_transitions.iter().next() {
-                app.pending_transitions.remove(&cid);
+        BackendMsg::TransitionDone {
+            command_id,
+            result: Ok(issue),
+        } => {
+            // Exact CommandId match prevents stale transitions from consuming newer receipts.
+            if app.pending_transitions.remove(&command_id) {
                 let key = issue.key.as_str().to_owned();
                 let status = issue.status.clone();
                 app.issues.insert(issue.issue_id, issue);
@@ -96,9 +102,11 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
                 app.set_banner(format!("Moved {key} -> {status}"), false);
             }
         }
-        BackendMsg::TransitionDone(Err(err)) => {
-            if let Some(&cid) = app.pending_transitions.iter().next() {
-                app.pending_transitions.remove(&cid);
+        BackendMsg::TransitionDone {
+            command_id,
+            result: Err(err),
+        } => {
+            if app.pending_transitions.remove(&command_id) {
                 app.set_banner(format!("Move failed: {err}"), true);
             }
         }
@@ -175,16 +183,21 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
                 app.set_banner(format!("Comment failed (draft preserved): {err}"), true);
             }
         }
-        BackendMsg::HandoffDone(Ok(handoff)) => {
-            if let Some(&cid) = app.pending_handoffs.iter().next() {
-                app.pending_handoffs.remove(&cid);
+        BackendMsg::HandoffDone {
+            command_id,
+            result: Ok(handoff),
+        } => {
+            // Exact CommandId match prevents stale handoffs from consuming newer receipts.
+            if app.pending_handoffs.remove(&command_id) {
                 app.handoffs.insert(handoff.handoff_id, handoff);
                 app.set_banner("Peer handoff updated", false);
             }
         }
-        BackendMsg::HandoffDone(Err(err)) => {
-            if let Some(&cid) = app.pending_handoffs.iter().next() {
-                app.pending_handoffs.remove(&cid);
+        BackendMsg::HandoffDone {
+            command_id,
+            result: Err(err),
+        } => {
+            if app.pending_handoffs.remove(&command_id) {
                 app.set_banner(format!("Handoff failed: {err}"), true);
             }
         }

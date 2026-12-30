@@ -137,6 +137,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
             return Vec::new();
         }
         KeyCode::Char('R') => {
+            app.pending_refresh_epoch = Some(app.reset_epoch);
             return vec![BackendCmd::RefreshAll];
         }
         _ => {}
@@ -331,6 +332,7 @@ fn handle_inspector_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn handle_inbox_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
     let items: Vec<_> = app.filtered_inbox_items().into_iter().cloned().collect();
     match key.code {
@@ -397,30 +399,41 @@ fn handle_inbox_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
         }
         KeyCode::Char('e' | 'd') => {
             if let Some(item) = items.get(app.inbox_cursor) {
+                let mut cmds = Vec::new();
+                // Flush any previously deferred archive before starting a new 10s undo window.
+                if let Some(prev_undo) = app.inbox_undo.take()
+                    && prev_undo.deferred
+                {
+                    let cmd_id = fresh_cmd_id();
+                    app.pending_inbox.insert(cmd_id);
+                    cmds.push(BackendCmd::ApplyInboxMutation {
+                        command_id: cmd_id,
+                        mutation: InboxMutation::Archive {
+                            issue_id: prev_undo.issue_id,
+                        },
+                    });
+                }
+                let prev = item.clone();
+                if let Some(entry) = app.inbox.get_mut(&item.issue_id) {
+                    entry.archived = true;
+                }
                 app.inbox_undo = Some(InboxUndo {
                     issue_id: item.issue_id,
-                    previous: item.clone(),
+                    previous: prev,
                     at: Instant::now(),
+                    deferred: true,
                 });
-                let cmd_id = fresh_cmd_id();
-                app.pending_inbox.insert(cmd_id);
-                return vec![BackendCmd::ApplyInboxMutation {
-                    command_id: cmd_id,
-                    mutation: InboxMutation::Archive {
-                        issue_id: item.issue_id,
-                    },
-                }];
+                app.set_banner("Archived (press z to undo within 10s)", false);
+                return cmds;
             }
         }
         KeyCode::Char('z') => {
             if let Some(undo) = app.inbox_undo.take() {
-                if undo.at.elapsed() <= Duration::from_secs(10)
-                    && app.inbox.get(&undo.issue_id).is_some_and(|i| i.archived)
-                {
-                    // Server already persisted Archive and Synapse has no Unarchive op.
-                    app.set_banner("Cannot undo: archive already persisted on server", true);
+                if undo.deferred && undo.at.elapsed() <= Duration::from_secs(10) {
+                    app.inbox.insert(undo.issue_id, undo.previous);
+                    app.set_banner("Archive cancelled — item restored", false);
                 } else {
-                    app.set_banner("Nothing to undo", false);
+                    app.set_banner("Cannot undo: archive already persisted on server", true);
                 }
             }
         }

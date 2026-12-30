@@ -67,6 +67,11 @@ fn run_loop(
 ) -> io::Result<()> {
     let tick = Duration::from_millis(16);
     while app.running {
+        // Flush deferred inbox archive once its 10-second undo window elapses.
+        if let Some(cmd) = app.flush_pending_archive() {
+            let _ = cmd_tx.send(cmd);
+        }
+
         // Coalesce bursty backend events into one frame-aligned redraw (§8.1).
         while let Ok(msg) = msg_rx.try_recv() {
             for follow in apply_backend_msg(app, msg) {

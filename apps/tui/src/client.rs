@@ -138,7 +138,10 @@ pub enum BackendMsg {
         high_water: Option<Sequence>,
     },
     TransitionPreview(TransitionPreview),
-    TransitionDone(Result<IssueRecord, String>),
+    TransitionDone {
+        command_id: CommandId,
+        result: Result<IssueRecord, String>,
+    },
     CreateIssueDone {
         command_id: CommandId,
         result: Result<IssueRecord, String>,
@@ -147,7 +150,10 @@ pub enum BackendMsg {
         command_id: CommandId,
         result: Result<IssueComment, String>,
     },
-    HandoffDone(Result<PeerHandoffRecord, String>),
+    HandoffDone {
+        command_id: CommandId,
+        result: Result<PeerHandoffRecord, String>,
+    },
     InboxMutationDone {
         command_id: CommandId,
         result: Result<InboxItem, String>,
@@ -536,7 +542,10 @@ async fn handle_cmd(
                 .transition_issue(command_id, issue_id, base_revision, to_status)
                 .await
                 .map_err(|e| e.to_string());
-            let _ = tx.send(BackendMsg::TransitionDone(res));
+            let _ = tx.send(BackendMsg::TransitionDone {
+                command_id,
+                result: res,
+            });
         }
         BackendCmd::CreateIssue {
             command_id,
@@ -589,7 +598,10 @@ async fn handle_cmd(
                 .create_peer_handoff(command_id, direction, to, issue_id)
                 .await
                 .map_err(|e| e.to_string());
-            let _ = tx.send(BackendMsg::HandoffDone(res));
+            let _ = tx.send(BackendMsg::HandoffDone {
+                command_id,
+                result: res,
+            });
         }
         BackendCmd::ReviewPeerHandoff {
             command_id,
@@ -601,7 +613,10 @@ async fn handle_cmd(
                 .review_peer_handoff(command_id, handoff_id, challenge_id, accept)
                 .await
                 .map_err(|e| e.to_string());
-            let _ = tx.send(BackendMsg::HandoffDone(res));
+            let _ = tx.send(BackendMsg::HandoffDone {
+                command_id,
+                result: res,
+            });
         }
         BackendCmd::ApplyInboxMutation {
             command_id,

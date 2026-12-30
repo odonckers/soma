@@ -610,12 +610,14 @@ impl BoundedRunLog {
     }
 }
 
-/// Undo record for inbox archive/done/snooze actions (§6.2).
+/// Undo record for deferred inbox archive/done actions (§6.2).
 #[derive(Debug, Clone)]
 pub struct InboxUndo {
     pub issue_id: IssueId,
     pub previous: InboxItem,
     pub at: Instant,
+    /// `true` while the server `Archive` RPC has not yet been dispatched.
+    pub deferred: bool,
 }
 
 /// Complete Soma TUI application state.
@@ -722,6 +724,10 @@ pub struct App {
     pub pending_chats: BTreeSet<CommandId>,
     /// In-flight peer handoff operations keyed by `CommandId` (cleared on reset).
     pub pending_handoffs: BTreeSet<CommandId>,
+    /// Epoch counter incremented on every `StateReset` / `VisibilityRevoked`.
+    pub reset_epoch: u64,
+    /// Epoch captured when `RefreshAll` / `Connected` authorized a `SessionsListed` response.
+    pub pending_refresh_epoch: Option<u64>,
     /// In-flight `CreateIssue` operations keyed by `CommandId` (cleared on reset, #2 & #4).
     pub pending_creates: BTreeMap<CommandId, (ProjectId, String, String, IssuePriority)>,
     /// Preserved `CommandId` per `(project_id, title, description, priority_tag)` for idempotent retry (#4).
@@ -819,6 +825,8 @@ impl App {
             pending_transitions: BTreeSet::new(),
             pending_chats: BTreeSet::new(),
             pending_handoffs: BTreeSet::new(),
+            reset_epoch: 0,
+            pending_refresh_epoch: Some(0),
             pending_creates: BTreeMap::new(),
             create_issue_cmd_ids: BTreeMap::new(),
             stream_gap_notice: None,
@@ -1610,6 +1618,8 @@ impl App {
         self.pending_transitions.clear();
         self.pending_chats.clear();
         self.pending_handoffs.clear();
+        self.reset_epoch = self.reset_epoch.saturating_add(1);
+        self.pending_refresh_epoch = None;
         self.pending_creates.clear();
         self.create_issue_cmd_ids.clear();
         self.approvals.clear();
@@ -1638,6 +1648,26 @@ impl App {
         {
             r.stale_reason = Some(reason);
         }
+    }
+
+    /// Flushes a deferred inbox archive once its 10-second undo window expires.
+    pub fn flush_pending_archive(&mut self) -> Option<crate::client::BackendCmd> {
+        let should_flush = self
+            .inbox_undo
+            .as_ref()
+            .is_some_and(|u| u.deferred && u.at.elapsed() >= std::time::Duration::from_secs(10));
+        if !should_flush {
+            return None;
+        }
+        let undo = self.inbox_undo.take()?;
+        let cmd_id = crate::client::fresh_cmd_id();
+        self.pending_inbox.insert(cmd_id);
+        Some(crate::client::BackendCmd::ApplyInboxMutation {
+            command_id: cmd_id,
+            mutation: synapse::somad::InboxMutation::Archive {
+                issue_id: undo.issue_id,
+            },
+        })
     }
 
     /// Merges session metadata without clearing cached thread history (#5).
