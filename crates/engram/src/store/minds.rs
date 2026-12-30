@@ -55,6 +55,10 @@ pub struct MemoryFrontMatter {
     #[serde(default)]
     pub last_used_day: Option<String>,
     #[serde(default)]
+    pub recorded_active_day: u64,
+    #[serde(default)]
+    pub last_used_active_day: u64,
+    #[serde(default)]
     pub successes: u32,
     #[serde(default)]
     pub failures: u32,
@@ -516,6 +520,8 @@ impl MindStore {
                         valid_to: None,
                         use_count: 0,
                         last_used_day: None,
+                        recorded_active_day: 0,
+                        last_used_active_day: 0,
                         successes: 0,
                         failures: 0,
                         salience: 0.5,

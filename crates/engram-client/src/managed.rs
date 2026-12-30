@@ -23,6 +23,12 @@ impl ManagedEngram {
         readiness_timeout: Duration,
     ) -> Result<Self, String> {
         let socket_path = socket_path.into();
+        if tokio::net::UnixStream::connect(&socket_path).await.is_ok() {
+            return Err(format!(
+                "socket {} is already accepting connections from another instance",
+                socket_path.display()
+            ));
+        }
         let mut child = Command::new(engram_bin.as_ref())
             .arg("serve")
             .arg("--config")
@@ -36,14 +42,15 @@ impl ManagedEngram {
 
         let deadline = Instant::now() + readiness_timeout;
         loop {
+            if let Ok(Some(status)) = child.try_wait() {
+                return Err(format!("engram exited prematurely with {status}"));
+            }
             if let Ok(meta) = std::fs::metadata(&socket_path)
                 && (meta.permissions().mode() & 0o777) == 0o600
                 && tokio::net::UnixStream::connect(&socket_path).await.is_ok()
+                && child.try_wait().ok().flatten().is_none()
             {
                 return Ok(Self { child, socket_path });
-            }
-            if let Ok(Some(status)) = child.try_wait() {
-                return Err(format!("engram exited prematurely with {status}"));
             }
             if Instant::now() >= deadline {
                 let _ = child.kill().await;

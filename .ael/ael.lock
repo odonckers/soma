@@ -3,7 +3,7 @@
     "invariant.atomic_revocation_fail_closed": {
       "verifier_files": {
         "crates/engram/tests/security_and_authz.rs": {
-          "content_hash": "265179a133f710a79e2cfbda60ee9ed1449627e3f645477df011d0dd023fd845"
+          "content_hash": "3323b469ef7f006016526d46cc274af7cc1749b99ac1c6975e6068e52ff4167a"
         },
         "crates/somad/tests/wire_and_store.rs": {
           "content_hash": "f295ee254d3a7c39613759090b7db28d27bfc9e9e09b346d6452bf232495a8eb"
@@ -39,7 +39,7 @@
     "invariant.engram_pre_retrieval_filter": {
       "verifier_files": {
         "crates/engram/tests/security_and_authz.rs": {
-          "content_hash": "265179a133f710a79e2cfbda60ee9ed1449627e3f645477df011d0dd023fd845"
+          "content_hash": "3323b469ef7f006016526d46cc274af7cc1749b99ac1c6975e6068e52ff4167a"
         }
       },
       "verifier_symbols": {
@@ -95,7 +95,7 @@
     "invariant.narrowest_writeback_and_promotion_gate": {
       "verifier_files": {
         "crates/engram/tests/security_and_authz.rs": {
-          "content_hash": "265179a133f710a79e2cfbda60ee9ed1449627e3f645477df011d0dd023fd845"
+          "content_hash": "3323b469ef7f006016526d46cc274af7cc1749b99ac1c6975e6068e52ff4167a"
         },
         "crates/somad/tests/authorization_and_topology.rs": {
           "content_hash": "2193b27c278d006680fa053f96861e0cda76199f23fd95a344dc02499024be68"
@@ -117,7 +117,7 @@
     "invariant.obo_monotonic_intersection": {
       "verifier_files": {
         "crates/engram/tests/security_and_authz.rs": {
-          "content_hash": "265179a133f710a79e2cfbda60ee9ed1449627e3f645477df011d0dd023fd845"
+          "content_hash": "3323b469ef7f006016526d46cc274af7cc1749b99ac1c6975e6068e52ff4167a"
         },
         "crates/somad/tests/authorization_and_topology.rs": {
           "content_hash": "2193b27c278d006680fa053f96861e0cda76199f23fd95a344dc02499024be68"
@@ -139,14 +139,14 @@
     "invariant.per_audience_consolidation": {
       "verifier_files": {
         "crates/engram/tests/security_and_authz.rs": {
-          "content_hash": "265179a133f710a79e2cfbda60ee9ed1449627e3f645477df011d0dd023fd845"
+          "content_hash": "3323b469ef7f006016526d46cc274af7cc1749b99ac1c6975e6068e52ff4167a"
         }
       },
       "verifier_symbols": {
         "crates::engram::src::memory_model::run_dream_consolidation": {
           "file": "crates/engram/src/memory_model.rs",
           "signature_hash": "7fb5261ac652a08fabaf81d309c4c0c95092c0d41459358236ee847c86ebb24e",
-          "body_hash": "088a94660231b2a46b57491786269ed3843ed77c119a791ddeef1d7a9ffd5ef6"
+          "body_hash": "d4ab0a5e2450c24e7433c2beb7d17058ac8ca431ac55dcbcf310f61e4427da30"
         }
       }
     },
@@ -160,7 +160,7 @@
     "invariant.workspace_and_mount_confinement": {
       "verifier_files": {
         "crates/engram/tests/security_and_authz.rs": {
-          "content_hash": "265179a133f710a79e2cfbda60ee9ed1449627e3f645477df011d0dd023fd845"
+          "content_hash": "3323b469ef7f006016526d46cc274af7cc1749b99ac1c6975e6068e52ff4167a"
         }
       },
       "verifier_symbols": {

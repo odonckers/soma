@@ -179,6 +179,8 @@ pub fn run_dream_consolidation(records: &[&StoredMemory]) -> Vec<StoredMemory> {
                 valid_to: None,
                 use_count: 0,
                 last_used_day: None,
+                recorded_active_day: 0,
+                last_used_active_day: 0,
                 successes: 0,
                 failures: 0,
                 salience: 0.6,

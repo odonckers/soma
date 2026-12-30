@@ -292,8 +292,12 @@ pub fn run_prime(
         } else if let Some(&rel) = cue_scores.get(&rec.meta.id) {
             if corpus_len < ABSTENTION_MIN_CORPUS || rel >= ABSTENTION_FLOOR {
                 let active_idx = mind_clocks.get(&rec.meta.mind).copied().unwrap_or(0);
+                let ref_day = rec
+                    .meta
+                    .last_used_active_day
+                    .max(rec.meta.recorded_active_day);
                 #[allow(clippy::cast_precision_loss)]
-                let elapsed_days = (active_idx as f64).max(1.0);
+                let elapsed_days = active_idx.saturating_sub(ref_day) as f64;
                 let goals = mind_goals
                     .get(&rec.meta.mind)
                     .map_or(&[][..], Vec::as_slice);

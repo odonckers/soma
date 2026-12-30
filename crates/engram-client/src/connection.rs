@@ -305,6 +305,9 @@ impl EngramClient {
         let subs_reader = Arc::clone(&subs);
         let outbound_pong = outbound_tx.downgrade();
         tokio::spawn(async move {
+            // Buffer Snapshot/Event/Resync frames arriving before Subscribed ACK
+            // (permitted by Synapse wire contract) so they are never lost.
+            let mut early_subs: BTreeMap<SubscriptionId, Vec<SubscriptionItem>> = BTreeMap::new();
             loop {
                 let frame =
                     match read_server_frame(&mut reader, &mut decoder, &mut scratch, false).await {
@@ -318,6 +321,8 @@ impl EngramClient {
                             for (_, tx) in std::mem::take(&mut *ps) {
                                 let _ = tx.send(Err(ClientError::Transport(msg.clone())));
                             }
+                            // Drop all active subscription senders so receivers observe EOF promptly.
+                            subs_reader.lock().await.clear();
                             break;
                         }
                     };
@@ -337,10 +342,13 @@ impl EngramClient {
                         }
                     }
                     EngramServerFrame::Subscribed { id, ack } => {
-                        // Register the stream channel BEFORE waking the caller so coalesced
-                        // Snapshot/Event frames arriving in the same read chunk are never dropped.
                         let (sub_tx, sub_rx) = mpsc::unbounded_channel();
                         let _ = sub_tx.send(SubscriptionItem::Subscribed(ack));
+                        if let Some(buffered) = early_subs.remove(&ack.subscription_id) {
+                            for item in buffered {
+                                let _ = sub_tx.send(item);
+                            }
+                        }
                         subs_reader.lock().await.insert(ack.subscription_id, sub_tx);
                         if let Some(tx) = pending_subs_reader.lock().await.remove(&id) {
                             let _ = tx.send(Ok((ack.subscription_id, sub_rx)));
@@ -367,25 +375,38 @@ impl EngramClient {
                             for (_, tx) in std::mem::take(&mut *ps) {
                                 let _ = tx.send(Err(ClientError::Server(err.clone())));
                             }
+                            subs_reader.lock().await.clear();
                             break;
                         }
                     }
                     EngramServerFrame::Snapshot(snap) => {
                         let sid = snap.subscription_id;
-                        if let Some(tx) = subs_reader.lock().await.get(&sid) {
-                            let _ = tx.send(SubscriptionItem::Snapshot(snap));
+                        let item = SubscriptionItem::Snapshot(snap);
+                        let map = subs_reader.lock().await;
+                        if let Some(tx) = map.get(&sid) {
+                            let _ = tx.send(item);
+                        } else {
+                            early_subs.entry(sid).or_default().push(item);
                         }
                     }
                     EngramServerFrame::Event(ev) => {
                         let sid = ev.subscription_id;
-                        if let Some(tx) = subs_reader.lock().await.get(&sid) {
-                            let _ = tx.send(SubscriptionItem::Event(ev));
+                        let item = SubscriptionItem::Event(ev);
+                        let map = subs_reader.lock().await;
+                        if let Some(tx) = map.get(&sid) {
+                            let _ = tx.send(item);
+                        } else {
+                            early_subs.entry(sid).or_default().push(item);
                         }
                     }
                     EngramServerFrame::Resync(resync) => {
                         let sid = resync.subscription_id;
-                        if let Some(tx) = subs_reader.lock().await.get(&sid) {
-                            let _ = tx.send(SubscriptionItem::Resync(resync));
+                        let item = SubscriptionItem::Resync(resync);
+                        let map = subs_reader.lock().await;
+                        if let Some(tx) = map.get(&sid) {
+                            let _ = tx.send(item);
+                        } else {
+                            early_subs.entry(sid).or_default().push(item);
                         }
                     }
                     EngramServerFrame::Hello(_) | EngramServerFrame::Pong(_) => {}

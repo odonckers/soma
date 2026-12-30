@@ -216,6 +216,22 @@ impl EngramCore {
         Ok(vcfg.id)
     }
 
+    /// Resolves the active workspace for an existing document ID and enforces the
+    /// configured `workspace_docs` vault permission (`Read` / `Write`) consistently
+    /// across both bound scopes and the personal local owner.
+    fn resolve_doc_workspace_for_action(
+        &self,
+        scope: &EffectiveScope,
+        doc_id: synapse::ids::DocId,
+        required: &[VaultPerm],
+    ) -> Result<Option<synapse::ids::WorkspaceId>, (ErrorCode, String)> {
+        if let Some(ws_id) = self.doc_store.workspace_id_for_doc(doc_id) {
+            let _ = self.authorize_workspace_vault(scope, ws_id, required)?;
+            return Ok(Some(ws_id));
+        }
+        Ok(scope.workspace_id)
+    }
+
     fn effective_doc_workspace(
         &self,
         scope: &EffectiveScope,
@@ -289,7 +305,21 @@ impl EngramCore {
             (
                 EngramSubscriptionTarget::Docs { scope: qscope },
                 EngramEvent::DocUpdated { summary },
-            ) => self.doc_scope_matches_query(scope, qscope, &summary.scope),
+            ) => {
+                if !self.doc_scope_matches_query(scope, qscope, &summary.scope) {
+                    return false;
+                }
+                match &summary.scope {
+                    synapse::visibility::DocumentScope::Workspace { visibility, .. } => {
+                        crate::store::docs::DocStore::is_workspace_doc_visible(
+                            visibility,
+                            &scope.principal_id,
+                            &scope.channel_viewers,
+                        )
+                    }
+                    synapse::visibility::DocumentScope::Mounted { .. } => true,
+                }
+            }
             (
                 EngramSubscriptionTarget::Docs { scope: qscope },
                 EngramEvent::DocDeleted { scope: dscope, .. },
@@ -734,6 +764,11 @@ impl EngramCore {
                 }
                 let allowed = self.allowed_mounts_for(scope);
                 let writable = self.writable_mounts_for(scope);
+                let active_ws = self.resolve_doc_workspace_for_action(
+                    scope,
+                    doc_id,
+                    &[VaultPerm::Read, VaultPerm::Write],
+                )?;
                 let existing = self
                     .doc_store
                     .get_doc(
@@ -741,7 +776,7 @@ impl EngramCore {
                         doc_id,
                         &scope.principal_id,
                         &scope.channel_viewers,
-                        scope.workspace_id,
+                        active_ws,
                         &allowed,
                     )
                     .map_err(|e| (e.code, e.message))?;
@@ -763,7 +798,7 @@ impl EngramCore {
                         existing.front_matter,
                         &scope.principal_id,
                         &scope.channel_viewers,
-                        scope.workspace_id,
+                        active_ws,
                         &writable,
                         &allowed,
                         "edited",
@@ -810,6 +845,11 @@ impl EngramCore {
                 }
                 let allowed = self.allowed_mounts_for(scope);
                 let writable = self.writable_mounts_for(scope);
+                let active_ws = self.resolve_doc_workspace_for_action(
+                    scope,
+                    doc_id,
+                    &[VaultPerm::Read, VaultPerm::Write],
+                )?;
                 let doc = self
                     .doc_store
                     .update_doc(
@@ -821,7 +861,7 @@ impl EngramCore {
                         front_matter,
                         &scope.principal_id,
                         &scope.channel_viewers,
-                        scope.workspace_id,
+                        active_ws,
                         &writable,
                         &allowed,
                         "updated",
@@ -963,7 +1003,12 @@ impl EngramCore {
                 name,
                 visibility,
             } => {
-                let p_hash = CommandLedger::hash_params(&(&workspace_id, &parent_folder_id, &name));
+                let p_hash = CommandLedger::hash_params(&(
+                    &workspace_id,
+                    &parent_folder_id,
+                    &name,
+                    &visibility,
+                ));
                 if let Some(cached) = self
                     .ledger
                     .lookup(command_id, &p_hash)
@@ -1224,6 +1269,7 @@ impl EngramCore {
                     RecordAudience::Principals { ids: audience_ids }
                 };
                 let class = classification.unwrap_or(DataClassification::Internal);
+                let active_day_idx = self.mind_store.get_active_clock(&mind).active_day_index;
                 let mem = StoredMemory {
                     meta: MemoryFrontMatter {
                         id: MemoryId::from_uuid(Uuid::now_v7()),
@@ -1240,6 +1286,8 @@ impl EngramCore {
                         valid_to,
                         use_count: 0,
                         last_used_day: None,
+                        recorded_active_day: active_day_idx,
+                        last_used_active_day: active_day_idx,
                         successes: 0,
                         failures: 0,
                         salience: 0.5,
@@ -1300,8 +1348,6 @@ impl EngramCore {
                     }
                 }
                 let clock = self.mind_store.get_active_clock(&mind);
-                #[allow(clippy::cast_precision_loss)]
-                let elapsed_days = (clock.active_day_index as f64).max(1.0);
                 let working_self = self.mind_store.get_working_self(&mind);
 
                 let mut hits = Vec::new();
@@ -1336,6 +1382,13 @@ impl EngramCore {
                     let scored = idx.score_admitted(&query, &admitted_ids);
                     for (id, (rel, cues)) in scored {
                         if let Some(rec) = admitted_map.get(&id) {
+                            let ref_day = rec
+                                .meta
+                                .last_used_active_day
+                                .max(rec.meta.recorded_active_day);
+                            #[allow(clippy::cast_precision_loss)]
+                            let elapsed_days =
+                                clock.active_day_index.saturating_sub(ref_day) as f64;
                             let goal_bias = compute_goal_bias(
                                 &working_self.goals,
                                 &rec.content,
@@ -1495,7 +1548,7 @@ impl EngramCore {
                     },
                     content: new_content,
                 };
-                let _ = self
+                let saved_old = self
                     .mind_store
                     .put(old_mem)
                     .map_err(|e| (e.code, e.message))?;
@@ -1504,6 +1557,9 @@ impl EngramCore {
                     .put(new_mem)
                     .map_err(|e| (e.code, e.message))?;
                 self.index_mgr.invalidate(saved.meta.vault_id);
+                let _ = self.emit_event(EngramEvent::MemoryUpdated {
+                    memory: saved_old.to_wire(),
+                });
                 let wire = saved.to_wire();
                 let _ = self.emit_event(EngramEvent::MemoryUpdated {
                     memory: wire.clone(),
@@ -1596,6 +1652,10 @@ impl EngramCore {
                         continue;
                     }
                     mem.meta.use_count = mem.meta.use_count.saturating_add(1);
+                    mem.meta.last_used_active_day = self
+                        .mind_store
+                        .get_active_clock(&mem.meta.mind)
+                        .active_day_index;
                     mem.meta.stability_days *= 1.5;
                     if mem.meta.kind == MemoryKind::Skill
                         && should_demote_skill(mem.meta.successes, mem.meta.failures)
@@ -1603,8 +1663,12 @@ impl EngramCore {
                         mem.meta.status = Some(RecordStatus::Candidate);
                     }
                     mem.meta.revision = mem.meta.revision.saturating_add(1);
-                    let _ = self.mind_store.put(mem);
-                    count = count.saturating_add(1);
+                    if let Ok(saved) = self.mind_store.put(mem) {
+                        let _ = self.emit_event(EngramEvent::MemoryUpdated {
+                            memory: saved.to_wire(),
+                        });
+                        count = count.saturating_add(1);
+                    }
                 }
                 let resp = EngramResponse::SpacedUseRecorded { count };
                 self.ledger

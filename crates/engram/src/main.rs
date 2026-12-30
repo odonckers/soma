@@ -65,6 +65,29 @@ fn load_config_and_state(config_path: &Path) -> Result<(EngramConfig, PathBuf), 
     Ok((cfg, state_dir))
 }
 
+fn is_dir_nonempty(dir: &Path) -> std::io::Result<bool> {
+    if !dir.exists() {
+        return Ok(false);
+    }
+    Ok(fs::read_dir(dir)?.next().is_some())
+}
+
+fn validate_backup_source(from: &Path, state_dir: &Path) -> Result<(), String> {
+    if !from.is_dir() {
+        return Err(format!(
+            "backup source {} does not exist or is not a directory",
+            from.display()
+        ));
+    }
+    let canon_from = fs::canonicalize(from).map_err(|e| format!("canonicalize backup: {e}"))?;
+    let canon_state =
+        fs::canonicalize(state_dir).map_err(|e| format!("canonicalize state_dir: {e}"))?;
+    if canon_from.starts_with(&canon_state) || canon_state.starts_with(&canon_from) {
+        return Err("backup source and state_dir must not overlap".to_owned());
+    }
+    Ok(())
+}
+
 fn clear_dir_except_lock(dir: &Path) -> std::io::Result<()> {
     if !dir.exists() {
         return Ok(());
@@ -151,21 +174,36 @@ async fn main() -> ExitCode {
             Err(e) => Err(e),
         },
         Command::Backup { config, out } => match load_config_and_state(&config) {
-            Ok((_cfg, state_dir)) => copy_dir_recursive(&state_dir, &out)
-                .map(|()| println!("backed up {} -> {}", state_dir.display(), out.display()))
-                .map_err(|e| e.to_string()),
+            Ok((_cfg, state_dir)) => match is_dir_nonempty(&out) {
+                Ok(true) => Err(format!(
+                    "backup destination {} is not empty; choose a fresh directory",
+                    out.display()
+                )),
+                Ok(false) => copy_dir_recursive(&state_dir, &out)
+                    .map(|()| println!("backed up {} -> {}", state_dir.display(), out.display()))
+                    .map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            },
             Err(e) => Err(e),
         },
         Command::Restore { config, from } => match load_config_and_state(&config) {
             Ok((_cfg, state_dir)) => {
                 let lock = engram::store::StoreLock::acquire(&state_dir).map_err(|e| e.to_string());
                 match lock {
-                    Ok(_guard) => clear_dir_except_lock(&state_dir)
-                        .and_then(|()| copy_dir_recursive(&from, &state_dir))
-                        .map(|()| {
+                    Ok(_guard) => validate_backup_source(&from, &state_dir).and_then(|()| {
+                        let stage = state_dir
+                            .parent()
+                            .unwrap_or(&state_dir)
+                            .join(format!(".restore-stage-{}", uuid::Uuid::now_v7()));
+                        let res = copy_dir_recursive(&from, &stage)
+                            .and_then(|()| clear_dir_except_lock(&state_dir))
+                            .and_then(|()| copy_dir_recursive(&stage, &state_dir));
+                        let _ = fs::remove_dir_all(&stage);
+                        res.map(|()| {
                             println!("restored {} -> {}", from.display(), state_dir.display());
                         })
-                        .map_err(|e| e.to_string()),
+                        .map_err(|e| e.to_string())
+                    }),
                     Err(e) => Err(e),
                 }
             }

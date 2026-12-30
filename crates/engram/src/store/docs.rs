@@ -366,9 +366,44 @@ impl DocStore {
                 .map_or_else(now_timestamp, system_time_to_timestamp);
             let doc_id = mounted_doc_id(mount_id, &rel);
             let title = extract_title(&body, rel.as_str());
-            let sidecar = self.load_sidecar(doc_id);
-            let rev = sidecar.revisions.last().map_or(1, |r| r.entry.revision);
             let sha = sha256_hex(body.as_bytes());
+            let mut sidecar = self.load_sidecar(doc_id);
+            let rev = match sidecar.revisions.last() {
+                Some(last) if last.entry.content_sha256 == sha => last.entry.revision,
+                Some(last) => {
+                    let next_rev = last.entry.revision.saturating_add(1);
+                    sidecar.revisions.push(StoredDocRevision {
+                        entry: DocRevisionEntry {
+                            revision: next_rev,
+                            content_sha256: sha.clone(),
+                            updated_at: updated_at.clone(),
+                            updated_by: "mount".to_owned(),
+                            summary: "external edit".to_owned(),
+                        },
+                        title: title.clone(),
+                        markdown_body: body.clone(),
+                        front_matter: BTreeMap::new(),
+                    });
+                    let _ = self.save_sidecar(doc_id, &sidecar);
+                    next_rev
+                }
+                None => {
+                    sidecar.revisions.push(StoredDocRevision {
+                        entry: DocRevisionEntry {
+                            revision: 1,
+                            content_sha256: sha.clone(),
+                            updated_at: updated_at.clone(),
+                            updated_by: "mount".to_owned(),
+                            summary: "baseline".to_owned(),
+                        },
+                        title: title.clone(),
+                        markdown_body: body.clone(),
+                        front_matter: BTreeMap::new(),
+                    });
+                    let _ = self.save_sidecar(doc_id, &sidecar);
+                    1
+                }
+            };
             out.push((
                 rel.clone(),
                 DocRecord {
@@ -390,7 +425,24 @@ impl DocStore {
         out
     }
 
-    fn is_workspace_doc_visible(
+    /// Returns the owning `WorkspaceId` for a workspace document, if `doc_id` is one.
+    pub fn workspace_id_for_doc(&self, doc_id: DocId) -> Option<WorkspaceId> {
+        self.db.docs.get(&doc_id).map(|d| d.workspace_id)
+    }
+
+    /// Returns true if `doc_id` is a workspace document visible to `(caller_principal, viewers)`.
+    pub fn is_workspace_doc_visible_by_id(
+        &self,
+        doc_id: DocId,
+        caller_principal: &str,
+        viewers: &BTreeSet<String>,
+    ) -> bool {
+        self.db.docs.get(&doc_id).is_some_and(|d| {
+            Self::is_workspace_doc_visible(&d.visibility, caller_principal, viewers)
+        })
+    }
+
+    pub(crate) fn is_workspace_doc_visible(
         visibility: &WorkspaceDocVisibility,
         caller_principal: &str,
         viewers: &BTreeSet<String>,
