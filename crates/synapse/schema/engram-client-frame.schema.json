@@ -32,6 +32,31 @@
       ]
     },
     {
+      "description": "Typed RPC request carrying an Ed25519-signed `ScopeAssertion` envelope.",
+      "type": "object",
+      "properties": {
+        "assertion": {
+          "$ref": "#/$defs/ScopeAssertion"
+        },
+        "body": {
+          "$ref": "#/$defs/EngramRequest"
+        },
+        "frame": {
+          "type": "string",
+          "const": "scoped_request"
+        },
+        "id": {
+          "$ref": "#/$defs/RequestId"
+        }
+      },
+      "required": [
+        "frame",
+        "id",
+        "assertion",
+        "body"
+      ]
+    },
+    {
       "description": "Establish a live subscription against `engramd` state.",
       "type": "object",
       "properties": {
@@ -99,6 +124,60 @@
     "AgentSlug": {
       "description": "Validated agent slug (`1..=64` chars, `[a-z0-9-]`, excluding reserved names).",
       "type": "string"
+    },
+    "ApprovalAttestation": {
+      "description": "Payload-bound human approval attestation for shared-vault promotion or declassification.",
+      "type": "object",
+      "properties": {
+        "approval_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "approved_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "approver_principal_id": {
+          "type": "string"
+        },
+        "ed25519_sig": {
+          "description": "128 lowercase hex characters encoding the 64-byte Ed25519 signature.",
+          "type": "string"
+        },
+        "gate": {
+          "type": "string"
+        },
+        "issuer_host_id": {
+          "$ref": "#/$defs/HostId"
+        },
+        "issuer_pubkey": {
+          "description": "64 lowercase hex characters encoding the 32-byte Ed25519 public key.",
+          "type": "string"
+        },
+        "payload_sha256": {
+          "type": "string"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "approval_id",
+        "approver_principal_id",
+        "gate",
+        "payload_sha256",
+        "approved_at",
+        "issuer_host_id",
+        "issuer_pubkey",
+        "ed25519_sig"
+      ]
+    },
+    "BotId": {
+      "description": "Identifies a bot/agent principal.",
+      "type": "string",
+      "format": "uuid"
     },
     "Capability": {
       "anyOf": [
@@ -275,6 +354,20 @@
       "description": "Idempotency key for mutating commands.\n\nClients generate `UUIDv4` or `UUIDv7` values; `UUIDv5` is reserved for server-side\ndeterministic command derivation and is rejected on wire deserialization.",
       "type": "string",
       "format": "uuid"
+    },
+    "DaemonName": {
+      "description": "Validated daemon name (`1..=64` chars, `[a-z0-9-]`).",
+      "type": "string"
+    },
+    "DataClassification": {
+      "description": "Ordered data classification tiers (`Public < Internal < Confidential < Restricted`).",
+      "type": "string",
+      "enum": [
+        "public",
+        "internal",
+        "confidential",
+        "restricted"
+      ]
     },
     "DocId": {
       "description": "Identifies a Markdown document in `engramd`.",
@@ -896,11 +989,36 @@
         {
           "type": "object",
           "properties": {
+            "channel_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "classification": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DataClassification"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "command_id": {
               "$ref": "#/$defs/CommandId"
             },
             "content": {
               "type": "string"
+            },
+            "cues": {
+              "$ref": "#/$defs/MemoryCues"
+            },
+            "derived_from": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/MemoryId"
+              }
             },
             "kind": {
               "$ref": "#/$defs/MemoryKind"
@@ -911,6 +1029,12 @@
             },
             "mind": {
               "$ref": "#/$defs/MindScope"
+            },
+            "outcome_signals": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
             },
             "payload": {
               "type": "object",
@@ -925,10 +1049,32 @@
             "source_type": {
               "type": "string"
             },
+            "subject_ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "triggers": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
             "valid_to": {
               "anyOf": [
                 {
                   "$ref": "#/$defs/Timestamp"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "vault_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/VaultId"
                 },
                 {
                   "type": "null"
@@ -1271,6 +1417,141 @@
             "method",
             "mind"
           ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "health"
+            }
+          },
+          "required": [
+            "method"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "goals": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "method": {
+              "type": "string",
+              "const": "set_working_self"
+            },
+            "mind": {
+              "$ref": "#/$defs/MindScope"
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "mind",
+            "goals"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "calendar_day": {
+              "type": "string"
+            },
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "method": {
+              "type": "string",
+              "const": "advance_active_clock"
+            },
+            "mind": {
+              "$ref": "#/$defs/MindScope"
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "mind",
+            "calendar_day"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "ed25519_sig": {
+              "type": "string"
+            },
+            "issued_at": {
+              "$ref": "#/$defs/Timestamp"
+            },
+            "issuer_host_id": {
+              "$ref": "#/$defs/HostId"
+            },
+            "issuer_pubkey": {
+              "type": "string"
+            },
+            "method": {
+              "type": "string",
+              "const": "invalidate_policy_generation"
+            },
+            "min_generation": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "issuer_host_id",
+            "issuer_pubkey",
+            "min_generation",
+            "issued_at",
+            "ed25519_sig"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "ed25519_sig": {
+              "type": "string"
+            },
+            "issued_at": {
+              "$ref": "#/$defs/Timestamp"
+            },
+            "issuer_host_id": {
+              "$ref": "#/$defs/HostId"
+            },
+            "issuer_pubkey": {
+              "type": "string"
+            },
+            "method": {
+              "type": "string",
+              "const": "issuer_heartbeat"
+            },
+            "policy_generation": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "method",
+            "issuer_host_id",
+            "issuer_pubkey",
+            "policy_generation",
+            "issued_at",
+            "ed25519_sig"
+          ]
         }
       ]
     },
@@ -1290,6 +1571,16 @@
         },
         "id": {
           "$ref": "#/$defs/RequestId"
+        },
+        "scope_assertion": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScopeAssertion"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "target": {
           "$ref": "#/$defs/EngramSubscriptionTarget"
@@ -1344,10 +1635,62 @@
       "type": "string",
       "format": "uuid"
     },
+    "HostId": {
+      "description": "Identifies a federated host running `somad` or `engramd`.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "IntegrityTier": {
+      "description": "Ordered integrity tiers (`T4UntrustedExternal < T3ToolOrDoc < T2Agent < T1VerifiedHuman < T0Operator`).\n\nOrdered ascending by trust so `Ord::min()` computes monotonic trust attenuation\nper `docs/architecture/authorization.md` §4.1.",
+      "type": "string",
+      "enum": [
+        "t4_untrusted_external",
+        "t3_tool_or_doc",
+        "t2_agent",
+        "t1_verified_human",
+        "t0_operator"
+      ]
+    },
     "ItemId": {
       "description": "Identifies an item within a turn or timeline.",
       "type": "string",
       "format": "uuid"
+    },
+    "MemoryCues": {
+      "description": "Structured cue metadata indexed alongside memory records for cue-weighted recall.",
+      "type": "object",
+      "properties": {
+        "entities": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "task": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "topic": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "where": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "who": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
     },
     "MemoryId": {
       "description": "Identifies a durable memory record in `engramd`.",
@@ -1446,6 +1789,11 @@
     },
     "MountId": {
       "description": "Identifies a configured always-accessible document mount on `engramd`.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "PersonId": {
+      "description": "Identifies a human person principal.",
       "type": "string",
       "format": "uuid"
     },
@@ -1576,6 +1924,99 @@
         "event"
       ]
     },
+    "Principal": {
+      "description": "Authenticated caller identity.",
+      "type": "object",
+      "properties": {
+        "display_name": {
+          "description": "Optional human-readable display name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "subject": {
+          "description": "Subject identity.",
+          "$ref": "#/$defs/PrincipalSubject"
+        }
+      },
+      "required": [
+        "subject"
+      ]
+    },
+    "PrincipalSubject": {
+      "description": "Kind of authenticated principal on the wire.",
+      "oneOf": [
+        {
+          "description": "Human operator or member.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/PersonId"
+            },
+            "kind": {
+              "type": "string",
+              "const": "person"
+            }
+          },
+          "required": [
+            "kind",
+            "id"
+          ]
+        },
+        {
+          "description": "Agent/bot identity.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/BotId"
+            },
+            "kind": {
+              "type": "string",
+              "const": "bot"
+            }
+          },
+          "required": [
+            "kind",
+            "id"
+          ]
+        },
+        {
+          "description": "Federated daemon service identity.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "daemon"
+            },
+            "name": {
+              "$ref": "#/$defs/DaemonName"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ]
+        },
+        {
+          "description": "Unprivileged guest viewer.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "guest"
+            }
+          },
+          "required": [
+            "kind",
+            "id"
+          ]
+        }
+      ]
+    },
     "RelativeDocPath": {
       "description": "UTF-8 '/'-separated relative document path (1..=512 chars); rejects leading/trailing '/', empty segments, '.', '..', '\\', and NUL.",
       "type": "string",
@@ -1607,6 +2048,121 @@
       "format": "uint64",
       "minimum": 0
     },
+    "ScopeAssertion": {
+      "description": "Ed25519-signed capability envelope transmitted from `somad` to `engramd`.",
+      "type": "object",
+      "properties": {
+        "actor": {
+          "$ref": "#/$defs/Principal"
+        },
+        "approval": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ApprovalAttestation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "assertion_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "channel_viewers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "delegators": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Principal"
+          }
+        },
+        "ed25519_sig": {
+          "description": "128 lowercase hex characters encoding the 64-byte Ed25519 signature.",
+          "type": "string"
+        },
+        "expires_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "issued_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "issuer_host_id": {
+          "$ref": "#/$defs/HostId"
+        },
+        "issuer_pubkey": {
+          "description": "64 lowercase hex characters encoding the 32-byte Ed25519 public key.",
+          "type": "string"
+        },
+        "max_classification": {
+          "$ref": "#/$defs/DataClassification"
+        },
+        "policy_generation": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "taint": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaintLabel"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "turn_id": {
+          "$ref": "#/$defs/TurnId"
+        },
+        "vault_grants": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/VaultPerm"
+            },
+            "uniqueItems": true
+          }
+        },
+        "workspace_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkspaceId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "assertion_id",
+        "issuer_host_id",
+        "issuer_pubkey",
+        "turn_id",
+        "actor",
+        "max_classification",
+        "policy_generation",
+        "issued_at",
+        "expires_at",
+        "ed25519_sig"
+      ]
+    },
+    "SensitiveTag": {
+      "description": "Sensitive taint tags that accumulate monotonically across a turn.",
+      "type": "string",
+      "enum": [
+        "peer_tainted",
+        "secret_candidate",
+        "restricted_source"
+      ]
+    },
     "Sequence": {
       "description": "Monotonic 64-bit event sequence number (full `u64` wire fidelity).",
       "type": "integer",
@@ -1634,9 +2190,71 @@
       "format": "uint64",
       "minimum": 0
     },
+    "TaintLabel": {
+      "description": "Monotonic taint label carried on turns and derived records.",
+      "type": "object",
+      "properties": {
+        "conf_audience": {
+          "description": "Narrowing confidentiality audience set (principal identifiers).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "integrity_tier": {
+          "description": "Minimum integrity tier across all contributing inputs.",
+          "$ref": "#/$defs/IntegrityTier",
+          "default": "t2_agent"
+        },
+        "sensitive_tags": {
+          "description": "Union of sensitive tags across all contributing inputs.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SensitiveTag"
+          },
+          "uniqueItems": true
+        }
+      }
+    },
     "Timestamp": {
       "description": "RFC 3339 UTC timestamp string (for example, `2026-12-29T20:00:00Z`).",
       "type": "string"
+    },
+    "TurnId": {
+      "description": "Identifies a single turn within a session or thread.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "VaultId": {
+      "description": "Identifies a configured Vault on `engramd`.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "VaultPerm": {
+      "description": "Permission granted against a Vault.",
+      "oneOf": [
+        {
+          "description": "Read, list, search, get, and export records.",
+          "type": "string",
+          "const": "read"
+        },
+        {
+          "description": "Include records in early-turn priming (`prime => read`).",
+          "type": "string",
+          "const": "prime"
+        },
+        {
+          "description": "Create, edit, update, remember, patch, supersede, forget, or import records.",
+          "type": "string",
+          "const": "write"
+        },
+        {
+          "description": "Administrative vault operations.",
+          "type": "string",
+          "const": "admin"
+        }
+      ]
     },
     "WorkspaceDocVisibility": {
       "description": "Visibility policy for a workspace-scoped Markdown document in `engramd`.",
