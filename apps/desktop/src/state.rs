@@ -204,12 +204,63 @@ pub fn now_rfc3339_utc_plus(secs: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z")
 }
 
+/// Parses an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SS(.frac)?Z`) into Unix epoch millis.
+fn parse_rfc3339_millis(s: &str) -> Option<i128> {
+    let s = s.strip_suffix('Z')?;
+    let (date, time) = s.split_once('T')?;
+    let mut dp = date.split('-');
+    let year: i64 = dp.next()?.parse().ok()?;
+    let month: u32 = dp.next()?.parse().ok()?;
+    let day: u32 = dp.next()?.parse().ok()?;
+    if dp.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let (hms, frac) = time.split_once('.').unwrap_or((time, ""));
+    let mut tp = hms.split(':');
+    let hour: i64 = tp.next()?.parse().ok()?;
+    let min: i64 = tp.next()?.parse().ok()?;
+    let sec: i64 = tp.next()?.parse().ok()?;
+    if tp.next().is_some() || hour >= 24 || min >= 60 || sec >= 60 {
+        return None;
+    }
+    let mut ms: i128 = 0;
+    if !frac.is_empty() {
+        let mut digits = [b'0'; 3];
+        for (i, b) in frac.bytes().take(3).enumerate() {
+            if !b.is_ascii_digit() {
+                return None;
+            }
+            digits[i] = b;
+        }
+        ms = i128::from(digits[0] - b'0') * 100
+            + i128::from(digits[1] - b'0') * 10
+            + i128::from(digits[2] - b'0');
+    }
+    // Howard Hinnant days_from_civil (1970-01-01 = 0).
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = i64::from(month) + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let total_secs = i128::from(days) * 86_400 + i128::from(hour * 3_600 + min * 60 + sec);
+    Some(total_secs * 1_000 + ms)
+}
+
 /// Returns `true` if `item` currently has an unexpired snooze relative to `now_utc`.
 #[must_use]
 pub fn is_snooze_active(item: &InboxItem, now_utc: &str) -> bool {
-    item.snoozed_until
-        .as_ref()
-        .is_some_and(|ts| ts.as_str() > now_utc)
+    let Some(ts) = item.snoozed_until.as_ref() else {
+        return false;
+    };
+    match (
+        parse_rfc3339_millis(ts.as_str()),
+        parse_rfc3339_millis(now_utc),
+    ) {
+        (Some(until_ms), Some(now_ms)) => until_ms > now_ms,
+        _ => ts.as_str() > now_utc,
+    }
 }
 
 /// Target opened when activating a Command Palette entry.
@@ -644,6 +695,7 @@ pub struct DesktopState {
 
     pub builtin_view: BuiltinView,
     pub roster_tab: RosterTab,
+    pub selected_bot_id: Option<BotId>,
     pub autopilot_tab: AutopilotTab,
     pub docs_root: DocsRoot,
     pub selected_doc_id: Option<DocId>,
@@ -735,6 +787,7 @@ impl Default for DesktopState {
 
             builtin_view: BuiltinView::AllIssues,
             roster_tab: RosterTab::Agents,
+            selected_bot_id: None,
             autopilot_tab: AutopilotTab::SchedulesWebhooks,
             docs_root: DocsRoot::WorkspaceDocs,
             selected_doc_id: None,
@@ -811,6 +864,7 @@ impl DesktopState {
         self.log_search_focused = false;
         self.hosts.clear();
         self.bots.clear();
+        self.selected_bot_id = None;
         self.squads.clear();
         self.autopilots.clear();
         self.inbox_items.clear();

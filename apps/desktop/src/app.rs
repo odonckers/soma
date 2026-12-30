@@ -32,6 +32,7 @@ pub struct SomaDesktopApp {
     pub state: DesktopState,
     pub bridge: Option<SomaBridge>,
     pub focus_handle: Option<FocusHandle>,
+    active_snooze_ids: std::collections::BTreeSet<IssueId>,
 }
 
 impl SomaDesktopApp {
@@ -40,6 +41,7 @@ impl SomaDesktopApp {
             state,
             bridge,
             focus_handle: None,
+            active_snooze_ids: std::collections::BTreeSet::new(),
         }
     }
 
@@ -73,16 +75,28 @@ impl SomaDesktopApp {
     /// Drains any pending events from the background `soma-client` bridge without blocking.
     /// Returns `true` if at least one event was applied (so callers can trigger a redraw).
     pub fn drain_bridge_events(&mut self) -> bool {
-        let Some(bridge) = self.bridge.as_ref() else {
-            return false;
-        };
-        let mut drained = Vec::new();
-        while let Ok(evt) = bridge.rx.try_recv() {
-            drained.push(evt);
+        let mut changed = false;
+        if let Some(bridge) = self.bridge.as_ref() {
+            let mut drained = Vec::new();
+            while let Ok(evt) = bridge.rx.try_recv() {
+                drained.push(evt);
+            }
+            changed = !drained.is_empty();
+            for evt in drained {
+                self.apply_bridge_event(evt);
+            }
         }
-        let changed = !drained.is_empty();
-        for evt in drained {
-            self.apply_bridge_event(evt);
+        let now_utc = now_rfc3339_utc();
+        let current_snoozed: std::collections::BTreeSet<IssueId> = self
+            .state
+            .inbox_items
+            .values()
+            .filter(|i| is_snooze_active(i, &now_utc))
+            .map(|i| i.issue_id)
+            .collect();
+        if current_snoozed != self.active_snooze_ids {
+            self.active_snooze_ids = current_snoozed;
+            changed = true;
         }
         changed
     }
@@ -787,11 +801,56 @@ impl SomaDesktopApp {
                     }
                     cx.notify();
                 }
+                "m" if !chat_visible => {
+                    if let Some(issue_id) = self
+                        .state
+                        .inspector_issue_id
+                        .or(self.state.selected_issue_id)
+                        && let Some(issue) = self.state.issues.get(&issue_id)
+                    {
+                        let allowed = self.state.allowed_transitions(issue_id);
+                        if !self.state.synced {
+                            self.state.status_banner = Some(
+                                "Reconnect sync in progress — wait before moving issues."
+                                    .to_owned(),
+                            );
+                        } else if let Some((target, _, _)) = allowed.first() {
+                            let _ = self.send_command(BridgeCommand::PreviewTransition {
+                                issue_id,
+                                base_revision: issue.revision,
+                                from_status: issue.status.clone(),
+                                to_status: target.clone(),
+                            });
+                        } else {
+                            self.state.status_banner =
+                                Some("No allowed transitions for this issue.".to_owned());
+                        }
+                        cx.notify();
+                    }
+                }
                 "enter" if self.state.destination == Destination::Inbox && !chat_visible => {
                     if let Some(issue_id) = self.state.inbox_selected_issue {
-                        self.state.inbox_return_anchor = Some(issue_id);
-                        self.open_issue_and_subscribe(issue_id, false);
-                        cx.notify();
+                        let now_utc = now_rfc3339_utc();
+                        let ids: Vec<IssueId> = self
+                            .state
+                            .inbox_items
+                            .values()
+                            .filter(|i| match self.state.inbox_tab {
+                                InboxTab::Inbox => !i.archived && !is_snooze_active(i, &now_utc),
+                                InboxTab::Snoozed => !i.archived && is_snooze_active(i, &now_utc),
+                                InboxTab::Archived => i.archived,
+                            })
+                            .map(|i| i.issue_id)
+                            .collect();
+                        let page_size = 12usize;
+                        let max_offset = (ids.len().saturating_sub(1) / page_size) * page_size;
+                        let offset = self.state.inbox_offset().min(max_offset);
+                        let end = (offset + page_size).min(ids.len());
+                        if ids[offset..end].contains(&issue_id) {
+                            self.state.inbox_return_anchor = Some(issue_id);
+                            self.open_issue_and_subscribe(issue_id, false);
+                            cx.notify();
+                        }
                     }
                 }
                 "down" | "j" if self.state.destination == Destination::Inbox && !chat_visible => {
@@ -1325,6 +1384,7 @@ impl SomaDesktopApp {
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.state.inbox_tab = InboxTab::Inbox;
+                                this.state.inbox_selected_issue = None;
                                 cx.notify();
                             })),
                         )
@@ -1338,6 +1398,7 @@ impl SomaDesktopApp {
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.state.inbox_tab = InboxTab::Snoozed;
+                                this.state.inbox_selected_issue = None;
                                 cx.notify();
                             })),
                         )
@@ -1351,6 +1412,7 @@ impl SomaDesktopApp {
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.state.inbox_tab = InboxTab::Archived;
+                                this.state.inbox_selected_issue = None;
                                 cx.notify();
                             })),
                         ),
@@ -2751,6 +2813,7 @@ impl SomaDesktopApp {
                     ));
                 } else {
                     for bot in &self.state.bots {
+                        let selected = self.state.selected_bot_id == Some(bot.bot_id);
                         let caps = if bot.capabilities.is_empty() {
                             "none".to_owned()
                         } else {
@@ -2762,9 +2825,12 @@ impl SomaDesktopApp {
                         };
                         root = root.child(
                             div()
+                                .id(SharedString::from(format!("bot-{}", bot.bot_id)))
                                 .p(px(SPACE_12))
                                 .rounded(px(CONTROL_RADIUS_PT))
-                                .bg(color(p.panel))
+                                .bg(color(if selected { p.selection } else { p.panel }))
+                                .border_1()
+                                .border_color(color(if selected { p.focus_ring } else { p.border }))
                                 .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
                                 .text_color(color(p.text))
                                 .child(format!(
@@ -3582,6 +3648,16 @@ impl SomaDesktopApp {
                                     this.open_issue_and_subscribe(issue_id, true);
                                 }
                                 PaletteTarget::Doc { doc_id } => {
+                                    if let Some(doc) =
+                                        this.state.docs.iter().find(|d| d.doc_id == doc_id)
+                                    {
+                                        this.state.docs_root = match &doc.scope {
+                                            DocumentScope::Mounted { .. } => DocsRoot::MountedDirs,
+                                            DocumentScope::Workspace { .. } => {
+                                                DocsRoot::WorkspaceDocs
+                                            }
+                                        };
+                                    }
                                     this.state.destination = Destination::DocsVaults;
                                     this.state.selected_doc_id = Some(doc_id);
                                     let _ = this.send_command(BridgeCommand::LoadDoc {
@@ -3589,9 +3665,10 @@ impl SomaDesktopApp {
                                         workspace_id: this.state.active_workspace_id,
                                     });
                                 }
-                                PaletteTarget::Bot { .. } => {
+                                PaletteTarget::Bot { bot_id } => {
                                     this.state.destination = Destination::AgentsSquads;
                                     this.state.roster_tab = RosterTab::Agents;
+                                    this.state.selected_bot_id = Some(bot_id);
                                 }
                             }
                             this.state.show_command_palette = false;
