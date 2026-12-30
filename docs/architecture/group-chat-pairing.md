@@ -66,6 +66,7 @@ A room-owning Soma Node `Host_A` MUST authenticate every human participant as an
 | `host_id` | `HostId` | Authoritative room-owning Soma Node. |
 | `created_by` | `PrincipalRef` | Human principal that created the room. |
 | `roster_revision` | `u64` | Strictly monotonic counter incremented on every human/bot add, role change, leave, or kick (starts at `1`). |
+| `settings_revision` | `u64` | Strictly monotonic counter incremented on every `update_group_room` settings mutation (`title`, `trigger_mode`, `lead_bot_id`, `archived`; starts at `1`), separate from `roster_revision` per `synapse.md` §5. |
 | `trigger_mode` | `RoomTriggerMode` | `"mention_only"` (default for `>= 2` humans or `>= 2` bots) \| `"lead_auto"` (active pairing with `lead_bot_id`). |
 | `lead_bot_id` | `Option<BotId>` | Required when `trigger_mode == "lead_auto"`; MUST belong to `bot_participants`. |
 | `history_visibility` | `HistoryVisibilityMode` | `"from_join"` (default, mandatory for new rooms) \| `"full_room_history"` (only via explicit widening approval). |
@@ -183,9 +184,11 @@ Bot-to-bot invocations inside a group room MUST enforce strict hop increment, cy
 
 ### 4.3 Concurrent `Queue`, `Steer`, & `Interrupt`
 
-- **`Queue` (default):** Appends an independent turn carrying `delegators = [sender]` (`hops = 0`).
-- **`Steer`:** Attaches guidance to the active turn and **unions** the steering human into the turn's `delegators` set (`D' = D ∪ {steerer}`), so `⋂_{d in D}` monotonically attenuates effective permissions across all steerers.
-- **`Interrupt`:** Cancels the active turn (`CancellationToken::cancel()`). Allowed ONLY for the turn initiator `d_0`, a `RoomRole::Owner`, or a local human holding `BotCapTier::Approve` on the executing bot.
+- **`Queue` (default):** Appends an independent turn carrying `delegators = [sender]` (`hops = 0`). `target_turn_id` MUST be omitted.
+- **`Steer`:** Requires an explicit **`target_turn_id: TurnId`** identifying the active turn in `thread_id`. Attaches guidance to that exact turn and **unions** the steering human into that turn's `delegators` set (`D' = D ∪ {steerer}`), so `⋂_{d in D}` monotonically attenuates effective permissions across all steerers.
+- **`Interrupt`:** Requires an explicit **`target_turn_id: TurnId`** identifying the active turn in `thread_id`. Cancels that exact turn (`CancellationToken::cancel()`). Allowed ONLY for that turn's initiator `d_0`, a `RoomRole::Owner`, or a local human holding `BotCapTier::Approve` on that turn's executing bot.
+
+When `delivery_mode ∈ {"steer", "interrupt"}`, if `target_turn_id` is missing, unknown, already completed/cancelled, or belongs to a different thread, `somad` MUST reject the request atomically (`ErrorCode::Conflict` for stale/finished or missing target, `ErrorCode::NotFound` for unknown ID) without affecting any other concurrent turn.
 
 ### 4.4 6-Check Single-Flight Group Approval Authority (`INV-PAIR-06`)
 
@@ -210,26 +213,29 @@ Servers supporting Pairing Mode advertise `"group_chat_pairing"` on `ServiceKind
 
 `CreatePairingCode` gains optional fields for non-personal nodes:
 - `person_id: Option<PersonId>` (required when `mode ∈ {"standard", "organization"}`; defaults to `owner_id` in `mode = "personal"`).
-- `role: Option<ConnectionRole>` (defaults to `"operator"`).
+- `role: Option<ConnectionRole>` (when omitted, inherits the host's `[host].default_device_role`, which itself defaults to `"observer"` per `authorization.md` §2.1). A paired device assigned `"observer"` MUST NOT satisfy the local-human `Operator` approval check (§4.4 check 1) unless explicitly upgraded to `"operator"`.
 
 ### 5.2 Proposed `SomadRequest` / `SomadResponse` RPCs
 
+All RPC requests preserve the canonical Synapse v0.1 base envelope (`SomadClientFrame::Request(RequestEnvelope<SomadRequest>)`: `frame: "request"`, `id`, `body.method`, and `command_id` on mutations per `crates/synapse/src/somad/mod.rs` and `synapse.md` §5):
+
 - `create_group_room`: creates a `GroupRoom` with initial `human_members`, `bot_participants`, `trigger_mode`, and `history_visibility` (default `"from_join"`).
-- `update_group_room`: updates `title`, `trigger_mode`, `lead_bot_id`, or `archived` (`base_roster_revision` guarded).
+- `update_group_room`: updates `title`, `trigger_mode`, `lead_bot_id`, or `archived` (`base_settings_revision: u64` REQUIRED; increments `settings_revision`, returning `ErrorCode::Conflict` on stale revision).
 - `add_room_member` / `update_room_member` / `remove_room_member`: mutates `human_members` with optimistic `base_roster_revision` (supports self-leave and owner kick).
 - `add_room_bot` / `remove_room_bot`: mutates `bot_participants` with `base_roster_revision`.
-- `get_room_roster`: returns `roster`, `roster_revision`, `live_presence`, and caller-decorated `RoomScopeSummary`.
+- `get_room_roster`: returns `roster`, `roster_revision`, `settings_revision`, `live_presence`, and caller-decorated `RoomScopeSummary`.
 - `set_room_presence`: updates caller's ephemeral activity (`"viewing" | "typing" | "idle"`; client throttle `>= 2s`, server TTL `8s`).
-- `send_chat_message` (extended): adds `mentions`, `reply_to_turn_id`, `delivery_mode: "queue" | "steer" | "interrupt"`, `human_only: bool`, and `expected_roster_revision: Option<u64>`. If `expected_roster_revision` is supplied and differs from `room.roster_revision`, `somad` MUST reject the send with `ErrorCode::Conflict` and return the updated `roster_revision` + `RoomScopeSummary` so the caller confirms before sending under a changed audience.
+- `send_chat_message` (extended from base `{ command_id, thread_id, text }`): adds `mentions`, `reply_to_turn_id`, `delivery_mode: "queue" | "steer" | "interrupt"`, `target_turn_id: Option<TurnId>` (REQUIRED when `delivery_mode ∈ {"steer", "interrupt"}`), `human_only: bool`, and **`expected_roster_revision: u64` (REQUIRED on `SessionKind::GroupRoom` targets; optional on non-group 1:1 sessions)**. Under the room admission lock, `somad` MUST atomically verify `expected_roster_revision == room.roster_revision` before persisting the message or dispatching any bot. Missing or stale `expected_roster_revision` on a `GroupRoom` MUST be rejected with `ErrorCode::Conflict` (returning the updated `roster_revision` + caller-scoped `RoomScopeSummary`) with zero message committed and zero dispatch performed.
 
 ```json
 {
-  "type": "request",
+  "frame": "request",
   "id": 42,
-  "op": "send_chat_message",
-  "params": {
+  "body": {
+    "method": "send_chat_message",
+    "command_id": "01950000-0000-7000-8000-00000000d042",
     "thread_id": "01950000-0000-7000-8000-00000000c100",
-    "content": "@hearth summarize the weekend calendar",
+    "text": "@hearth summarize the weekend calendar",
     "mentions": [
       { "kind": "bot", "principal_id": "bot:hearth" }
     ],
@@ -246,11 +252,11 @@ Subscribing to `SomadSubscriptionTarget::Thread { thread_id }` returns an extend
 
 - **Durable `SomadEvent` variants (`Sequence(u64)`, WAL `fsync`):** `GroupRoomUpdated`, `GroupRoomRosterChanged`, `TurnCommitted`, `RoomTurnQueueUpdated`, `RoomTurnCancelled`, and `ApprovalUpdated`.
 - **Cursor binding:** `CursorBinding` binds both `roster_revision` and `policy_generation`. Sparse `previous -> sequence` replay filters out turns not admissible under the subscriber's current visibility.
-- **Ephemeral `SomadServerFrame::RoomPresence` (zero `fsync`):** Pushes `{ thread_id, principal_id, activity, expires_in_ms }` with `expires_in_ms <= 8000`, cleared immediately on send, disconnect, or kick.
+- **Ephemeral `SomadServerFrame::RoomPresence` (zero `fsync`):** Pushes `{ frame: "room_presence", thread_id, principal_id, activity, expires_in_ms }` with `expires_in_ms <= 8000`, cleared immediately on send, disconnect, or kick.
 
 ```json
 {
-  "type": "room_presence",
+  "frame": "room_presence",
   "thread_id": "01950000-0000-7000-8000-00000000c100",
   "principal_id": "human:maya",
   "activity": "typing",
@@ -331,9 +337,9 @@ Every message header shows `Author · @handle@host · timestamp` (plus `[invoked
 | `TP-3` | Post-join `--resume` & sandbox `cwd` bleed | Adding lower-privilege human passes legacy `bound.is_subset(current)` check and reuses LLM context/files. | Invert `can_resume` to `V_now ⊆ conf_audience`; hash sandbox `cwd` by `audience_hash`; reset `StandingHashCache`. | `INV-PAIR-02` |
 | `TP-4` | Pre-join transcript exfiltration via prompt | Bot quotes earlier `{owen, maya}` turn in response to `{owen, maya, leo}` prompt. | `from_join` default; stamp `(roster_revision, conf_audience)` on every turn; filter snapshot/history/LLM context. | `INV-PAIR-03` |
 | `TP-5` | Mid-turn streaming join race | `AddRoomMember(leo)` commits while `{owen, maya}` turn is still streaming deltas. | Immediately cancel narrowed in-flight/queued turns and suppress auto-capture before admitting `leo` to fan-out. | `INV-PAIR-03` |
-| `TP-6` | Compose TOCTOU (`expected_roster_revision`) | Guest joins right as human hits Send on sensitive prompt. | Require confirmation when `expected_roster_revision != room.roster_revision` (`ErrorCode::Conflict`). | `INV-PAIR-01`, `INV-PAIR-03` |
+| `TP-6` | Compose TOCTOU (`expected_roster_revision`) | Guest joins right as human hits Send on sensitive prompt, or client omits revision. | `expected_roster_revision` is REQUIRED on `GroupRoom` sends and checked atomically under admission lock; missing or stale values return `ErrorCode::Conflict` with zero message or dispatch committed. | `INV-PAIR-01`, `INV-PAIR-03` |
 | `TP-7` | Cross-viewer Vault existence oracle | Scope badge reveals names or count of another human's private Vaults. | `excluded_caller_vaults` intersects `Grants(caller)` strictly. | `INV-PAIR-07` |
-| `TP-8` | `PeerTls` / `chat`-tier approval or cancel abuse | Remote peer or non-owner attempts to approve a gated action or cancel another member's turn. | 6-check local-human `Approve` bound to `bound_roster_revision`; restrict `Interrupt` to `d_0` / `Owner` / `Approve`. | `INV-PAIR-06` |
+| `TP-8` | `PeerTls` / `chat`-tier approval or cancel abuse | Remote peer or non-owner attempts to approve a gated action or cancel/steer another member's turn ambiguously. | 6-check local-human `Approve` bound to `bound_roster_revision`; `Steer`/`Interrupt` require explicit `target_turn_id`, checking authority on that exact turn and rejecting stale/finished targets. | `INV-PAIR-06` |
 
 ---
 
@@ -345,6 +351,6 @@ Every message header shows `Author · @handle@host · timestamp` (plus `[invoked
 | `INV-PAIR-02` | Harness `can_resume`, sandbox `cwd`, & `StandingHashCache` test | `crates/somad` | Join `{owen, maya} -> {owen, maya, leo}` forces `can_resume == false`, new `cwd`, and `standing_hash: None`. |
 | `INV-PAIR-03` | `from_join` filter & mid-turn narrowing cancel test | `crates/somad`, `crates/synapse` | Pre-join restricted turns omitted from `leo`'s history and prompt; in-flight turn cancelled with `writeback_turn` suppressed. |
 | `INV-PAIR-04` | Narrow-by-default episode write-back & subset recall test | `crates/somad`, `crates/engram` | `{owen, maya}` episode recalled in `{owen}` / `{maya}` / `{owen, maya}`, returns `NotFound` in `{owen, maya, leo}`; `peer_tainted` refused. |
-| `INV-PAIR-05` | Dual-channel WAL vs. ephemeral `RoomPresence` test | `crates/somad`, `crates/synapse` | Typing heartbeats produce zero WAL appends / `fsync`s and expire within `8s`. |
-| `INV-PAIR-06` | 6-check group approval & `bound_roster_revision` test | `crates/somad` | `PeerTls` and `Bot` approvals rejected; roster change returns `ApprovalExpired`; `require_distinct_approver` rejects initiator self-approval. |
-| `INV-PAIR-07` | Oracle-free `RoomScopeSummary` & stale-send guard test | `crates/somad`, `crates/soma-client`, `apps/desktop`, `apps/tui` | `excluded_caller_vaults` never leaks other humans' private Vault names/counts; drifted `expected_roster_revision` returns `Conflict`. |
+| `INV-PAIR-05` | Dual-channel WAL, `settings_revision`, & ephemeral `RoomPresence` test | `crates/somad`, `crates/synapse` | Typing heartbeats produce zero WAL appends / `fsync`s and expire within `8s`; concurrent `update_group_room` title edits from `settings_revision = 1` commit the first and reject the second with `Conflict`. |
+| `INV-PAIR-06` | 6-check group approval, device role inheritance, & `target_turn_id` test | `crates/somad` | `PeerTls`, `Bot`, and omitted-role `PairedTls` devices inheriting `default_device_role = "observer"` are rejected on `Approve`; roster change returns `ApprovalExpired`; `require_distinct_approver` rejects initiator self-approval; `Steer`/`Interrupt` require explicit active `target_turn_id` and reject stale/missing targets without affecting other turns. |
+| `INV-PAIR-07` | Oracle-free `RoomScopeSummary` & required `expected_roster_revision` test | `crates/somad`, `crates/soma-client`, `apps/desktop`, `apps/tui` | `excluded_caller_vaults` never leaks other humans' private Vault names/counts; missing or drifted `expected_roster_revision` on `GroupRoom` sends returns `Conflict` with zero message or dispatch committed. |
