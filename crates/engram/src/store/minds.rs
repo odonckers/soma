@@ -664,8 +664,9 @@ impl MindStore {
         };
 
         let m_hash = mind_hash(mind);
-        let mut pending = Vec::with_capacity(chunks.len());
+        let mut pending: Vec<StoredMemory> = Vec::with_capacity(chunks.len());
         let mut batch_vaults: BTreeMap<MemoryId, VaultId> = BTreeMap::new();
+        let mut batch_seen: BTreeMap<MemoryId, usize> = BTreeMap::new();
         for chunk in chunks {
             let mut mem = if is_length_prefixed {
                 if chunk.is_empty() {
@@ -755,7 +756,25 @@ impl MindStore {
             if mem.meta.audience.is_none() {
                 mem.meta.audience = Some(audience.clone());
             }
-            pending.push(mem);
+            if let Some(&prev_idx) = batch_seen.get(&mem.meta.id) {
+                let prev = &pending[prev_idx];
+                if prev.meta.revision == mem.meta.revision && prev.content != mem.content {
+                    return Err(StoreError::new(
+                        ErrorCode::RevisionConflict,
+                        format!(
+                            "conflicting duplicate memory {} at revision {} in import batch",
+                            mem.meta.id, mem.meta.revision
+                        ),
+                    ));
+                }
+                if prev.meta.revision == mem.meta.revision && prev.content == mem.content {
+                    continue;
+                }
+                pending[prev_idx] = mem;
+            } else {
+                batch_seen.insert(mem.meta.id, pending.len());
+                pending.push(mem);
+            }
         }
 
         // Stage all serialized files before renaming any into place.

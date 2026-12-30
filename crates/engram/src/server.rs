@@ -1406,12 +1406,17 @@ impl EngramCore {
                     },
                     content,
                 };
+                CommandLedger::ensure_writable(&self.state_dir).map_err(|e| (e.code, e.message))?;
+                self.event_log
+                    .ensure_writable()
+                    .map_err(|e| (e.code, e.message))?;
                 let saved = self.mind_store.put(mem).map_err(|e| (e.code, e.message))?;
                 self.index_mgr.invalidate(target_vault);
                 let wire = saved.to_wire();
-                let _ = self.emit_event(EngramEvent::MemoryUpdated {
+                self.emit_event(EngramEvent::MemoryUpdated {
                     memory: wire.clone(),
-                });
+                })
+                .map_err(|e| (e.code, e.message))?;
                 let resp = EngramResponse::Memory { memory: wire };
                 self.ledger
                     .record(&self.state_dir, command_id, p_hash, resp.clone())
@@ -1871,6 +1876,10 @@ impl EngramCore {
                         ids: scope.channel_viewers.clone(),
                     }
                 };
+                CommandLedger::ensure_writable(&self.state_dir).map_err(|e| (e.code, e.message))?;
+                self.event_log
+                    .ensure_writable()
+                    .map_err(|e| (e.code, e.message))?;
                 let imported = self
                     .mind_store
                     .import_bundle(
@@ -1893,9 +1902,10 @@ impl EngramCore {
                 let mut memories = Vec::with_capacity(imported.len());
                 for m in imported {
                     let wire = m.to_wire();
-                    let _ = self.emit_event(EngramEvent::MemoryUpdated {
+                    self.emit_event(EngramEvent::MemoryUpdated {
                         memory: wire.clone(),
-                    });
+                    })
+                    .map_err(|e| (e.code, e.message))?;
                     memories.push(wire);
                 }
                 let resp = EngramResponse::Memories { memories };

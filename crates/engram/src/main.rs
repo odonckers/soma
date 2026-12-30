@@ -200,6 +200,67 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn collect_backup_manifest(
+    root: &Path,
+    cur: &Path,
+    out: &mut std::collections::BTreeMap<String, String>,
+) -> std::io::Result<()> {
+    for entry in fs::read_dir(cur)? {
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_dir() {
+            collect_backup_manifest(root, &path, out)?;
+        } else if ft.is_file() {
+            let name = entry.file_name();
+            if name == "store.lock" || name == "backup_manifest.json" {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(root)
+                .map_err(std::io::Error::other)?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let bytes = fs::read(&path)?;
+            out.insert(rel, engram::config::sha256_hex(&bytes));
+        }
+    }
+    Ok(())
+}
+
+fn write_backup_manifest(dir: &Path) -> Result<(), String> {
+    let mut manifest = std::collections::BTreeMap::new();
+    collect_backup_manifest(dir, dir, &mut manifest).map_err(|e| e.to_string())?;
+    let bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
+    engram::store::write_atomic_0600(&dir.join("backup_manifest.json"), &bytes)
+        .map_err(|e| e.to_string())
+}
+
+fn verify_backup_manifest(dir: &Path) -> Result<(), String> {
+    let manifest_path = dir.join("backup_manifest.json");
+    if !manifest_path.is_file() {
+        return Err(format!(
+            "backup source {} is missing required backup_manifest.json",
+            dir.display()
+        ));
+    }
+    let raw = fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("read backup_manifest.json: {e}"))?;
+    let expected: std::collections::BTreeMap<String, String> =
+        serde_json::from_str(&raw).map_err(|e| format!("parse backup_manifest.json: {e}"))?;
+    let mut actual = std::collections::BTreeMap::new();
+    collect_backup_manifest(dir, dir, &mut actual).map_err(|e| e.to_string())?;
+    if actual != expected {
+        return Err(
+            "backup manifest verification failed: missing, extra, or modified files".to_owned(),
+        );
+    }
+    Ok(())
+}
+
 fn print_banner() {
     println!(
         "{} {} (Engram)",
@@ -258,14 +319,15 @@ async fn main() -> ExitCode {
                                 out.display()
                             )),
                             Ok(false) => copy_dir_recursive(&state_dir, &out)
+                                .map_err(|e| e.to_string())
+                                .and_then(|()| write_backup_manifest(&out))
                                 .map(|()| {
                                     println!(
                                         "backed up {} -> {}",
                                         state_dir.display(),
                                         out.display()
                                     );
-                                })
-                                .map_err(|e| e.to_string()),
+                                }),
                             Err(e) => Err(e.to_string()),
                         },
                     }
@@ -284,6 +346,7 @@ async fn main() -> ExitCode {
                         let prev = parent.join(format!(".restore-prev-{id}"));
                         let stage_res = (|| -> Result<(), String> {
                             copy_dir_recursive(&from, &stage).map_err(|e| e.to_string())?;
+                            verify_backup_manifest(&stage)?;
                             // Validate all durable Markdown records and doc_meta sidecars strictly
                             // before touching live state.
                             engram::store::minds::MindStore::validate_dir(&stage)

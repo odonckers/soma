@@ -135,15 +135,35 @@ impl CommandLedger {
         sha256_hex(&bytes)
     }
 
-    /// Returns all `MemoryId`s referenced by committed `EngramResponse::Memory` ledger entries.
+    /// Returns all `MemoryId`s referenced by committed `Memory` or `Memories` ledger entries.
     pub fn referenced_memory_ids(&self) -> std::collections::BTreeSet<synapse::ids::MemoryId> {
-        self.entries
-            .values()
-            .filter_map(|e| match &e.response {
-                EngramResponse::Memory { memory } => Some(memory.id),
-                _ => None,
-            })
-            .collect()
+        let mut ids = std::collections::BTreeSet::new();
+        for e in self.entries.values() {
+            match &e.response {
+                EngramResponse::Memory { memory } => {
+                    ids.insert(memory.id);
+                }
+                EngramResponse::Memories { memories } => {
+                    for m in memories {
+                        ids.insert(m.id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        ids
+    }
+
+    /// Fails closed before mutating state if `command_ledger.json` is not a regular writable path.
+    pub fn ensure_writable(state_dir: &Path) -> Result<(), StoreError> {
+        let path = state_dir.join("command_ledger.json");
+        if path.is_dir() {
+            return Err(StoreError::new(
+                ErrorCode::Internal,
+                format!("command ledger path {} is a directory", path.display()),
+            ));
+        }
+        Ok(())
     }
 
     /// Looks up a previously committed `CommandId`.
@@ -168,6 +188,7 @@ impl CommandLedger {
     }
 
     /// Persists a committed command result atomically.
+    /// Does NOT update the in-memory ledger cache if writing `command_ledger.json` fails.
     pub fn record(
         &mut self,
         state_dir: &Path,
@@ -175,16 +196,19 @@ impl CommandLedger {
         params_sha256: String,
         response: EngramResponse,
     ) -> Result<(), StoreError> {
-        self.entries.insert(
+        let mut next = self.clone();
+        next.entries.insert(
             command_id,
             CommandLedgerEntry {
                 params_sha256,
                 response,
             },
         );
-        let bytes = serde_json::to_vec(&self)
+        let bytes = serde_json::to_vec(&next)
             .map_err(|e| StoreError::new(ErrorCode::Internal, e.to_string()))?;
-        write_atomic_0600(&state_dir.join("command_ledger.json"), &bytes)
+        write_atomic_0600(&state_dir.join("command_ledger.json"), &bytes)?;
+        *self = next;
+        Ok(())
     }
 }
 
@@ -269,6 +293,17 @@ impl EventLog {
             .filter(|e| e.sequence > after)
             .cloned()
             .collect()
+    }
+
+    /// Fails closed before mutating state if `events.jsonl` is not a regular writable path.
+    pub fn ensure_writable(&self) -> Result<(), StoreError> {
+        if self.path.is_dir() {
+            return Err(StoreError::new(
+                ErrorCode::Internal,
+                format!("event log path {} is a directory", self.path.display()),
+            ));
+        }
+        Ok(())
     }
 
     /// Appends a new event with chained `previous -> sequence` and `fsync`s `events.jsonl`.
