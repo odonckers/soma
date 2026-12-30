@@ -705,8 +705,11 @@ E.
         for replacement, expected in [
             ("ADR-0001, [ADR-0002](../adr/0002-next.md)", "must be a single rendered ADR link"),
             ("ADR-9999, [ADR-0002](../adr/0002-next.md)", "must be a single rendered ADR link"),
-            ("[Initial Decision](../adr/0001-initial.md), [ADR-0002](../adr/0002-next.md)", "must be an exact ADR-NNNN ID"),
+            ("[Initial Decision](../adr/0001-initial.md), [ADR-0002](../adr/0002-next.md)", "must be a single rendered ADR link"),
             ("[ADR-0002](#1-overview)", "must point to an ADR file, not a local fragment"),
+            ("[ADR-0002](../adr/0002-next.md) and ADR-0001", "must be a single rendered ADR link"),
+            ("[ADR-0001] [ADR-0002](../adr/0002-next.md)", "must be a single rendered ADR link"),
+            ("[ADR-0002](../adr/0002-next.md ADR-0001)", "invalid whitespace in destination"),
         ]:
             with tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)

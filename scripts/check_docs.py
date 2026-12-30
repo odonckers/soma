@@ -760,33 +760,64 @@ def _validate_living_specs(root: Path, adrs: dict[str, dict[str, Any]], errors: 
         gov_raw = meta.get("Governing ADRs", "")
         governing_id_set: set[str] = set()
         root_res = root.resolve()
+        gov_inline_re = re.compile(r"^\[(`?ADR-\d{4}`?)\]\(([^)]*)\)$")
+        gov_full_ref_re = re.compile(r"^\[(`?ADR-\d{4}`?)\]\[([^\]]+)\]$")
+        gov_collapsed_ref_re = re.compile(r"^\[(`?ADR-\d{4}`?)\]\[\]$")
+        gov_shortcut_ref_re = re.compile(r"^\[(`?ADR-\d{4}`?)\]$")
         for entry in gov_raw.split(","):
             item = entry.strip()
             if not item:
                 continue
-            item_links = _extract_rendered_links(item, ref_defs, rel, errors, strict_refs=True)
-            if len(item_links) != 1:
+            m_in = gov_inline_re.match(item)
+            m_full = gov_full_ref_re.match(item)
+            m_col = gov_collapsed_ref_re.match(item)
+            m_short = gov_shortcut_ref_re.match(item)
+            if m_in:
+                label = m_in.group(1)
+                raw_dest = m_in.group(2)
+            elif m_full:
+                label = m_full.group(1)
+                ref_key = m_full.group(2).strip().lower()
+                if ref_key not in ref_defs:
+                    errors.append(f"{rel}: unresolved reference link '{item}'")
+                    continue
+                raw_dest = ref_defs[ref_key]
+            elif m_col:
+                label = m_col.group(1)
+                ref_key = label.strip().lower()
+                if ref_key not in ref_defs:
+                    errors.append(f"{rel}: unresolved reference link '{item}'")
+                    continue
+                raw_dest = ref_defs[ref_key]
+            elif m_short:
+                label = m_short.group(1)
+                ref_key = label.strip().lower()
+                if ref_key not in ref_defs:
+                    errors.append(f"{rel}: unresolved reference link '{item}'")
+                    continue
+                raw_dest = ref_defs[ref_key]
+            else:
                 errors.append(f"{rel}: Governing ADRs entry '{item}' must be a single rendered ADR link")
                 continue
-            # Ensure the entire entry is the link itself (no unlinked trailing/leading text).
-            label, raw_dest = item_links[0]
-            if not item.startswith("["):
-                errors.append(f"{rel}: Governing ADRs entry '{item}' contains unlinked text")
+
+            clean_label = label.strip()
+            if clean_label.startswith("`") and clean_label.endswith("`"):
+                clean_label = clean_label[1:-1]
+            elif "`" in clean_label:
+                errors.append(f"{rel}: Governing ADR link label '{label}' has unbalanced backticks")
                 continue
-            clean_label = label.strip().strip("`").strip()
-            if not ADR_ID_RE.match(clean_label):
-                errors.append(
-                    f"{rel}: Governing ADR link label '{label}' must be an exact ADR-NNNN ID"
-                )
-                continue
-            parts = raw_dest.strip().split()
-            if not parts:
+
+            dest_stripped = raw_dest.strip()
+            if not dest_stripped:
                 errors.append(f"{rel}: Governing ADR link [{label}] has empty destination")
                 continue
-            path_part = parts[0].split("#", 1)[0]
+            if any(ch.isspace() for ch in dest_stripped):
+                errors.append(f"{rel}: Governing ADR link [{label}]({dest_stripped}) has invalid whitespace in destination")
+                continue
+            path_part = dest_stripped.split("#", 1)[0]
             if not path_part:
                 errors.append(
-                    f"{rel}: Governing ADR link [{label}]({parts[0]}) must point to an ADR file, not a local fragment"
+                    f"{rel}: Governing ADR link [{label}]({dest_stripped}) must point to an ADR file, not a local fragment"
                 )
                 continue
             if clean_label not in adrs:
