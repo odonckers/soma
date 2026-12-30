@@ -1,5 +1,13 @@
 # Soma Desktop & Soma TUI Design and Interaction Specification
 
+| Field | Value |
+| --- | --- |
+| **Spec ID** | `SOMA-SPEC-CLIENTS` |
+| **Version** | `1.0.0` |
+| **Status** | Living Specification |
+| **Governing ADRs** | [ADR-0003](../adr/0003-synapse-open-wire-protocol.md), [ADR-0004](../adr/0004-unified-soma-canonical-naming.md), [ADR-0005](../adr/0005-engram-dual-scope-documents-and-vaults.md), [ADR-0007](../adr/0007-apple-first-local-node-and-tailscale-networking.md), [ADR-0008](../adr/0008-cognitect-adrs-and-openid-living-specifications.md), [ADR-0009](../adr/0009-glass-box-xdg-and-zero-friction-ux.md) |
+| **Normative References** | RFC 2119, RFC 8174, [`.ael/system.k`](../../.ael/system.k), [DESIGN.md](../../DESIGN.md), [synapse.md](../protocol/synapse.md), [authorization.md](../architecture/authorization.md), [onboarding-discovery.md](../architecture/onboarding-discovery.md) |
+
 Canonical Phase 3 design and interaction contract for **Soma Desktop** (`apps/desktop`, Rust + GPUI desktop client / macOS `Soma.app`) and **Soma TUI** (`soma` / `apps/tui`, Rust + Ratatui terminal client) in **soma**.
 
 Both clients speak **Synapse** (`synapse`) to **Soma Node** (`soma` / `somad`, live orchestration, runs, issues, approvals, sessions, federation) and **Engram** (`engram` / `engramd`, durable Markdown memory, recall, priming, and Vaults/Docs). This specification reconciles [multica-carryover.md](multica-carryover.md), [authorization.md](../architecture/authorization.md), and the Apple Ecosystem First client-node topology.
@@ -38,6 +46,11 @@ Both clients speak **Synapse** (`synapse`) to **Soma Node** (`soma` / `somad`, l
    - [8.4 iOS Phase Alignment (`OOS-19`)](#84-ios-phase-alignment-oos-19)
 9. [Worked Layouts (`OOS-4`)](#9-worked-layouts-oos-4)
 10. [Phase 3 Walkthrough and Verification Matrix](#10-phase-3-walkthrough-and-verification-matrix)
+11. [Security Considerations](#11-security-considerations)
+
+## Requirements Notation
+
+The key words **"MUST"**, **"MUST NOT"**, **"REQUIRED"**, **"SHALL"**, **"SHALL NOT"**, **"SHOULD"**, **"SHOULD NOT"**, **"RECOMMENDED"**, **"NOT RECOMMENDED"**, **"MAY"**, and **"OPTIONAL"** in this document are to be interpreted as described in BCP 14 (RFC 2119, RFC 8174) when, and only when, they appear in all capitals, as shown here.
 
 ---
 
@@ -548,7 +561,7 @@ Soma Desktop **always** operates against a local **Soma Node** (`soma`) on the s
 
 | State / Event | Behavior & UI Contract |
 |---|---|
-| **Healthy attach (`ExternalService`)** | On launch, probe the local `soma` Unix socket. If healthy and protocol-compatible, attach immediately without spawning a bundled node. Label the toolbar pill `External`. **Never stop an `ExternalService` on quit or restart.** |
+| **Healthy attach (`ExternalService`)** | On launch, probe the local `soma` Unix socket at `$XDG_RUNTIME_DIR/soma/somad.sock` (`0600` socket; when `XDG_RUNTIME_DIR` is unset on macOS, fallback runtime directory `~/.local/state/soma/run` is `0700` and socket is `0600`; never `~/Library/Application Support/Soma`, per `ADR-0009`; note current `apps/desktop/src/node.rs` still defaults to `~/.soma/run` pending alignment). If healthy and protocol-compatible, attach immediately without spawning a bundled node. Label the toolbar pill `External`. **Never stop an `ExternalService` on quit or restart.** |
 | **Managed spawn (`DesktopManaged`)** | Spawn the bundled `soma` binary **only on confirmed absence** (socket missing or connection refused after checking stale PID/lock). Guard with a single-flight spawn lock so rapid retries never start duplicate nodes. Label the toolbar pill `Managed`. **Never** spawn on transient timeout, permission error, or version mismatch. |
 | **Version-mismatch banner** | If an `ExternalService` responds with an incompatible protocol version, show a persistent non-blocking `warning` banner naming Client vs. Node versions. Keep compatible read-only inspection where safe, disable incompatible mutations, and offer `Copy upgrade command` / `Retry`. **Never** kill or replace the external service. |
 | **Reconnect banner** | On unexpected local socket drop, show an inline `info` banner with last-synced timestamp, cached read-only state, and `Retry`. Reconnect probes the socket first and **never** spawns a duplicate node or silently replays queued mutations. |
@@ -745,3 +758,12 @@ Use a disposable workspace on the local node with one federated peer provenance 
 | Node lifecycle & peer loss | Disconnect the federated peer while editing locally; then drop/reconnect the local `soma` socket during active run streaming. | Peer loss leaves all local work usable. Local drop shows reconnect banner with zero duplicate spawn and zero silent mutation replay. |
 | Stream pressure | Feed 100 events per second for 60 seconds while scrolling back and invoking search 20 times. Repeat with a test history cap of 500 events to force eviction. | Preserve the reading anchor or show an explicit history boundary. Record peak buffered events and input-to-paint time. At least 19 of 20 search invocations paint within 100 ms on the recorded machine. |
 | Decision race | Change scope or expire a request after review opens. Hold `Return` through the change, then disconnect during a fresh decision. | Stale confirmation records zero decisions. A held key never activates `Confirm`. Reconnect shows the authoritative outcome before any retry. |
+
+---
+
+## 11. Security Considerations
+
+- **Zero Client-Only State & Pure XDG Storage (`ADR-0003`, `ADR-0009`):** Neither Soma Desktop nor Soma TUI stores authoritative product state, credentials, or policies in opaque proprietary blobs or `~/Library/Application Support/Soma`. All durable state is served over Synapse by `somad`/`engramd` and stored under pure XDG paths (`~/.config/soma`, `~/.local/share/soma`, `~/.local/state/soma`, disposable `~/.cache/soma`).
+- **Human-Only Approval Safety:** Approval notifications MUST NOT steal focus, confirmation MUST default to `Back`, and duplicate or held-key activations MUST NOT bypass single-flight reconciliation with `somad`.
+- **Revocation & Cache Purge:** Upon `VisibilityRevoked`, both clients MUST purge cached document content, outlines, and drafts referencing the revoked scope immediately and MUST NOT silently replay queued mutations across reconnects.
+- **Scope & Audience Visibility:** Composers and Vault headers MUST render effective audience and provenance labels so users never accidentally write sensitive content into a broader Circle or peer-tainted context.

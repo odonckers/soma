@@ -209,11 +209,18 @@
         "scripts::check_boundaries::check_metadata": {
           "file": "scripts/check_boundaries.py",
           "signature_hash": "907b003cfe2c221f229417edfcd1eb3698beda4f303354097552f0ecdbcf1306"
+        },
+        "scripts::check_docs::validate_repo": {
+          "file": "scripts/check_docs.py",
+          "signature_hash": "950d4ba159ba40d4d8fc91c06bf280f3b0e8e0f81759dcd96b548cb08b3c0be5"
         }
       },
       "verifier_files": {
         "scripts/test_check_boundaries.py": {
           "content_hash": "93f47fe10fb3b4083be49eb96e275710761ede91234dd30d71f49b7aa8437869"
+        },
+        "scripts/test_check_docs.py": {
+          "content_hash": "ee9c45c7a576f9813db16f4ca3a4c336cb34e5c417d3b0da286c08d5819bf6c7"
         }
       }
     },
