@@ -79,6 +79,15 @@ pub enum StoredEvent {
     },
     /// Atomic batch persisted as a single WAL line and single `fsync`.
     Batch(Vec<StoredEvent>),
+    ApprovalMetaRecorded {
+        approval_id: ApprovalId,
+        meta: ApprovalMeta,
+    },
+    IssueHopRecorded {
+        issue_id: IssueId,
+        hops: u8,
+        ancestors: Vec<Uuid>,
+    },
     PeerReceiptRecorded {
         dedup_id: Uuid,
         enrollment_id: Uuid,
@@ -144,11 +153,25 @@ pub struct StoreState {
     pub activity_pruned_through: u64,
     pub commands: BTreeMap<String, CommandRecord>,
     pub peer_receipts: BTreeMap<Uuid, PeerReceipt>,
+    #[serde(default)]
+    pub issue_hops: BTreeMap<String, u8>,
+    #[serde(default)]
+    pub issue_ancestors: BTreeMap<String, Vec<Uuid>>,
 }
 
 /// Formats a JSON-serializable map key for `(principal, command_id)`.
 pub fn command_map_key(principal: Uuid, command_id: Uuid) -> String {
     format!("{principal}:{command_id}")
+}
+
+/// Deferred run work attached to an `ask_before` approval hold so approving releases it once.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HeldRun {
+    pub issue_id: IssueId,
+    pub bot_id: BotId,
+    pub principal: Uuid,
+    pub command_id: CommandId,
+    pub request_digest: String,
 }
 
 /// Metadata attached to an approval for payload-binding and single-flight enforcement.
@@ -158,6 +181,8 @@ pub struct ApprovalMeta {
     pub payload_sha256: String,
     pub policy_generation: u64,
     pub required_approver_circles: Vec<String>,
+    #[serde(default)]
+    pub held_run: Option<HeldRun>,
 }
 
 /// Atomic cross-server deduplication receipt keyed by `UUIDv5(sender_host_id, sender_command_id)`.
@@ -193,6 +218,8 @@ impl StoreState {
             activity_pruned_through: 0,
             commands: BTreeMap::new(),
             peer_receipts: BTreeMap::new(),
+            issue_hops: BTreeMap::new(),
+            issue_ancestors: BTreeMap::new(),
         }
     }
 
@@ -287,6 +314,18 @@ impl StoreState {
                 for inner in events {
                     self.apply(seq, inner);
                 }
+            }
+            StoredEvent::ApprovalMetaRecorded { approval_id, meta } => {
+                self.approval_meta.insert(approval_id, meta);
+            }
+            StoredEvent::IssueHopRecorded {
+                issue_id,
+                hops,
+                ancestors,
+            } => {
+                let key = issue_id.to_string();
+                self.issue_hops.insert(key.clone(), hops);
+                self.issue_ancestors.insert(key, ancestors);
             }
             StoredEvent::PeerReceiptRecorded {
                 dedup_id,
@@ -1258,7 +1297,7 @@ impl EventStore {
         })
     }
 
-    /// Atomic transition with optional `CommandRecorded` in a single WAL line.
+    /// Atomic transition with optional `CommandRecorded` and auto-queued `RunUpdated` in a single WAL line.
     #[allow(clippy::too_many_arguments)]
     pub fn transition_issue_with_command(
         &mut self,
@@ -1267,6 +1306,26 @@ impl EventStore {
         to_status: &str,
         command: Option<(Uuid, CommandId, String)>,
     ) -> Result<(IssueRecord, Option<BotId>, Sequence), ErrorCode> {
+        self.transition_issue_with_command_and_host(
+            issue_id,
+            base_revision,
+            to_status,
+            command,
+            None,
+        )
+        .map(|(i, r, s)| (i, r.map(|run| run.bot_id), s))
+    }
+
+    /// Atomic transition committing `[IssueUpdated, RunUpdated?, CommandRecorded?]` in one WAL line.
+    #[allow(clippy::too_many_arguments)]
+    pub fn transition_issue_with_command_and_host(
+        &mut self,
+        issue_id: IssueId,
+        base_revision: u64,
+        to_status: &str,
+        command: Option<(Uuid, CommandId, String)>,
+        auto_run_host_id: Option<HostId>,
+    ) -> Result<(IssueRecord, Option<TaskRunRecord>, Sequence), ErrorCode> {
         let preview = self.preview_transition(issue_id, to_status)?;
         let mut issue = self
             .state
@@ -1280,22 +1339,41 @@ impl EventStore {
         to_status.clone_into(&mut issue.status);
         issue.revision += 1;
         issue.updated_at = now_timestamp();
-        let event = if let Some((principal, command_id, request_digest)) = command {
-            StoredEvent::Batch(vec![
-                StoredEvent::IssueUpdated(issue.clone()),
-                StoredEvent::CommandRecorded {
-                    principal,
-                    command_id: command_id.as_uuid(),
-                    request_digest,
-                    response: SomadResponse::Issue {
-                        issue: issue.clone(),
-                    },
-                },
-            ])
+        let auto_run_bot = if preview.starts_run && self.is_issue_unblocked(&issue) {
+            preview.handoff_bot
         } else {
-            StoredEvent::IssueUpdated(issue.clone())
+            None
         };
-        let seq = self.append(event).map_err(|_| ErrorCode::Internal)?;
+        let auto_run = match (auto_run_bot, auto_run_host_id) {
+            (Some(bot_id), Some(host_id)) => Some(TaskRunRecord {
+                run_id: RunId::new_v4(),
+                issue_id,
+                bot_id,
+                host_id,
+                state: RunState::Queued,
+                started_at: now_timestamp(),
+                finished_at: None,
+                latest_run_seq: 0,
+            }),
+            _ => None,
+        };
+        let mut batch = vec![StoredEvent::IssueUpdated(issue.clone())];
+        if let Some(ref run) = auto_run {
+            batch.push(StoredEvent::RunUpdated(run.clone()));
+        }
+        if let Some((principal, command_id, request_digest)) = command {
+            batch.push(StoredEvent::CommandRecorded {
+                principal,
+                command_id: command_id.as_uuid(),
+                request_digest,
+                response: SomadResponse::Issue {
+                    issue: issue.clone(),
+                },
+            });
+        }
+        let seq = self
+            .append(StoredEvent::Batch(batch))
+            .map_err(|_| ErrorCode::Internal)?;
         self.record_broadcast(BroadcastEvent {
             sequence: seq,
             target_hint: EventTargetHint::Issue {
@@ -1308,12 +1386,19 @@ impl EventStore {
             peer_tainted: false,
             inbox_principal: None,
         });
-        let auto_run_bot = if preview.starts_run && self.is_issue_unblocked(&issue) {
-            preview.handoff_bot
-        } else {
-            None
-        };
-        Ok((issue, auto_run_bot, seq))
+        if let Some(ref run) = auto_run {
+            self.record_broadcast(BroadcastEvent {
+                sequence: seq,
+                target_hint: EventTargetHint::Issue {
+                    project_id: issue.project_id,
+                    issue_id: issue.issue_id,
+                },
+                event: SomadEvent::RunUpdated { run: run.clone() },
+                peer_tainted: false,
+                inbox_principal: None,
+            });
+        }
+        Ok((issue, auto_run, seq))
     }
 
     /// Transitions an issue with `base_revision` optimistic concurrency check.
@@ -1354,22 +1439,48 @@ impl EventStore {
             actions,
             created_at: now_timestamp(),
         };
-        let event = if let Some((principal, command_id, request_digest)) = command {
-            StoredEvent::Batch(vec![
-                StoredEvent::CommentAdded(comment.clone()),
-                StoredEvent::CommandRecorded {
-                    principal,
-                    command_id: command_id.as_uuid(),
-                    request_digest,
-                    response: SomadResponse::Comment {
-                        comment: comment.clone(),
-                    },
+        let next_seq = Sequence(self.state.high_water + 1);
+        let mut batch = vec![StoredEvent::CommentAdded(comment.clone())];
+        let mut mentioned_items: Vec<(Uuid, InboxItem)> = Vec::new();
+        for slug in extract_mentions(body) {
+            if let Some(&person_uuid) = humans_by_slug.get(&slug) {
+                let item = InboxItem {
+                    issue_id,
+                    issue_key: issue.key.clone(),
+                    title: issue.title.clone(),
+                    unread: true,
+                    archived: false,
+                    subscribed: true,
+                    snoozed_until: None,
+                    latest_sequence: next_seq,
+                };
+                batch.push(StoredEvent::ActivityAdded(ActivityEntry {
+                    sequence: next_seq,
+                    origin: comment.origin.clone(),
+                    action: "mention".to_owned(),
+                    summary: format!("@{slug} on {}", issue.key),
+                    timestamp: now_timestamp(),
+                }));
+                batch.push(StoredEvent::InboxUpdated {
+                    principal: person_uuid,
+                    item: item.clone(),
+                });
+                mentioned_items.push((person_uuid, item));
+            }
+        }
+        if let Some((principal, command_id, request_digest)) = command {
+            batch.push(StoredEvent::CommandRecorded {
+                principal,
+                command_id: command_id.as_uuid(),
+                request_digest,
+                response: SomadResponse::Comment {
+                    comment: comment.clone(),
                 },
-            ])
-        } else {
-            StoredEvent::CommentAdded(comment.clone())
-        };
-        let seq = self.append(event).map_err(|_| ErrorCode::Internal)?;
+            });
+        }
+        let seq = self
+            .append(StoredEvent::Batch(batch))
+            .map_err(|_| ErrorCode::Internal)?;
         self.record_broadcast(BroadcastEvent {
             sequence: seq,
             target_hint: EventTargetHint::Issue {
@@ -1382,57 +1493,26 @@ impl EventStore {
             peer_tainted: false,
             inbox_principal: None,
         });
-
-        // Mention fan-out: each emitted event receives its own strictly monotonic sequence.
-        for slug in extract_mentions(body) {
-            if let Some(&person_uuid) = humans_by_slug.get(&slug) {
-                let mention_seq = self
-                    .append(StoredEvent::ActivityAdded(ActivityEntry {
-                        sequence: Sequence(self.state.high_water + 1),
-                        origin: comment.origin.clone(),
-                        action: "mention".to_owned(),
-                        summary: format!("@{slug} on {}", issue.key),
-                        timestamp: now_timestamp(),
-                    }))
-                    .map_err(|_| ErrorCode::Internal)?;
-                self.record_broadcast(BroadcastEvent {
-                    sequence: mention_seq,
-                    target_hint: EventTargetHint::Inbox,
-                    event: SomadEvent::PersonMentioned {
-                        person_id: PersonId::from_uuid(person_uuid),
-                        issue_id,
-                        sequence: mention_seq,
-                    },
-                    peer_tainted: false,
-                    inbox_principal: Some(person_uuid),
-                });
-                let inbox_seq = Sequence(self.state.high_water + 1);
-                let item = InboxItem {
+        for (person_uuid, item) in mentioned_items {
+            self.record_broadcast(BroadcastEvent {
+                sequence: seq,
+                target_hint: EventTargetHint::Inbox,
+                event: SomadEvent::PersonMentioned {
+                    person_id: PersonId::from_uuid(person_uuid),
                     issue_id,
-                    issue_key: issue.key.clone(),
-                    title: issue.title.clone(),
-                    unread: true,
-                    archived: false,
-                    subscribed: true,
-                    snoozed_until: None,
-                    latest_sequence: inbox_seq,
-                };
-                let committed_seq = self
-                    .append(StoredEvent::InboxUpdated {
-                        principal: person_uuid,
-                        item: item.clone(),
-                    })
-                    .map_err(|_| ErrorCode::Internal)?;
-                self.record_broadcast(BroadcastEvent {
-                    sequence: committed_seq,
-                    target_hint: EventTargetHint::Inbox,
-                    event: SomadEvent::InboxUpdated { item },
-                    peer_tainted: false,
-                    inbox_principal: Some(person_uuid),
-                });
-            }
+                    sequence: seq,
+                },
+                peer_tainted: false,
+                inbox_principal: Some(person_uuid),
+            });
+            self.record_broadcast(BroadcastEvent {
+                sequence: seq,
+                target_hint: EventTargetHint::Inbox,
+                event: SomadEvent::InboxUpdated { item },
+                peer_tainted: false,
+                inbox_principal: Some(person_uuid),
+            });
         }
-
         Ok((comment, seq))
     }
 
@@ -1752,16 +1832,21 @@ impl EventStore {
         Ok((turn, seq))
     }
 
-    /// Creates a pending approval bound to `(target_bot_slug, payload_sha256, policy_generation)`.
+    /// Creates a pending approval and persists its `ApprovalMeta` atomically in one WAL line.
     pub fn create_approval(
         &mut self,
         record: ApprovalRecord,
         meta: ApprovalMeta,
     ) -> Result<(ApprovalRecord, Sequence), ErrorCode> {
         let seq = self
-            .append(StoredEvent::ApprovalUpdated(record.clone()))
+            .append(StoredEvent::Batch(vec![
+                StoredEvent::ApprovalUpdated(record.clone()),
+                StoredEvent::ApprovalMetaRecorded {
+                    approval_id: record.approval_id,
+                    meta,
+                },
+            ]))
             .map_err(|_| ErrorCode::Internal)?;
-        self.state.approval_meta.insert(record.approval_id, meta);
         self.record_broadcast(BroadcastEvent {
             sequence: seq,
             target_hint: EventTargetHint::Approvals,
@@ -1772,6 +1857,50 @@ impl EventStore {
             inbox_principal: None,
         });
         Ok((record, seq))
+    }
+
+    /// Finds an existing approval matching `payload_sha256` and `policy_generation`.
+    pub fn find_approval_by_payload(
+        &self,
+        payload_sha256: &str,
+        policy_generation: u64,
+    ) -> Option<ApprovalRecord> {
+        for (aid, meta) in &self.state.approval_meta {
+            if meta.payload_sha256 == payload_sha256
+                && meta.policy_generation == policy_generation
+                && let Some(rec) = self.state.approvals.get(aid)
+            {
+                return Some(rec.clone());
+            }
+        }
+        None
+    }
+
+    /// Returns the durably persisted `(hops, ancestors)` for `issue_id`.
+    pub fn issue_hop_state(&self, issue_id: IssueId) -> (u8, Vec<Uuid>) {
+        let key = issue_id.to_string();
+        let hops = self.state.issue_hops.get(&key).copied().unwrap_or(0);
+        let ancestors = self
+            .state
+            .issue_ancestors
+            .get(&key)
+            .cloned()
+            .unwrap_or_default();
+        (hops, ancestors)
+    }
+
+    /// Persists the updated `(hops, ancestors)` for `issue_id`.
+    pub fn record_issue_hop_state(
+        &mut self,
+        issue_id: IssueId,
+        hops: u8,
+        ancestors: Vec<Uuid>,
+    ) -> std::io::Result<Sequence> {
+        self.append(StoredEvent::IssueHopRecorded {
+            issue_id,
+            hops,
+            ancestors,
+        })
     }
 
     /// Applies an approval decision with `base_revision` optimistic concurrency check.

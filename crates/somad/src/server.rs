@@ -159,17 +159,24 @@ impl SomadNode {
                 sock,
             )))
         } else if let Some(tcp_addr) = &config.engram.tcp_addr {
-            // Remote `engramd` requires TLS 1.3 mTLS; never pass plaintext TCP to Synapse.
-            let pinned = config.peers.values().next().map_or_else(
-                || tls_identity.spki_sha256_hex(),
-                |p| p.tls_spki_sha256.clone(),
-            );
+            // Remote `engramd` requires TLS 1.3 mTLS pinned specifically to the configured Engram
+            // identity (never borrow an unrelated federation peer's pin).
+            let pinned = config
+                .engram
+                .tls_spki_sha256
+                .clone()
+                .unwrap_or_else(|| tls_identity.spki_sha256_hex());
+            let server_name = config
+                .engram
+                .server_name
+                .clone()
+                .unwrap_or_else(|| config.host.name.clone());
             let tls_cfg =
                 crate::transport::peer_tls::build_peer_client_config(&tls_identity, pinned)?;
             Arc::new(WireEngramConnector::new_tcp_mtls(
                 tcp_addr.clone(),
                 tls_cfg,
-                config.host.name.clone(),
+                server_name,
             ))
         } else {
             Arc::new(DisabledEngramConnector)
@@ -959,29 +966,24 @@ impl SomadNode {
                 {
                     return Ok((cached, Vec::new()));
                 }
-                let (issue, auto_bot, _) = store
-                    .transition_issue_with_command(
+                let (issue, auto_run, _) = store
+                    .transition_issue_with_command_and_host(
                         issue_id,
                         base_revision,
                         &to_status,
                         Some((ctx.principal_uuid, command_id, full_digest)),
+                        Some(HostId::from_uuid(policy.host_id)),
                     )
                     .map_err(|c| map_err(c, "transition failed"))?;
-                let auto_run_id = if let Some(bot_id) = auto_bot {
-                    let (run, _) = store
-                        .start_run(issue_id, bot_id, HostId::from_uuid(policy.host_id))
-                        .map_err(|c| map_err(c, "auto-run start failed"))?;
-                    Some((run.run_id, bot_id))
-                } else {
-                    None
-                };
                 for evt in store.drain_broadcasts() {
                     let _ = self.events_tx.send(evt);
                 }
                 let resp = SomadResponse::Issue { issue };
                 drop(store);
-                if let Some((run_id, bot_id)) = auto_run_id {
-                    let _ = self.execute_and_finish_run(run_id, issue_id, bot_id).await;
+                if let Some(run) = auto_run {
+                    let _ = self
+                        .execute_and_finish_run(run.run_id, issue_id, run.bot_id)
+                        .await;
                 }
                 Ok((resp, Vec::new()))
             }
@@ -1075,48 +1077,12 @@ impl SomadNode {
                         "insufficient effective tier to start bot run",
                     ));
                 }
-                if scope.ask_before_required {
-                    let approval_id = synapse::ids::ApprovalId::new_v4();
-                    let record = synapse::somad::ApprovalRecord {
-                        approval_id,
-                        requester: QualifiedAddress::parse(&format!(
-                            "{}@{}",
-                            target_bot.slug, policy.daemon_name
-                        ))
-                        .map_err(|_| map_err(ErrorCode::Malformed, "invalid requester address"))?,
-                        host_id: HostId::from_uuid(policy.host_id),
-                        requested_action: "start_run".to_owned(),
-                        scope: format!("issue:{issue_id}"),
-                        consequences: format!("Start bot run for {}", target_bot.slug),
-                        state: synapse::somad::ApprovalState::Pending,
-                        revision: 1,
-                        expires_at: crate::fs_util::format_unix_secs(
-                            crate::fs_util::now_unix_secs() + 300,
-                        ),
-                    };
-                    let meta = crate::store::ApprovalMeta {
-                        target_bot_slug: target_bot.slug.clone(),
-                        payload_sha256: full_digest.clone(),
-                        policy_generation: policy.policy_generation,
-                        required_approver_circles: Vec::new(),
-                    };
-                    let mut store = self.store.write().await;
-                    let _ = store.create_approval(record, meta);
-                    for evt in store.drain_broadcasts() {
-                        let _ = self.events_tx.send(evt);
-                    }
-                    return Err(map_err(
-                        ErrorCode::Forbidden,
-                        &format!("approval required: {approval_id}"),
-                    ));
-                }
-
+                // Check command idempotency and existing approval holds BEFORE creating a new hold.
                 let mut store = self.store.write().await;
                 if let Some(cached) = store
                     .check_command(ctx.principal_uuid, command_id, &full_digest)
                     .map_err(|c| map_err(c, "command id check failed"))?
                 {
-                    // Return the latest live/completed TaskRunRecord, never a stale queued reservation.
                     if let SomadResponse::Run { run } = &cached
                         && let Some(latest) = store.state().runs.get(&run.run_id)
                     {
@@ -1128,6 +1094,70 @@ impl SomadNode {
                         ));
                     }
                     return Ok((cached, Vec::new()));
+                }
+                if scope.ask_before_required {
+                    if let Some(existing) =
+                        store.find_approval_by_payload(&full_digest, policy.policy_generation)
+                    {
+                        match existing.state {
+                            synapse::somad::ApprovalState::Pending => {
+                                return Err(map_err(
+                                    ErrorCode::Forbidden,
+                                    &format!("approval required: {}", existing.approval_id),
+                                ));
+                            }
+                            synapse::somad::ApprovalState::Denied
+                            | synapse::somad::ApprovalState::Expired => {
+                                return Err(map_err(
+                                    ErrorCode::Forbidden,
+                                    &format!("approval denied: {}", existing.approval_id),
+                                ));
+                            }
+                            synapse::somad::ApprovalState::Approved => {}
+                        }
+                    } else {
+                        let approval_id = synapse::ids::ApprovalId::new_v4();
+                        let record = synapse::somad::ApprovalRecord {
+                            approval_id,
+                            requester: QualifiedAddress::parse(&format!(
+                                "{}@{}",
+                                target_bot.slug, policy.daemon_name
+                            ))
+                            .map_err(|_| {
+                                map_err(ErrorCode::Malformed, "invalid requester address")
+                            })?,
+                            host_id: HostId::from_uuid(policy.host_id),
+                            requested_action: "start_run".to_owned(),
+                            scope: format!("issue:{issue_id}"),
+                            consequences: format!("Start bot run for {}", target_bot.slug),
+                            state: synapse::somad::ApprovalState::Pending,
+                            revision: 1,
+                            expires_at: crate::fs_util::format_unix_secs(
+                                crate::fs_util::now_unix_secs() + 300,
+                            ),
+                        };
+                        let meta = crate::store::ApprovalMeta {
+                            target_bot_slug: target_bot.slug.clone(),
+                            payload_sha256: full_digest.clone(),
+                            policy_generation: policy.policy_generation,
+                            required_approver_circles: Vec::new(),
+                            held_run: Some(crate::store::HeldRun {
+                                issue_id,
+                                bot_id,
+                                principal: ctx.principal_uuid,
+                                command_id,
+                                request_digest: full_digest.clone(),
+                            }),
+                        };
+                        let _ = store.create_approval(record, meta);
+                        for evt in store.drain_broadcasts() {
+                            let _ = self.events_tx.send(evt);
+                        }
+                        return Err(map_err(
+                            ErrorCode::Forbidden,
+                            &format!("approval required: {approval_id}"),
+                        ));
+                    }
                 }
                 let (run, _) = store
                     .start_run_with_command(
@@ -1409,6 +1439,28 @@ impl SomadNode {
                 let approval = store
                     .apply_approval_decision(approval_id, base_revision, decision)
                     .map_err(|c| map_err(c, "apply approval decision failed"))?;
+                let release_run = if decision == synapse::somad::ApprovalDecision::Approve
+                    && let Some(held) = meta.held_run.clone()
+                    && store
+                        .check_command(held.principal, held.command_id, &held.request_digest)
+                        .ok()
+                        .flatten()
+                        .is_none()
+                {
+                    let (run, _) = store
+                        .start_run_with_command(
+                            held.issue_id,
+                            held.bot_id,
+                            HostId::from_uuid(policy.host_id),
+                            held.principal,
+                            held.command_id,
+                            held.request_digest.clone(),
+                        )
+                        .map_err(|c| map_err(c, "release held run failed"))?;
+                    Some((run.run_id, held))
+                } else {
+                    None
+                };
                 for evt in store.drain_broadcasts() {
                     let _ = self.events_tx.send(evt);
                 }
@@ -1416,6 +1468,17 @@ impl SomadNode {
                 store
                     .record_command(ctx.principal_uuid, command_id, full_digest, resp.clone())
                     .map_err(|_| map_err(ErrorCode::Internal, "command record persist failed"))?;
+                drop(store);
+                if let Some((run_id, held)) = release_run {
+                    let _ = self
+                        .execute_and_finish_run_with_command(
+                            run_id,
+                            held.issue_id,
+                            held.bot_id,
+                            Some((held.principal, held.command_id, held.request_digest)),
+                        )
+                        .await;
+                }
                 Ok((resp, Vec::new()))
             }
             SomadRequest::SendChatMessage {
@@ -1753,13 +1816,35 @@ impl SomadNode {
             )
             .as_bytes(),
         );
+        let from_addr =
+            QualifiedAddress::parse(&format!("{}@{}", req.sender_id.simple(), rec.daemon_name))
+                .or_else(|_| QualifiedAddress::parse(&format!("peer@{}", rec.daemon_name)));
+        let to_addr =
+            QualifiedAddress::parse(&format!("{}@{}", req.target_bot_slug, policy.daemon_name));
+        let mut batch = vec![crate::store::StoredEvent::PeerReceiptRecorded {
+            dedup_id,
+            enrollment_id: ceiling.enrollment_id,
+            grant_revision: ceiling.grant_revision,
+            receipt_hash: receipt_hash.clone(),
+        }];
+        if let (Ok(from), Ok(to)) = (from_addr, to_addr) {
+            let origin = EventStore::local_bot_origin(&rec.daemon_name, from.name(), req.sender_id);
+            let handoff = synapse::somad::PeerHandoffRecord {
+                handoff_id: ItemId::from_uuid(dedup_id),
+                direction: synapse::somad::HandoffDirection::CrossServer,
+                from,
+                to,
+                issue_id: req.issue_id,
+                origin,
+                status: synapse::somad::HandoffStatus::Accepted,
+                review_challenge_id: None,
+                receipt_hash: Some(receipt_hash.clone()),
+                updated_at: crate::fs_util::now_timestamp(),
+            };
+            batch.push(crate::store::StoredEvent::PeerHandoffUpdated(handoff));
+        }
         if store
-            .append(crate::store::StoredEvent::PeerReceiptRecorded {
-                dedup_id,
-                enrollment_id: ceiling.enrollment_id,
-                grant_revision: ceiling.grant_revision,
-                receipt_hash: receipt_hash.clone(),
-            })
+            .append(crate::store::StoredEvent::Batch(batch))
             .is_err()
         {
             return reject(ErrorCode::Internal);

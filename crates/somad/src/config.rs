@@ -223,6 +223,10 @@ pub struct EngramConfig {
     pub socket: Option<PathBuf>,
     #[serde(default)]
     pub tcp_addr: Option<String>,
+    #[serde(default)]
+    pub tls_spki_sha256: Option<String>,
+    #[serde(default)]
+    pub server_name: Option<String>,
 }
 
 impl EngramConfig {
