@@ -191,6 +191,30 @@ impl PeerRegistry {
         Ok(removed)
     }
 
+    /// Removes only the entry matching `enrollment_id` (preserving any newer enrollment for the
+    /// same alias) and persists atomically with `fsync`.
+    pub async fn remove_enrollment_and_persist(
+        &self,
+        enrollment_id: Uuid,
+    ) -> std::io::Result<Option<PeerEnrollmentRecord>> {
+        let mut guard = self.entries.lock().await;
+        let alias = guard
+            .iter()
+            .find(|(_, r)| r.enrollment_id == enrollment_id)
+            .map(|(k, _)| k.clone());
+        let Some(alias) = alias else {
+            return Ok(None);
+        };
+        let removed = guard.remove(&alias);
+        if removed.is_some()
+            && let Err(err) = write_json_atomic(&self.path, &*guard)
+        {
+            self.mark_offline_fail_closed();
+            return Err(err);
+        }
+        Ok(removed)
+    }
+
     pub async fn pinned_spkis(&self) -> Vec<String> {
         self.entries
             .lock()

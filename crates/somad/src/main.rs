@@ -14,7 +14,7 @@ use somad::engram_bridge::{ManagedEngramSupervisor, generate_managed_engram_toml
 use somad::fs_util::{ensure_private_dir, resolve_path, write_private_atomic};
 use somad::server::SomadNode;
 use somad::transport::paired_tls::HostTlsIdentity;
-use somad::transport::peer_tls::{PeerRegistry, RevokeOutcome, revoke_enrollment};
+use somad::transport::peer_tls::PeerRegistry;
 use somad::transport::tailscale::{CliTailscaleInspector, validate_remote_bind_addr};
 use somad::transport::{pre_auth_decoder, write_async_frame};
 use synapse::envelopes::RequestEnvelope;
@@ -474,31 +474,54 @@ async fn handle_peer_action(
                 } else {
                     Box::new(somad::engram_bridge::DisabledEngramConnector)
                 };
-            let new_gen_hint = epoch.lock().await.generation().saturating_add(1);
-            let outcome = revoke_enrollment(
-                &registry,
-                &epoch,
-                &alias,
-                peer.enrollment_id,
-                |_| {},
-                |_| {},
-                |_| {},
-                engram_connector.invalidate_policy_generation(local_host_id, new_gen_hint),
-            )
-            .await;
-            match outcome {
-                RevokeOutcome::Completed { new_generation } => {
-                    println!("revoked={alias} policy_generation={new_generation}");
-                    Ok(())
-                }
-                RevokeOutcome::PendingEngramAck { new_generation } => Err(format!(
-                    "revocation pending engram ack (generation={new_generation})"
-                )
-                .into()),
-                RevokeOutcome::OfflineFailClosed => {
-                    Err("revocation failed fsync; peer subsystem offline fail-closed".into())
+            // Step 1: persist recovery intent (epoch bump + pending marker + daemon name) FIRST.
+            let new_gen = {
+                let mut guard = epoch.lock().await;
+                guard
+                    .begin_revocation_with_daemon(peer.enrollment_id, &peer.daemon_name)
+                    .map_err(|_| {
+                        "revocation failed fsync; peer subsystem offline fail-closed".to_owned()
+                    })?
+            };
+            // Step 2: remove peer enrollment from peers.json.
+            if registry.remove_and_persist(&alias).await.is_err() {
+                registry.mark_offline_fail_closed();
+                return Err("revocation failed fsync; peer subsystem offline fail-closed".into());
+            }
+            // Step 3: durably cancel pending cross-server handoffs targeting this peer daemon.
+            {
+                let mut store = somad::store::EventStore::open(&state_dir).map_err(|_| {
+                    "revocation failed fsync; peer subsystem offline fail-closed".to_owned()
+                })?;
+                if store
+                    .cancel_pending_handoffs_for_peer(&peer.daemon_name)
+                    .is_err()
+                {
+                    registry.mark_offline_fail_closed();
+                    return Err(
+                        "revocation failed fsync; peer subsystem offline fail-closed".into(),
+                    );
                 }
             }
+            // Step 4: notify Engram and wait for durable ack.
+            let acked = engram_connector
+                .invalidate_policy_generation(local_host_id, new_gen)
+                .await;
+            if !acked {
+                return Err(format!("revocation pending engram ack (generation={new_gen})").into());
+            }
+            // Step 5: clear pending_invalidation with fsync.
+            if epoch
+                .lock()
+                .await
+                .complete_revocation(peer.enrollment_id)
+                .is_err()
+            {
+                registry.mark_offline_fail_closed();
+                return Err("revocation failed fsync; peer subsystem offline fail-closed".into());
+            }
+            println!("revoked={alias} policy_generation={new_gen}");
+            Ok(())
         }
     }
 }

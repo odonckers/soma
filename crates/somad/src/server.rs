@@ -2170,20 +2170,34 @@ impl SomadNode {
     }
 
     /// Replays any durable `pending_invalidation` markers at startup (`INV-AUTH-10`):
-    /// 1. Durably cancels pending handoffs for any `pending_revoked_daemons` (fail closed if WAL fails).
-    /// 2. Pushes `InvalidatePolicyGeneration` to `engramd` and clears the marker only after both succeed.
+    /// 1. Durably removes any matching `pending_revoked_enrollments` from `peers.json` (preserving
+    ///    any newer enrollment for the same alias).
+    /// 2. Durably cancels pending handoffs for any `pending_revoked_daemons` (fail closed if WAL fails).
+    /// 3. Pushes `InvalidatePolicyGeneration` to `engramd` and clears the marker only after all succeed.
     pub async fn replay_pending_invalidations(&self) {
-        let (pending, generation, host_id, pending_daemons) = {
+        let (pending, generation, host_id, pending_ids, pending_daemons) = {
             let epoch = self.epoch_store.lock().await;
             (
                 epoch.pending_invalidation(),
                 epoch.generation(),
                 HostId::from_uuid(self.config.host.id),
+                epoch.pending_revoked_ids(),
                 epoch.pending_revoked_daemons(),
             )
         };
         if !pending {
             return;
+        }
+        for eid in &pending_ids {
+            if self
+                .peers
+                .remove_enrollment_and_persist(*eid)
+                .await
+                .is_err()
+            {
+                self.peers.mark_offline_fail_closed();
+                return;
+            }
         }
         if !pending_daemons.is_empty() {
             let mut store = self.store.write().await;
