@@ -1471,4 +1471,24 @@ fn pass12_project_lead_thread_binding_requires_authorized_session() {
         c,
         BackendCmd::SelectThread { thread_id } if *thread_id == tid_b
     )));
+
+    // Returning to ordinary Chat via palette `:Chat Enter` subscribes back to tid_a.
+    handle_key(&mut app, key(KeyCode::Char(':')));
+    handle_paste(&mut app, "Chat");
+    let pal_chat_cmds = handle_key(&mut app, key(KeyCode::Enter));
+    assert!(pal_chat_cmds.iter().any(|c| matches!(
+        c,
+        BackendCmd::SelectThread { thread_id } if *thread_id == tid_a
+    )));
+
+    // Restoring Project Chat via Back (`Esc` from nav snapshot) subscribes back to tid_b.
+    app.main_view = MainView::ProjectChat;
+    app.push_nav_snapshot();
+    app.main_view = MainView::Chat;
+    let back_cmds = handle_key(&mut app, key(KeyCode::Esc));
+    assert_eq!(app.main_view, MainView::ProjectChat);
+    assert!(back_cmds.iter().any(|c| matches!(
+        c,
+        BackendCmd::SelectThread { thread_id } if *thread_id == tid_b
+    )));
 }

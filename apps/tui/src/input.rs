@@ -16,8 +16,31 @@ use crate::state::{
 };
 
 /// Handles a single terminal key event, returning any backend commands to dispatch.
-#[allow(clippy::too_many_lines)]
 pub fn handle_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
+    let prev_target = displayed_chat_thread(app);
+    let mut cmds = handle_key_inner(app, key);
+    let next_target = displayed_chat_thread(app);
+    if next_target != prev_target
+        && let Some(tid) = next_target
+        && !cmds
+            .iter()
+            .any(|c| matches!(c, BackendCmd::SelectThread { thread_id } if *thread_id == tid))
+    {
+        cmds.push(BackendCmd::SelectThread { thread_id: tid });
+    }
+    cmds
+}
+
+fn displayed_chat_thread(app: &App) -> Option<synapse::ids::ThreadId> {
+    if matches!(app.main_view, MainView::Chat | MainView::ProjectChat) {
+        app.active_session().map(|s| s.thread_id)
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn handle_key_inner(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
     // Ctrl-C exits cleanly, flushing any deferred inbox archive so it is never silently dropped.
     if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c' | 'C'))
     {
