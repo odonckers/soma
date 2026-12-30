@@ -89,6 +89,11 @@ pub enum StoredEvent {
         approval_id: ApprovalId,
         meta: ApprovalMeta,
     },
+    /// Records the durable `external_session_id` + audience binding for a `(scope, bot)` pair.
+    HarnessSessionBound {
+        key: String,
+        binding: crate::harness::HarnessSessionBinding,
+    },
     IssueHopRecorded {
         issue_id: IssueId,
         hops: u8,
@@ -171,6 +176,8 @@ pub struct StoreState {
     pub issue_ancestors: BTreeMap<String, Vec<Uuid>>,
     #[serde(default)]
     pub handoff_deliveries: BTreeMap<ItemId, Uuid>,
+    #[serde(default)]
+    pub harness_sessions: BTreeMap<String, crate::harness::HarnessSessionBinding>,
 }
 
 /// Formats a JSON-serializable map key for `(principal, command_id)`.
@@ -236,6 +243,7 @@ impl StoreState {
             issue_hops: BTreeMap::new(),
             issue_ancestors: BTreeMap::new(),
             handoff_deliveries: BTreeMap::new(),
+            harness_sessions: BTreeMap::new(),
         }
     }
 
@@ -282,6 +290,9 @@ impl StoreState {
                     .entry(comment.issue_id)
                     .or_default()
                     .push(comment);
+            }
+            StoredEvent::HarnessSessionBound { key, binding } => {
+                self.harness_sessions.insert(key, binding);
             }
             StoredEvent::RunUpdated(run) => {
                 self.runs.insert(run.run_id, run);
@@ -1832,6 +1843,21 @@ impl EventStore {
             .get(&run_id)
             .ok_or(ErrorCode::NotFound)?
             .clone();
+        // Enforce terminal RunState monotonicity so completion vs CancelRun races never overwrite.
+        if matches!(
+            run.state,
+            RunState::Succeeded | RunState::Failed | RunState::Cancelled
+        ) {
+            if let Some((principal, command_id, request_digest)) = command {
+                let _ = self.record_command(
+                    principal,
+                    command_id,
+                    request_digest,
+                    SomadResponse::Run { run: run.clone() },
+                );
+            }
+            return Ok(run);
+        }
         run.state = state;
         if matches!(
             state,
@@ -1881,6 +1907,70 @@ impl EventStore {
         self.finish_run_with_command(run_id, state, None)
     }
 
+    /// Returns the persisted harness session binding for `(scope_id, bot_id)`.
+    pub fn get_harness_session(
+        &self,
+        scope_id: &str,
+        bot_id: BotId,
+    ) -> Option<crate::harness::HarnessSessionBinding> {
+        let key = format!("{scope_id}:{bot_id}");
+        self.state.harness_sessions.get(&key).cloned()
+    }
+
+    /// Transitions a `Queued` run to `Running` durably before dispatching side effects.
+    /// Returns `Ok(None)` if the run is already terminal (e.g. cancelled before start).
+    pub fn mark_run_running(&mut self, run_id: RunId) -> Result<Option<TaskRunRecord>, ErrorCode> {
+        let mut run = self
+            .state
+            .runs
+            .get(&run_id)
+            .ok_or(ErrorCode::NotFound)?
+            .clone();
+        if matches!(
+            run.state,
+            RunState::Succeeded | RunState::Failed | RunState::Cancelled
+        ) {
+            return Ok(None);
+        }
+        if run.state == RunState::Running {
+            return Ok(Some(run));
+        }
+        run.state = RunState::Running;
+        let project_id = self
+            .state
+            .issues
+            .get(&run.issue_id)
+            .map(|i| i.project_id)
+            .ok_or(ErrorCode::NotFound)?;
+        let seq = self
+            .append(StoredEvent::RunUpdated(run.clone()))
+            .map_err(|_| ErrorCode::Internal)?;
+        self.record_broadcast(BroadcastEvent {
+            sequence: seq,
+            target_hint: EventTargetHint::Issue {
+                project_id,
+                issue_id: run.issue_id,
+            },
+            event: SomadEvent::RunUpdated { run: run.clone() },
+            peer_tainted: false,
+            inbox_principal: None,
+        });
+        Ok(Some(run))
+    }
+
+    /// Persists a harness session binding durably.
+    pub fn bind_harness_session(
+        &mut self,
+        scope_id: &str,
+        bot_id: BotId,
+        binding: crate::harness::HarnessSessionBinding,
+    ) -> Result<(), ErrorCode> {
+        let key = format!("{scope_id}:{bot_id}");
+        self.append(StoredEvent::HarnessSessionBound { key, binding })
+            .map_err(|_| ErrorCode::Internal)?;
+        Ok(())
+    }
+
     /// Commits a chat turn atomically with an optional `CommandRecorded` receipt.
     pub fn commit_turn_with_command(
         &mut self,
@@ -1890,11 +1980,33 @@ impl EventStore {
         peer_tainted: bool,
         command: Option<(Uuid, CommandId, String)>,
     ) -> Result<(TurnRecord, Sequence), ErrorCode> {
+        self.commit_turn_with_ids(
+            thread_id,
+            TurnId::new_v4(),
+            ItemId::new_v4(),
+            origin,
+            text,
+            peer_tainted,
+            command,
+        )
+    }
+
+    /// Commits a chat turn using caller-supplied `turn_id` and `item_id` so streamed
+    /// `TurnDeltaFrame` buffers match the committed turn record exactly.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_turn_with_ids(
+        &mut self,
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        item_id: ItemId,
+        origin: Origin,
+        text: String,
+        peer_tainted: bool,
+        command: Option<(Uuid, CommandId, String)>,
+    ) -> Result<(TurnRecord, Sequence), ErrorCode> {
         if !self.state.sessions.contains_key(&thread_id) {
             return Err(ErrorCode::NotFound);
         }
-        let turn_id = TurnId::new_v4();
-        let item_id = ItemId::new_v4();
         let next_seq = Sequence(self.state.high_water + 1);
         let turn = TurnRecord {
             turn_id,
@@ -2018,6 +2130,34 @@ impl EventStore {
     /// Atomically commits approval decision, optional released `TaskRunRecord`, and
     /// `CommandRecorded` receipt in a single WAL line so a crash can never lose approved work.
     #[allow(clippy::too_many_arguments)]
+    /// Marks a still-pending approval as `Expired` durably and broadcasts `ApprovalUpdated`.
+    pub fn expire_approval(
+        &mut self,
+        approval_id: ApprovalId,
+    ) -> Result<Option<ApprovalRecord>, ErrorCode> {
+        let Some(mut appr) = self.state.approvals.get(&approval_id).cloned() else {
+            return Ok(None);
+        };
+        if appr.state != ApprovalState::Pending {
+            return Ok(Some(appr));
+        }
+        appr.state = ApprovalState::Expired;
+        appr.revision += 1;
+        let seq = self
+            .append(StoredEvent::ApprovalUpdated(appr.clone()))
+            .map_err(|_| ErrorCode::Internal)?;
+        self.record_broadcast(BroadcastEvent {
+            sequence: seq,
+            target_hint: EventTargetHint::Approvals,
+            event: SomadEvent::ApprovalUpdated {
+                approval: appr.clone(),
+            },
+            peer_tainted: false,
+            inbox_principal: None,
+        });
+        Ok(Some(appr))
+    }
+
     pub fn decide_approval_with_command_and_run(
         &mut self,
         approval_id: ApprovalId,
@@ -2034,6 +2174,25 @@ impl EventStore {
             .ok_or(ErrorCode::NotFound)?
             .clone();
         if appr.revision != base_revision || appr.state != ApprovalState::Pending {
+            return Err(ErrorCode::RevisionConflict);
+        }
+        if let Ok(exp_ts) = crate::fs_util::parse_rfc3339_unix_secs(appr.expires_at.as_str())
+            && crate::fs_util::now_unix_secs() >= exp_ts
+        {
+            appr.state = ApprovalState::Expired;
+            appr.revision += 1;
+            let seq = self
+                .append(StoredEvent::ApprovalUpdated(appr.clone()))
+                .map_err(|_| ErrorCode::Internal)?;
+            self.record_broadcast(BroadcastEvent {
+                sequence: seq,
+                target_hint: EventTargetHint::Approvals,
+                event: SomadEvent::ApprovalUpdated {
+                    approval: appr.clone(),
+                },
+                peer_tainted: false,
+                inbox_principal: None,
+            });
             return Err(ErrorCode::RevisionConflict);
         }
         appr.state = match decision {

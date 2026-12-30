@@ -7,9 +7,11 @@ pub mod config;
 pub mod engram_bridge;
 pub mod executor;
 pub mod fs_util;
+pub mod harness;
 pub mod server;
 pub mod store;
 pub mod transport;
+pub mod worktree;
 
 /// Canonical service name reported by `soma` (Soma Node).
 pub const SERVICE_NAME: &str = "soma";

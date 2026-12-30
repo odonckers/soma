@@ -1,0 +1,390 @@
+//! `Codex` (`codex`) headless JSONL adapter and shared JSONL subprocess runner.
+
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Instant;
+
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
+
+use crate::config::HarnessPermissionMode;
+
+use super::{
+    CancellationToken, HarnessAdapter, HarnessError, HarnessEvent, HarnessKind,
+    HarnessPermissionMediator, HarnessTurnOutcome, HarnessTurnRequest, HarnessUsage,
+    build_harness_command, effective_permission_mode, emit_log, terminate_process_group,
+};
+
+#[derive(Debug, Default)]
+pub struct CodexAdapter;
+
+impl HarnessAdapter for CodexAdapter {
+    fn kind(&self) -> HarnessKind {
+        HarnessKind::Codex
+    }
+
+    fn run_turn<'a>(
+        &'a self,
+        req: HarnessTurnRequest,
+        sink: mpsc::Sender<HarnessEvent>,
+        _mediator: Arc<dyn HarnessPermissionMediator>,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<HarnessTurnOutcome, HarnessError>> + Send + 'a>> {
+        Box::pin(async move {
+            let eff_mode =
+                effective_permission_mode(req.profile.permission_mode, req.effective_tier);
+            let bin = req
+                .profile
+                .bin
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("codex"));
+            let mut args = vec![
+                "exec".to_owned(),
+                "--json".to_owned(),
+                "--color".to_owned(),
+                "never".to_owned(),
+                "--skip-git-repo-check".to_owned(),
+                "-C".to_owned(),
+                req.cwd.to_string_lossy().to_string(),
+            ];
+            if let Some(ref model) = req.profile.model {
+                args.push("--model".to_owned());
+                args.push(model.clone());
+            }
+            if let Some(ref effort) = req.profile.effort {
+                args.push("--effort".to_owned());
+                args.push(effort.clone());
+            }
+            let sandbox = match eff_mode {
+                HarnessPermissionMode::ReadOnly | HarnessPermissionMode::Mediate => "read-only",
+                HarnessPermissionMode::AcceptEdits | HarnessPermissionMode::Auto => {
+                    "workspace-write"
+                }
+            };
+            args.push("--sandbox".to_owned());
+            args.push(sandbox.to_owned());
+            if eff_mode == HarnessPermissionMode::Auto {
+                args.push("--approve-for-me".to_owned());
+            }
+            args.extend(req.profile.extra_args.clone());
+            if let Some(ref sid) = req.resume_session_id {
+                args.push("resume".to_owned());
+                args.push(sid.clone());
+            }
+            args.push("-".to_owned());
+
+            let prompt = req.prompt.clone();
+            run_jsonl_subprocess(&bin, &args, Some(&prompt), req, sink, cancel).await
+        })
+    }
+}
+
+/// Shared headless JSONL/stream-JSON subprocess runner used by external CLI adapters.
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn run_jsonl_subprocess(
+    bin: &Path,
+    args: &[String],
+    stdin_prompt: Option<&str>,
+    req: HarnessTurnRequest,
+    sink: mpsc::Sender<HarnessEvent>,
+    cancel: CancellationToken,
+) -> Result<HarnessTurnOutcome, HarnessError> {
+    let started = Instant::now();
+    let mut cmd = build_harness_command(bin, &req.cwd, &req.profile.env);
+    cmd.args(args)
+        .stdin(if stdin_prompt.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|e| HarnessError::Spawn {
+        bin: bin.display().to_string(),
+        reason: e.to_string(),
+    })?;
+
+    if let Some(prompt) = stdin_prompt
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        let bytes = prompt.as_bytes().to_vec();
+        tokio::spawn(async move {
+            let _ = stdin.write_all(&bytes).await;
+            let _ = stdin.shutdown().await;
+        });
+    }
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| HarnessError::Protocol("missing child stdout".to_owned()))?;
+    let stderr_task = child.stderr.take().map(|stderr| {
+        let sink_err = sink.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if !line.trim().is_empty() {
+                    emit_log(&sink_err, "stderr", &line).await;
+                }
+            }
+        })
+    });
+
+    let mut reader = BufReader::new(stdout).lines();
+    let mut session_id: Option<String> = req.resume_session_id.clone();
+    let mut reply_text = String::new();
+    let mut usage = HarnessUsage {
+        num_turns: 1,
+        model: req.profile.model.clone(),
+        ..HarnessUsage::default()
+    };
+    let mut cancelled = false;
+    let mut succeeded = true;
+    let mut exit_reason = "completed".to_owned();
+
+    loop {
+        tokio::select! {
+            () = cancel.cancelled() => {
+                cancelled = true;
+                succeeded = false;
+                "cancelled".clone_into(&mut exit_reason);
+                break;
+            }
+            line_res = reader.next_line() => {
+                match line_res {
+                    Ok(Some(line)) => {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                            reply_text.push_str(trimmed);
+                            reply_text.push('\n');
+                            let _ = sink.send(HarnessEvent::TextDelta {
+                                text: format!("{trimmed}\n"),
+                            }).await;
+                            continue;
+                        };
+
+                        if session_id.is_none()
+                            && let Some(sid) = extract_session_id(&val)
+                        {
+                            session_id = Some(sid.clone());
+                            let _ = sink.send(HarnessEvent::SessionEstablished {
+                                external_session_id: sid,
+                            }).await;
+                        }
+                        if let Some(text) = extract_text_delta(&val) {
+                            reply_text.push_str(&text);
+                            let _ = sink.send(HarnessEvent::TextDelta { text }).await;
+                        }
+                        if let Some((call_id, name, kind, status)) = extract_tool_activity(&val) {
+                            let _ = sink.send(HarnessEvent::ToolActivity {
+                                call_id,
+                                name,
+                                kind,
+                                status,
+                            }).await;
+                        }
+                        extract_usage(&val, &mut usage);
+                        if val.get("is_error").and_then(Value::as_bool) == Some(true)
+                            || val.get("type").and_then(Value::as_str) == Some("error")
+                        {
+                            succeeded = false;
+                            exit_reason = val
+                                .get("error")
+                                .or_else(|| val.get("message"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("harness reported error")
+                                .to_owned();
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        succeeded = false;
+                        exit_reason = e.to_string();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if cancelled {
+        terminate_process_group(&mut child).await;
+    } else {
+        match tokio::time::timeout(std::time::Duration::from_millis(500), child.wait()).await {
+            Ok(Ok(s)) if !s.success() && succeeded => {
+                succeeded = false;
+                exit_reason = format!("exit status {s}");
+            }
+            Err(_) => terminate_process_group(&mut child).await,
+            _ => {}
+        }
+    }
+
+    if let Some(task) = stderr_task {
+        task.abort();
+    }
+    usage.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let _ = sink.send(HarnessEvent::Usage(usage.clone())).await;
+
+    Ok(HarnessTurnOutcome {
+        succeeded,
+        cancelled,
+        external_session_id: session_id,
+        reply_text,
+        usage,
+        exit_reason,
+    })
+}
+
+fn extract_session_id(val: &Value) -> Option<String> {
+    for key in [
+        "session_id",
+        "sessionId",
+        "sessionID",
+        "thread_id",
+        "threadId",
+    ] {
+        if let Some(s) = val.get(key).and_then(Value::as_str)
+            && !s.is_empty()
+        {
+            return Some(s.to_owned());
+        }
+    }
+    if let Some(part) = val.get("part")
+        && let Some(s) = part.get("sessionID").and_then(Value::as_str)
+    {
+        return Some(s.to_owned());
+    }
+    None
+}
+
+fn extract_text_delta(val: &Value) -> Option<String> {
+    let ty = val.get("type").and_then(Value::as_str).unwrap_or("");
+    // Claude stream_event content_block_delta
+    if ty == "stream_event"
+        && let Some(text) = val
+            .get("event")
+            .and_then(|e| e.get("delta"))
+            .and_then(|d| d.get("text"))
+            .and_then(Value::as_str)
+    {
+        return Some(text.to_owned());
+    }
+    // Codex item.completed agent_message
+    if ty == "item.completed"
+        && let Some(item) = val.get("item")
+        && item.get("type").and_then(Value::as_str) == Some("agent_message")
+        && let Some(text) = item.get("text").and_then(Value::as_str)
+    {
+        return Some(text.to_owned());
+    }
+    // OpenCode part.text
+    if ty == "text"
+        && let Some(text) = val
+            .get("part")
+            .and_then(|p| p.get("text"))
+            .and_then(Value::as_str)
+    {
+        return Some(text.to_owned());
+    }
+    // Generic delta/content/text
+    if matches!(ty, "delta" | "assistant_delta" | "text_delta" | "message")
+        && let Some(text) = val
+            .get("delta")
+            .or_else(|| val.get("text"))
+            .or_else(|| val.get("content"))
+            .and_then(Value::as_str)
+    {
+        return Some(text.to_owned());
+    }
+    None
+}
+
+fn extract_tool_activity(val: &Value) -> Option<(String, String, String, String)> {
+    let ty = val.get("type").and_then(Value::as_str).unwrap_or("");
+    if !matches!(ty, "tool_use" | "tool_call" | "tool_call_update") {
+        return None;
+    }
+    let call_id = val
+        .get("id")
+        .or_else(|| val.get("call_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let name = val
+        .get("name")
+        .or_else(|| val.get("tool"))
+        .and_then(Value::as_str)
+        .unwrap_or("tool")
+        .to_owned();
+    let kind = val
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("tool")
+        .to_owned();
+    let status = val
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("running")
+        .to_owned();
+    Some((call_id, name, kind, status))
+}
+
+fn extract_usage(val: &Value, usage: &mut HarnessUsage) {
+    let u = val.get("usage").unwrap_or(val);
+    if let Some(v) = u
+        .get("input_tokens")
+        .or_else(|| u.get("inputTokens"))
+        .and_then(Value::as_u64)
+    {
+        usage.input_tokens = v;
+    }
+    if let Some(v) = u
+        .get("output_tokens")
+        .or_else(|| u.get("outputTokens"))
+        .and_then(Value::as_u64)
+    {
+        usage.output_tokens = v;
+    }
+    if let Some(v) = u
+        .get("cached_input_tokens")
+        .or_else(|| u.get("cache_read_input_tokens"))
+        .or_else(|| u.get("cachedInputTokens"))
+        .and_then(Value::as_u64)
+    {
+        usage.cached_input_tokens = v;
+    }
+    if let Some(v) = u
+        .get("total_tokens")
+        .or_else(|| u.get("totalTokens"))
+        .and_then(Value::as_u64)
+    {
+        usage.total_tokens = v;
+    } else if usage.input_tokens + usage.output_tokens > 0 {
+        usage.total_tokens = usage.input_tokens + usage.output_tokens;
+    }
+    if let Some(turns) = val.get("num_turns").and_then(Value::as_u64) {
+        usage.num_turns = u32::try_from(turns).unwrap_or(u32::MAX);
+    }
+    if let Some(usd) = val
+        .get("total_cost_usd")
+        .or_else(|| u.get("cost_usd"))
+        .or_else(|| u.get("costUsd"))
+        .and_then(Value::as_f64)
+        && usd.is_finite()
+        && usd >= 0.0
+    {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        {
+            usage.cost_usd_micros = (usd * 1_000_000.0).round() as u64;
+        }
+    }
+}

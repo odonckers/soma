@@ -10,7 +10,9 @@ use somad::config::{
     EngramMode, default_personal_config_toml, load_config, load_or_create_owner,
     validate_and_expand,
 };
-use somad::engram_bridge::{ManagedEngramSupervisor, generate_managed_engram_toml};
+use somad::engram_bridge::{
+    ManagedEngramSupervisor, generate_managed_engram_toml_for_config, resolve_engram_bin_path,
+};
 use somad::fs_util::{ensure_private_dir, resolve_path, write_private_atomic};
 use somad::server::SomadNode;
 use somad::transport::paired_tls::HostTlsIdentity;
@@ -263,22 +265,23 @@ async fn serve_from_config(
             |p| resolve_path(base_dir, p),
         );
         if !engram_cfg_path.exists() {
-            let content = generate_managed_engram_toml(
-                raw.mode,
-                raw.host.id,
-                &raw.host.name,
+            let content = generate_managed_engram_toml_for_config(
+                &raw,
                 &node.signing_key.pubkey_sha256_hex(),
                 &engram_sock,
             );
             write_private_atomic(&engram_cfg_path, content.as_bytes())?;
         }
-        let bin = raw
-            .engram
-            .bin_path
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("engram"));
-        if let Ok(sup) = ManagedEngramSupervisor::spawn(&bin, &engram_cfg_path) {
-            _engram_guard = Some(sup);
+        let bin = resolve_engram_bin_path(raw.engram.bin_path.as_deref());
+        match ManagedEngramSupervisor::spawn(&bin, &engram_cfg_path, &engram_sock).await {
+            Ok(sup) => {
+                _engram_guard = Some(sup);
+            }
+            Err(err) => {
+                eprintln!(
+                    "soma warning: managed engram unavailable ({err}); continuing in degraded mode"
+                );
+            }
         }
     }
 
@@ -475,23 +478,16 @@ async fn handle_peer_action(
             ) = if cfg_path.exists() {
                 let cfg = somad::config::load_config(&cfg_path)?;
                 let host_id = synapse::ids::HostId::from_uuid(cfg.host.id);
-                let keys_dir = state_dir.join("keys");
-                let cert_path = cfg
-                    .host
-                    .tls_cert
-                    .as_deref()
-                    .map_or_else(|| keys_dir.join("host.der"), |p| state_dir.join(p));
-                let key_path = cfg
-                    .host
-                    .tls_key
-                    .as_deref()
-                    .map_or_else(|| keys_dir.join("host.pk8"), |p| state_dir.join(p));
-                let tls_id = somad::transport::paired_tls::HostTlsIdentity::load_or_generate(
-                    &cert_path,
-                    &key_path,
-                    &cfg.host.name,
+                let signing_key = somad::authz::HostSigningKey::load_or_generate(
+                    &state_dir.join(&cfg.host.key_file),
                 )?;
-                let conn = somad::server::build_engram_connector(&cfg, &state_dir, &tls_id, None)?;
+                let conn = somad::server::build_engram_connector(
+                    &cfg,
+                    &state_dir,
+                    &state_dir,
+                    &signing_key,
+                    None,
+                )?;
                 (host_id, conn)
             } else {
                 (
