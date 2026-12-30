@@ -387,8 +387,10 @@ fn handle_inbox_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
                         issue_id: item.issue_id,
                     }
                 };
+                let cmd_id = fresh_cmd_id();
+                app.pending_inbox.insert(cmd_id);
                 return vec![BackendCmd::ApplyInboxMutation {
-                    command_id: fresh_cmd_id(),
+                    command_id: cmd_id,
                     mutation,
                 }];
             }
@@ -400,8 +402,10 @@ fn handle_inbox_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
                     previous: item.clone(),
                     at: Instant::now(),
                 });
+                let cmd_id = fresh_cmd_id();
+                app.pending_inbox.insert(cmd_id);
                 return vec![BackendCmd::ApplyInboxMutation {
-                    command_id: fresh_cmd_id(),
+                    command_id: cmd_id,
                     mutation: InboxMutation::Archive {
                         issue_id: item.issue_id,
                     },
@@ -642,10 +646,36 @@ fn handle_chat_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
             app.focus = FocusPane::Main;
         }
         KeyCode::Char('r') => {
-            // Reconcile unknown delivery by fetching thread history.
-            if let Some(tid) = app.active_thread_id {
-                return vec![BackendCmd::SelectThread { thread_id: tid }];
+            // Explicitly reconcile unknown delivery using the ORIGINAL idempotent CommandId
+            // and original text so somad deduplicates without duplicate turns (#2).
+            let mut cmds = Vec::new();
+            if let Some(key) = app.current_draft_key()
+                && let Some(DeliveryState::Unknown {
+                    command_id,
+                    text,
+                    sent_after_seq,
+                    ..
+                }) = app.deliveries.get(&key).cloned()
+            {
+                app.deliveries.insert(
+                    key.clone(),
+                    DeliveryState::Sending {
+                        command_id,
+                        text: text.clone(),
+                        sent_after_seq,
+                    },
+                );
+                cmds.push(BackendCmd::SendChat {
+                    key: key.clone(),
+                    command_id,
+                    thread_id: key.thread_id,
+                    text,
+                });
             }
+            if let Some(tid) = app.active_thread_id {
+                cmds.push(BackendCmd::SelectThread { thread_id: tid });
+            }
+            return cmds;
         }
         _ => {}
     }
@@ -1252,14 +1282,24 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
                     return Vec::new();
                 }
                 let title_trimmed = m.title.trim().to_owned();
-                let id_key = (m.project_id, title_trimmed.clone(), m.description.clone());
+                let id_key = (
+                    m.project_id,
+                    title_trimmed.clone(),
+                    m.description.clone(),
+                    App::priority_key(m.priority),
+                );
                 let cmd_id = *app
                     .create_issue_cmd_ids
                     .entry(id_key)
                     .or_insert_with(fresh_cmd_id);
                 app.pending_creates.insert(
                     cmd_id,
-                    (m.project_id, title_trimmed.clone(), m.description.clone()),
+                    (
+                        m.project_id,
+                        title_trimmed.clone(),
+                        m.description.clone(),
+                        m.priority,
+                    ),
                 );
                 app.create_issue_drafts.insert(m.project_id, m.clone());
                 app.modal = None;

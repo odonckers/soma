@@ -139,13 +139,19 @@ pub enum BackendMsg {
     },
     TransitionPreview(TransitionPreview),
     TransitionDone(Result<IssueRecord, String>),
-    CreateIssueDone(Result<IssueRecord, String>),
+    CreateIssueDone {
+        command_id: CommandId,
+        result: Result<IssueRecord, String>,
+    },
     CommentDone {
         command_id: CommandId,
         result: Result<IssueComment, String>,
     },
     HandoffDone(Result<PeerHandoffRecord, String>),
-    InboxMutationDone(Result<InboxItem, String>),
+    InboxMutationDone {
+        command_id: CommandId,
+        result: Result<InboxItem, String>,
+    },
     ChatResult {
         key: DraftKey,
         command_id: CommandId,
@@ -553,7 +559,10 @@ async fn handle_cmd(
                 )
                 .await
                 .map_err(|e| e.to_string());
-            let _ = tx.send(BackendMsg::CreateIssueDone(res));
+            let _ = tx.send(BackendMsg::CreateIssueDone {
+                command_id,
+                result: res,
+            });
         }
         BackendCmd::AddComment {
             command_id,
@@ -602,7 +611,10 @@ async fn handle_cmd(
                 .apply_inbox_mutation(command_id, mutation)
                 .await
                 .map_err(|e| e.to_string());
-            let _ = tx.send(BackendMsg::InboxMutationDone(res));
+            let _ = tx.send(BackendMsg::InboxMutationDone {
+                command_id,
+                result: res,
+            });
         }
         BackendCmd::SendChat {
             key,

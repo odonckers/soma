@@ -94,17 +94,14 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
         BackendMsg::TransitionDone(Err(err)) => {
             app.set_banner(format!("Move failed: {err}"), true);
         }
-        BackendMsg::CreateIssueDone(Ok(issue)) => {
-            // Discard stale CreateIssue replies arriving after StateReset / VisibilityRevoked (#2).
-            let Some(cmd_id) = app
-                .pending_creates
-                .iter()
-                .find(|(_, (pid, title, _))| *pid == issue.project_id && *title == issue.title)
-                .map(|(cid, _)| *cid)
-            else {
-                return Vec::new();
-            };
-            let Some((pid, submitted_title, submitted_desc)) = app.pending_creates.remove(&cmd_id)
+        BackendMsg::CreateIssueDone {
+            command_id,
+            result: Ok(issue),
+        } => {
+            // Track by exact CommandId so concurrent creates never collide and
+            // stale replies after StateReset/VisibilityRevoked are discarded (#4).
+            let Some((pid, submitted_title, submitted_desc, submitted_prio)) =
+                app.pending_creates.remove(&command_id)
             else {
                 return Vec::new();
             };
@@ -112,10 +109,13 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
                 pid,
                 submitted_title.clone(),
                 submitted_desc.clone(),
+                App::priority_key(submitted_prio),
             ));
-            // Only clear the saved form if it still matches what was submitted (#4).
+            // Only clear the saved form if it still matches what was submitted.
             if app.create_issue_drafts.get(&pid).is_some_and(|draft| {
-                draft.title.trim() == submitted_title && draft.description == submitted_desc
+                draft.title.trim() == submitted_title
+                    && draft.description == submitted_desc
+                    && draft.priority == submitted_prio
             }) {
                 app.create_issue_drafts.remove(&pid);
             }
@@ -125,10 +125,14 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
             app.restore_issue_cursor_from_selected();
             app.set_banner(format!("Created {key}"), false);
         }
-        BackendMsg::CreateIssueDone(Err(err)) => {
-            // Keep `create_issue_drafts` AND `create_issue_cmd_ids` intact for idempotent retry (#4).
-            app.pending_creates.clear();
-            app.set_banner(format!("Create failed (form preserved): {err}"), true);
+        BackendMsg::CreateIssueDone {
+            command_id,
+            result: Err(err),
+        } => {
+            // Remove only THIS failed CommandId; keep other queued creates intact (#4).
+            if app.pending_creates.remove(&command_id).is_some() {
+                app.set_banner(format!("Create failed (form preserved): {err}"), true);
+            }
         }
         BackendMsg::CommentDone {
             command_id,
@@ -170,11 +174,22 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
         BackendMsg::HandoffDone(Err(err)) => {
             app.set_banner(format!("Handoff failed: {err}"), true);
         }
-        BackendMsg::InboxMutationDone(Ok(item)) => {
-            app.inbox.insert(item.issue_id, item);
+        BackendMsg::InboxMutationDone {
+            command_id,
+            result: Ok(item),
+        } => {
+            // Discard stale inbox completions arriving after StateReset / VisibilityRevoked (#1).
+            if app.pending_inbox.remove(&command_id) {
+                app.inbox.insert(item.issue_id, item);
+            }
         }
-        BackendMsg::InboxMutationDone(Err(err)) => {
-            app.set_banner(format!("Inbox update failed: {err}"), true);
+        BackendMsg::InboxMutationDone {
+            command_id,
+            result: Err(err),
+        } => {
+            if app.pending_inbox.remove(&command_id) {
+                app.set_banner(format!("Inbox update failed: {err}"), true);
+            }
         }
         BackendMsg::ChatResult {
             key,

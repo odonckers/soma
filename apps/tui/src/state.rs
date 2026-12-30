@@ -714,10 +714,12 @@ pub struct App {
     pub comment_cmd_ids: BTreeMap<(IssueId, Option<ItemId>, String), CommandId>,
     /// Preserved `CreateIssue` modal form per project across cancel/rejection (#7).
     pub create_issue_drafts: BTreeMap<ProjectId, CreateIssueModal>,
+    /// In-flight `ApplyInboxMutation` operations keyed by `CommandId` (cleared on reset, #1).
+    pub pending_inbox: BTreeSet<CommandId>,
     /// In-flight `CreateIssue` operations keyed by `CommandId` (cleared on reset, #2 & #4).
-    pub pending_creates: BTreeMap<CommandId, (ProjectId, String, String)>,
-    /// Preserved `CommandId` per `(project_id, title, description)` for idempotent retry (#4).
-    pub create_issue_cmd_ids: BTreeMap<(ProjectId, String, String), CommandId>,
+    pub pending_creates: BTreeMap<CommandId, (ProjectId, String, String, IssuePriority)>,
+    /// Preserved `CommandId` per `(project_id, title, description, priority_tag)` for idempotent retry (#4).
+    pub create_issue_cmd_ids: BTreeMap<(ProjectId, String, String, u8), CommandId>,
 
     // Gap / reconnect notice
     pub stream_gap_notice: Option<String>,
@@ -807,6 +809,7 @@ impl App {
             pending_comments: BTreeMap::new(),
             comment_cmd_ids: BTreeMap::new(),
             create_issue_drafts: BTreeMap::new(),
+            pending_inbox: BTreeSet::new(),
             pending_creates: BTreeMap::new(),
             create_issue_cmd_ids: BTreeMap::new(),
             stream_gap_notice: None,
@@ -1594,6 +1597,7 @@ impl App {
         self.pending_comments.clear();
         self.comment_cmd_ids.clear();
         self.create_issue_drafts.clear();
+        self.pending_inbox.clear();
         self.pending_creates.clear();
         self.create_issue_cmd_ids.clear();
         self.approvals.clear();
@@ -1689,6 +1693,17 @@ impl App {
     /// Helper formatting an origin author label cleanly.
     pub fn format_origin(origin: &Origin) -> String {
         origin.author.clone()
+    }
+
+    /// Stable ordering tag for `IssuePriority` keys.
+    pub const fn priority_key(p: IssuePriority) -> u8 {
+        match p {
+            IssuePriority::Urgent => 0,
+            IssuePriority::High => 1,
+            IssuePriority::Medium => 2,
+            IssuePriority::Low => 3,
+            IssuePriority::None => 4,
+        }
     }
 
     /// Helper parsing a `QualifiedAddress` safely for peer handoffs.
