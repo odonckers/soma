@@ -41,6 +41,8 @@ ADR_FILENAME_RE = re.compile(r"^(?P<num>\d{4})-(?P<slug>[a-z0-9]+(?:-[a-z0-9]+)*
 ADR_ID_RE = re.compile(r"^ADR-\d{4}$")
 FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+REF_DEF_RE = re.compile(r"^\s*\[([^\]]+)\]:\s*(\S+)")
+HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 HTML_ANCHOR_RE = re.compile(r'<a\s+(?:id|name)="([^"]+)"\s*></a>')
 NUMBERED_H2_RE = re.compile(r"^##\s+(\d+)\.\s+(.+?)\s*$")
 ANY_H2_RE = re.compile(r"^##\s+(.+?)\s*$")
@@ -74,18 +76,34 @@ def _unquote(value: str) -> str:
     return value
 
 
-def _parse_scalar(raw: str) -> Any:
+def _parse_scalar(raw: str) -> tuple[Any, str | None]:
     val = _strip_yaml_comment(raw).strip()
     if val in ("null", "~", ""):
-        return None
+        return None, None
     if val == "[]":
-        return []
+        return [], None
     if val.startswith("[") and val.endswith("]"):
         inner = val[1:-1].strip()
         if not inner:
-            return []
-        return [_unquote(part.strip()) for part in inner.split(",") if part.strip()]
-    return _unquote(val)
+            return [], None
+        parts = []
+        for part in inner.split(","):
+            p = part.strip()
+            if not p:
+                return None, f"malformed flow sequence '{val}'"
+            if p.startswith(("[", "{")) or p.endswith(("]", "}")):
+                return None, f"unsupported nested flow value in '{val}'"
+            if not (len(p) >= 2 and p[0] == p[-1] and p[0] in ("'", '"')) and ": " in p:
+                return None, f"unquoted mapping value in flow sequence '{val}'"
+            parts.append(_unquote(p))
+        return parts, None
+    if val.startswith(("[", "{")):
+        return None, f"malformed or unsupported YAML value '{val}'"
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+        return val[1:-1], None
+    if ": " in val or val.endswith(":"):
+        return None, f"mapping values are not allowed in unquoted scalar '{val}'"
+    return val, None
 
 
 def parse_frontmatter(text: str, rel_path: str) -> tuple[dict[str, Any] | None, str, list[str]]:
@@ -103,21 +121,32 @@ def parse_frontmatter(text: str, rel_path: str) -> tuple[dict[str, Any] | None, 
 
     data: dict[str, Any] = {}
     current_list_key: str | None = None
+    pending_list_key: str | None = None
     for line_no, raw_line in enumerate(lines[1:end_idx], start=2):
         stripped = _strip_yaml_comment(raw_line).strip()
         if not stripped:
             continue
         if stripped.startswith("- "):
-            if current_list_key is None:
+            target_key = pending_list_key or current_list_key
+            if target_key is None:
                 errors.append(f"{rel_path}:{line_no}: unexpected YAML list item without key")
                 continue
-            item = _unquote(stripped[2:].strip())
-            if not isinstance(data[current_list_key], list):
-                errors.append(f"{rel_path}:{line_no}: key '{current_list_key}' is not a list")
+            if pending_list_key is not None:
+                data[pending_list_key] = []
+                current_list_key = pending_list_key
+                pending_list_key = None
+            raw_item = stripped[2:].strip()
+            item, item_err = _parse_scalar(raw_item)
+            if item_err is not None:
+                errors.append(f"{rel_path}:{line_no}: {item_err}")
                 continue
-            data[current_list_key].append(item)
+            if not isinstance(item, str):
+                errors.append(f"{rel_path}:{line_no}: list item must be a string")
+                continue
+            data[target_key].append(item)
             continue
 
+        pending_list_key = None
         if ":" not in stripped:
             errors.append(f"{rel_path}:{line_no}: invalid YAML frontmatter line '{raw_line}'")
             current_list_key = None
@@ -129,17 +158,26 @@ def parse_frontmatter(text: str, rel_path: str) -> tuple[dict[str, Any] | None, 
             errors.append(f"{rel_path}:{line_no}: duplicate frontmatter key '{key}'")
             continue
 
-        val_str = raw_val.strip()
+        val_str = _strip_yaml_comment(raw_val).strip()
         if val_str == "":
-            data[key] = []
-            current_list_key = key
+            data[key] = None
+            pending_list_key = key
+            current_list_key = None
         else:
-            parsed = _parse_scalar(val_str)
+            parsed, parse_err = _parse_scalar(val_str)
+            if parse_err is not None:
+                errors.append(f"{rel_path}:{line_no}: {parse_err}")
+                current_list_key = None
+                continue
             data[key] = parsed
-            current_list_key = key if isinstance(parsed, list) and val_str == "[]" else None
+            current_list_key = None
 
     body = "\n".join(lines[end_idx + 1 :])
     return data, body, errors
+
+
+def _strip_html_comments_preserve_lines(text: str) -> str:
+    return HTML_COMMENT_RE.sub(lambda m: "\n" * m.group(0).count("\n"), text)
 
 
 def _iter_non_fenced_lines(text: str) -> list[tuple[int, str]]:
@@ -160,7 +198,18 @@ def _iter_non_fenced_lines(text: str) -> list[tuple[int, str]]:
                 continue
         if fence_char is None:
             out.append((idx, line))
-    return out
+
+    if not out:
+        return out
+
+    # Strip HTML comments across non-fenced text while preserving line numbers.
+    rebuilt: list[str] = []
+    line_nos: list[int] = []
+    for ln_no, ln in out:
+        rebuilt.append(ln)
+        line_nos.append(ln_no)
+    stripped = _strip_html_comments_preserve_lines("\n".join(rebuilt)).split("\n")
+    return list(zip(line_nos, stripped))
 
 
 def slugify_heading(heading: str) -> str:
@@ -270,8 +319,9 @@ def _validate_adrs(root: Path, errors: list[str]) -> dict[str, dict[str, Any]]:
             errors.append(f"{rel}: frontmatter title must be a non-empty string")
 
         status = fm.get("status")
-        if status not in VALID_STATUSES:
+        if not isinstance(status, str) or status not in VALID_STATUSES:
             errors.append(f"{rel}: invalid status '{status}' (expected one of {sorted(VALID_STATUSES)})")
+            status = None
 
         raw_date = fm.get("date")
         if not isinstance(raw_date, str):
@@ -439,31 +489,54 @@ def _validate_adr_readme(root: Path, adrs: dict[str, dict[str, Any]], errors: li
         errors.append(f"{ADR_README}: missing '## Superseded / Deprecated ADRs' section")
         return
 
-    active_text = "\n".join(sections["Active ADRs"])
-    inactive_text = "\n".join(sections["Superseded / Deprecated ADRs"])
+    def _extract_links_by_dest(lines: list[str]) -> list[tuple[str, str]]:
+        """Return (normalized_repo_rel_path, line) for each Markdown link inside docs/adr/README.md."""
+        found: list[tuple[str, str]] = []
+        base_dir = readme_path.parent.resolve()
+        root_res = root.resolve()
+        for line in lines:
+            for m in re.finditer(r"\[[^\]]*\]\(([^)]+)\)", line):
+                raw_target = m.group(1).strip()
+                if not raw_target or raw_target.startswith(("http://", "https://", "mailto:", "tel:", "#")):
+                    continue
+                target = raw_target.split()[0].split("#", 1)[0]
+                if not target:
+                    continue
+                dest = (base_dir / target).resolve()
+                try:
+                    norm = dest.relative_to(root_res).as_posix()
+                except ValueError:
+                    continue
+                found.append((norm, line))
+        return found
+
+    active_links = _extract_links_by_dest(sections["Active ADRs"])
+    inactive_links = _extract_links_by_dest(sections["Superseded / Deprecated ADRs"])
 
     for adr_id, adr in sorted(adrs.items()):
-        needle = f"({adr['file']})"
-        active_count = active_text.count(needle)
-        inactive_count = inactive_text.count(needle)
+        norm_path = adr["path"]
+        active_matches = [ln for p, ln in active_links if p == norm_path]
+        inactive_matches = [ln for p, ln in inactive_links if p == norm_path]
         if adr["status"] in ACTIVE_STATUSES:
-            if active_count != 1:
-                errors.append(f"{ADR_README}: active {adr_id} must appear once under '## Active ADRs' (found {active_count})")
-            if inactive_count != 0:
+            if len(active_matches) != 1:
+                errors.append(
+                    f"{ADR_README}: active {adr_id} must be linked once under '## Active ADRs' (found {len(active_matches)})"
+                )
+            if inactive_matches:
                 errors.append(f"{ADR_README}: active {adr_id} must not appear under '## Superseded / Deprecated ADRs'")
         elif adr["status"] in INACTIVE_STATUSES:
-            if inactive_count != 1:
+            if len(inactive_matches) != 1:
                 errors.append(
-                    f"{ADR_README}: {adr['status']} {adr_id} must appear once under "
-                    f"'## Superseded / Deprecated ADRs' (found {inactive_count})"
+                    f"{ADR_README}: {adr['status']} {adr_id} must be linked once under "
+                    f"'## Superseded / Deprecated ADRs' (found {len(inactive_matches)})"
                 )
-            if active_count != 0:
+            if active_matches:
                 errors.append(f"{ADR_README}: {adr['status']} {adr_id} must not appear under '## Active ADRs'")
-            if adr["status"] == "superseded" and adr["superseded_by"]:
-                if adr["superseded_by"] not in inactive_text:
+            if adr["status"] == "superseded" and adr["superseded_by"] and len(inactive_matches) == 1:
+                if adr["superseded_by"] not in inactive_matches[0]:
                     errors.append(
                         f"{ADR_README}: superseded {adr_id} must cite replacement '{adr['superseded_by']}' "
-                        f"under '## Superseded / Deprecated ADRs'"
+                        f"on its row under '## Superseded / Deprecated ADRs'"
                     )
 
 
@@ -519,7 +592,8 @@ def _validate_living_specs(root: Path, adrs: dict[str, dict[str, Any]], errors: 
                 errors.append(f"{rel}: duplicate Spec ID '{spec_id}'")
             seen_spec_ids.add(spec_id)
 
-        governing_ids = sorted(set(re.findall(r"ADR-\d{4}", meta.get("Governing ADRs", ""))))
+        gov_raw = meta.get("Governing ADRs", "")
+        governing_ids = sorted(set(re.findall(r"ADR-\d{4}", gov_raw)))
         for gid in governing_ids:
             if gid not in adrs:
                 errors.append(f"{rel}: Governing ADRs references unknown '{gid}'")
@@ -527,6 +601,26 @@ def _validate_living_specs(root: Path, adrs: dict[str, dict[str, Any]], errors: 
                 errors.append(
                     f"{rel}: Governing ADRs cannot cite {adrs[gid]['status']} '{gid}'"
                 )
+
+        # Verify each Governing ADRs link points to the exact ADR named in its label.
+        root_res = root.resolve()
+        for m in re.finditer(r"\[([^\]]+)\]\(([^)]+)\)", gov_raw):
+            label = m.group(1)
+            raw_target = m.group(2).strip().split()[0].split("#", 1)[0]
+            label_ids = re.findall(r"ADR-\d{4}", label)
+            if not label_ids or not raw_target:
+                continue
+            dest = (spec_path.parent / raw_target).resolve()
+            try:
+                dest_rel = dest.relative_to(root_res).as_posix()
+            except ValueError:
+                dest_rel = raw_target
+            for lid in label_ids:
+                if lid in adrs and dest_rel != adrs[lid]["path"]:
+                    errors.append(
+                        f"{rel}: Governing ADR link [{label}]({raw_target}) resolves to '{dest_rel}', "
+                        f"expected '{adrs[lid]['path']}'"
+                    )
 
         # Bidirectional symmetry: adr.id in spec.governing_adrs <=> (active and rel in adr.affects)
         for adr_id, adr in sorted(adrs.items()):
@@ -592,39 +686,46 @@ def _validate_links(root: Path, errors: list[str]) -> None:
             anchor_cache[path] = collect_anchors(path.read_text(encoding="utf-8"))
         return anchor_cache[path]
 
+    def _check_target(src: Path, rel_src: str, line_no: int, raw_target: str) -> None:
+        raw_target = raw_target.strip()
+        if not raw_target or raw_target.startswith(("http://", "https://", "mailto:", "tel:")):
+            return
+        if raw_target.startswith("<") and raw_target.endswith(">"):
+            raw_target = raw_target[1:-1]
+        target = raw_target.split()[0]
+        if "#" in target:
+            path_part, frag = target.split("#", 1)
+        else:
+            path_part, frag = target, ""
+
+        if path_part == "":
+            dest = src
+        else:
+            dest = (src.parent / path_part).resolve()
+            try:
+                dest.relative_to(root.resolve())
+            except ValueError:
+                errors.append(f"{rel_src}:{line_no}: link escapes repository root: '{target}'")
+                return
+            if not dest.exists():
+                errors.append(f"{rel_src}:{line_no}: broken relative link: '{target}'")
+                return
+
+        if frag and dest.is_file() and dest.suffix == ".md":
+            anchors = get_anchors(dest)
+            if frag not in anchors:
+                errors.append(f"{rel_src}:{line_no}: broken anchor '#{frag}' in link '{target}'")
+
     for src in files_to_check:
         rel_src = src.relative_to(root).as_posix()
         text = src.read_text(encoding="utf-8")
         for line_no, line in _iter_non_fenced_lines(text):
+            m_def = REF_DEF_RE.match(line)
+            if m_def:
+                _check_target(src, rel_src, line_no, m_def.group(2))
+                continue
             for m in LINK_RE.finditer(line):
-                raw_target = m.group(1).strip()
-                if not raw_target or raw_target.startswith(("http://", "https://", "mailto:", "tel:")):
-                    continue
-                if raw_target.startswith("<") and raw_target.endswith(">"):
-                    raw_target = raw_target[1:-1]
-                target = raw_target.split()[0]
-                if "#" in target:
-                    path_part, frag = target.split("#", 1)
-                else:
-                    path_part, frag = target, ""
-
-                if path_part == "":
-                    dest = src
-                else:
-                    dest = (src.parent / path_part).resolve()
-                    try:
-                        dest.relative_to(root.resolve())
-                    except ValueError:
-                        errors.append(f"{rel_src}:{line_no}: link escapes repository root: '{target}'")
-                        continue
-                    if not dest.exists():
-                        errors.append(f"{rel_src}:{line_no}: broken relative link: '{target}'")
-                        continue
-
-                if frag and dest.is_file() and dest.suffix == ".md":
-                    anchors = get_anchors(dest)
-                    if frag not in anchors:
-                        errors.append(f"{rel_src}:{line_no}: broken anchor '#{frag}' in link '{target}'")
+                _check_target(src, rel_src, line_no, m.group(1))
 
 
 def validate_repo(root: Path) -> list[str]:

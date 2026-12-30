@@ -324,6 +324,181 @@ E.
             self.assertIn("must be contiguous", errs)
             self.assertIn("broken anchor '#does-not-exist'", errs)
 
+    def test_template_proposed_and_hidden_superseded_banner(self) -> None:
+        template = (Path(__file__).resolve().parent.parent / "docs/adr/TEMPLATE.md").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_valid_repo(root)
+            filled = (
+                template.replace("ADR-NNNN", "ADR-0001")
+                .replace("YYYY-MM-DD", "2026-12-30")
+                .replace("  - docs/path/to/living-spec.md", "\n".join(f"  - {p}" for p in LIVING_SPECS))
+            )
+            _write(root, "docs/adr/0001-initial.md", filled)
+            self.assertEqual(validate_repo(root), [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_valid_repo(root)
+            _write(
+                root,
+                "docs/adr/0001-initial.md",
+                """---
+id: ADR-0001
+title: Initial
+status: superseded
+date: 2026-12-30
+supersedes: []
+superseded_by: ADR-0002
+affects:
+  - .ael/system.k
+---
+
+# ADR-0001: Initial
+
+<!--
+> [!WARNING] SUPERSEDED by ADR-0002 — Do not implement from this record.
+-->
+
+## Status
+Superseded.
+## Context
+C.
+## Decision
+D.
+## Consequences
+E.
+""",
+            )
+            _write(
+                root,
+                "docs/adr/0002-next.md",
+                """---
+id: ADR-0002
+title: Next
+status: accepted
+date: 2026-12-30
+supersedes: [ADR-0001]
+superseded_by: null
+affects:
+  - .ael/system.k
+  - docs/protocol/synapse.md
+  - docs/architecture/authorization.md
+  - docs/architecture/onboarding-discovery.md
+  - docs/design/soma-clients.md
+---
+
+# ADR-0002: Next
+
+## Status
+Accepted.
+## Context
+C.
+## Decision
+D.
+## Consequences
+E.
+""",
+            )
+            _write(root, ".ael/system.k", "# cites ADR-0002\n")
+            _write(
+                root,
+                "docs/adr/README.md",
+                "# ADRs\n\n## Active ADRs\n\n- [ADR-0002](0002-next.md)\n\n"
+                "## Superseded / Deprecated ADRs\n\n- [ADR-0001](0001-initial.md) (superseded by ADR-0002)\n",
+            )
+            for rel in LIVING_SPECS:
+                p = root / rel
+                p.write_text(
+                    p.read_text(encoding="utf-8")
+                    .replace("ADR-0001", "ADR-0002")
+                    .replace("0001-initial.md", "0002-next.md"),
+                    encoding="utf-8",
+                )
+            errs = "\n".join(validate_repo(root))
+            self.assertIn("must carry top-of-body banner", errs)
+
+    def test_governing_link_destination_and_index_link_normalization(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_valid_repo(root)
+            _write(
+                root,
+                "docs/adr/0002-next.md",
+                (root / "docs/adr/0001-initial.md").read_text(encoding="utf-8")
+                .replace("ADR-0001", "ADR-0002")
+                .replace("supersedes: []", "supersedes: [ADR-0001]"),
+            )
+            p1 = root / "docs/adr/0001-initial.md"
+            p1.write_text(
+                p1.read_text(encoding="utf-8")
+                .replace("status: accepted", "status: superseded")
+                .replace("superseded_by: null", "superseded_by: ADR-0002")
+                .replace(
+                    "## Status",
+                    "> [!WARNING] SUPERSEDED by ADR-0002 — Do not implement from this record.\n\n## Status",
+                ),
+                encoding="utf-8",
+            )
+            _write(root, ".ael/system.k", "# cites ADR-0002\n")
+            _write(
+                root,
+                "docs/adr/README.md",
+                "# ADRs\n\n## Active ADRs\n\n- [ADR-0001](./0001-initial.md)\n- [ADR-0002](0002-next.md)\n\n"
+                "## Superseded / Deprecated ADRs\n\n- [ADR-0001](0001-initial.md) (superseded by ADR-0002)\n",
+            )
+            for rel in LIVING_SPECS:
+                p = root / rel
+                text = p.read_text(encoding="utf-8").replace("ADR-0001", "ADR-0002")
+                if rel != LIVING_SPECS[0]:
+                    text = text.replace("0001-initial.md", "0002-next.md")
+                p.write_text(text, encoding="utf-8")
+            errs = "\n".join(validate_repo(root))
+            self.assertIn("resolves to 'docs/adr/0001-initial.md', expected 'docs/adr/0002-next.md'", errs)
+            self.assertIn("superseded ADR-0001 must not appear under '## Active ADRs'", errs)
+
+    def test_readme_plain_text_not_counted_as_link(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_valid_repo(root)
+            _write(
+                root,
+                "docs/adr/README.md",
+                "# ADRs\n\n## Active ADRs\n\n- ADR-0001 (0001-initial.md)\n\n"
+                "## Superseded / Deprecated ADRs\n\nNone.\n",
+            )
+            errs = "\n".join(validate_repo(root))
+            self.assertIn("must be linked once under '## Active ADRs' (found 0)", errs)
+
+    def test_malformed_yaml_null_list_and_list_status(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_valid_repo(root)
+            p = root / "docs/adr/0001-initial.md"
+            p.write_text(
+                p.read_text(encoding="utf-8")
+                .replace("title: Initial Decision", "title: Storage: XDG")
+                .replace("supersedes: []", "supersedes:")
+                .replace("status: accepted", "status: [accepted]"),
+                encoding="utf-8",
+            )
+            errs = "\n".join(validate_repo(root))
+            self.assertIn("mapping values are not allowed", errs)
+            self.assertIn("supersedes must be a list", errs)
+            self.assertIn("invalid status", errs)
+
+    def test_broken_reference_link_definition(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_valid_repo(root)
+            _write(
+                root,
+                "README.md",
+                "# Repo\n\nSee [ADRs](docs/adr/README.md) and [Broken][ref].\n\n[ref]: DESIGN.md#missing\n",
+            )
+            errs = "\n".join(validate_repo(root))
+            self.assertIn("broken anchor '#missing'", errs)
+
 
 if __name__ == "__main__":
     unittest.main()
