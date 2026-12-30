@@ -9,7 +9,7 @@ use std::io::{Read, Seek, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{Mode, OFlags, openat};
+use rustix::fs::{AtFlags, Mode, OFlags, linkat, openat, statat, unlinkat};
 use serde::{Deserialize, Serialize};
 use synapse::engram::{
     DocComment, DocFolder, DocRecord, DocRevisionEntry, DocScopeQuery, DocSearchHit, DocSummary,
@@ -76,6 +76,148 @@ fn remove_confined_mount_file_if_unchanged(
     }
     rustix::fs::unlinkat(&cur_dir, leaf, rustix::fs::AtFlags::empty())
         .map_err(|e| StoreError::new(ErrorCode::Internal, format!("unlink failed: {e}")))
+}
+
+/// Returns `true` when `rel_str` uses a supported mounted-document extension (`.md`, case-insensitive).
+fn is_supported_mounted_doc_path(rel_str: &str) -> bool {
+    Path::new(rel_str)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+}
+
+/// Walks parent directory segments of `relative_path` inside `root` without following symlinks,
+/// returning the confined parent directory descriptor and the leaf file name.
+fn open_confined_mount_parent<'a>(
+    root: &Path,
+    relative_path: &'a RelativeDocPath,
+    create_parents: bool,
+) -> Result<(rustix::fd::OwnedFd, &'a str), StoreError> {
+    let root_fd = rustix::fs::open(
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        StoreError::new(
+            ErrorCode::NotFound,
+            format!("mount root unavailable or symlink: {e}"),
+        )
+    })?;
+
+    let segments: Vec<&str> = relative_path.as_str().split('/').collect();
+    if segments.is_empty() {
+        return Err(StoreError::new(ErrorCode::Malformed, "empty relative path"));
+    }
+
+    let mut cur_dir = root_fd;
+    for dir_seg in &segments[..segments.len() - 1] {
+        if *dir_seg == "." || *dir_seg == ".." || dir_seg.is_empty() {
+            return Err(StoreError::new(
+                ErrorCode::Malformed,
+                "invalid path segment",
+            ));
+        }
+        let opened = openat(
+            &cur_dir,
+            *dir_seg,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        );
+        cur_dir = match opened {
+            Ok(fd) => fd,
+            Err(e) if create_parents && e == rustix::io::Errno::NOENT => {
+                rustix::fs::mkdirat(&cur_dir, *dir_seg, Mode::from_raw_mode(0o700)).map_err(
+                    |me| {
+                        StoreError::new(
+                            ErrorCode::Internal,
+                            format!("failed to create directory segment: {me}"),
+                        )
+                    },
+                )?;
+                openat(
+                    &cur_dir,
+                    *dir_seg,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|oe| {
+                    StoreError::new(
+                        ErrorCode::NotFound,
+                        format!("directory segment escaped or symlink: {oe}"),
+                    )
+                })?
+            }
+            Err(e) => {
+                return Err(StoreError::new(
+                    ErrorCode::NotFound,
+                    format!("path segment missing or symlink rejected: {e}"),
+                ));
+            }
+        };
+    }
+
+    Ok((cur_dir, segments[segments.len() - 1]))
+}
+
+/// Stages a complete file in the confined parent directory and publishes it atomically
+/// via `linkat` without replacing any existing file. Cleans up the temp file on every exit path.
+fn stage_and_link_new_mount_file(
+    root: &Path,
+    relative_path: &RelativeDocPath,
+    bytes: &[u8],
+) -> Result<(u64, u64), StoreError> {
+    let (cur_dir, leaf) = open_confined_mount_parent(root, relative_path, true)?;
+    if statat(&cur_dir, leaf, AtFlags::SYMLINK_NOFOLLOW).is_ok() {
+        return Err(StoreError::new(
+            ErrorCode::RevisionConflict,
+            "document already exists on disk",
+        ));
+    }
+
+    let tmp_name = format!(".engram-tmp-{}", Uuid::now_v7());
+    let tmp_fd = openat(
+        &cur_dir,
+        &tmp_name,
+        OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(|e| StoreError::new(ErrorCode::Internal, format!("stage temp file failed: {e}")))?;
+
+    let mut tmp_file = File::from(tmp_fd);
+    let write_res = tmp_file.write_all(bytes).and_then(|()| tmp_file.sync_all());
+    if let Err(e) = write_res {
+        let _ = unlinkat(&cur_dir, &tmp_name, AtFlags::empty());
+        return Err(StoreError::new(ErrorCode::Internal, e.to_string()));
+    }
+    let meta = match tmp_file.metadata() {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = unlinkat(&cur_dir, &tmp_name, AtFlags::empty());
+            return Err(StoreError::new(
+                ErrorCode::Internal,
+                format!("stat failed: {e}"),
+            ));
+        }
+    };
+    let created_inode = (meta.dev(), meta.ino());
+    drop(tmp_file);
+
+    let link_res = linkat(&cur_dir, &tmp_name, &cur_dir, leaf, AtFlags::empty());
+    let _ = unlinkat(&cur_dir, &tmp_name, AtFlags::empty());
+    if let Err(e) = link_res {
+        if e == rustix::io::Errno::EXIST {
+            return Err(StoreError::new(
+                ErrorCode::RevisionConflict,
+                "document already exists on disk",
+            ));
+        }
+        return Err(StoreError::new(
+            ErrorCode::Internal,
+            format!("publish staged document failed: {e}"),
+        ));
+    }
+    let _ = rustix::fs::fsync(&cur_dir);
+    Ok(created_inode)
 }
 
 /// Namespace UUID for deterministic `mounted_dir` document IDs (`UUIDv5`).
@@ -456,10 +598,7 @@ impl DocStore {
         walk_dir_no_symlinks(root, "", &mut rel_paths);
         let mut out = Vec::new();
         for rel_str in rel_paths {
-            if !Path::new(&rel_str)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
-            {
+            if !is_supported_mounted_doc_path(&rel_str) {
                 continue;
             }
             if let Some(pfx) = prefix
@@ -495,8 +634,15 @@ impl DocStore {
                 Err(e) if target_doc_id.is_some() => return Err(e),
                 Err(_) => continue,
             };
-            let rev = match sidecar.revisions.last() {
-                Some(last) if last.entry.content_sha256 == sha => last.entry.revision,
+            let (rev, title, front_matter, updated_at, updated_by) = match sidecar.revisions.last()
+            {
+                Some(last) if last.entry.content_sha256 == sha => (
+                    last.entry.revision,
+                    last.title.clone(),
+                    last.front_matter.clone(),
+                    last.entry.updated_at.clone(),
+                    last.entry.updated_by.clone(),
+                ),
                 Some(last) => {
                     let next_rev = last.entry.revision.saturating_add(1);
                     sidecar.revisions.push(StoredDocRevision {
@@ -512,7 +658,13 @@ impl DocStore {
                         front_matter: BTreeMap::new(),
                     });
                     match self.save_sidecar(doc_id, &sidecar) {
-                        Ok(()) => next_rev,
+                        Ok(()) => (
+                            next_rev,
+                            title,
+                            BTreeMap::new(),
+                            updated_at,
+                            "mount".to_owned(),
+                        ),
                         Err(e) if target_doc_id.is_some() => return Err(e),
                         Err(_) => continue,
                     }
@@ -531,7 +683,7 @@ impl DocStore {
                         front_matter: BTreeMap::new(),
                     });
                     match self.save_sidecar(doc_id, &sidecar) {
-                        Ok(()) => 1,
+                        Ok(()) => (1, title, BTreeMap::new(), updated_at, "mount".to_owned()),
                         Err(e) if target_doc_id.is_some() => return Err(e),
                         Err(_) => continue,
                     }
@@ -547,11 +699,11 @@ impl DocStore {
                     },
                     title,
                     markdown_body: body,
-                    front_matter: BTreeMap::new(),
+                    front_matter,
                     revision: rev,
                     content_sha256: sha,
                     updated_at,
-                    updated_by: "mount".to_owned(),
+                    updated_by,
                 },
             ));
         }
@@ -940,29 +1092,17 @@ impl DocStore {
                         "mounted directory is read-only",
                     ));
                 }
+                if !is_supported_mounted_doc_path(relative_path.as_str()) {
+                    return Err(StoreError::new(
+                        ErrorCode::Malformed,
+                        "mounted document path must end with .md",
+                    ));
+                }
                 let doc_id = mounted_doc_id(mount_id, relative_path);
                 let prev_sidecar = self.snapshot_sidecar(doc_id)?;
                 let mut sidecar = self.load_sidecar_strict(doc_id)?;
-                let mut f =
-                    open_confined_mount_path_inner(root, relative_path, false, true, true, true)?;
-                let meta = f.metadata().map_err(|e| {
-                    StoreError::new(ErrorCode::Internal, format!("stat failed: {e}"))
-                })?;
-                let created_inode = (meta.dev(), meta.ino());
-                if let Err(e) = f
-                    .set_len(0)
-                    .and_then(|()| f.write_all(markdown_body.as_bytes()))
-                    .and_then(|()| f.sync_all())
-                {
-                    let _ = remove_confined_mount_file_if_unchanged(
-                        root,
-                        relative_path,
-                        created_inode.0,
-                        created_inode.1,
-                        &sha,
-                    );
-                    return Err(StoreError::new(ErrorCode::Internal, e.to_string()));
-                }
+                let created_inode =
+                    stage_and_link_new_mount_file(root, relative_path, markdown_body.as_bytes())?;
                 let next_rev = sidecar
                     .revisions
                     .last()
