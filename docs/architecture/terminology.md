@@ -68,7 +68,7 @@ acronym = true
 # Managed authz & audit metadata (synthesized safely for minimal mounted files)
 status = "active"
 classification = "internal"
-audience = { mode = "vault_default" }
+audience = { kind = "vault_default" }
 integrity_tier = "t1_verified_human"
 revision = 1
 recorded_at = "2026-12-30T16:00:00Z"
@@ -92,7 +92,7 @@ Extended context, runbook links, or historical background in standard Markdown.
 | `acronym` | OPTIONAL; `bool` | Explicit hint; auto-inferred as `true` for all-uppercase `2..=10` ASCII letters. |
 | `id` | `TermId` (UUIDv4/v7 or `UUIDv5` for mounted files) | Stable identifier across edits. |
 | `vault_id` | `VaultId` | Owning Vault identifier. |
-| `status` | `active` \| `candidate` \| `superseded` \| `forgotten` | Only `active` entries are eligible for `admit_record` and auto-priming. |
+| `status` | `active` \| `candidate` \| `superseded` \| `forgotten` | Only `active` entries are eligible for standard `admit_record`, `lookup_term`, and auto-priming. `candidate` entries are visible solely through the review-only path in Section 3.1. |
 | `classification` | `public` \| `internal` \| `confidential` \| `restricted` | Checked against effective `max_classification`. |
 | `audience` | `RecordAudience` | `vault_default` or explicit principal subset. |
 | `integrity_tier` | `IntegrityTier` | Source trust stamped at write time (`t0_operator` .. `t4_untrusted_external`). |
@@ -126,6 +126,13 @@ Implementations MUST reject empty normalized keys, keys containing control/NUL b
    - Require `status == active` and `channel_viewers ⊆ audience` (empty/unknown viewers admit only `classification == public`).
    - Require `classification <= effective_max_classification` and live recursive `read` on every `source_refs` entry (depth `<= 8`).
    - Return indistinguishable `effective: None` / `ErrorCode::NotFound` for both absent and unadmitted terms.
+
+**Review-only candidate admission (`admit_candidate_for_review`):** Standard `admit_record` accepts **only** `status == active`. Solely when `list_terminology` is called with `include_candidates: true`, `engramd` evaluates `admit_candidate_for_review` for `status == candidate` records on each Vault:
+
+- The caller MUST be an authenticated `Person` (`PrincipalKind::Human`) holding `VaultPerm::Read` **and** at least one of `{ VaultPerm::Write, VaultPerm::Admin }` on that Vault (after `intersect_vault_scope`).
+- All remaining `admit_record` checks MUST still pass: `channel_viewers ⊆ audience` (empty/unknown viewers admit only `classification == public`), `classification <= effective_max_classification`, and live recursive `read` on every `source_refs` entry (depth `<= 8`).
+- `status == candidate` entries remain strictly **excluded** from `lookup_term`, `list_terminology { include_candidates: false }`, `shadowed` summaries, conflict diagnostics for active keys, and passive `<terminology>` auto-priming.
+- Non-human callers or callers lacking `{Write | Admin}` passing `include_candidates: true` receive **zero** candidate entries (no existence oracle).
 
 ### 3.2 Precedence Lattice (`INV-TERM-03`)
 
@@ -224,11 +231,15 @@ During `Prime`, `engramd` scans `PrimeRequest.event.text` (`<= 20,000` chars) ag
 
 ### 5.2 Proposed `EngramRequest` / `EngramResponse` Methods
 
-All methods are carried inside `ScopedRequest { id, assertion, body }` (or plain `Request` for standalone local-owner `engramd` connections). Both authenticated `Person` principals (proxied via `somad`'s gateway) and `Bot` actors (within OBO `ScopeAssertion`) MUST be admitted on active terminology RPCs; passive `<terminology>` auto-priming remains inside `Prime` (`Bot` actors holding `{read, prime}`).
+Every terminology RPC (`lookup_term`, `list_terminology`, `upsert_term`) MUST be sent inside `EngramClientFrame::ScopedRequest { id, assertion, body }` carrying a verified Ed25519-signed `ScopeAssertion` (`TTL <= 60s`). Unscoped `EngramClientFrame::Request` frames (which carry only `{ id, body }` and dispatch against `base_scope` without calling `intersect_vault_scope`) MUST fail closed with `ErrorCode::Forbidden` (`"terminology RPCs require ScopedRequest with verified ScopeAssertion"`).
+
+Both authenticated `Person` principals (proxied via `somad`'s gateway) and `Bot` actors (within OBO `ScopeAssertion`) MUST be admitted on active terminology RPCs; passive `<terminology>` auto-priming remains inside `Prime` (`Bot` actors holding `{read, prime}`).
+
+`EngramResponse` uses `#[serde(tag = "result", rename_all = "snake_case")]`.
 
 #### `lookup_term`
 
-Resolves a single term or alias across all admitted Vaults using Section 3 precedence.
+Resolves a single term or alias across all admitted `active` entries using Section 3 precedence. `status == candidate` entries MUST NOT be returned.
 
 ```json
 {
@@ -239,23 +250,30 @@ Resolves a single term or alias across all admitted Vaults using Section 3 prece
 }
 ```
 
-Response `term_lookup`:
+Response (`EngramResponse::TermLookup`):
 
 ```json
 {
+  "result": "term_lookup",
   "effective": {
     "id": "01950000-0000-7000-8000-00000000a001",
     "term": "P0",
     "aliases": ["Sev-0", "Priority Zero"],
     "definition": "Critical production outage requiring immediate incident response.",
     "provenance": {
+      "vault_id": "01950000-0000-7000-8000-000000000020",
       "vault_slug": "org-acme",
       "vault_kind": "shared_mind",
       "glossary_tier": "circle_org",
+      "glossary_priority": 100,
       "matched_on": "term",
       "matched_surface": "P0",
+      "location": "terminology/01950000-0000-7000-8000-00000000a001.md",
       "classification": "internal",
-      "revision": 1
+      "effective_perms": ["read", "prime"],
+      "revision": 1,
+      "updated_at": "2026-12-30T16:00:00Z",
+      "updated_by": "principal:dana"
     }
   },
   "shadowed": []
@@ -279,7 +297,41 @@ Lists admitted terminology entries with optional Vault, tier, workspace, and sea
 }
 ```
 
-`include_candidates: true` MUST return `status = "candidate"` entries **only** for Vaults where the caller is an authenticated `Person` holding `VaultPerm::Write` or `VaultPerm::Admin`.
+`include_candidates: true` evaluates `admit_candidate_for_review` (Section 3.1) and returns `status == candidate` entries **only** for Vaults where the caller is an authenticated `Person` holding `VaultPerm::Read` plus `VaultPerm::Write` or `VaultPerm::Admin`, while keeping all audience, classification, and live `source_refs` checks intact.
+
+Response (`EngramResponse::TerminologyList`):
+
+```json
+{
+  "result": "terminology_list",
+  "items": [
+    {
+      "id": "01950000-0000-7000-8000-00000000a001",
+      "term": "P0",
+      "aliases": ["Sev-0", "Priority Zero"],
+      "definition": "Critical production outage requiring immediate incident response.",
+      "status": "active",
+      "provenance": {
+        "vault_id": "01950000-0000-7000-8000-000000000020",
+        "vault_slug": "org-acme",
+        "vault_kind": "shared_mind",
+        "glossary_tier": "circle_org",
+        "glossary_priority": 100,
+        "matched_on": "term",
+        "matched_surface": "P0",
+        "location": "terminology/01950000-0000-7000-8000-00000000a001.md",
+        "classification": "internal",
+        "effective_perms": ["read", "prime"],
+        "revision": 1,
+        "updated_at": "2026-12-30T16:00:00Z",
+        "updated_by": "principal:dana"
+      }
+    }
+  ],
+  "conflicts": [],
+  "next_cursor": null
+}
+```
 
 #### `upsert_term`
 
@@ -304,6 +356,28 @@ Creates or updates a terminology entry with `CommandId` (UUIDv4/v7) idempotency 
 }
 ```
 
+Response (`EngramResponse::TermUpserted`):
+
+```json
+{
+  "result": "term_upserted",
+  "record": {
+    "id": "01950000-0000-7000-8000-00000000a001",
+    "vault_id": "01950000-0000-7000-8000-000000000020",
+    "term": "P0",
+    "aliases": ["Sev-0"],
+    "definition": "Critical production outage requiring immediate incident response.",
+    "status": "active",
+    "revision": 1,
+    "updated_at": "2026-12-30T16:00:00Z",
+    "updated_by": "principal:dana"
+  },
+  "status": "active"
+}
+```
+
+`status` reports whether the write landed as `"active"` or was quarantined as `"candidate"` (Section 5.4); `record.revision` carries the saved revision for subsequent `base_revision` checks.
+
 ### 5.3 Events & Stateless `somad` Gateway
 
 - Mutations emit `EngramEvent::TerminologyUpdated` and `EngramEvent::TerminologyDeleted` delta notifications scoped by the same pre-emission visibility predicate.
@@ -318,7 +392,7 @@ Because terminology entries auto-inject into early-turn prompts for every viewer
    - `integrity_tier < T2Agent` (including `T3ToolOrDoc` and `T4UntrustedExternal`, **even in `mode = "personal"`**);
    - target Vault audience widens beyond turn `conf_audience`;
    - `write_policy == require_approval` or `publish_gate == "pull_request_and_approval"`.
-3. **Unapproved `T4UntrustedExternal` bot writes:** On `mounted_dir` Vaults, MUST fail closed with `ErrorCode::Forbidden` so untrusted text never writes into user or Git directories. On managed `workspace_docs` / `shared_mind` Vaults, implementations MAY persist a quarantined `status = "candidate"` entry that remains invisible to `admit_record` and auto-priming until a human approver promotes it.
+3. **Unapproved `T4UntrustedExternal` bot writes:** On `mounted_dir` Vaults, MUST fail closed with `ErrorCode::Forbidden` so untrusted text never writes into user or Git directories. On managed `workspace_docs` / `shared_mind` Vaults, implementations MAY persist a quarantined `status = "candidate"` entry that remains invisible to standard `admit_record`, `lookup_term`, and auto-priming (and visible only through `admit_candidate_for_review` in Section 3.1 when an authorized `Person` calls `list_terminology { include_candidates: true }`) until a human approver promotes it.
 
 ---
 
@@ -351,7 +425,7 @@ Future implementation PRs across `crates/synapse`, `crates/engram`, `crates/soma
 | Invariant | Required Test Coverage | Target Crate(s) |
 | --- | --- | --- |
 | `INV-TERM-01` | `engram_terminology` / `engram_terminology_gateway` capability gating (`UnsupportedCapability`), `somad` gateway proxying for both `Person` and `Bot`, `EngramUnavailable` degradation, and zero `engram-client` deps in clients | `crates/synapse`, `crates/somad`, `apps/desktop`, `apps/tui` |
-| `INV-TERM-02` | Pre-resolution `admit_record` test suite proving confidential Work terms neither leak nor shadow in Family/Contractor sessions and return indistinguishable `NotFound` | `crates/engram` |
+| `INV-TERM-02` | Pre-resolution `admit_record` test suite proving confidential Work terms neither leak nor shadow in Family/Contractor sessions and return indistinguishable `NotFound`; unscoped `EngramClientFrame::Request` fails closed with `ErrorCode::Forbidden`; `admit_candidate_for_review` permits authorized `Person` review via `list_terminology { include_candidates: true }` while preserving audience/classification/`source_refs` checks and excluding `candidate` from `lookup_term`, `include_candidates: false`, and auto-priming | `crates/engram` |
 | `INV-TERM-03` | Deterministic precedence tests across `workspace`, `circle_org`, `family`, and `personal` tiers, intra-tier `glossary_priority`, `Term` vs. `Alias` tie-breakers, and `TermProvenance` accuracy | `crates/engram` |
 | `INV-TERM-04` | `ENGRIDX1` rebuild on stale schema version, Unicode word-boundary phrase matching, short-acronym stopword exact-case rule (`"IT"` vs. `"it"`), `PrimeBudget.terminology` cap, XML escaping, and `150ms` deadline degradation | `crates/engram`, `crates/synapse` |
 | `INV-TERM-05` | `evaluate_terminology_write_gate` tests covering `T4UntrustedExternal` refusal on `mounted_dir`, optional `candidate` quarantine on managed Vaults, `PeerTainted` refusal, secret-scanner refusal, and `ApprovalAttestation` enforcement | `crates/engram`, `crates/somad` |
