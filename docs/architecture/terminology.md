@@ -239,27 +239,42 @@ Both authenticated `Person` principals (proxied via `somad`'s gateway) and `Bot`
 
 #### `lookup_term`
 
-Resolves a single term or alias across all admitted `active` entries using Section 3 precedence. `status == candidate` entries MUST NOT be returned.
+Resolves a single term or alias across all admitted `active` entries using Section 3 precedence, **or** fetches a single exact `(vault_id, term_id)` entry (including a shadowed row) when both `vault_id` and `term_id` are provided. `status == candidate` entries remain excluded from normal resolution and may be fetched for edit/review only when `include_candidate: true` is set by an authenticated `Person` passing `admit_candidate_for_review` (Section 3.1).
 
 ```json
 {
   "method": "lookup_term",
   "term": "P0",
   "workspace_id": "01950000-0000-7000-8000-000000000010",
-  "include_shadowed": true
+  "vault_id": null,
+  "term_id": null,
+  "include_shadowed": true,
+  "include_candidate": false
 }
 ```
 
-Response (`EngramResponse::TermLookup`):
+Response (`EngramResponse::TermLookup`) returns the full editable `TermRecord` in `effective` (all fields needed to display examples/notes and reconstruct the edit form without relying on `doc_get`):
 
 ```json
 {
   "result": "term_lookup",
   "effective": {
     "id": "01950000-0000-7000-8000-00000000a001",
+    "vault_id": "01950000-0000-7000-8000-000000000020",
     "term": "P0",
     "aliases": ["Sev-0", "Priority Zero"],
     "definition": "Critical production outage requiring immediate incident response.",
+    "markdown_body": "Extended context, runbook links, or historical background in standard Markdown.",
+    "examples": ["Escalate checkout 500s as a P0."],
+    "see_also": ["sev-1", "incident commander"],
+    "case_sensitive": false,
+    "acronym": true,
+    "status": "active",
+    "classification": "internal",
+    "audience": { "kind": "vault_default" },
+    "revision": 1,
+    "updated_at": "2026-12-30T16:00:00Z",
+    "updated_by": "principal:dana",
     "provenance": {
       "vault_id": "01950000-0000-7000-8000-000000000020",
       "vault_slug": "org-acme",
@@ -337,6 +352,8 @@ Response (`EngramResponse::TerminologyList`):
 
 Creates or updates a terminology entry with `CommandId` (UUIDv4/v7) idempotency and optimistic `base_revision` locking.
 
+**Preservation of unchanged fields on update (`term_id != null`):** Any optional field omitted or passed as `null` (`aliases`, `markdown_body`, `examples`, `see_also`, `case_sensitive`, `acronym`, `classification`, `audience`) MUST preserve the entry's existing stored value. To clear an optional collection or body explicitly, callers pass an empty value (`""` for `markdown_body`, `[]` for `aliases` / `examples` / `see_also`).
+
 ```json
 {
   "method": "upsert_term",
@@ -351,6 +368,7 @@ Creates or updates a terminology entry with `CommandId` (UUIDv4/v7) idempotency 
   "examples": ["Escalate checkout 500s as a P0."],
   "see_also": ["sev-1"],
   "case_sensitive": false,
+  "acronym": true,
   "classification": "internal",
   "audience": null
 }
@@ -367,7 +385,14 @@ Response (`EngramResponse::TermUpserted`):
     "term": "P0",
     "aliases": ["Sev-0"],
     "definition": "Critical production outage requiring immediate incident response.",
+    "markdown_body": null,
+    "examples": ["Escalate checkout 500s as a P0."],
+    "see_also": ["sev-1"],
+    "case_sensitive": false,
+    "acronym": true,
     "status": "active",
+    "classification": "internal",
+    "audience": { "kind": "vault_default" },
     "revision": 1,
     "updated_at": "2026-12-30T16:00:00Z",
     "updated_by": "principal:dana"
@@ -429,4 +454,4 @@ Future implementation PRs across `crates/synapse`, `crates/engram`, `crates/soma
 | `INV-TERM-03` | Deterministic precedence tests across `workspace`, `circle_org`, `family`, and `personal` tiers, intra-tier `glossary_priority`, `Term` vs. `Alias` tie-breakers, and `TermProvenance` accuracy | `crates/engram` |
 | `INV-TERM-04` | `ENGRIDX1` rebuild on stale schema version, Unicode word-boundary phrase matching, short-acronym stopword exact-case rule (`"IT"` vs. `"it"`), `PrimeBudget.terminology` cap, XML escaping, and `150ms` deadline degradation | `crates/engram`, `crates/synapse` |
 | `INV-TERM-05` | `evaluate_terminology_write_gate` tests covering `T4UntrustedExternal` refusal on `mounted_dir`, optional `candidate` quarantine on managed Vaults, `PeerTainted` refusal, secret-scanner refusal, and `ApprovalAttestation` enforcement | `crates/engram`, `crates/somad` |
-| `INV-TERM-06` | Minimal hand-authored `+++` TOML frontmatter parsing, deterministic `UUIDv5` `TermId`, `O_NOFOLLOW` / `nlink == 1` mount guards, `base_revision` optimistic lock conflict, and intra-Vault collision diagnostics | `crates/engram` |
+| `INV-TERM-06` | Minimal hand-authored `+++` TOML frontmatter parsing, deterministic `UUIDv5` `TermId`, `O_NOFOLLOW` / `nlink == 1` mount guards, `base_revision` optimistic lock conflict, intra-Vault collision diagnostics, and round-trip edit test reopening `P0` (including via exact `(vault_id, term_id)` lookup for a shadowed row), updating only `definition`, and verifying `aliases`, `markdown_body`, `examples`, `see_also`, `case_sensitive`, `acronym`, `classification`, and `audience` survive unchanged | `crates/engram` |
