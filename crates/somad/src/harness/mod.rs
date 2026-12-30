@@ -330,14 +330,20 @@ pub async fn dispatch_harness_turn(
         return Err(HarnessError::Cancelled);
     }
     let timeout = Duration::from_secs(req.profile.timeout_secs.unwrap_or(600));
-    let timeout_cancel = cancel.clone();
-    if let Ok(res) =
-        tokio::time::timeout(timeout, adapter.run_turn(req, sink, mediator, cancel)).await
-    {
-        res
-    } else {
-        timeout_cancel.cancel();
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let timer_flag = Arc::clone(&timed_out);
+    let timer_cancel = cancel.clone();
+    let timer = tokio::spawn(async move {
+        tokio::time::sleep(timeout).await;
+        timer_flag.store(true, Ordering::SeqCst);
+        timer_cancel.cancel();
+    });
+    let result = adapter.run_turn(req, sink, mediator, cancel).await;
+    timer.abort();
+    if timed_out.load(Ordering::SeqCst) {
         Err(HarnessError::Timeout(timeout))
+    } else {
+        result
     }
 }
 

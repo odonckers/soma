@@ -42,19 +42,15 @@ impl HarnessAdapter for CodexAdapter {
                 .bin
                 .clone()
                 .unwrap_or_else(|| PathBuf::from("codex"));
-            let mut args = vec!["exec".to_owned()];
-            if let Some(ref sid) = req.resume_session_id {
-                args.push("resume".to_owned());
-                args.push(sid.clone());
-            }
-            args.extend([
+            let mut args = vec![
+                "exec".to_owned(),
                 "--json".to_owned(),
                 "--color".to_owned(),
                 "never".to_owned(),
                 "--skip-git-repo-check".to_owned(),
                 "-C".to_owned(),
                 req.cwd.to_string_lossy().to_string(),
-            ]);
+            ];
             if let Some(ref model) = req.profile.model {
                 args.push("--model".to_owned());
                 args.push(model.clone());
@@ -75,6 +71,10 @@ impl HarnessAdapter for CodexAdapter {
                 args.push("--approve-for-me".to_owned());
             }
             args.extend(req.profile.extra_args.clone());
+            if let Some(ref sid) = req.resume_session_id {
+                args.push("resume".to_owned());
+                args.push(sid.clone());
+            }
             args.push("-".to_owned());
 
             let prompt = req.prompt.clone();
@@ -123,7 +123,7 @@ pub(crate) async fn run_jsonl_subprocess(
         .stdout
         .take()
         .ok_or_else(|| HarnessError::Protocol("missing child stdout".to_owned()))?;
-    if let Some(stderr) = child.stderr.take() {
+    let stderr_task = child.stderr.take().map(|stderr| {
         let sink_err = sink.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
@@ -132,8 +132,8 @@ pub(crate) async fn run_jsonl_subprocess(
                     emit_log(&sink_err, "stderr", &line).await;
                 }
             }
-        });
-    }
+        })
+    });
 
     let mut reader = BufReader::new(stdout).lines();
     let mut session_id: Option<String> = req.resume_session_id.clone();
@@ -228,6 +228,9 @@ pub(crate) async fn run_jsonl_subprocess(
         }
     }
 
+    if let Some(task) = stderr_task {
+        task.abort();
+    }
     usage.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let _ = sink.send(HarnessEvent::Usage(usage.clone())).await;
 

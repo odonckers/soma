@@ -1269,6 +1269,11 @@ pub fn build_wire_engram_connector(
         || state_dir.join("engram.toml"),
         |p| resolve_path(config_base_dir, p),
     );
+    let mode = config.engram.effective_mode();
+    if mode == crate::config::EngramMode::Disabled {
+        return Ok(None);
+    }
+
     let engram_toml_opt = engram_toml_path
         .exists()
         .then_some(engram_toml_path.as_path());
@@ -1277,6 +1282,16 @@ pub fn build_wire_engram_connector(
     if let Some(ref sock) = config.engram.socket {
         let conn = WireEngramConnector::new(
             resolve_path(config_base_dir, sock),
+            issuer_host_id,
+            signing_key,
+            &config.engram,
+            engram_toml_opt,
+        );
+        return Ok(Some(Arc::new(conn)));
+    }
+    if mode == crate::config::EngramMode::Managed && config.engram.tcp_addr.is_none() {
+        let conn = WireEngramConnector::new(
+            state_dir.join("run/engramd.sock"),
             issuer_host_id,
             signing_key,
             &config.engram,

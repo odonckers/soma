@@ -197,7 +197,7 @@ for line in sys.stdin:
         sid = msg["params"]["sessionId"]
         print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":sid}}), flush=True)
     elif method == "session/prompt":
-        print(json.dumps({"jsonrpc":"2.0","id":99,"method":"session/request_permission","params":{"toolCall":{"title":"write_file","kind":"edit"},"options":[{"optionId":"allow1","name":"Allow","kind":"allow_once"},{"optionId":"deny1","name":"Deny","kind":"reject_once"}]}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"method":"session/request_permission","params":{"toolCall":{"title":"write_file","kind":"edit"},"options":[{"optionId":"allow1","name":"Allow","kind":"allow_once"},{"optionId":"deny1","name":"Deny","kind":"reject_once"}]}}), flush=True)
         resp = json.loads(sys.stdin.readline())
         chosen = resp["result"]["outcome"].get("optionId", "none")
         print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":f"cwd={os.getcwd()} perm={chosen}"}}}}), flush=True)
@@ -338,6 +338,39 @@ print(json.dumps({"type":"result","usage":{"input_tokens":20,"output_tokens":10}
         assert_eq!(out.usage.cost_usd_micros, 5000);
     }
 
+    // Verify Codex resume puts parent flags BEFORE `resume <sid> -`.
+    let codex_prof = HarnessProfileConfig {
+        kind: HarnessKindConfig::Codex,
+        bin: Some(jsonl_shim.clone()),
+        transport: HarnessTransportConfig::StreamJson,
+        ..HarnessProfileConfig::default()
+    };
+    let (tx_cr, _) = mpsc::channel(16);
+    let out_cr = dispatch_harness_turn(
+        adapter_for_profile(&codex_prof).as_ref(),
+        sample_turn_request(
+            work.clone(),
+            codex_prof,
+            "resume check",
+            Some("00000000-0000-4000-8000-000000000000".to_owned()),
+        ),
+        tx_cr,
+        Arc::new(StaticPermissionMediator {
+            effective_tier: BotCapTier::Act,
+            permission_mode: HarnessPermissionMode::Auto,
+        }),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("codex resume succeeds");
+    let color_pos = out_cr.reply_text.find("--color").expect("--color flag");
+    let resume_pos = out_cr.reply_text.find("resume").expect("resume subcommand");
+    assert!(
+        color_pos < resume_pos,
+        "codex parent flags must precede `resume`: {}",
+        out_cr.reply_text
+    );
+
     // Session resume safety: narrowing audience invalidates resume.
     let binding = HarnessSessionBinding {
         adapter_kind: HarnessKind::Codex,
@@ -443,6 +476,67 @@ async fn cancel_terminates_child_and_grandchild_process_group() {
 }
 
 #[tokio::test]
+async fn timeout_terminates_grandchild_and_releases_sink() {
+    let dir = short_temp_dir("s9-t");
+    let pid_file = dir.join("gc.pid");
+    let shim = dir.join("hang.sh");
+    write_executable(
+        &shim,
+        &format!(
+            "#!/bin/sh\nsleep 10 &\necho $! > \"{}\"\nwait\n",
+            pid_file.display()
+        ),
+    );
+    let profile = HarnessProfileConfig {
+        kind: HarnessKindConfig::Codex,
+        bin: Some(shim),
+        transport: HarnessTransportConfig::StreamJson,
+        timeout_secs: Some(1),
+        ..HarnessProfileConfig::default()
+    };
+    let adapter = adapter_for_profile(&profile);
+    let (tx, mut rx) = mpsc::channel(16);
+    let start = Instant::now();
+    let res = dispatch_harness_turn(
+        adapter.as_ref(),
+        sample_turn_request(dir.clone(), profile, "hang", None),
+        tx,
+        Arc::new(StaticPermissionMediator {
+            effective_tier: BotCapTier::Act,
+            permission_mode: HarnessPermissionMode::Auto,
+        }),
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(matches!(res, Err(somad::harness::HarnessError::Timeout(_))));
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "timeout returned promptly"
+    );
+    // Event channel must close promptly (no leaked stderr reader sender).
+    let close_deadline = Instant::now() + Duration::from_millis(200);
+    loop {
+        let rem = close_deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(rem, rx.recv()).await {
+            Ok(None) => break,
+            Ok(Some(_)) => {}
+            Err(_) => panic!("event sink did not close promptly on timeout"),
+        }
+    }
+
+    if let Ok(raw) = fs::read_to_string(&pid_file)
+        && let Ok(gpid) = raw.trim().parse::<i32>()
+    {
+        let alive = StdCommand::new("kill")
+            .args(["-0", &gpid.to_string()])
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(!alive, "grandchild {gpid} must be terminated on timeout");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn worktree_isolation_parallel_runs_and_state_dir_confinement() {
     let dir = short_temp_dir("s9-wt");
     let state_dir = dir.join("state");
@@ -520,11 +614,14 @@ async fn worktree_isolation_parallel_runs_and_state_dir_confinement() {
         "parallel runs must not share a branch"
     );
 
-    // Edit file in w1 so it is retained; leave w2 clean so it is removed.
+    // Edit file in w1 so it is retained even on cancel; leave w2 clean so it is removed.
     fs::write(w1.cwd.join("dirty.txt"), "keep me").expect("dirty w1");
-    let r1 = mgr.release_workspace(w1, false).await;
+    let r1 = mgr.release_workspace(w1, true).await;
     let r2 = mgr.release_workspace(w2, false).await;
-    assert!(!r1.removed, "dirty worktree must be retained");
+    assert!(
+        !r1.removed,
+        "dirty worktree must be retained even on cancel"
+    );
     assert!(r2.removed, "clean worktree must be removed");
     assert!(
         !repo_dir.join("dirty.txt").exists(),
@@ -701,6 +798,69 @@ id = "{bot_id}"
     let resolver = VaultIdResolver::new(host_id, BTreeMap::new(), None);
     let expected_vid = resolver.resolve(&format!("vault:mind-{bot_id}"));
     assert!(engram_toml.contains(&expected_vid.to_string()));
+
+    // 4b. Managed mode without explicit socket builds a connector; Disabled mode with socket returns None.
+    let managed_no_sock_toml = format!(
+        r#"
+schema_version = 1
+mode = "personal"
+
+[host]
+id = "{host_id}"
+name = "local"
+key_file = "host.ed25519"
+listen_unix = "somad.sock"
+
+[engram]
+mode = "managed"
+
+[bots.chief]
+id = "{bot_id}"
+"#
+    );
+    let managed_cfg =
+        validate_and_expand(&parse_config(&managed_no_sock_toml).expect("parse"), None)
+            .expect("validate");
+    let managed_conn =
+        somad::engram_bridge::build_wire_engram_connector(&managed_cfg, &dir, &dir, key.clone())
+            .expect("managed build ok");
+    assert!(
+        managed_conn.is_some(),
+        "managed mode must build default socket connector"
+    );
+
+    let disabled_with_sock_toml = format!(
+        r#"
+schema_version = 1
+mode = "personal"
+
+[host]
+id = "{host_id}"
+name = "local"
+key_file = "host.ed25519"
+listen_unix = "somad.sock"
+
+[engram]
+mode = "disabled"
+socket = "{}"
+
+[bots.chief]
+id = "{bot_id}"
+"#,
+        sock.display()
+    );
+    let disabled_cfg = validate_and_expand(
+        &parse_config(&disabled_with_sock_toml).expect("parse"),
+        None,
+    )
+    .expect("validate");
+    let disabled_conn =
+        somad::engram_bridge::build_wire_engram_connector(&disabled_cfg, &dir, &dir, key.clone())
+            .expect("disabled build ok");
+    assert!(
+        disabled_conn.is_none(),
+        "disabled mode must ignore configured socket"
+    );
 
     // 5. Offline socket degrades cleanly within deadline.
     let wire = WireEngramConnector::new(

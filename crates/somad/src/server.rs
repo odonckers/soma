@@ -1194,13 +1194,25 @@ impl SomadNode {
                 let resp = SomadResponse::Issue { issue };
                 drop(store);
                 if let Some(run) = auto_run {
+                    let cancel = CancellationToken::new();
+                    self.active_runs
+                        .lock()
+                        .await
+                        .insert(run.run_id, cancel.clone());
                     let node = Arc::clone(self);
                     let run_id = run.run_id;
                     let bot_id = run.bot_id;
                     let caller_uuid = ctx.principal_uuid;
                     tokio::spawn(async move {
                         let _ = node
-                            .spawn_and_execute_run(run_id, issue_id, bot_id, caller_uuid, None)
+                            .execute_and_finish_run_inner(
+                                run_id,
+                                issue_id,
+                                bot_id,
+                                caller_uuid,
+                                None,
+                                cancel,
+                            )
                             .await;
                     });
                 }
@@ -1414,9 +1426,6 @@ impl SomadNode {
                 Ok((resp, Vec::new()))
             }
             SomadRequest::CancelRun { command_id, run_id } => {
-                if let Some(cancel) = self.active_runs.lock().await.remove(&run_id) {
-                    cancel.cancel();
-                }
                 let mut store = self.store.write().await;
                 if let Some(cached) = store
                     .check_command(ctx.principal_uuid, command_id, &full_digest)
@@ -1434,6 +1443,11 @@ impl SomadNode {
                 store
                     .record_command(ctx.principal_uuid, command_id, full_digest, resp.clone())
                     .map_err(|_| map_err(ErrorCode::Internal, "command record persist failed"))?;
+                drop(store);
+                // Signal cancellation ONLY after command validation and durable persist succeed.
+                if let Some(cancel) = self.active_runs.lock().await.remove(&run_id) {
+                    cancel.cancel();
+                }
                 Ok((resp, Vec::new()))
             }
             SomadRequest::CreatePeerHandoff {
@@ -1841,15 +1855,21 @@ impl SomadNode {
                     let _ = tx.send(final_approval_state);
                 }
                 if let Some((run, held)) = release_run {
+                    let cancel = CancellationToken::new();
+                    self.active_runs
+                        .lock()
+                        .await
+                        .insert(run.run_id, cancel.clone());
                     let node = Arc::clone(self);
                     tokio::spawn(async move {
                         let _ = node
-                            .spawn_and_execute_run(
+                            .execute_and_finish_run_inner(
                                 run.run_id,
                                 held.issue_id,
                                 held.bot_id,
                                 held.principal,
                                 Some((held.principal, held.command_id, held.request_digest)),
+                                cancel,
                             )
                             .await;
                     });
@@ -2174,6 +2194,26 @@ impl SomadNode {
             .map_or_else(|| "unknown".to_owned(), |b| b.slug.clone());
         let profile = crate::config::resolve_bot_harness_profile(&live_cfg, &bot_slug);
 
+        // Transition `Queued -> Running` durably BEFORE launching any side effects so a
+        // crash/restart takes the failure reconciliation path instead of re-running.
+        {
+            let mut store = self.store.write().await;
+            let Some(marked) = store.mark_run_running(run_id)? else {
+                self.active_runs.lock().await.remove(&run_id);
+                let run = store
+                    .state()
+                    .runs
+                    .get(&run_id)
+                    .cloned()
+                    .ok_or(ErrorCode::NotFound)?;
+                return Ok(run);
+            };
+            let _ = marked;
+            for evt in store.drain_broadcasts() {
+                let _ = self.events_tx.send(evt);
+            }
+        }
+
         // If no external harness is configured, preserve the existing `RunExecutor` seam so
         // deterministic runs behave identically and fast.
         if profile.kind == crate::config::HarnessKindConfig::Deterministic
@@ -2298,8 +2338,9 @@ impl SomadNode {
         let primed = match prime_turn_context(self.engram.as_ref(), prime_input).await {
             Ok(outcome) => outcome,
             Err(sec_err) => {
-                // Hard security/protocol error: fail closed without dispatching the harness.
-                let _ = self.worktrees.release_workspace(ws, true).await;
+                // Hard security/protocol error: fail closed without dispatching the harness,
+                // preserving any prior edits in a reused worktree.
+                let _ = self.worktrees.release_workspace(ws, false).await;
                 self.active_runs.lock().await.remove(&run_id);
                 let mut store = self.store.write().await;
                 let _ = store.append_run_log(
@@ -2461,7 +2502,7 @@ impl SomadNode {
 
         let result =
             dispatch_harness_turn(adapter.as_ref(), req, ev_tx, mediator, cancel.clone()).await;
-        let _ = log_task.await;
+        let _ = tokio::time::timeout(Duration::from_millis(500), log_task).await;
         self.active_runs.lock().await.remove(&run_id);
 
         let (final_state, was_cancelled, reply_text, new_session_id, diag) = match result {
@@ -2743,8 +2784,10 @@ impl SomadNode {
             let origin =
                 EventStore::local_bot_origin(&policy.daemon_name, &bot.slug, bot_id.as_uuid());
             let mut store = self.store.write().await;
-            let _ = store.commit_turn_with_command(
+            let _ = store.commit_turn_with_ids(
                 thread_id,
+                turn_id,
+                item_id,
                 origin,
                 outcome.reply_text.clone(),
                 peer_tainted,
@@ -3597,6 +3640,7 @@ struct NodeApprovalMediator {
 }
 
 impl HarnessPermissionMediator for NodeApprovalMediator {
+    #[allow(clippy::too_many_lines)]
     fn request_permission<'a>(
         &'a self,
         req: PermissionRequest,
@@ -3677,7 +3721,23 @@ impl HarnessPermissionMediator for NodeApprovalMediator {
             let decision = tokio::select! {
                 () = cancel.cancelled() => {
                     self.node.approval_waiters.lock().await.remove(&approval_id);
+                    let mut store = self.node.store.write().await;
+                    let _ = store.expire_approval(approval_id);
+                    for evt in store.drain_broadcasts() {
+                        let _ = self.node.events_tx.send(evt);
+                    }
                     PermissionDecision::Cancelled
+                }
+                () = tokio::time::sleep(Duration::from_secs(300)) => {
+                    self.node.approval_waiters.lock().await.remove(&approval_id);
+                    let mut store = self.node.store.write().await;
+                    let _ = store.expire_approval(approval_id);
+                    for evt in store.drain_broadcasts() {
+                        let _ = self.node.events_tx.send(evt);
+                    }
+                    PermissionDecision::Deny {
+                        reason: "approval expired".to_owned(),
+                    }
                 }
                 res = rx => {
                     match res {

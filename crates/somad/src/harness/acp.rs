@@ -51,7 +51,7 @@ pub async fn run_acp_turn(
         .ok_or_else(|| HarnessError::Protocol("missing child stdout".to_owned()))?;
     let stderr = child.stderr.take();
 
-    if let Some(err_pipe) = stderr {
+    let stderr_task = stderr.map(|err_pipe| {
         let sink_err = sink.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(err_pipe).lines();
@@ -60,8 +60,8 @@ pub async fn run_acp_turn(
                     emit_log(&sink_err, "stderr", &line).await;
                 }
             }
-        });
-    }
+        })
+    });
 
     let mut reader = BufReader::new(stdout).lines();
     let mut next_id = 1u64;
@@ -217,7 +217,9 @@ pub async fn run_acp_turn(
                             emit_log(&sink, "stdout", trimmed).await;
                             continue;
                         };
-                        if val.get("id").and_then(Value::as_u64) == Some(prompt_id) {
+                        if val.get("method").is_none()
+                            && val.get("id").and_then(Value::as_u64) == Some(prompt_id)
+                        {
                             if let Some(err) = val.get("error") {
                                 succeeded = false;
                                 exit_reason = err.to_string();
@@ -257,6 +259,9 @@ pub async fn run_acp_turn(
         }
     }
 
+    if let Some(task) = stderr_task {
+        task.abort();
+    }
     usage.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let _ = sink.send(HarnessEvent::Usage(usage.clone())).await;
 
@@ -295,7 +300,9 @@ async fn wait_response(
                     emit_log(sink, "stdout", trimmed).await;
                     continue;
                 };
-                if val.get("id").and_then(Value::as_u64) == Some(expected_id) {
+                if val.get("method").is_none()
+                    && val.get("id").and_then(Value::as_u64) == Some(expected_id)
+                {
                     if let Some(err) = val.get("error") {
                         return Err(HarnessError::Protocol(err.to_string()));
                     }

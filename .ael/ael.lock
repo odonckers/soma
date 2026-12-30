@@ -39,7 +39,7 @@
     "invariant.early_turn_priming_degradation": {
       "verifier_files": {
         "crates/somad/tests/harness_worktree_priming.rs": {
-          "content_hash": "456d4cc23948784b9ec4aeff28c0dc7928ba09a82408254bd964ce0cc3042b8b"
+          "content_hash": "32d5c7d8ec6619b3972887b8aa2f1cd7bb4964edd046e3072984030694c4f3cf"
         }
       },
       "verifier_symbols": {
@@ -188,14 +188,14 @@
     "invariant.worktree_and_harness_isolation": {
       "verifier_files": {
         "crates/somad/tests/harness_worktree_priming.rs": {
-          "content_hash": "456d4cc23948784b9ec4aeff28c0dc7928ba09a82408254bd964ce0cc3042b8b"
+          "content_hash": "32d5c7d8ec6619b3972887b8aa2f1cd7bb4964edd046e3072984030694c4f3cf"
         }
       },
       "verifier_symbols": {
         "crates::somad::src::harness::dispatch_harness_turn": {
           "file": "crates/somad/src/harness/mod.rs",
           "signature_hash": "0822ca74c44194de4c0a1a2227aa44b6469ff548402197b48cebab0f9a485c2a",
-          "body_hash": "b2d89a5bdeca19e1a3e66255693e0d003073cffaa0315276a28fef3a5b49fe07"
+          "body_hash": "b11903d6869b57a391dc691dc4fea96db3aaa5df042cfa24bdabb40658d4b44c"
         },
         "crates::somad::src::worktree::acquire_execution_workspace": {
           "file": "crates/somad/src/worktree.rs",
@@ -371,7 +371,7 @@
       },
       "verifier_files": {
         "crates/somad/tests/harness_worktree_priming.rs": {
-          "content_hash": "456d4cc23948784b9ec4aeff28c0dc7928ba09a82408254bd964ce0cc3042b8b"
+          "content_hash": "32d5c7d8ec6619b3972887b8aa2f1cd7bb4964edd046e3072984030694c4f3cf"
         }
       }
     }

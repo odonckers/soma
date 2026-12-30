@@ -342,7 +342,8 @@ impl WorktreeManager {
         let should_remove = match self.cleanup_policy {
             WorktreeCleanupPolicy::Always => true,
             WorktreeCleanupPolicy::Keep => false,
-            WorktreeCleanupPolicy::OnEmptyOrCancel => cancelled || (!has_new_commits && !is_dirty),
+            // Never delete uncommitted edits or new commits on cancel or error cleanup.
+            WorktreeCleanupPolicy::OnEmptyOrCancel => !has_new_commits && !is_dirty,
         };
 
         self.active_paths.lock().await.remove(&path);
