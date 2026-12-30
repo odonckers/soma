@@ -7,12 +7,13 @@ use synapse::ids::{
 use synapse::somad::{
     ActivityEntry, ApprovalDecision, ApprovalRecord, AutopilotRecord, BotDescriptor,
     EngramDocGatewayRequest, GatewayDocSummary, HandoffDirection, HostDescriptor, InboxItem,
-    InboxMutation, IssueComment, IssuePriority, IssueRecord, PeerHandoffRecord, ProjectRecord,
-    ReplyAction, SessionRecord, SomadRequest, SomadResponse, SquadRecord, TaskRunRecord,
-    TransitionPreview, TurnRecord, WorkflowDefinition, WorkspaceRecord,
+    InboxMutation, IssueComment, IssuePriority, IssueRecord, PeerHandoffRecord, ProjectChatBinding,
+    ProjectRecord, ReplyAction, SessionRecord, SomadRequest, SomadResponse,
+    SomadSubscriptionTarget, SquadRecord, TaskRunRecord, TransitionPreview, TurnRecord,
+    WorkflowDefinition, WorkspaceRecord,
 };
 
-use crate::connection::HostConnection;
+use crate::connection::{HostConnection, SubscriptionHandle};
 use crate::error::ClientError;
 
 /// Generates a fresh client-safe `UUIDv7` [`CommandId`] (never `UUIDv5`).
@@ -72,6 +73,73 @@ impl HostConnection {
             SomadResponse::Projects { projects } => Ok(projects),
             other => Err(unexpected("projects", &other)),
         }
+    }
+
+    /// Resolves and validates the node-verified private project chat binding for the current caller.
+    /// Fails closed with `ClientError::Protocol` if wire IDs disagree or only one field is present.
+    pub async fn resolve_project_chat(
+        &self,
+        project_id: ProjectId,
+    ) -> Result<Option<(ProjectChatBinding, SessionRecord)>, ClientError> {
+        match self
+            .request(SomadRequest::ResolveProjectChat { project_id })
+            .await?
+        {
+            SomadResponse::ProjectChat {
+                project_id: resp_pid,
+                binding: Some(binding),
+                session: Some(session),
+            } => {
+                if resp_pid != project_id
+                    || binding.project_id != project_id
+                    || binding.session_id != session.session_id
+                    || binding.thread_id != session.thread_id
+                {
+                    return Err(ClientError::Protocol(
+                        "mismatched project chat binding identifiers from somad".to_owned(),
+                    ));
+                }
+                Ok(Some((binding, session)))
+            }
+            SomadResponse::ProjectChat {
+                project_id: resp_pid,
+                binding: None,
+                session: None,
+            } => {
+                if resp_pid != project_id {
+                    return Err(ClientError::Protocol(
+                        "mismatched project_id in empty project chat response".to_owned(),
+                    ));
+                }
+                Ok(None)
+            }
+            SomadResponse::ProjectChat { .. } => Err(ClientError::Protocol(
+                "incomplete project chat binding response from somad".to_owned(),
+            )),
+            other => Err(unexpected("project_chat", &other)),
+        }
+    }
+
+    /// Resolves the caller's private project chat binding and subscribes to its thread.
+    pub async fn subscribe_project_chat(
+        &self,
+        project_id: ProjectId,
+        after: Option<Sequence>,
+        initial_credits: u32,
+    ) -> Result<Option<(ProjectChatBinding, SessionRecord, SubscriptionHandle)>, ClientError> {
+        let Some((binding, session)) = self.resolve_project_chat(project_id).await? else {
+            return Ok(None);
+        };
+        let handle = self
+            .subscribe(
+                SomadSubscriptionTarget::Thread {
+                    thread_id: binding.thread_id,
+                },
+                after,
+                initial_credits,
+            )
+            .await?;
+        Ok(Some((binding, session, handle)))
     }
 
     pub async fn get_workflow(

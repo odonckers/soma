@@ -23,8 +23,9 @@ use synapse::ids::{
 };
 use synapse::replay::{CreditWindow, ResyncReason, ServerResumePlan, evaluate_server_resume};
 use synapse::somad::{
-    BotDescriptor, HostDescriptor, Presence, SomadClientFrame, SomadRequest, SomadResponse,
-    SomadServerFrame, SomadSubscribeRequest, SomadSubscriptionTarget, TurnDeltaFrame,
+    BotDescriptor, HostDescriptor, Presence, ProjectChatBinding, ProjectRecord, SessionKind,
+    SomadClientFrame, SomadRequest, SomadResponse, SomadServerFrame, SomadSnapshot,
+    SomadSubscribeRequest, SomadSubscriptionTarget, TurnDeltaFrame,
 };
 use synapse::visibility::{
     ConnectionRole, PrivilegedOperatorAction, TransportTrust, can_list_contact,
@@ -57,6 +58,7 @@ pub struct ConnectionContext {
     pub principal_id: String,
     pub principal_uuid: Uuid,
     pub scoped_bot: Option<AgentSlug>,
+    pub delegators: Vec<AuthPrincipal>,
 }
 
 /// Capabilities advertised by `somad`.
@@ -125,6 +127,10 @@ pub struct SomadNode {
     pub state_dir: PathBuf,
     pub instance_id: String,
     pub config: SomadConfig,
+    /// Current live configuration kept in lockstep with `policy` under `policy_reload_lock`.
+    pub live_config: RwLock<SomadConfig>,
+    /// Serializes policy compilation and publication across `reload_policy` and `revoke_peer`.
+    pub policy_reload_lock: Mutex<()>,
     pub owner: Option<OwnerRecord>,
     pub policy: RwLock<Arc<CompiledPolicy>>,
     pub epoch_store: Mutex<PolicyEpochStore>,
@@ -213,10 +219,13 @@ impl SomadNode {
         let (events_tx, _) = broadcast::channel(512);
         let (resync_tx, _) = broadcast::channel(64);
 
+        let live_config = RwLock::new(config.clone());
         Ok(Arc::new(Self {
             state_dir,
             instance_id: Uuid::now_v7().to_string(),
             config,
+            live_config,
+            policy_reload_lock: Mutex::new(()),
             owner,
             policy: RwLock::new(policy),
             epoch_store: Mutex::new(epoch_store),
@@ -330,6 +339,7 @@ impl SomadNode {
                 principal_id: format!("bot:{}", agent.as_str()),
                 principal_uuid: bot_uuid,
                 scoped_bot: Some(agent.clone()),
+                delegators: Vec::new(),
             }
         } else {
             let (pid, puuid) = self.owner_principal_identity().await;
@@ -339,6 +349,7 @@ impl SomadNode {
                 principal_id: pid,
                 principal_uuid: puuid,
                 scoped_bot: None,
+                delegators: Vec::new(),
             }
         };
 
@@ -415,6 +426,7 @@ impl SomadNode {
                             principal_id: format!("device:{device_id}"),
                             principal_uuid: owner_uuid,
                             scoped_bot: None,
+                            delegators: Vec::new(),
                         };
                         let paired = PairedDevice {
                             device_id,
@@ -458,6 +470,7 @@ impl SomadNode {
                         principal_id: format!("device:{}", record.device_id),
                         principal_uuid: owner_uuid,
                         scoped_bot: None,
+                        delegators: Vec::new(),
                     },
                     None,
                 )
@@ -698,29 +711,55 @@ impl SomadNode {
                 }
                 evt_res = events_rx.recv() => {
                     let Ok(evt) = evt_res else { continue };
-                    for (&sub_id, sub) in &mut subs {
-                        if !evt.target_hint.matches(&sub.target) {
-                            continue;
+                    let policy = self.policy.read().await.clone();
+                    let actor = Self::caller_auth_principal(&policy, &ctx);
+                    let mut out_frames = Vec::new();
+                    let mut revoked_subs = Vec::new();
+                    {
+                        let store = self.store.read().await;
+                        for (&sub_id, sub) in &mut subs {
+                            if !evt.target_hint.matches(&sub.target) {
+                                continue;
+                            }
+                            if !Self::is_target_authorized(&policy, &ctx, &actor, &store, &sub.target) {
+                                revoked_subs.push(sub_id);
+                                continue;
+                            }
+                            if evt.peer_tainted && !can_read_peer_tainted_thread(true, &ctx.role, false) {
+                                continue;
+                            }
+                            if let Some(target_principal) = evt.inbox_principal
+                                && target_principal != ctx.principal_uuid
+                            {
+                                continue;
+                            }
+                            let previous = sub.stream_cursor;
+                            if previous.is_some_and(|p| evt.sequence <= p) {
+                                continue;
+                            }
+                            sub.stream_cursor = Some(evt.sequence);
+                            let event_body = match &evt.event {
+                                synapse::somad::SomadEvent::ProjectUpdated { project } => {
+                                    synapse::somad::SomadEvent::ProjectUpdated {
+                                        project: Self::decorate_project_for_caller(
+                                            &policy, &ctx, &actor, &store, project,
+                                        ),
+                                    }
+                                }
+                                other => other.clone(),
+                            };
+                            out_frames.push(SomadServerFrame::Event(EventEnvelope {
+                                subscription_id: sub_id,
+                                previous,
+                                sequence: evt.sequence,
+                                body: event_body,
+                            }));
                         }
-                        if evt.peer_tainted && !can_read_peer_tainted_thread(true, &ctx.role, false) {
-                            continue;
-                        }
-                        if let Some(target_principal) = evt.inbox_principal
-                            && target_principal != ctx.principal_uuid
-                        {
-                            continue;
-                        }
-                        let previous = sub.stream_cursor;
-                        if previous.is_some_and(|p| evt.sequence <= p) {
-                            continue;
-                        }
-                        sub.stream_cursor = Some(evt.sequence);
-                        let frame = SomadServerFrame::Event(EventEnvelope {
-                            subscription_id: sub_id,
-                            previous,
-                            sequence: evt.sequence,
-                            body: evt.event.clone(),
-                        });
+                    }
+                    for sub_id in revoked_subs {
+                        subs.remove(&sub_id);
+                    }
+                    for frame in out_frames {
                         if write_async_frame(&mut stream, &frame, MAX_FRAME_BYTES).await.is_err() {
                             return;
                         }
@@ -728,14 +767,37 @@ impl SomadNode {
                 }
                 resync_res = resync_rx.recv() => {
                     let Ok((_enrollment_id, reason)) = resync_res else { continue };
-                    let hw = self.store.read().await.high_water();
-                    for &sub_id in subs.keys() {
+                    let policy = self.policy.read().await.clone();
+                    let actor = Self::caller_auth_principal(&policy, &ctx);
+                    let (hw, sub_ids) = {
+                        let store = self.store.read().await;
+                        let hw = store.high_water();
+                        let sub_ids: Vec<(SubscriptionId, bool)> = subs
+                            .iter()
+                            .map(|(&sub_id, sub)| {
+                                let still_ok = reason != ResyncReason::VisibilityRevoked
+                                    || Self::is_target_authorized(
+                                        &policy,
+                                        &ctx,
+                                        &actor,
+                                        &store,
+                                        &sub.target,
+                                    );
+                                (sub_id, still_ok)
+                            })
+                            .collect();
+                        (hw, sub_ids)
+                    };
+                    for (sub_id, still_ok) in sub_ids {
                         let frame = SomadServerFrame::Resync(ResyncFrame {
                             subscription_id: sub_id,
                             reason,
                             high_water: hw,
                         });
                         let _ = write_async_frame(&mut stream, &frame, MAX_FRAME_BYTES).await;
+                        if !still_ok {
+                            subs.remove(&sub_id);
+                        }
                     }
                 }
             }
@@ -753,18 +815,13 @@ impl SomadNode {
         let bots = self.visible_bot_descriptors(&ctx.role).await;
         let include_peer_tainted = can_read_peer_tainted_thread(true, &ctx.role, false);
 
+        let policy = self.policy.read().await.clone();
+        let actor = Self::caller_auth_principal(&policy, ctx);
         let store = self.store.read().await;
         let hw = store.high_water();
         let min_retained = store.retained_events().front().map(|e| e.sequence);
 
-        let is_visible = match &req.target {
-            SomadSubscriptionTarget::Thread { thread_id } => store
-                .state()
-                .sessions
-                .get(thread_id)
-                .is_some_and(|s| !s.peer_tainted || include_peer_tainted),
-            _ => true,
-        };
+        let is_visible = Self::is_target_authorized(&policy, ctx, &actor, &store, &req.target);
         let plan = evaluate_server_resume(req.after, min_retained, hw, is_visible);
         match plan {
             ServerResumePlan::NotFound => Err(ErrorFrame::request(
@@ -802,7 +859,7 @@ impl SomadNode {
                 Ok(prev)
             }
             ServerResumePlan::SnapshotAt { snapshot_at, .. } => {
-                let snapshot = store
+                let mut snapshot = store
                     .build_snapshot(
                         &req.target,
                         hosts,
@@ -811,6 +868,27 @@ impl SomadNode {
                         include_peer_tainted,
                     )
                     .map_err(|code| ErrorFrame::request(req.id, code, "snapshot failed", false))?;
+                match &mut snapshot {
+                    SomadSnapshot::Workspace { projects, .. } => {
+                        projects.retain(|p| {
+                            policy.can_view_project(
+                                p.workspace_id,
+                                p.project_id,
+                                &actor,
+                                &ctx.delegators,
+                            )
+                        });
+                        for p in projects.iter_mut() {
+                            *p = Self::decorate_project_for_caller(&policy, ctx, &actor, &store, p);
+                        }
+                    }
+                    SomadSnapshot::Project { project, .. } => {
+                        *project = Self::decorate_project_for_caller(
+                            &policy, ctx, &actor, &store, project,
+                        );
+                    }
+                    _ => {}
+                }
                 let ack = SomadServerFrame::Subscribed {
                     id: req.id,
                     ack: SubscribedAck {
@@ -828,6 +906,19 @@ impl SomadNode {
                 Ok(snapshot_at)
             }
         }
+    }
+
+    /// Dispatches a single authenticated `SomadRequest` under an explicit `ConnectionContext`
+    /// (used to exercise delegated `actor ∩ delegator` request paths directly).
+    pub async fn request_with_context(
+        &self,
+        ctx: &ConnectionContext,
+        id: RequestId,
+        req: SomadRequest,
+    ) -> Result<SomadResponse, ErrorFrame> {
+        self.handle_request(ctx, id, req)
+            .await
+            .map(|(resp, _)| resp)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -884,24 +975,89 @@ impl SomadNode {
                 ))
             }
             SomadRequest::ListWorkspaces => {
+                let actor = Self::caller_auth_principal(&policy, ctx);
                 let store = self.store.read().await;
-                Ok((
-                    SomadResponse::Workspaces {
-                        workspaces: store.state().workspaces.values().cloned().collect(),
-                    },
-                    Vec::new(),
-                ))
+                let workspaces = store
+                    .state()
+                    .workspaces
+                    .values()
+                    .filter(|w| policy.can_view_workspace(w.workspace_id, &actor, &ctx.delegators))
+                    .cloned()
+                    .collect();
+                Ok((SomadResponse::Workspaces { workspaces }, Vec::new()))
             }
             SomadRequest::ListProjects { workspace_id } => {
+                let actor = Self::caller_auth_principal(&policy, ctx);
+                if !policy.can_view_workspace(workspace_id, &actor, &ctx.delegators) {
+                    return Err(map_err(ErrorCode::NotFound, "workspace not found"));
+                }
                 let store = self.store.read().await;
                 let projects = store
                     .state()
                     .projects
                     .values()
-                    .filter(|p| p.workspace_id == workspace_id)
-                    .cloned()
+                    .filter(|p| {
+                        p.workspace_id == workspace_id
+                            && policy.can_view_project(
+                                workspace_id,
+                                p.project_id,
+                                &actor,
+                                &ctx.delegators,
+                            )
+                    })
+                    .map(|p| Self::decorate_project_for_caller(&policy, ctx, &actor, &store, p))
                     .collect();
                 Ok((SomadResponse::Projects { projects }, Vec::new()))
+            }
+            SomadRequest::ResolveProjectChat { project_id } => {
+                let actor = Self::caller_auth_principal(&policy, ctx);
+                let mut store = self.store.write().await;
+                let project = store
+                    .state()
+                    .projects
+                    .get(&project_id)
+                    .cloned()
+                    .ok_or_else(|| map_err(ErrorCode::NotFound, "project not found"))?;
+                if !policy.can_view_project(
+                    project.workspace_id,
+                    project_id,
+                    &actor,
+                    &ctx.delegators,
+                ) {
+                    return Err(map_err(ErrorCode::NotFound, "project not found"));
+                }
+                let Some(binding) =
+                    Self::compute_project_chat_binding(&policy, ctx, &actor, &store, &project)
+                else {
+                    return Ok((
+                        SomadResponse::ProjectChat {
+                            project_id,
+                            binding: None,
+                            session: None,
+                        },
+                        Vec::new(),
+                    ));
+                };
+                let title = format!("{} · {}", project.name, binding.lead_display_name);
+                let session = store
+                    .ensure_project_chat_session(
+                        binding.session_id,
+                        binding.thread_id,
+                        binding.workspace_id,
+                        binding.project_id,
+                        binding.lead_bot_id,
+                        title,
+                        ctx.principal_uuid,
+                    )
+                    .map_err(|c| map_err(c, "failed to persist project chat session"))?;
+                Ok((
+                    SomadResponse::ProjectChat {
+                        project_id,
+                        binding: Some(binding),
+                        session: Some(session),
+                    },
+                    Vec::new(),
+                ))
             }
             SomadRequest::GetWorkflow { project_id } => {
                 let store = self.store.read().await;
@@ -1638,12 +1794,16 @@ impl SomadNode {
                 thread_id,
                 text,
             } => {
+                let actor = Self::caller_auth_principal(&policy, ctx);
                 let mut store = self.store.write().await;
                 if let Some(cached) = store
                     .check_command(ctx.principal_uuid, command_id, &full_digest)
                     .map_err(|c| map_err(c, "command id check failed"))?
                 {
                     return Ok((cached, Vec::new()));
+                }
+                if !Self::is_thread_authorized(&policy, ctx, &actor, &store, thread_id) {
+                    return Err(map_err(ErrorCode::NotFound, "thread not found"));
                 }
                 let origin = EventStore::local_human_origin(
                     &policy.daemon_name,
@@ -1679,6 +1839,7 @@ impl SomadNode {
                     .state()
                     .sessions
                     .values()
+                    .filter(|s| matches!(s.kind, SessionKind::Standing { .. }))
                     .filter(|s| !s.peer_tainted || include_tainted)
                     .take((limit as usize).clamp(1, 500))
                     .cloned()
@@ -1690,17 +1851,17 @@ impl SomadNode {
                 before,
                 limit,
             } => {
+                let actor = Self::caller_auth_principal(&policy, ctx);
                 let store = self.store.read().await;
-                let include_tainted = can_read_peer_tainted_thread(true, &ctx.role, false);
+                if !Self::is_thread_authorized(&policy, ctx, &actor, &store, thread_id) {
+                    return Err(map_err(ErrorCode::NotFound, "thread not found"));
+                }
                 let session = store
                     .state()
                     .sessions
                     .get(&thread_id)
                     .cloned()
                     .ok_or_else(|| map_err(ErrorCode::NotFound, "thread not found"))?;
-                if session.peer_tainted && !include_tainted {
-                    return Err(map_err(ErrorCode::NotFound, "thread not found"));
-                }
                 let max_seq = before.map_or(u64::MAX, |s| s.0);
                 let turns = store
                     .state()
@@ -2082,6 +2243,162 @@ impl SomadNode {
         }
     }
 
+    fn caller_auth_principal(policy: &CompiledPolicy, ctx: &ConnectionContext) -> AuthPrincipal {
+        if ctx.scoped_bot.is_some() {
+            AuthPrincipal::local_bot(policy.host_id, ctx.principal_uuid)
+        } else {
+            AuthPrincipal::local_human(policy.host_id, ctx.principal_uuid)
+        }
+    }
+
+    fn compute_project_chat_binding(
+        policy: &CompiledPolicy,
+        ctx: &ConnectionContext,
+        actor: &AuthPrincipal,
+        store: &EventStore,
+        project: &ProjectRecord,
+    ) -> Option<ProjectChatBinding> {
+        let lead = policy.authorize_project_chat(
+            &ctx.role,
+            actor,
+            &ctx.delegators,
+            project.project_id,
+            project.workspace_id,
+            &store.state().squads,
+        )?;
+        let lead_bot_id = BotId::from_uuid(lead.id);
+        let (session_id, thread_id) =
+            policy.project_chat_ids(project.project_id, ctx.principal_uuid, lead_bot_id);
+        let lead_bot_slug = AgentSlug::parse(&lead.slug).ok()?;
+        let peer_tainted = store
+            .state()
+            .sessions
+            .get(&thread_id)
+            .is_some_and(|s| s.peer_tainted);
+        Some(ProjectChatBinding {
+            project_id: project.project_id,
+            workspace_id: project.workspace_id,
+            session_id,
+            thread_id,
+            lead_bot_id,
+            lead_bot_slug,
+            lead_display_name: lead.display_name.clone(),
+            peer_tainted,
+            policy_generation: policy.policy_generation,
+        })
+    }
+
+    fn decorate_project_for_caller(
+        policy: &CompiledPolicy,
+        ctx: &ConnectionContext,
+        actor: &AuthPrincipal,
+        store: &EventStore,
+        project: &ProjectRecord,
+    ) -> ProjectRecord {
+        let mut decorated = project.clone();
+        let binding = Self::compute_project_chat_binding(policy, ctx, actor, store, project);
+        decorated.lead_thread_id = binding.as_ref().map(|b| b.thread_id);
+        decorated.private_chat = binding;
+        decorated
+    }
+
+    fn is_thread_authorized(
+        policy: &CompiledPolicy,
+        ctx: &ConnectionContext,
+        actor: &AuthPrincipal,
+        store: &EventStore,
+        thread_id: ThreadId,
+    ) -> bool {
+        let include_tainted = can_read_peer_tainted_thread(true, &ctx.role, false);
+        let Some(session) = store.state().sessions.get(&thread_id) else {
+            return false;
+        };
+        if session.peer_tainted && !include_tainted {
+            return false;
+        }
+        match &session.kind {
+            SessionKind::Standing { .. } => true,
+            SessionKind::ProjectChat {
+                workspace_id,
+                project_id,
+                lead_bot_id,
+            } => {
+                if store.session_owner(thread_id) != Some(ctx.principal_uuid) {
+                    return false;
+                }
+                let Some(lead) = policy.authorize_project_chat(
+                    &ctx.role,
+                    actor,
+                    &ctx.delegators,
+                    *project_id,
+                    *workspace_id,
+                    &store.state().squads,
+                ) else {
+                    return false;
+                };
+                BotId::from_uuid(lead.id) == *lead_bot_id
+            }
+        }
+    }
+
+    fn is_target_authorized(
+        policy: &CompiledPolicy,
+        ctx: &ConnectionContext,
+        actor: &AuthPrincipal,
+        store: &EventStore,
+        target: &SomadSubscriptionTarget,
+    ) -> bool {
+        match target {
+            SomadSubscriptionTarget::Thread { thread_id } => {
+                Self::is_thread_authorized(policy, ctx, actor, store, *thread_id)
+            }
+            SomadSubscriptionTarget::Workspace { workspace_id } => {
+                policy.can_view_workspace(*workspace_id, actor, &ctx.delegators)
+            }
+            SomadSubscriptionTarget::Project { project_id } => {
+                store.state().projects.get(project_id).is_some_and(|p| {
+                    policy.can_view_project(p.workspace_id, *project_id, actor, &ctx.delegators)
+                })
+            }
+            SomadSubscriptionTarget::Issue { issue_id } => {
+                store.state().issues.get(issue_id).is_some_and(|i| {
+                    store.state().projects.get(&i.project_id).is_some_and(|p| {
+                        policy.can_view_project(
+                            p.workspace_id,
+                            p.project_id,
+                            actor,
+                            &ctx.delegators,
+                        )
+                    })
+                })
+            }
+            _ => true,
+        }
+    }
+
+    /// Recompiles and publishes a new `SomadConfig` policy generation live with `fsync`,
+    /// serialized under `policy_reload_lock` so concurrent reloads and peer revocations
+    /// never regress `policy_generation` or restore stale config.
+    pub async fn reload_policy(&self, new_config: SomadConfig) -> Result<u64, String> {
+        let _reload_guard = self.policy_reload_lock.lock().await;
+        let new_gen = {
+            let mut guard = self.epoch_store.lock().await;
+            guard
+                .bump()
+                .map_err(|e| format!("failed to bump policy generation: {e}"))?
+        };
+        let new_policy = Arc::new(
+            CompiledPolicy::compile(&new_config, self.owner.as_ref(), new_gen)
+                .map_err(|e| format!("failed to compile reloaded policy: {e}"))?,
+        );
+        *self.live_config.write().await = new_config;
+        *self.policy.write().await = new_policy;
+        let _ = self
+            .resync_tx
+            .send((Uuid::nil(), ResyncReason::VisibilityRevoked));
+        Ok(new_gen)
+    }
+
     /// Revokes a peer enrollment live inside the running node (`INV-AUTH-10`, §5.3):
     /// 1. `fsync` registry removal + bumped `policy_generation` + `pending_invalidation = true`,
     ///    and publish the bumped generation to the live `self.policy`.
@@ -2106,8 +2423,9 @@ impl SomadNode {
         let eid = peer.enrollment_id;
         let daemon_name = peer.daemon_name.clone();
 
-        // Step 1: persist recovery intent (epoch bump + pending_invalidation + daemon name) FIRST,
-        // BEFORE removing the peer from peers.json, so a failure here leaves no partial removal.
+        // Step 1: serialize with reload_policy so revocation recompiles the latest live config
+        // and never regresses policy_generation.
+        let _reload_guard = self.policy_reload_lock.lock().await;
         let new_gen = {
             let mut guard = self.epoch_store.lock().await;
             if let Ok(g) = guard.begin_revocation_with_daemon(eid, &daemon_name) {
@@ -2121,9 +2439,10 @@ impl SomadNode {
             self.peers.mark_offline_fail_closed();
             return Ok(RevokeOutcome::OfflineFailClosed);
         }
-        // Publish the committed generation to the live compiled policy before any further work.
+        // Publish the committed generation using the live config (not stale startup self.config).
+        let current_cfg = self.live_config.read().await.clone();
         let new_policy = Arc::new(
-            CompiledPolicy::compile(&self.config, self.owner.as_ref(), new_gen)
+            CompiledPolicy::compile(&current_cfg, self.owner.as_ref(), new_gen)
                 .map_err(|e| format!("failed to recompile policy at generation {new_gen}: {e}"))?,
         );
         *self.policy.write().await = new_policy;

@@ -3,15 +3,15 @@
 use std::collections::BTreeMap;
 
 use synapse::ids::{
-    ApprovalId, AutopilotId, BotId, HostId, IssueId, ItemId, ProjectId, RunId, Sequence, SquadId,
-    Timestamp, TurnId,
+    ApprovalId, AutopilotId, BotId, HostId, IssueId, ItemId, ProjectId, RunId, Sequence, SessionId,
+    SquadId, ThreadId, Timestamp, TurnId, WorkspaceId,
 };
 use synapse::replay::{DenseRunLogTracker, RunLogStep, StreamStep, SubscriptionStreamState};
 use synapse::somad::{
     ApprovalRecord, AutopilotRecord, BotDescriptor, HostDescriptor, InboxItem, IssueComment,
-    IssueRecord, PeerHandoffRecord, ProjectRecord, RunLogLine, SessionRecord, SomadEvent,
-    SomadSnapshot, SquadRecord, TaskRunRecord, TurnDeltaFrame, TurnRecord, WorkflowDefinition,
-    WorkspaceRecord,
+    IssueRecord, PeerHandoffRecord, ProjectChatBinding, ProjectRecord, RunLogLine, SessionRecord,
+    SomadEvent, SomadSnapshot, SquadRecord, TaskRunRecord, TurnDeltaFrame, TurnRecord,
+    WorkflowDefinition, WorkspaceRecord,
 };
 
 /// Live projection of federated hosts and bots.
@@ -52,6 +52,23 @@ impl WorkspaceProjection {
         self.workspace = Some(workspace);
         self.projects = projects.into_iter().map(|p| (p.project_id, p)).collect();
     }
+
+    pub fn apply_event(&mut self, event: &SomadEvent) {
+        if let SomadEvent::ProjectUpdated { project } = event
+            && self
+                .workspace
+                .as_ref()
+                .is_none_or(|w| w.workspace_id == project.workspace_id)
+        {
+            self.projects.insert(project.project_id, project.clone());
+        }
+    }
+
+    pub fn verified_project_chat(&self, project_id: ProjectId) -> Option<&ProjectChatBinding> {
+        self.projects
+            .get(&project_id)
+            .and_then(|p| p.private_chat.as_ref())
+    }
 }
 
 /// Live projection of a project board, workflow, and issues.
@@ -75,9 +92,24 @@ impl ProjectProjection {
     }
 
     pub fn apply_event(&mut self, event: &SomadEvent) {
-        if let SomadEvent::IssueUpdated { issue } = event {
-            self.issues.insert(issue.issue_id, issue.clone());
+        match event {
+            SomadEvent::IssueUpdated { issue } => {
+                self.issues.insert(issue.issue_id, issue.clone());
+            }
+            SomadEvent::ProjectUpdated { project }
+                if self
+                    .project
+                    .as_ref()
+                    .is_some_and(|p| p.project_id == project.project_id) =>
+            {
+                self.project = Some(project.clone());
+            }
+            _ => {}
         }
+    }
+
+    pub fn verified_project_chat(&self) -> Option<&ProjectChatBinding> {
+        self.project.as_ref().and_then(|p| p.private_chat.as_ref())
     }
 }
 
@@ -423,6 +455,7 @@ impl ProjectionState {
     pub fn apply_event(&mut self, sequence: Sequence, event: &SomadEvent) {
         match self {
             Self::Directory(proj) => proj.apply_event(event),
+            Self::Workspace(proj) => proj.apply_event(event),
             Self::Project(proj) => proj.apply_event(event),
             Self::Issue(proj) => proj.apply_event(event),
             Self::RunLog(proj) => {
@@ -433,7 +466,7 @@ impl ProjectionState {
             Self::Thread(proj) => proj.apply_event(sequence, event),
             Self::Automation(proj) => proj.apply_event(event),
             Self::PeerHandoffs(proj) => proj.apply_event(event),
-            Self::Empty | Self::Workspace(_) => {}
+            Self::Empty => {}
         }
     }
 
@@ -441,6 +474,99 @@ impl ProjectionState {
         if let Self::Thread(proj) = self {
             proj.apply_turn_delta(delta);
         }
+    }
+}
+
+/// Scoped composer draft key isolating drafts across account, host, workspace, session, and thread.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ScopedDraftKey {
+    pub account_id: String,
+    pub host_id: HostId,
+    pub workspace_id: Option<WorkspaceId>,
+    pub session_id: SessionId,
+    pub thread_id: ThreadId,
+}
+
+impl ScopedDraftKey {
+    /// Draft key for a standing 1:1 session.
+    pub fn for_standing(
+        account_id: impl Into<String>,
+        host_id: HostId,
+        workspace_id: Option<WorkspaceId>,
+        session: &SessionRecord,
+    ) -> Self {
+        Self {
+            account_id: account_id.into(),
+            host_id,
+            workspace_id,
+            session_id: session.session_id,
+            thread_id: session.thread_id,
+        }
+    }
+
+    /// Draft key for a node-verified private project chat binding.
+    pub fn for_project_chat(
+        account_id: impl Into<String>,
+        host_id: HostId,
+        binding: &ProjectChatBinding,
+    ) -> Self {
+        Self {
+            account_id: account_id.into(),
+            host_id,
+            workspace_id: Some(binding.workspace_id),
+            session_id: binding.session_id,
+            thread_id: binding.thread_id,
+        }
+    }
+}
+
+/// In-memory composer draft store with explicit revocation purge helpers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScopedDraftStore {
+    drafts: BTreeMap<ScopedDraftKey, String>,
+}
+
+impl ScopedDraftStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get(&self, key: &ScopedDraftKey) -> Option<&str> {
+        self.drafts.get(key).map(String::as_str)
+    }
+
+    pub fn set(&mut self, key: ScopedDraftKey, text: String) {
+        if text.is_empty() {
+            self.drafts.remove(&key);
+        } else {
+            self.drafts.insert(key, text);
+        }
+    }
+
+    pub fn remove(&mut self, key: &ScopedDraftKey) -> Option<String> {
+        self.drafts.remove(key)
+    }
+
+    pub fn len(&self) -> usize {
+        self.drafts.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.drafts.is_empty()
+    }
+
+    pub fn purge_threads(&mut self, thread_ids: &[ThreadId]) {
+        self.drafts
+            .retain(|k, _| !thread_ids.contains(&k.thread_id));
+    }
+
+    pub fn purge_workspace(&mut self, workspace_id: WorkspaceId) {
+        self.drafts
+            .retain(|k, _| k.workspace_id != Some(workspace_id));
+    }
+
+    pub fn clear(&mut self) {
+        self.drafts.clear();
     }
 }
 

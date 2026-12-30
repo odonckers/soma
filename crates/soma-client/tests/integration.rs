@@ -187,6 +187,7 @@ impl MockState {
             title: "SDK session".to_owned(),
             peer_tainted: false,
             latest_sequence: latest,
+            kind: synapse::somad::SessionKind::default(),
         }
     }
 }
@@ -606,8 +607,14 @@ fn handle_rpc(id: RequestId, req: SomadRequest, state: &MockState) -> SomadServe
                 resources: vec![],
                 saved_views: vec![],
                 lead_thread_id: None,
+                private_chat: None,
                 revision: 1,
             }],
+        },
+        SomadRequest::ResolveProjectChat { project_id } => SomadResponse::ProjectChat {
+            project_id,
+            binding: None,
+            session: None,
         },
         SomadRequest::GetWorkflow { project_id } => SomadResponse::Workflow {
             workflow: WorkflowDefinition {

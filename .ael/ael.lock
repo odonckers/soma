@@ -318,7 +318,7 @@
       },
       "verifier_files": {
         "crates/synapse/tests/conformance.rs": {
-          "content_hash": "5ad6043078aabb421140b4b83e27d3e272444d41462966f66cd094007eae39ef"
+          "content_hash": "7c04e5b693652f03bd74d47bfb7a4103ad3abb1157f97e62be1afce7bbac9054"
         }
       },
       "verifier_symbols": {

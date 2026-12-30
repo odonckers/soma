@@ -1260,6 +1260,52 @@
         }
       ]
     },
+    "ProjectChatBinding": {
+      "description": "Node-verified private project chat binding scoped to the authenticated caller.",
+      "type": "object",
+      "properties": {
+        "lead_bot_id": {
+          "$ref": "#/$defs/BotId"
+        },
+        "lead_bot_slug": {
+          "$ref": "#/$defs/AgentSlug"
+        },
+        "lead_display_name": {
+          "type": "string"
+        },
+        "peer_tainted": {
+          "type": "boolean"
+        },
+        "policy_generation": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "project_id": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "session_id": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "thread_id": {
+          "$ref": "#/$defs/ThreadId"
+        },
+        "workspace_id": {
+          "$ref": "#/$defs/WorkspaceId"
+        }
+      },
+      "required": [
+        "project_id",
+        "workspace_id",
+        "session_id",
+        "thread_id",
+        "lead_bot_id",
+        "lead_bot_slug",
+        "lead_display_name",
+        "peer_tainted",
+        "policy_generation"
+      ]
+    },
     "ProjectId": {
       "description": "Identifies a project inside a workspace.",
       "type": "string",
@@ -1287,6 +1333,16 @@
         },
         "name": {
           "type": "string"
+        },
+        "private_chat": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectChatBinding"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "project_id": {
           "$ref": "#/$defs/ProjectId"
@@ -1695,10 +1751,67 @@
       "type": "string",
       "format": "uuid"
     },
+    "SessionKind": {
+      "description": "Scope discriminator for chat sessions.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "bot_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BotId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "scope": {
+              "type": "string",
+              "const": "standing"
+            }
+          },
+          "required": [
+            "scope"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "lead_bot_id": {
+              "$ref": "#/$defs/BotId"
+            },
+            "project_id": {
+              "$ref": "#/$defs/ProjectId"
+            },
+            "scope": {
+              "type": "string",
+              "const": "project_chat"
+            },
+            "workspace_id": {
+              "$ref": "#/$defs/WorkspaceId"
+            }
+          },
+          "required": [
+            "scope",
+            "workspace_id",
+            "project_id",
+            "lead_bot_id"
+          ]
+        }
+      ]
+    },
     "SessionRecord": {
       "description": "Session and thread descriptor.",
       "type": "object",
       "properties": {
+        "kind": {
+          "$ref": "#/$defs/SessionKind",
+          "default": {
+            "scope": "standing"
+          }
+        },
         "latest_sequence": {
           "$ref": "#/$defs/Sequence"
         },
@@ -1786,6 +1899,22 @@
           "required": [
             "event",
             "bot"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "type": "string",
+              "const": "project_updated"
+            },
+            "project": {
+              "$ref": "#/$defs/ProjectRecord"
+            }
+          },
+          "required": [
+            "event",
+            "project"
           ]
         },
         {
@@ -2083,6 +2212,42 @@
           "required": [
             "result",
             "projects"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "binding": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ProjectChatBinding"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "project_id": {
+              "$ref": "#/$defs/ProjectId"
+            },
+            "result": {
+              "type": "string",
+              "const": "project_chat"
+            },
+            "session": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SessionRecord"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "result",
+            "project_id"
           ]
         },
         {
