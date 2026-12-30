@@ -81,9 +81,46 @@ pub fn somad_offered_capabilities() -> BTreeSet<Capability> {
     .collect()
 }
 
-/// Shared runtime state for a running `soma` (Soma Node) instance.
+/// Builds the configured `EngramConnector` from `somad.toml`, shared by `SomadNode::open`
+/// and offline `soma peer revoke` so both always target the exact configured Engram endpoint.
+pub fn build_engram_connector(
+    config: &SomadConfig,
+    config_base_dir: &Path,
+    tls_identity: &HostTlsIdentity,
+    engram_override: Option<Arc<dyn EngramConnector>>,
+) -> Result<Arc<dyn EngramConnector>, Box<dyn std::error::Error + Send + Sync>> {
+    if let Some(custom) = engram_override {
+        Ok(custom)
+    } else if let Some(sock) = &config.engram.socket {
+        Ok(Arc::new(WireEngramConnector::new(resolve_path(
+            config_base_dir,
+            sock,
+        ))))
+    } else if let Some(tcp_addr) = &config.engram.tcp_addr {
+        let pinned = config
+            .engram
+            .tls_spki_sha256
+            .clone()
+            .unwrap_or_else(|| tls_identity.spki_sha256_hex());
+        let server_name = config
+            .engram
+            .server_name
+            .clone()
+            .unwrap_or_else(|| config.host.name.clone());
+        let tls_cfg = crate::transport::peer_tls::build_peer_client_config(tls_identity, pinned)?;
+        Ok(Arc::new(WireEngramConnector::new_tcp_mtls(
+            tcp_addr.clone(),
+            tls_cfg,
+            server_name,
+        )))
+    } else {
+        Ok(Arc::new(DisabledEngramConnector))
+    }
+}
+
 type ActivePeerConnMap = BTreeMap<Uuid, Vec<(u64, tokio::sync::oneshot::Sender<()>)>>;
 
+/// Shared runtime state for a running `soma` (Soma Node) instance.
 pub struct SomadNode {
     pub state_dir: PathBuf,
     pub instance_id: String,
@@ -155,36 +192,8 @@ impl SomadNode {
         let pairing = PairingRegistry::open(&state_dir, default_role, pairing_failure_delay)?;
         let peers = PeerRegistry::open(&state_dir)?;
 
-        let engram: Arc<dyn EngramConnector> = if let Some(custom) = engram_override {
-            custom
-        } else if let Some(sock) = &config.engram.socket {
-            Arc::new(WireEngramConnector::new(resolve_path(
-                config_base_dir,
-                sock,
-            )))
-        } else if let Some(tcp_addr) = &config.engram.tcp_addr {
-            // Remote `engramd` requires TLS 1.3 mTLS pinned specifically to the configured Engram
-            // identity (never borrow an unrelated federation peer's pin).
-            let pinned = config
-                .engram
-                .tls_spki_sha256
-                .clone()
-                .unwrap_or_else(|| tls_identity.spki_sha256_hex());
-            let server_name = config
-                .engram
-                .server_name
-                .clone()
-                .unwrap_or_else(|| config.host.name.clone());
-            let tls_cfg =
-                crate::transport::peer_tls::build_peer_client_config(&tls_identity, pinned)?;
-            Arc::new(WireEngramConnector::new_tcp_mtls(
-                tcp_addr.clone(),
-                tls_cfg,
-                server_name,
-            ))
-        } else {
-            Arc::new(DisabledEngramConnector)
-        };
+        let engram =
+            build_engram_connector(&config, config_base_dir, &tls_identity, engram_override)?;
 
         let audit = if config.audit.enabled {
             let path = config.audit.path.as_deref().map_or_else(

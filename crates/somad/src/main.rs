@@ -459,21 +459,36 @@ async fn handle_peer_action(
             };
             let epoch = Mutex::new(somad::authz::PolicyEpochStore::open_and_bump(&state_dir)?);
             let cfg_path = state_dir.join("somad.toml");
-            let local_host_id = if cfg_path.exists() {
+            let (local_host_id, engram_connector): (
+                synapse::ids::HostId,
+                std::sync::Arc<dyn somad::engram_bridge::EngramConnector>,
+            ) = if cfg_path.exists() {
                 let cfg = somad::config::load_config(&cfg_path)?;
-                synapse::ids::HostId::from_uuid(cfg.host.id)
+                let host_id = synapse::ids::HostId::from_uuid(cfg.host.id);
+                let keys_dir = state_dir.join("keys");
+                let cert_path = cfg
+                    .host
+                    .tls_cert
+                    .as_deref()
+                    .map_or_else(|| keys_dir.join("host.der"), |p| state_dir.join(p));
+                let key_path = cfg
+                    .host
+                    .tls_key
+                    .as_deref()
+                    .map_or_else(|| keys_dir.join("host.pk8"), |p| state_dir.join(p));
+                let tls_id = somad::transport::paired_tls::HostTlsIdentity::load_or_generate(
+                    &cert_path,
+                    &key_path,
+                    &cfg.host.name,
+                )?;
+                let conn = somad::server::build_engram_connector(&cfg, &state_dir, &tls_id, None)?;
+                (host_id, conn)
             } else {
-                synapse::ids::HostId::from_uuid(peer.host_id)
+                (
+                    synapse::ids::HostId::from_uuid(peer.host_id),
+                    std::sync::Arc::new(somad::engram_bridge::DisabledEngramConnector),
+                )
             };
-            let engram_cfg_sock = state_dir.join("run/engramd.sock");
-            let engram_connector: Box<dyn somad::engram_bridge::EngramConnector> =
-                if engram_cfg_sock.exists() {
-                    Box::new(somad::engram_bridge::WireEngramConnector::new(
-                        engram_cfg_sock,
-                    ))
-                } else {
-                    Box::new(somad::engram_bridge::DisabledEngramConnector)
-                };
             // Step 1: persist recovery intent (epoch bump + pending marker + daemon name) FIRST.
             let new_gen = {
                 let mut guard = epoch.lock().await;

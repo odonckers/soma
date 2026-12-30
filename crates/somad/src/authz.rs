@@ -1310,25 +1310,58 @@ struct PolicyEpochFile {
     pending_revoked_daemons: Vec<String>,
 }
 
-/// Manages strictly monotonically increasing `policy_generation` and crash-replay markers.
+/// Manages strictly monotonically increasing `policy_generation` and crash-replay markers,
+/// coordinating concurrent processes via an exclusive lockfile and re-reading before each write.
 pub struct PolicyEpochStore {
     path: PathBuf,
+    lock_path: PathBuf,
     state: PolicyEpochFile,
 }
 
 impl PolicyEpochStore {
+    fn read_state(path: &Path) -> std::io::Result<PolicyEpochFile> {
+        Ok(
+            read_json_optional::<PolicyEpochFile>(path)?.unwrap_or(PolicyEpochFile {
+                policy_generation: 0,
+                pending_invalidation: false,
+                pending_revoked_enrollments: Vec::new(),
+                pending_revoked_daemons: Vec::new(),
+            }),
+        )
+    }
+
+    fn with_lock<T, F: FnOnce(&mut PolicyEpochFile) -> std::io::Result<T>>(
+        path: &Path,
+        lock_path: &Path,
+        f: F,
+    ) -> std::io::Result<(PolicyEpochFile, T)> {
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(lock_path)?;
+        lock_file.lock()?;
+        let mut state = Self::read_state(path)?;
+        let out = f(&mut state)?;
+        write_json_atomic(path, &state)?;
+        let _ = lock_file.unlock();
+        Ok((state, out))
+    }
+
     /// Opens `<state_dir>/policy_epoch.json` and increments `policy_generation` by `1` immediately.
     pub fn open_and_bump(state_dir: &Path) -> std::io::Result<Self> {
         let path = state_dir.join("policy_epoch.json");
-        let mut state = read_json_optional::<PolicyEpochFile>(&path)?.unwrap_or(PolicyEpochFile {
-            policy_generation: 0,
-            pending_invalidation: false,
-            pending_revoked_enrollments: Vec::new(),
-            pending_revoked_daemons: Vec::new(),
-        });
-        state.policy_generation = state.policy_generation.saturating_add(1);
-        write_json_atomic(&path, &state)?;
-        Ok(Self { path, state })
+        let lock_path = state_dir.join("policy_epoch.lock");
+        let (state, ()) = Self::with_lock(&path, &lock_path, |state| {
+            state.policy_generation = state.policy_generation.saturating_add(1);
+            Ok(())
+        })?;
+        Ok(Self {
+            path,
+            lock_path,
+            state,
+        })
     }
 
     pub fn generation(&self) -> u64 {
@@ -1349,9 +1382,12 @@ impl PolicyEpochStore {
 
     /// Increments `policy_generation` and persists with `fsync`.
     pub fn bump(&mut self) -> std::io::Result<u64> {
-        self.state.policy_generation = self.state.policy_generation.saturating_add(1);
-        write_json_atomic(&self.path, &self.state)?;
-        Ok(self.state.policy_generation)
+        let (state, new_gen) = Self::with_lock(&self.path, &self.lock_path, |state| {
+            state.policy_generation = state.policy_generation.saturating_add(1);
+            Ok(state.policy_generation)
+        })?;
+        self.state = state;
+        Ok(new_gen)
     }
 
     /// Step 1 of `revoke_enrollment`: bump epoch, mark `pending_invalidation = true`, `fsync`.
@@ -1365,40 +1401,40 @@ impl PolicyEpochStore {
         enrollment_id: Uuid,
         daemon_name: &str,
     ) -> std::io::Result<u64> {
-        self.state.policy_generation = self.state.policy_generation.saturating_add(1);
-        self.state.pending_invalidation = true;
-        if !self
-            .state
-            .pending_revoked_enrollments
-            .contains(&enrollment_id)
-        {
-            self.state.pending_revoked_enrollments.push(enrollment_id);
-        }
-        if !daemon_name.is_empty()
-            && !self
-                .state
-                .pending_revoked_daemons
-                .iter()
-                .any(|d| d == daemon_name)
-        {
-            self.state
-                .pending_revoked_daemons
-                .push(daemon_name.to_owned());
-        }
-        write_json_atomic(&self.path, &self.state)?;
-        Ok(self.state.policy_generation)
+        let (state, new_gen) = Self::with_lock(&self.path, &self.lock_path, |state| {
+            state.policy_generation = state.policy_generation.saturating_add(1);
+            state.pending_invalidation = true;
+            if !state.pending_revoked_enrollments.contains(&enrollment_id) {
+                state.pending_revoked_enrollments.push(enrollment_id);
+            }
+            if !daemon_name.is_empty()
+                && !state
+                    .pending_revoked_daemons
+                    .iter()
+                    .any(|d| d == daemon_name)
+            {
+                state.pending_revoked_daemons.push(daemon_name.to_owned());
+            }
+            Ok(state.policy_generation)
+        })?;
+        self.state = state;
+        Ok(new_gen)
     }
 
     /// Step 6 of `revoke_enrollment`: clear `pending_invalidation` after `engramd` ack, `fsync`.
     pub fn complete_revocation(&mut self, enrollment_id: Uuid) -> std::io::Result<()> {
-        self.state
-            .pending_revoked_enrollments
-            .retain(|id| *id != enrollment_id);
-        if self.state.pending_revoked_enrollments.is_empty() {
-            self.state.pending_revoked_daemons.clear();
-        }
-        self.state.pending_invalidation = !self.state.pending_revoked_enrollments.is_empty();
-        write_json_atomic(&self.path, &self.state)
+        let (state, ()) = Self::with_lock(&self.path, &self.lock_path, |state| {
+            state
+                .pending_revoked_enrollments
+                .retain(|id| *id != enrollment_id);
+            if state.pending_revoked_enrollments.is_empty() {
+                state.pending_revoked_daemons.clear();
+            }
+            state.pending_invalidation = !state.pending_revoked_enrollments.is_empty();
+            Ok(())
+        })?;
+        self.state = state;
+        Ok(())
     }
 }
 
