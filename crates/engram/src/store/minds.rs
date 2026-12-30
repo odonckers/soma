@@ -452,8 +452,9 @@ impl MindStore {
     }
 
     /// Moves a memory record to `forgotten/` tombstone directory.
+    /// Does not remove the record from in-memory state until disk writes succeed.
     pub fn forget(&mut self, vault_id: VaultId, memory_id: MemoryId) -> Result<(), StoreError> {
-        let Some(mut mem) = self.memories.remove(&(vault_id, memory_id)) else {
+        let Some(mut mem) = self.memories.get(&(vault_id, memory_id)).cloned() else {
             return Err(StoreError::new(ErrorCode::NotFound, "memory not found"));
         };
         mem.meta.status = Some(RecordStatus::Forgotten);
@@ -461,10 +462,13 @@ impl MindStore {
         let md = mem.to_markdown()?;
         write_atomic_0600(&self.forgotten_path(vault_id, memory_id), md.as_bytes())?;
         let active_path = self.memory_path(vault_id, memory_id);
-        if active_path.exists() {
-            fs::remove_file(&active_path)
-                .map_err(|e| StoreError::new(ErrorCode::Internal, e.to_string()))?;
+        if active_path.exists()
+            && let Err(e) = fs::remove_file(&active_path)
+        {
+            let _ = fs::remove_file(self.forgotten_path(vault_id, memory_id));
+            return Err(StoreError::new(ErrorCode::Internal, e.to_string()));
         }
+        self.memories.remove(&(vault_id, memory_id));
         Ok(())
     }
 
@@ -529,6 +533,60 @@ impl MindStore {
             }
         }
         out
+    }
+
+    /// Snapshots raw bytes of a mind's clock JSON file (if present).
+    pub fn snapshot_clock(&self, mind: &MindScope) -> Option<Vec<u8>> {
+        let path = self
+            .state_dir
+            .join("clocks")
+            .join(format!("{}.json", mind_hash(mind)));
+        fs::read(path).ok()
+    }
+
+    /// Restores raw bytes of a mind's clock JSON file (or removes it if `None`).
+    pub fn restore_clock(&self, mind: &MindScope, prev: Option<Vec<u8>>) {
+        let path = self
+            .state_dir
+            .join("clocks")
+            .join(format!("{}.json", mind_hash(mind)));
+        match prev {
+            Some(bytes) => {
+                let _ = write_atomic_0600(&path, &bytes);
+            }
+            None => {
+                if path.is_file() {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+    }
+
+    /// Snapshots raw bytes of a mind's working-self JSON file (if present).
+    pub fn snapshot_working_self(&self, mind: &MindScope) -> Option<Vec<u8>> {
+        let path = self
+            .state_dir
+            .join("working_self")
+            .join(format!("{}.json", mind_hash(mind)));
+        fs::read(path).ok()
+    }
+
+    /// Restores raw bytes of a mind's working-self JSON file (or removes it if `None`).
+    pub fn restore_working_self(&self, mind: &MindScope, prev: Option<Vec<u8>>) {
+        let path = self
+            .state_dir
+            .join("working_self")
+            .join(format!("{}.json", mind_hash(mind)));
+        match prev {
+            Some(bytes) => {
+                let _ = write_atomic_0600(&path, &bytes);
+            }
+            None => {
+                if path.is_file() {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
     }
 
     /// Loads or initializes the holiday-invariant active-day clock for `mind`.

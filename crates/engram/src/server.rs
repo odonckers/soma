@@ -154,41 +154,47 @@ impl EngramCore {
         Ok(count)
     }
 
-    #[allow(clippy::type_complexity)]
     fn apply_dream_staged(
         &mut self,
         records: &[StoredMemory],
-    ) -> Result<(usize, Vec<StoredEvent>, Vec<(VaultId, MemoryId)>), StoreError> {
+    ) -> Result<
+        (
+            usize,
+            Vec<StoredEvent>,
+            Vec<crate::store::minds::MemoryRollback>,
+        ),
+        StoreError,
+    > {
         let refs: Vec<&StoredMemory> = records.iter().collect();
         let synthesized = run_dream_consolidation(&refs);
         let ev_ckpt = self.event_log.checkpoint();
-        let mut written: Vec<(VaultId, MemoryId)> = Vec::with_capacity(synthesized.len());
+        let mut written: Vec<crate::store::minds::MemoryRollback> =
+            Vec::with_capacity(synthesized.len());
         let mut emitted: Vec<StoredEvent> = Vec::with_capacity(synthesized.len());
         for mem in synthesized {
             let vid = mem.meta.vault_id;
+            let mid = mem.meta.id;
+            let prev = self.mind_store.get(vid, mid).cloned();
             let saved = match self.mind_store.put(mem) {
                 Ok(s) => s,
                 Err(e) => {
                     let _ = self.event_log.rollback_to(ev_ckpt);
-                    for (rvid, rmid) in written.into_iter().rev() {
-                        let _ = self.mind_store.restore_exact(None, rvid, rmid);
-                        self.index_mgr.invalidate(rvid);
-                    }
+                    self.mind_store.restore_batch(written);
+                    self.index_mgr.invalidate(vid);
                     return Err(e);
                 }
             };
-            let mid = saved.meta.id;
-            written.push((vid, mid));
+            written.push((vid, mid, prev));
             match self.append_event(EngramEvent::MemoryUpdated {
                 memory: saved.to_wire(),
             }) {
                 Ok(ev) => emitted.push(ev),
                 Err(e) => {
                     let _ = self.event_log.rollback_to(ev_ckpt);
-                    for (rvid, rmid) in written.into_iter().rev() {
-                        let _ = self.mind_store.restore_exact(None, rvid, rmid);
-                        self.index_mgr.invalidate(rvid);
+                    for (rvid, _, _) in &written {
+                        self.index_mgr.invalidate(*rvid);
                     }
+                    self.mind_store.restore_batch(written);
                     return Err(e);
                 }
             }
@@ -904,6 +910,9 @@ impl EngramCore {
                 let updated_body = existing.markdown_body.replacen(&old_text, &new_text, 1);
                 let prev_db = self.doc_store.snapshot_db();
                 let prev_sidecar = self.doc_store.snapshot_sidecar(doc_id);
+                let prev_mounted = self
+                    .doc_store
+                    .snapshot_mounted_file(&self.config, &existing.scope);
                 let doc = self
                     .doc_store
                     .update_doc(
@@ -921,6 +930,7 @@ impl EngramCore {
                         "edited",
                     )
                     .map_err(|e| (e.code, e.message))?;
+                let doc_scope = doc.scope.clone();
                 let summary = synapse::engram::DocSummary {
                     doc_id: doc.doc_id,
                     scope: doc.scope.clone(),
@@ -941,6 +951,8 @@ impl EngramCore {
                     Err(e) => {
                         self.doc_store.restore_db(prev_db);
                         self.doc_store.restore_sidecar(doc_id, prev_sidecar);
+                        self.doc_store
+                            .restore_mounted_file(&self.config, &doc_scope, prev_mounted);
                         Err(e)
                     }
                 }
@@ -980,6 +992,18 @@ impl EngramCore {
                 )?;
                 let prev_db = self.doc_store.snapshot_db();
                 let prev_sidecar = self.doc_store.snapshot_sidecar(doc_id);
+                let prev_mounted = self
+                    .doc_store
+                    .get_doc(
+                        &self.config,
+                        doc_id,
+                        &scope.principal_id,
+                        &scope.channel_viewers,
+                        active_ws,
+                        &allowed,
+                    )
+                    .ok()
+                    .and_then(|d| self.doc_store.snapshot_mounted_file(&self.config, &d.scope));
                 let doc = self
                     .doc_store
                     .update_doc(
@@ -997,6 +1021,7 @@ impl EngramCore {
                         "updated",
                     )
                     .map_err(|e| (e.code, e.message))?;
+                let doc_scope = doc.scope.clone();
                 let summary = synapse::engram::DocSummary {
                     doc_id: doc.doc_id,
                     scope: doc.scope.clone(),
@@ -1017,6 +1042,8 @@ impl EngramCore {
                     Err(e) => {
                         self.doc_store.restore_db(prev_db);
                         self.doc_store.restore_sidecar(doc_id, prev_sidecar);
+                        self.doc_store
+                            .restore_mounted_file(&self.config, &doc_scope, prev_mounted);
                         Err(e)
                     }
                 }
@@ -1407,6 +1434,7 @@ impl EngramCore {
                     doc_id,
                     &[VaultPerm::Read, VaultPerm::Write],
                 )?;
+                let prev_sidecar = self.doc_store.snapshot_sidecar(doc_id);
                 let comment = self
                     .doc_store
                     .resolve_comment(
@@ -1421,9 +1449,13 @@ impl EngramCore {
                     )
                     .map_err(|e| (e.code, e.message))?;
                 let resp = EngramResponse::DocComment { comment };
-                self.ledger
-                    .record(&self.state_dir, command_id, p_hash, resp.clone())
-                    .map_err(|e| (e.code, e.message))?;
+                if let Err(e) =
+                    self.ledger
+                        .record(&self.state_dir, command_id, p_hash, resp.clone())
+                {
+                    self.doc_store.restore_sidecar(doc_id, prev_sidecar);
+                    return Err((e.code, e.message));
+                }
                 Ok(resp)
             }
 
@@ -1821,6 +1853,7 @@ impl EngramCore {
                 if !scope.has_vault_perms(old_mem.meta.vault_id, &[VaultPerm::Write]) {
                     return Err((ErrorCode::NotFound, "memory not found".to_owned()));
                 }
+                let prev_old = old_mem.clone();
                 let new_id = MemoryId::from_uuid(Uuid::now_v7());
                 let change_note =
                     format_supersession_change(&old_mem.content, &new_content, reason.as_deref());
@@ -1840,7 +1873,6 @@ impl EngramCore {
                     },
                     content: new_content,
                 };
-                let prev_old = old_mem.clone();
                 let saved_old = self
                     .mind_store
                     .put(old_mem)
@@ -2210,10 +2242,10 @@ impl EngramCore {
                         .record(&self.state_dir, command_id, p_hash, resp.clone())
                 {
                     let _ = self.event_log.rollback_to(ev_ckpt);
-                    for (rvid, rmid) in written.into_iter().rev() {
-                        let _ = self.mind_store.restore_exact(None, rvid, rmid);
-                        self.index_mgr.invalidate(rvid);
+                    for (rvid, _, _) in &written {
+                        self.index_mgr.invalidate(*rvid);
                     }
+                    self.mind_store.restore_batch(written);
                     return Err((e.code, e.message));
                 }
                 self.publish_events(&emitted);
@@ -2237,6 +2269,7 @@ impl EngramCore {
                 {
                     return Ok(cached);
                 }
+                let prev_ws = self.mind_store.snapshot_working_self(&mind);
                 let state = self
                     .mind_store
                     .set_working_self(&mind, goals)
@@ -2244,9 +2277,13 @@ impl EngramCore {
                 let resp = EngramResponse::WorkingSelf {
                     working_self: state.to_wire(),
                 };
-                self.ledger
-                    .record(&self.state_dir, command_id, p_hash, resp.clone())
-                    .map_err(|e| (e.code, e.message))?;
+                if let Err(e) =
+                    self.ledger
+                        .record(&self.state_dir, command_id, p_hash, resp.clone())
+                {
+                    self.mind_store.restore_working_self(&mind, prev_ws);
+                    return Err((e.code, e.message));
+                }
                 Ok(resp)
             }
 
@@ -2272,17 +2309,22 @@ impl EngramCore {
                 {
                     return Ok(cached);
                 }
+                let prev_clock = self.mind_store.snapshot_clock(&mind);
                 let clock = self
                     .mind_store
                     .advance_active_clock(&mind, &calendar_day)
                     .map_err(|e| (e.code, e.message))?;
                 let resp = EngramResponse::ActiveClock {
-                    mind,
+                    mind: mind.clone(),
                     active_day: clock.active_day,
                 };
-                self.ledger
-                    .record(&self.state_dir, command_id, p_hash, resp.clone())
-                    .map_err(|e| (e.code, e.message))?;
+                if let Err(e) =
+                    self.ledger
+                        .record(&self.state_dir, command_id, p_hash, resp.clone())
+                {
+                    self.mind_store.restore_clock(&mind, prev_clock);
+                    return Err((e.code, e.message));
+                }
                 Ok(resp)
             }
         }

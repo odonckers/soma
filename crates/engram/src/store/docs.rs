@@ -25,12 +25,13 @@ use crate::store::{StoreError, write_atomic_0600};
 use crate::time::{now_timestamp, system_time_to_timestamp};
 
 /// Safely unlinks a regular file inside `root` without following symlinks,
-/// and only if the target's `(dev, ino)` still matches the file we created.
-fn remove_confined_mount_file_if_inode(
+/// and only if the target's `(dev, ino)` and exact content SHA-256 still match what we created.
+fn remove_confined_mount_file_if_unchanged(
     root: &Path,
     relative_path: &RelativeDocPath,
     expected_dev: u64,
     expected_ino: u64,
+    expected_sha256: &str,
 ) -> Result<(), StoreError> {
     let mut cur_dir = rustix::fs::open(
         root,
@@ -52,10 +53,25 @@ fn remove_confined_mount_file_if_inode(
         .map_err(|e| StoreError::new(ErrorCode::NotFound, format!("dir segment escaped: {e}")))?;
     }
     let leaf = segments[segments.len() - 1];
-    let st = rustix::fs::statat(&cur_dir, leaf, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
-        .map_err(|e| StoreError::new(ErrorCode::NotFound, format!("stat failed: {e}")))?;
-    #[allow(clippy::unnecessary_cast, clippy::cast_sign_loss)]
-    if (st.st_dev as u64) != expected_dev || (st.st_ino as u64) != expected_ino {
+    let fd = openat(
+        &cur_dir,
+        leaf,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| StoreError::new(ErrorCode::NotFound, format!("open failed: {e}")))?;
+    let mut f = File::from(fd);
+    let meta = f
+        .metadata()
+        .map_err(|e| StoreError::new(ErrorCode::Internal, format!("stat failed: {e}")))?;
+    if !meta.is_file() || meta.dev() != expected_dev || meta.ino() != expected_ino {
+        return Ok(());
+    }
+    let mut bytes = Vec::new();
+    if f.read_to_end(&mut bytes).is_err() {
+        return Ok(());
+    }
+    if sha256_hex(&bytes) != expected_sha256 {
         return Ok(());
     }
     rustix::fs::unlinkat(&cur_dir, leaf, rustix::fs::AtFlags::empty())
@@ -271,6 +287,7 @@ pub struct CreatedDocGuard {
     pub scope: DocumentScope,
     pub doc_id: DocId,
     pub created_inode: Option<(u64, u64)>,
+    pub created_sha256: Option<String>,
     pub prev_sidecar: Option<Vec<u8>>,
 }
 
@@ -549,8 +566,59 @@ impl DocStore {
         }
     }
 
+    /// Reads the raw bytes of a mounted document file (if `scope` is mounted).
+    pub fn snapshot_mounted_file(
+        &self,
+        cfg: &EngramConfig,
+        scope: &DocumentScope,
+    ) -> Option<Vec<u8>> {
+        let DocumentScope::Mounted {
+            mount_id,
+            relative_path,
+        } = scope
+        else {
+            return None;
+        };
+        let (_, vcfg, root) = Self::find_mount_vault(cfg, *mount_id)?;
+        let mut f =
+            open_confined_mount_path(root, relative_path, vcfg.read_only, false, false).ok()?;
+        let mut bytes = Vec::new();
+        f.read_to_end(&mut bytes).ok()?;
+        Some(bytes)
+    }
+
+    /// Restores the raw bytes of a mounted document file during rollback.
+    pub fn restore_mounted_file(
+        &self,
+        cfg: &EngramConfig,
+        scope: &DocumentScope,
+        prev: Option<Vec<u8>>,
+    ) {
+        let (
+            Some(bytes),
+            DocumentScope::Mounted {
+                mount_id,
+                relative_path,
+            },
+        ) = (prev, scope)
+        else {
+            return;
+        };
+        let Some((_, _, root)) = Self::find_mount_vault(cfg, *mount_id) else {
+            return;
+        };
+        if let Ok(mut f) = open_confined_mount_path(root, relative_path, false, true, false) {
+            let _ = f
+                .seek(std::io::SeekFrom::Start(0))
+                .and_then(|_| f.set_len(0))
+                .and_then(|()| f.write_all(&bytes))
+                .and_then(|()| f.sync_all());
+        }
+    }
+
     /// Removes a newly created mounted or workspace document and restores its prior sidecar.
-    /// For mounted files, only unlinks the path if its `(dev, ino)` still matches the file we created.
+    /// For mounted files, only unlinks the path if its `(dev, ino)` and content SHA-256 still
+    /// match the file we created.
     pub fn rollback_created_doc(&mut self, cfg: &EngramConfig, guard: CreatedDocGuard) {
         match &guard.scope {
             DocumentScope::Workspace { .. } => {
@@ -562,10 +630,12 @@ impl DocStore {
                 mount_id,
                 relative_path,
             } => {
-                if let Some((dev, ino)) = guard.created_inode
+                if let (Some((dev, ino)), Some(sha)) =
+                    (guard.created_inode, guard.created_sha256.as_deref())
                     && let Some((_, _, root)) = Self::find_mount_vault(cfg, *mount_id)
                 {
-                    let _ = remove_confined_mount_file_if_inode(root, relative_path, dev, ino);
+                    let _ =
+                        remove_confined_mount_file_if_unchanged(root, relative_path, dev, ino, sha);
                 }
             }
         }
@@ -818,11 +888,12 @@ impl DocStore {
                     .and_then(|()| f.write_all(markdown_body.as_bytes()))
                     .and_then(|()| f.sync_all())
                 {
-                    let _ = remove_confined_mount_file_if_inode(
+                    let _ = remove_confined_mount_file_if_unchanged(
                         root,
                         relative_path,
                         created_inode.0,
                         created_inode.1,
+                        &sha,
                     );
                     return Err(StoreError::new(ErrorCode::Internal, e.to_string()));
                 }
@@ -847,7 +918,7 @@ impl DocStore {
                 sidecar.revisions.push(StoredDocRevision {
                     entry: DocRevisionEntry {
                         revision: next_rev,
-                        content_sha256: sha,
+                        content_sha256: sha.clone(),
                         updated_at: now,
                         updated_by: caller_principal.to_owned(),
                         summary: "created".to_owned(),
@@ -857,11 +928,12 @@ impl DocStore {
                     front_matter,
                 });
                 if let Err(e) = self.save_sidecar(doc_id, &sidecar) {
-                    let _ = remove_confined_mount_file_if_inode(
+                    let _ = remove_confined_mount_file_if_unchanged(
                         root,
                         relative_path,
                         created_inode.0,
                         created_inode.1,
+                        &sha,
                     );
                     self.restore_sidecar(doc_id, prev_sidecar);
                     return Err(e);
@@ -872,6 +944,7 @@ impl DocStore {
                         scope,
                         doc_id,
                         created_inode: Some(created_inode),
+                        created_sha256: Some(sha),
                         prev_sidecar,
                     },
                 ))
@@ -942,6 +1015,7 @@ impl DocStore {
                         scope,
                         doc_id,
                         created_inode: None,
+                        created_sha256: None,
                         prev_sidecar,
                     },
                 ))
@@ -1154,8 +1228,7 @@ impl DocStore {
         updated.record.updated_at = now_timestamp();
         caller_principal.clone_into(&mut updated.record.updated_by);
         let rec = updated.record.clone();
-        self.db.docs.insert(doc_id, updated);
-        self.save_db()?;
+        let prev_sidecar = self.snapshot_sidecar(doc_id);
         let mut sidecar = self.load_sidecar(doc_id);
         sidecar.revisions.push(StoredDocRevision {
             entry: DocRevisionEntry {
@@ -1170,6 +1243,16 @@ impl DocStore {
             front_matter: rec.front_matter.clone(),
         });
         self.save_sidecar(doc_id, &sidecar)?;
+        let prev_ws_doc = self.db.docs.insert(doc_id, updated);
+        if let Err(e) = self.save_db() {
+            if let Some(prev) = prev_ws_doc {
+                self.db.docs.insert(doc_id, prev);
+            } else {
+                self.db.docs.remove(&doc_id);
+            }
+            self.restore_sidecar(doc_id, prev_sidecar);
+            return Err(e);
+        }
         Ok(rec)
     }
 
@@ -1290,7 +1373,10 @@ impl DocStore {
             revision: 1,
         };
         self.db.folders.insert(folder.folder_id, folder.clone());
-        self.save_db()?;
+        if let Err(e) = self.save_db() {
+            self.db.folders.remove(&folder.folder_id);
+            return Err(e);
+        }
         Ok(folder)
     }
 
