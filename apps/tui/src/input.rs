@@ -1290,6 +1290,16 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
             if key.modifiers.contains(KeyModifiers::CONTROL)
                 && matches!(key.code, KeyCode::Char('g' | 'G'))
             {
+                let project_valid = app.projects.iter().any(|p| {
+                    p.project_id == m.project_id && app.active_workspace_id == Some(p.workspace_id)
+                });
+                if !project_valid {
+                    m.error = Some(
+                        "Selected project is no longer available in active workspace".to_owned(),
+                    );
+                    app.modal = Some(ModalOverlay::CreateIssue(m));
+                    return Vec::new();
+                }
                 if m.title.trim().is_empty() {
                     m.error = Some("Title is required".to_owned());
                     app.create_issue_drafts.insert(m.project_id, m.clone());

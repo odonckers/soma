@@ -336,16 +336,11 @@ pub fn spawn_backend(
             }
         });
 
-        let mut active_subs = ActiveSubs::default();
-        bootstrap_initial(
-            &conn,
-            &tx,
-            preferred_workspace.as_deref(),
-            0,
-            &reset_epoch,
-            &mut active_subs,
-        )
-        .await;
+        let mut active_subs = ActiveSubs {
+            preferred_workspace,
+            ..ActiveSubs::default()
+        };
+        bootstrap_initial(&conn, &tx, 0, &reset_epoch, &mut active_subs).await;
 
         while let Some(cmd) = cmd_rx.recv().await {
             handle_cmd(&conn, &tx, cmd, &reset_epoch, &mut active_subs).await;
@@ -360,6 +355,9 @@ pub fn spawn_backend(
 
 #[derive(Default)]
 struct ActiveSubs {
+    preferred_workspace: Option<String>,
+    selected_workspace_id: Option<WorkspaceId>,
+    selected_project_id: Option<ProjectId>,
     workspace: Option<SubscriptionHandle>,
     project: Option<SubscriptionHandle>,
     issue: Option<SubscriptionHandle>,
@@ -385,7 +383,6 @@ async fn replace_sub(
 async fn bootstrap_initial(
     conn: &HostConnection,
     tx: &mpsc::UnboundedSender<BackendMsg>,
-    preferred_ws: Option<&str>,
     epoch: u64,
     reset_epoch: &AtomicU64,
     subs: &mut ActiveSubs,
@@ -417,16 +414,30 @@ async fn bootstrap_initial(
         return;
     }
 
-    let selected_ws = preferred_ws
-        .and_then(|pref| {
-            workspaces
-                .iter()
-                .find(|w| w.slug == pref || w.workspace_id.to_string() == pref)
-        })
-        .or_else(|| workspaces.first());
+    let selected_ws = if let Some(target_id) = subs.selected_workspace_id {
+        let Some(ws) = workspaces.iter().find(|w| w.workspace_id == target_id) else {
+            let _ = tx.send(BackendMsg::Error(format!(
+                "selected workspace {target_id} is no longer available"
+            )));
+            return;
+        };
+        Some(ws)
+    } else if let Some(pref) = subs.preferred_workspace.as_deref() {
+        let Some(ws) = workspaces
+            .iter()
+            .find(|w| w.slug == pref || w.workspace_id.to_string() == pref)
+        else {
+            let _ = tx.send(BackendMsg::Error(format!("workspace '{pref}' not found")));
+            return;
+        };
+        Some(ws)
+    } else {
+        workspaces.first()
+    };
 
     if let Some(ws) = selected_ws {
         let ws_id = ws.workspace_id;
+        subs.selected_workspace_id = Some(ws_id);
         let _ = replace_sub(
             conn,
             &mut subs.workspace,
@@ -455,7 +466,18 @@ async fn bootstrap_initial(
                 workspace: ws.clone(),
                 projects: projects.clone(),
             });
-            if let Some(proj) = projects.first() {
+            let target_proj = subs
+                .selected_project_id
+                .and_then(|pid| projects.iter().find(|p| p.project_id == pid))
+                .or_else(|| {
+                    if subs.selected_project_id.is_none() {
+                        projects.first()
+                    } else {
+                        None
+                    }
+                });
+            if let Some(proj) = target_proj {
+                subs.selected_project_id = Some(proj.project_id);
                 let _ = replace_sub(
                     conn,
                     &mut subs.project,
@@ -509,14 +531,18 @@ async fn handle_cmd(
 ) {
     match cmd {
         BackendCmd::RefreshAll { epoch } => {
-            bootstrap_initial(conn, tx, None, epoch, reset_epoch, subs).await;
+            bootstrap_initial(conn, tx, epoch, reset_epoch, subs).await;
         }
         BackendCmd::Reconnect => {
             let epoch = reset_epoch.load(Ordering::Acquire);
-            bootstrap_initial(conn, tx, None, epoch, reset_epoch, subs).await;
+            bootstrap_initial(conn, tx, epoch, reset_epoch, subs).await;
         }
         BackendCmd::SelectWorkspace { workspace_id } => {
             let epoch = reset_epoch.load(Ordering::Acquire);
+            if subs.selected_workspace_id != Some(workspace_id) {
+                subs.selected_workspace_id = Some(workspace_id);
+                subs.selected_project_id = None;
+            }
             let _ = replace_sub(
                 conn,
                 &mut subs.workspace,
@@ -534,6 +560,7 @@ async fn handle_cmd(
             load_docs(conn, tx, epoch, reset_epoch, Some(workspace_id)).await;
         }
         BackendCmd::SelectProject { project_id } => {
+            subs.selected_project_id = Some(project_id);
             if let Err(err) = replace_sub(
                 conn,
                 &mut subs.project,

@@ -878,13 +878,11 @@ impl App {
     pub fn active_workspace(&self) -> Option<&WorkspaceRecord> {
         self.active_workspace_id
             .and_then(|id| self.workspaces.iter().find(|w| w.workspace_id == id))
-            .or_else(|| self.workspaces.first())
     }
 
     pub fn active_project(&self) -> Option<&ProjectRecord> {
         self.active_project_id
             .and_then(|id| self.projects.iter().find(|p| p.project_id == id))
-            .or_else(|| self.projects.first())
     }
 
     pub fn bind_project_thread(&mut self, project_id: ProjectId, thread_id: ThreadId) {
@@ -1363,6 +1361,13 @@ impl App {
                 workspace,
                 projects,
             } => {
+                // Reject workspace snapshots that do not match the active workspace
+                // so a stale or redirected refresh cannot overwrite projects.
+                if let Some(active_ws) = self.active_workspace_id
+                    && workspace.workspace_id != active_ws
+                {
+                    return;
+                }
                 if !self
                     .workspaces
                     .iter()

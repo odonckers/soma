@@ -1313,3 +1313,55 @@ fn pass10_docs_loaded_rejects_stale_epoch_and_wrong_workspace() {
         assert_eq!(app.docs.len(), 0);
     }
 }
+
+#[test]
+fn pass11_mismatched_workspace_snapshot_rejected_and_missing_project_blocks_write() {
+    let (mut app, _, ws_id, proj_id, ..) = seeded_app();
+    let other_ws_id = WorkspaceId::new_v4();
+    let other_proj_id = ProjectId::new_v4();
+
+    let mut other_ws = app.workspaces[0].clone();
+    other_ws.workspace_id = other_ws_id;
+    other_ws.slug = "other".to_owned();
+    let mut other_proj = app.projects[0].clone();
+    other_proj.workspace_id = other_ws_id;
+    other_proj.project_id = other_proj_id;
+    other_proj.name = "OtherProj".to_owned();
+
+    // 1. Mismatched WorkspaceListed snapshot must not replace active workspace's projects.
+    let epoch = app.reset_epoch;
+    apply_backend_msg(
+        &mut app,
+        BackendMsg::WorkspaceListed {
+            epoch,
+            workspace: other_ws,
+            projects: vec![other_proj.clone()],
+        },
+    );
+    assert_eq!(app.active_workspace_id, Some(ws_id));
+    assert_eq!(app.active_project_id, Some(proj_id));
+    assert!(app.projects.iter().all(|p| p.project_id != other_proj_id));
+
+    // 2. If the selected project disappears from the active workspace, active_project()
+    //    must return None (never silently falling back to another project), and `c`
+    //    must block issue creation.
+    let mut replacement = other_proj;
+    replacement.workspace_id = ws_id;
+    let active_ws = app.workspaces[0].clone();
+    apply_backend_msg(
+        &mut app,
+        BackendMsg::WorkspaceListed {
+            epoch,
+            workspace: active_ws,
+            projects: vec![replacement],
+        },
+    );
+    assert!(app.active_project().is_none());
+    assert!(handle_key(&mut app, key(KeyCode::Char('c'))).is_empty());
+    assert!(app.modal.is_none());
+    assert!(
+        app.status_banner
+            .as_ref()
+            .is_some_and(|(msg, is_err)| *is_err && msg.contains("No active project"))
+    );
+}
