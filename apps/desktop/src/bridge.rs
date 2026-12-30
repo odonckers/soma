@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Async `soma-client` bridge feeding live snapshots, events, and commands for Soma Desktop.
 //!
 //! Strictly consumes `soma-client` and `synapse` — zero direct `somad` or `engram` imports.
@@ -11,7 +12,7 @@ use std::time::Duration;
 use soma_client::{ClientError, ConnectionEvent, HostConnection, ProjectionState};
 use synapse::error::ErrorCode;
 use synapse::handshake::ServerHello;
-use synapse::ids::{ApprovalId, CommandId, IssueId, RunId, ThreadId};
+use synapse::ids::{ApprovalId, CommandId, DocId, IssueId, RunId, ThreadId, WorkspaceId};
 use synapse::replay::ResyncReason;
 use synapse::somad::{
     ApprovalDecision, ApprovalRecord, AutopilotRecord, BotDescriptor, GatewayDocSummary,
@@ -42,6 +43,14 @@ pub enum BridgeCommand {
         issue_id: IssueId,
         base_revision: u64,
         to_status: String,
+    },
+    PreviewTransition {
+        issue_id: IssueId,
+        to_status: String,
+    },
+    LoadDoc {
+        doc_id: DocId,
+        workspace_id: Option<WorkspaceId>,
     },
     ApplyInboxMutation {
         command_id: CommandId,
@@ -92,6 +101,16 @@ pub enum BridgeEvent {
         run: TaskRunRecord,
         lines: Vec<RunLogLine>,
         evicted_through: u64,
+    },
+    TransitionPreview {
+        issue_id: IssueId,
+        to_status: String,
+        starts_run: bool,
+        allowed: bool,
+        reason: Option<String>,
+    },
+    DocLoaded {
+        doc: GatewayDocSummary,
     },
     ApprovalDecided {
         approval: ApprovalRecord,
@@ -162,7 +181,37 @@ impl SomaBridge {
             let _ = tx.send(BridgeEvent::Lifecycle(lifecycle));
 
             let Some(conn) = conn_opt else {
-                return;
+                loop {
+                    match cmd_rx.recv().await {
+                        Some((_, BridgeCommand::Resync)) => {
+                            let _ = tx.send(BridgeEvent::Lifecycle(NodeLifecycleState::Probing));
+                            let (retry_lifecycle, retry_conn, retry_proc) = attach_or_spawn(
+                                &state_dir,
+                                &socket_path,
+                                no_engram,
+                                Duration::from_secs(3),
+                            )
+                            .await;
+                            let _ = tx.send(BridgeEvent::Lifecycle(retry_lifecycle));
+                            if let Some(c) = retry_conn {
+                                let _managed = retry_proc;
+                                if let Err(err) =
+                                    sync_and_stream(c, &tx, &mut cmd_rx, &synced_bg, &epoch_bg)
+                                        .await
+                                {
+                                    let _ = tx.send(BridgeEvent::Error(err.to_string()));
+                                }
+                                return;
+                            }
+                        }
+                        Some(_) => {
+                            let _ = tx.send(BridgeEvent::Error(
+                                "Not connected to local Soma Node — retry attach first.".to_owned(),
+                            ));
+                        }
+                        None => return,
+                    }
+                }
             };
 
             if let Err(err) = sync_and_stream(conn, &tx, &mut cmd_rx, &synced_bg, &epoch_bg).await {
@@ -216,6 +265,7 @@ impl SomaBridge {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn fetch_and_send_snapshot(
     conn: &HostConnection,
     tx: &mpsc::Sender<BridgeEvent>,
@@ -375,6 +425,7 @@ async fn unsubscribe_all(subs: &mut Vec<soma_client::SubscriptionHandle>) {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn sync_and_stream(
     conn: HostConnection,
     tx: &mpsc::Sender<BridgeEvent>,
@@ -459,6 +510,42 @@ async fn sync_and_stream(
                         }
                         if let Err(err) = conn.transition_issue(command_id, issue_id, base_revision, to_status).await {
                             let _ = tx.send(BridgeEvent::Error(format!("Issue move failed: {err}")));
+                        }
+                    }
+                    BridgeCommand::PreviewTransition { issue_id, to_status } => {
+                        match conn.preview_transition(issue_id, to_status.clone()).await {
+                            Ok(preview) => {
+                                let _ = tx.send(BridgeEvent::TransitionPreview {
+                                    issue_id,
+                                    to_status,
+                                    starts_run: preview.starts_run,
+                                    allowed: true,
+                                    reason: preview.handoff_bot.map(|b| format!("Hands off to bot {b}")),
+                                });
+                            }
+                            Err(err) => {
+                                let _ = tx.send(BridgeEvent::TransitionPreview {
+                                    issue_id,
+                                    to_status,
+                                    starts_run: false,
+                                    allowed: false,
+                                    reason: Some(err.to_string()),
+                                });
+                            }
+                        }
+                    }
+                    BridgeCommand::LoadDoc { doc_id, workspace_id } => {
+                        match conn.gateway_get_doc(doc_id, workspace_id).await {
+                            Ok(mut docs) => {
+                                if let Some(doc) = docs.pop() {
+                                    let _ = tx.send(BridgeEvent::DocLoaded { doc });
+                                } else {
+                                    let _ = tx.send(BridgeEvent::Error("Document not found.".to_owned()));
+                                }
+                            }
+                            Err(err) => {
+                                let _ = tx.send(BridgeEvent::Error(format!("Failed to load doc: {err}")));
+                            }
                         }
                     }
                     BridgeCommand::ApplyInboxMutation { command_id, mutation } => {

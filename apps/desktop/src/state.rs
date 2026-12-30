@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Pure, unit-testable Soma Desktop state model implementing `docs/design/soma-clients.md` §§5–8.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -122,6 +123,7 @@ pub enum DocsRoot {
 
 /// Key for restoring view state (selection, scroll, filters) per account/node/workspace/object.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[allow(clippy::struct_field_names)]
 pub struct ViewStateKey {
     pub account_id: String,
     pub local_node_id: String,
@@ -131,6 +133,7 @@ pub struct ViewStateKey {
 
 /// Key for isolating unsent drafts by account, origin host, workspace, session, and thread.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[allow(clippy::struct_field_names)]
 pub struct DraftKey {
     pub account_id: String,
     pub host_id: HostId,
@@ -176,6 +179,11 @@ pub fn now_rfc3339_utc() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
+    now_rfc3339_utc_plus(secs)
+}
+
+#[must_use]
+pub fn now_rfc3339_utc_plus(secs: u64) -> String {
     let days = secs / 86_400;
     let rem = secs % 86_400;
     let hour = rem / 3_600;
@@ -558,6 +566,7 @@ pub enum QuitFocus {
 }
 
 /// Top-level in-memory state driving Soma Desktop views.
+#[allow(clippy::struct_excessive_bools)]
 pub struct DesktopState {
     pub account_id: String,
     pub theme: ThemeMode,
@@ -584,6 +593,7 @@ pub struct DesktopState {
     pub inbox_tab: InboxTab,
     pub inbox_deferred_updates: usize,
     pub inbox_selected_issue: Option<IssueId>,
+    pub inbox_scroll_offset: usize,
     pub inbox_undo: Option<InboxUndoEntry>,
     pub inbox_return_anchor: Option<IssueId>,
 
@@ -592,6 +602,8 @@ pub struct DesktopState {
     pub focused_board_list: bool,
     pub focused_issue_mode: IssueViewMode,
     pub issue_filter: String,
+    pub project_filter_priority: Option<IssuePriority>,
+    pub project_filter_status: Option<String>,
     pub selected_issue_id: Option<IssueId>,
     pub inspector_issue_id: Option<IssueId>,
     pub issue_detail_opened_from_companion: bool,
@@ -618,6 +630,7 @@ pub struct DesktopState {
     pub runs: BTreeMap<RunId, TaskRunRecord>,
     pub run_logs: BTreeMap<RunId, RunLogBuffer>,
     pub log_search_query: String,
+    pub log_search_focused: bool,
     pub hosts: Vec<HostDescriptor>,
     pub bots: Vec<BotDescriptor>,
     pub squads: Vec<SquadRecord>,
@@ -671,6 +684,7 @@ impl Default for DesktopState {
             inbox_tab: InboxTab::Inbox,
             inbox_deferred_updates: 0,
             inbox_selected_issue: None,
+            inbox_scroll_offset: 0,
             inbox_undo: None,
             inbox_return_anchor: None,
 
@@ -679,6 +693,8 @@ impl Default for DesktopState {
             focused_board_list: false,
             focused_issue_mode: IssueViewMode::List,
             issue_filter: String::new(),
+            project_filter_priority: None,
+            project_filter_status: None,
             selected_issue_id: None,
             inspector_issue_id: None,
             issue_detail_opened_from_companion: false,
@@ -705,6 +721,7 @@ impl Default for DesktopState {
             runs: BTreeMap::new(),
             run_logs: BTreeMap::new(),
             log_search_query: String::new(),
+            log_search_focused: false,
             hosts: Vec::new(),
             bots: Vec::new(),
             squads: Vec::new(),
@@ -757,11 +774,17 @@ impl DesktopState {
         self.comments.clear();
         self.runs.clear();
         self.run_logs.clear();
+        self.log_search_query.clear();
+        self.log_search_focused = false;
         self.hosts.clear();
         self.bots.clear();
         self.squads.clear();
         self.autopilots.clear();
         self.inbox_items.clear();
+        self.inbox_scroll_offset = 0;
+        self.project_filter_priority = None;
+        self.project_filter_status = None;
+        self.selected_doc_id = None;
         self.approvals.clear();
         self.sessions.clear();
         self.active_session_id = None;
@@ -785,7 +808,7 @@ impl DesktopState {
         self.peer_count = 0;
         self.engram_available = false;
         self.engram_status_note = None;
-        self.last_synced_label = "Resyncing after identity change".to_owned();
+        "Resyncing after identity change".clone_into(&mut self.last_synced_label);
         self.revoked_notice = Some(notice.into());
     }
 
@@ -854,6 +877,9 @@ impl DesktopState {
     }
 
     /// Returns allowed next workflow transitions for `issue_id` from its project workflow.
+    ///
+    /// Matches `somad` semantics: an empty `allowed_next` list permits transitioning to any
+    /// other workflow column in position order.
     #[must_use]
     pub fn allowed_transitions(&self, issue_id: IssueId) -> Vec<(String, String, bool)> {
         let Some(issue) = self.issues.get(&issue_id) else {
@@ -865,6 +891,18 @@ impl DesktopState {
         let Some(current) = wf.columns.iter().find(|c| c.key == issue.status) else {
             return Vec::new();
         };
+        if current.allowed_next.is_empty() {
+            let mut cols: Vec<_> = wf
+                .columns
+                .iter()
+                .filter(|c| c.key != issue.status)
+                .collect();
+            cols.sort_by_key(|c| c.position);
+            return cols
+                .into_iter()
+                .map(|c| (c.key.clone(), c.label.clone(), c.starts_run_on_enter))
+                .collect();
+        }
         current
             .allowed_next
             .iter()
@@ -1028,6 +1066,7 @@ impl DesktopState {
 
     /// Ranks Command Palette (`⌘K`) jumps by exact scoped ID, title prefix, then recency.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn search_command_palette(&self, query: &str) -> Vec<(String, String, Destination)> {
         let q = query.trim().to_ascii_lowercase();
         let mut results: Vec<(u8, String, String, Destination)> = Vec::new();
@@ -1090,6 +1129,65 @@ impl DesktopState {
                 proj.key_prefix.clone(),
                 Destination::Project(proj.project_id),
             ));
+        }
+
+        if !q.is_empty() {
+            for issue in self.issues.values() {
+                let key_low = issue.key.as_str().to_ascii_lowercase();
+                let title_low = issue.title.to_ascii_lowercase();
+                let rank = if key_low == q {
+                    0
+                } else if key_low.starts_with(&q) || title_low.starts_with(&q) {
+                    1
+                } else if key_low.contains(&q) || title_low.contains(&q) {
+                    2
+                } else {
+                    continue;
+                };
+                results.push((
+                    rank,
+                    format!("{}  {}", issue.key.as_str(), issue.title),
+                    format!("Issue · {}", issue.status),
+                    Destination::Project(issue.project_id),
+                ));
+            }
+            for doc in &self.docs {
+                let title_low = doc.title.to_ascii_lowercase();
+                let rank = if title_low == q {
+                    0
+                } else if title_low.starts_with(&q) {
+                    1
+                } else if title_low.contains(&q) {
+                    2
+                } else {
+                    continue;
+                };
+                results.push((
+                    rank,
+                    doc.title.clone(),
+                    format!("Doc · rev {}", doc.revision),
+                    Destination::DocsVaults,
+                ));
+            }
+            for bot in &self.bots {
+                let name_low = bot.display_name.to_ascii_lowercase();
+                let addr_low = bot.address.as_str().to_ascii_lowercase();
+                let rank = if name_low == q || addr_low == q {
+                    0
+                } else if name_low.starts_with(&q) || addr_low.starts_with(&q) {
+                    1
+                } else if name_low.contains(&q) || addr_low.contains(&q) {
+                    2
+                } else {
+                    continue;
+                };
+                results.push((
+                    rank,
+                    bot.display_name.clone(),
+                    format!("Bot · {}", bot.address.as_str()),
+                    Destination::AgentsSquads,
+                ));
+            }
         }
 
         results.sort_by_key(|(rank, title, _, _)| (*rank, title.clone()));
@@ -1378,15 +1476,17 @@ mod tests {
 
     #[test]
     fn quit_prompt_triggers_for_unknown_or_active_runs_on_managed_node() {
-        let mut state = DesktopState::default();
-        state.node = NodeLifecycleState::Connected {
-            ownership: crate::node::NodeOwnership::DesktopManaged,
-            node_name: "local".to_owned(),
-            protocol_version: "0.1.0".to_owned(),
-            socket_path: std::path::PathBuf::from("/tmp/s.sock"),
-            pid: Some(123),
+        let mut state = DesktopState {
+            node: NodeLifecycleState::Connected {
+                ownership: crate::node::NodeOwnership::DesktopManaged,
+                node_name: "local".to_owned(),
+                protocol_version: "0.1.0".to_owned(),
+                socket_path: std::path::PathBuf::from("/tmp/s.sock"),
+                pid: Some(123),
+            },
+            active_run_count: None,
+            ..DesktopState::default()
         };
-        state.active_run_count = None;
         assert!(state.should_prompt_on_quit());
         state.active_run_count = Some(2);
         assert!(state.should_prompt_on_quit());
@@ -1435,9 +1535,11 @@ mod tests {
 
     #[test]
     fn view_mode_toggle_keeps_companion_and_focused_independent() {
-        let mut state = DesktopState::default();
-        state.destination = Destination::Project(ProjectId::new_v4());
-        state.focused_board_list = false;
+        let mut state = DesktopState {
+            destination: Destination::Project(ProjectId::new_v4()),
+            focused_board_list: false,
+            ..DesktopState::default()
+        };
         assert_eq!(state.companion_issue_mode, IssueViewMode::List);
         state.toggle_issue_view_mode();
         assert_eq!(state.companion_issue_mode, IssueViewMode::Board);

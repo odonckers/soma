@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Local Soma Node attach, single-flight spawn lock, and lifecycle management.
 //!
 //! Enforces the Apple Ecosystem First invariant from `docs/design/soma-clients.md` §8.3:
@@ -475,12 +476,14 @@ impl ManagedSomaProcess {
     }
 
     /// Detaches from the managed node, leaving it running after Desktop exits.
+    #[allow(clippy::unused_self)]
     pub fn detach(self) {
         // Dropping `Child` in Rust leaves the process running without killing it.
     }
 }
 
 /// Connects to an existing local Soma Node or spawns one if and only if confirmed absent.
+#[allow(clippy::too_many_lines)]
 pub async fn attach_or_spawn(
     state_dir: &Path,
     socket_path: &Path,
@@ -793,14 +796,14 @@ mod tests {
             assert!(SpawnLock::acquire(&dir).is_err(), "second lock must fail");
         }
         // After drop, acquiring succeeds again.
-        let _second = SpawnLock::acquire(&dir).expect("lock after drop succeeds");
-        drop(_second);
+        let second = SpawnLock::acquire(&dir).expect("lock after drop succeeds");
+        drop(second);
 
         // Stale PID lock is reclaimed automatically.
         let lock_path = dir.join("run/desktop-spawn.lock");
         fs::write(&lock_path, "999999\n").expect("write stale lock");
-        let _reclaimed = SpawnLock::acquire(&dir).expect("stale lock reclaimed");
-        drop(_reclaimed);
+        let reclaimed = SpawnLock::acquire(&dir).expect("stale lock reclaimed");
+        drop(reclaimed);
         let _ = fs::remove_dir_all(&dir);
     }
 

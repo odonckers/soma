@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Soma Desktop design tokens (GPUI, logical points) per `docs/design/soma-clients.md` §3.
 //!
 //! All colors are exact sRGB values verified with unrounded WCAG 2.1 relative luminance
@@ -231,6 +232,7 @@ pub const MOTION_LOG_LINE_MS: u64 = 0;
 
 /// Adaptive pane mode computed from window width (`docs/design/soma-clients.md` §3.7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)]
 pub enum PaneLayout {
     /// `>= 1014 pt`: Sidebar + Main + docked Inspector/Companion.
     ThreePane,
@@ -299,10 +301,7 @@ mod tests {
         for (name, palette) in [("light", LIGHT_PALETTE), ("dark", DARK_PALETTE)] {
             let surfaces = palette.surfaces();
             let text_min = min_contrast_ratio(palette.text, &surfaces);
-            assert!(
-                text_min >= 4.5,
-                "{name} text contrast {text_min:.4} < 4.5"
-            );
+            assert!(text_min >= 4.5, "{name} text contrast {text_min:.4} < 4.5");
 
             let secondary_min = min_contrast_ratio(palette.secondary, &surfaces);
             assert!(

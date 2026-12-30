@@ -75,8 +75,12 @@ fn main() {
             .enable_all()
             .build()
             .expect("build runtime");
-        let (lifecycle, conn, proc) =
-            rt.block_on(attach_or_spawn(&state_dir, &socket_path, no_engram, Duration::from_secs(3)));
+        let (lifecycle, conn, proc) = rt.block_on(attach_or_spawn(
+            &state_dir,
+            &socket_path,
+            no_engram,
+            Duration::from_secs(3),
+        ));
         println!("{}", lifecycle.pill_label());
         if let Some(c) = conn {
             c.close();
