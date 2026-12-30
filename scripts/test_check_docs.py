@@ -499,6 +499,97 @@ E.
             errs = "\n".join(validate_repo(root))
             self.assertIn("broken anchor '#missing'", errs)
 
+    def test_reference_links_checked_in_governing_adrs_and_index(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_valid_repo(root)
+            _write(
+                root,
+                "docs/adr/0002-next.md",
+                (root / "docs/adr/0001-initial.md").read_text(encoding="utf-8")
+                .replace("ADR-0001", "ADR-0002")
+                .replace("supersedes: []", "supersedes: [ADR-0001]"),
+            )
+            p1 = root / "docs/adr/0001-initial.md"
+            p1.write_text(
+                p1.read_text(encoding="utf-8")
+                .replace("status: accepted", "status: superseded")
+                .replace("superseded_by: null", "superseded_by: ADR-0002")
+                .replace(
+                    "## Status",
+                    "> [!WARNING] SUPERSEDED by ADR-0002 — Do not implement from this record.\n\n## Status",
+                ),
+                encoding="utf-8",
+            )
+            _write(root, ".ael/system.k", "# cites ADR-0002\n")
+            _write(
+                root,
+                "docs/adr/README.md",
+                "# ADRs\n\n## Active ADRs\n\n- [ADR-0001][old]\n- [ADR-0002](0002-next.md)\n\n"
+                "## Superseded / Deprecated ADRs\n\n- [ADR-0001](0001-initial.md) (superseded by ADR-0002)\n\n"
+                "[old]: 0001-initial.md\n",
+            )
+            for rel in LIVING_SPECS:
+                p = root / rel
+                text = p.read_text(encoding="utf-8")
+                if rel == LIVING_SPECS[0]:
+                    text = text.replace(
+                        "[ADR-0001](../adr/0001-initial.md)",
+                        "[ADR-0002][decision]",
+                    ) + "\n[decision]: ../adr/0001-initial.md\n"
+                else:
+                    text = text.replace("ADR-0001", "ADR-0002").replace("0001-initial.md", "0002-next.md")
+                p.write_text(text, encoding="utf-8")
+            errs = "\n".join(validate_repo(root))
+            self.assertIn("resolves to 'docs/adr/0001-initial.md', expected 'docs/adr/0002-next.md'", errs)
+            self.assertIn("superseded ADR-0001 must not appear under '## Active ADRs'", errs)
+
+    def test_duplicate_header_field_and_blank_destination(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_valid_repo(root)
+            p = root / LIVING_SPECS[0]
+            p.write_text(
+                p.read_text(encoding="utf-8").replace(
+                    "| **Governing ADRs** | [ADR-0001](../adr/0001-initial.md) |",
+                    "| **Governing ADRs** | [ADR-0001]( ) |\n| **Governing ADRs** | [ADR-0001](../adr/0001-initial.md) |",
+                ),
+                encoding="utf-8",
+            )
+            errs = "\n".join(validate_repo(root))
+            self.assertIn("duplicate OpenID header field 'Governing ADRs'", errs)
+            self.assertIn("empty destination", errs)
+
+    def test_code_spans_do_not_satisfy_index_or_root_links(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_valid_repo(root)
+            _write(root, "README.md", "# Repo\n\nSee `docs/adr/README.md`.\n")
+            _write(
+                root,
+                "docs/adr/README.md",
+                "# ADRs\n\n## Active ADRs\n\n- `[ADR-0001](0001-initial.md)`\n\n"
+                "## Superseded / Deprecated ADRs\n\nNone.\n",
+            )
+            errs = "\n".join(validate_repo(root))
+            self.assertIn("must contain a rendered link to docs/adr/README.md", errs)
+            self.assertIn("must be linked once under '## Active ADRs' (found 0)", errs)
+
+    def test_yaml_syntax_errors_missing_space_indent_unterminated_quote(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_valid_repo(root)
+            p = root / "docs/adr/0001-initial.md"
+            p.write_text(
+                p.read_text(encoding="utf-8")
+                .replace("title: Initial Decision", 'title: "Initial Decision')
+                .replace("status: accepted", "  status:accepted"),
+                encoding="utf-8",
+            )
+            errs = "\n".join(validate_repo(root))
+            self.assertIn("unterminated quoted YAML scalar", errs)
+            self.assertIn("unexpected indentation", errs)
+
 
 if __name__ == "__main__":
     unittest.main()

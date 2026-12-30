@@ -41,7 +41,10 @@ ADR_FILENAME_RE = re.compile(r"^(?P<num>\d{4})-(?P<slug>[a-z0-9]+(?:-[a-z0-9]+)*
 ADR_ID_RE = re.compile(r"^ADR-\d{4}$")
 FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
-REF_DEF_RE = re.compile(r"^\s*\[([^\]]+)\]:\s*(\S+)")
+REF_LINK_RE = re.compile(r"(?<!!)\[([^\]]+)\]\[([^\]]*)\]")
+SHORTCUT_REF_LINK_RE = re.compile(r"(?<!!)\[([^\]]+)\](?!\(|\[|:)")
+INLINE_CODE_RE = re.compile(r"(`+)(?:(?!\1).)+?\1")
+REF_DEF_RE = re.compile(r"^\s*\[([^\]]+)\]:\s*(.*)$")
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 HTML_ANCHOR_RE = re.compile(r'<a\s+(?:id|name)="([^"]+)"\s*></a>')
 NUMBERED_H2_RE = re.compile(r"^##\s+(\d+)\.\s+(.+?)\s*$")
@@ -99,11 +102,47 @@ def _parse_scalar(raw: str) -> tuple[Any, str | None]:
         return parts, None
     if val.startswith(("[", "{")):
         return None, f"malformed or unsupported YAML value '{val}'"
-    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+    if val[0] in ("'", '"'):
+        if len(val) < 2 or val[-1] != val[0]:
+            return None, f"unterminated quoted YAML scalar '{val}'"
         return val[1:-1], None
     if ": " in val or val.endswith(":"):
         return None, f"mapping values are not allowed in unquoted scalar '{val}'"
     return val, None
+
+
+def _strip_inline_code(line: str) -> str:
+    return INLINE_CODE_RE.sub("", line)
+
+
+def _collect_ref_defs(non_fenced: list[tuple[int, str]]) -> dict[str, str]:
+    defs: dict[str, str] = {}
+    for _, line in non_fenced:
+        m = REF_DEF_RE.match(line)
+        if m:
+            label = m.group(1).strip().lower()
+            raw_dest = m.group(2).strip()
+            defs[label] = raw_dest
+    return defs
+
+
+def _extract_rendered_links(line: str, ref_defs: dict[str, str]) -> list[tuple[str, str]]:
+    """Extract (label, raw_destination) for inline and reference Markdown links, ignoring code spans."""
+    cleaned = _strip_inline_code(line)
+    if REF_DEF_RE.match(cleaned):
+        return []
+    links: list[tuple[str, str]] = []
+    # Inline links (non-image)
+    for m in re.finditer(r"(?<!!)\[([^\]]+)\]\(([^)]*)\)", cleaned):
+        links.append((m.group(1), m.group(2)))
+    # Strip inline links so reference scanner doesn't double-match their labels
+    without_inline = re.sub(r"!?\[[^\]]*\]\([^)]*\)", "", cleaned)
+    for m in REF_LINK_RE.finditer(without_inline):
+        label = m.group(1)
+        ref = (m.group(2) or label).strip().lower()
+        if ref in ref_defs:
+            links.append((label, ref_defs[ref]))
+    return links
 
 
 def parse_frontmatter(text: str, rel_path: str) -> tuple[dict[str, Any] | None, str, list[str]]:
@@ -146,6 +185,12 @@ def parse_frontmatter(text: str, rel_path: str) -> tuple[dict[str, Any] | None, 
             data[target_key].append(item)
             continue
 
+        if raw_line != raw_line.lstrip(" \t"):
+            errors.append(f"{rel_path}:{line_no}: unexpected indentation on mapping key '{raw_line}'")
+            pending_list_key = None
+            current_list_key = None
+            continue
+
         pending_list_key = None
         if ":" not in stripped:
             errors.append(f"{rel_path}:{line_no}: invalid YAML frontmatter line '{raw_line}'")
@@ -153,6 +198,10 @@ def parse_frontmatter(text: str, rel_path: str) -> tuple[dict[str, Any] | None, 
             continue
 
         key, raw_val = stripped.split(":", 1)
+        if raw_val and not raw_val[0].isspace():
+            errors.append(f"{rel_path}:{line_no}: missing whitespace after ':' in '{raw_line}'")
+            current_list_key = None
+            continue
         key = key.strip()
         if key in data:
             errors.append(f"{rel_path}:{line_no}: duplicate frontmatter key '{key}'")
@@ -472,9 +521,11 @@ def _validate_adr_readme(root: Path, adrs: dict[str, dict[str, Any]], errors: li
     if not readme_path.is_file():
         return
     text = readme_path.read_text(encoding="utf-8")
+    non_fenced = _iter_non_fenced_lines(text)
+    ref_defs = _collect_ref_defs(non_fenced)
     sections: dict[str, list[str]] = {}
     current: str | None = None
-    for _, line in _iter_non_fenced_lines(text):
+    for _, line in non_fenced:
         hm = ANY_H2_RE.match(line)
         if hm:
             current = hm.group(1)
@@ -490,19 +541,23 @@ def _validate_adr_readme(root: Path, adrs: dict[str, dict[str, Any]], errors: li
         return
 
     def _extract_links_by_dest(lines: list[str]) -> list[tuple[str, str]]:
-        """Return (normalized_repo_rel_path, line) for each Markdown link inside docs/adr/README.md."""
+        """Return (normalized_repo_rel_path, line) for each rendered Markdown link inside docs/adr/README.md."""
         found: list[tuple[str, str]] = []
         base_dir = readme_path.parent.resolve()
         root_res = root.resolve()
         for line in lines:
-            for m in re.finditer(r"\[[^\]]*\]\(([^)]+)\)", line):
-                raw_target = m.group(1).strip()
-                if not raw_target or raw_target.startswith(("http://", "https://", "mailto:", "tel:", "#")):
+            for _label, raw_target in _extract_rendered_links(line, ref_defs):
+                parts = raw_target.strip().split()
+                if not parts:
+                    errors.append(f"{ADR_README}: empty link destination")
                     continue
-                target = raw_target.split()[0].split("#", 1)[0]
-                if not target:
+                target = parts[0]
+                if target.startswith(("http://", "https://", "mailto:", "tel:", "#")):
                     continue
-                dest = (base_dir / target).resolve()
+                path_part = target.split("#", 1)[0]
+                if not path_part:
+                    continue
+                dest = (base_dir / path_part).resolve()
                 try:
                     norm = dest.relative_to(root_res).as_posix()
                 except ValueError:
@@ -546,8 +601,29 @@ def _validate_root_readme_and_ael(root: Path, adrs: dict[str, dict[str, Any]], e
         errors.append("README.md: missing root README.md")
     else:
         readme_text = root_readme.read_text(encoding="utf-8")
-        if ADR_README not in readme_text:
-            errors.append(f"README.md: must link to {ADR_README}")
+        nf = _iter_non_fenced_lines(readme_text)
+        ref_defs = _collect_ref_defs(nf)
+        root_res = root.resolve()
+        has_adr_link = False
+        for _, line in nf:
+            for _label, raw_target in _extract_rendered_links(line, ref_defs):
+                parts = raw_target.strip().split()
+                if not parts:
+                    continue
+                target = parts[0].split("#", 1)[0]
+                if not target or target.startswith(("http://", "https://", "mailto:", "tel:")):
+                    continue
+                dest = (root_readme.parent / target).resolve()
+                try:
+                    if dest.relative_to(root_res).as_posix() == ADR_README:
+                        has_adr_link = True
+                        break
+                except ValueError:
+                    continue
+            if has_adr_link:
+                break
+        if not has_adr_link:
+            errors.append(f"README.md: must contain a rendered link to {ADR_README}")
 
     ael_path = root / AEL_MODEL
     if not ael_path.is_file():
@@ -560,12 +636,16 @@ def _validate_root_readme_and_ael(root: Path, adrs: dict[str, dict[str, Any]], e
                 errors.append(f"{AEL_MODEL}: must cite active {adr_id} because it is listed in {adr['path']} affects")
 
 
-def _parse_spec_metadata(lines_before_h2: list[tuple[int, str]]) -> dict[str, str]:
+def _parse_spec_metadata(lines_before_h2: list[tuple[int, str]], rel: str, errors: list[str]) -> dict[str, str]:
     meta: dict[str, str] = {}
-    for _, line in lines_before_h2:
+    for line_no, line in lines_before_h2:
         m = re.match(r"^\|\s*\*\*([^*]+)\*\*\s*\|\s*(.+?)\s*\|$", line.strip())
         if m:
-            meta[m.group(1).strip()] = m.group(2).strip()
+            key = m.group(1).strip()
+            if key in meta:
+                errors.append(f"{rel}:{line_no}: duplicate OpenID header field '{key}'")
+                continue
+            meta[key] = m.group(2).strip()
     return meta
 
 
@@ -579,8 +659,9 @@ def _validate_living_specs(root: Path, adrs: dict[str, dict[str, Any]], errors: 
 
         text = spec_path.read_text(encoding="utf-8")
         non_fenced = _iter_non_fenced_lines(text)
+        ref_defs = _collect_ref_defs(non_fenced)
         first_h2_pos = next((i for i, (_, ln) in enumerate(non_fenced) if ANY_H2_RE.match(ln)), len(non_fenced))
-        meta = _parse_spec_metadata(non_fenced[:first_h2_pos])
+        meta = _parse_spec_metadata(non_fenced[:first_h2_pos], rel, errors)
 
         for field in ("Spec ID", "Version", "Status", "Governing ADRs", "Normative References"):
             if not meta.get(field):
@@ -602,12 +683,15 @@ def _validate_living_specs(root: Path, adrs: dict[str, dict[str, Any]], errors: 
                     f"{rel}: Governing ADRs cannot cite {adrs[gid]['status']} '{gid}'"
                 )
 
-        # Verify each Governing ADRs link points to the exact ADR named in its label.
+        # Verify each Governing ADRs link (inline or reference) points to the exact ADR named in its label.
         root_res = root.resolve()
-        for m in re.finditer(r"\[([^\]]+)\]\(([^)]+)\)", gov_raw):
-            label = m.group(1)
-            raw_target = m.group(2).strip().split()[0].split("#", 1)[0]
+        for label, raw_dest in _extract_rendered_links(gov_raw, ref_defs):
             label_ids = re.findall(r"ADR-\d{4}", label)
+            parts = raw_dest.strip().split()
+            if not parts:
+                errors.append(f"{rel}: Governing ADR link [{label}] has empty destination")
+                continue
+            raw_target = parts[0].split("#", 1)[0]
             if not label_ids or not raw_target:
                 continue
             dest = (spec_path.parent / raw_target).resolve()
@@ -688,11 +772,18 @@ def _validate_links(root: Path, errors: list[str]) -> None:
 
     def _check_target(src: Path, rel_src: str, line_no: int, raw_target: str) -> None:
         raw_target = raw_target.strip()
-        if not raw_target or raw_target.startswith(("http://", "https://", "mailto:", "tel:")):
+        if not raw_target:
+            errors.append(f"{rel_src}:{line_no}: empty link destination")
+            return
+        if raw_target.startswith(("http://", "https://", "mailto:", "tel:")):
             return
         if raw_target.startswith("<") and raw_target.endswith(">"):
             raw_target = raw_target[1:-1]
-        target = raw_target.split()[0]
+        parts = raw_target.split()
+        if not parts:
+            errors.append(f"{rel_src}:{line_no}: empty link destination")
+            return
+        target = parts[0]
         if "#" in target:
             path_part, frag = target.split("#", 1)
         else:
@@ -720,11 +811,12 @@ def _validate_links(root: Path, errors: list[str]) -> None:
         rel_src = src.relative_to(root).as_posix()
         text = src.read_text(encoding="utf-8")
         for line_no, line in _iter_non_fenced_lines(text):
-            m_def = REF_DEF_RE.match(line)
+            cleaned = _strip_inline_code(line)
+            m_def = REF_DEF_RE.match(cleaned)
             if m_def:
                 _check_target(src, rel_src, line_no, m_def.group(2))
                 continue
-            for m in LINK_RE.finditer(line):
+            for m in LINK_RE.finditer(cleaned):
                 _check_target(src, rel_src, line_no, m.group(1))
 
 
