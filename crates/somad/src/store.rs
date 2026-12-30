@@ -399,25 +399,27 @@ impl EventStore {
             let mut valid_len = 0u64;
             let mut truncated = false;
             let mut needs_trailing_newline = false;
-            let mut buf = String::new();
+            let mut buf: Vec<u8> = Vec::new();
 
             loop {
                 buf.clear();
-                let bytes_read = match reader.read_line(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => n,
-                    Err(_) => {
-                        truncated = true;
-                        break;
-                    }
-                };
-                let has_newline = buf.ends_with('\n');
-                let trimmed = buf.trim_end_matches(&['\r', '\n'][..]);
-                if trimmed.trim().is_empty() {
+                let bytes_read = reader.read_until(b'\n', &mut buf)?;
+                if bytes_read == 0 {
+                    break;
+                }
+                let has_newline = buf.ends_with(b"\n");
+                let mut trimmed = buf.as_slice();
+                while trimmed.ends_with(b"\n") || trimmed.ends_with(b"\r") {
+                    trimmed = &trimmed[..trimmed.len() - 1];
+                }
+                if trimmed.iter().all(u8::is_ascii_whitespace) {
                     valid_len += bytes_read as u64;
                     continue;
                 }
-                let Ok(parsed) = serde_json::from_str::<WalLine>(trimmed) else {
+                let parsed_opt = std::str::from_utf8(trimmed)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<WalLine>(s).ok());
+                let Some(parsed) = parsed_opt else {
                     if Self::has_valid_line_after(&mut reader)? {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
@@ -484,17 +486,19 @@ impl EventStore {
     }
 
     fn has_valid_line_after(reader: &mut BufReader<File>) -> std::io::Result<bool> {
-        let mut probe = String::new();
+        let mut probe: Vec<u8> = Vec::new();
         loop {
             probe.clear();
-            let Ok(n) = reader.read_line(&mut probe) else {
-                return Ok(false);
-            };
+            let n = reader.read_until(b'\n', &mut probe)?;
             if n == 0 {
                 return Ok(false);
             }
-            let trimmed = probe.trim_end_matches(&['\r', '\n'][..]);
-            if let Ok(parsed) = serde_json::from_str::<WalLine>(trimmed)
+            let mut trimmed = probe.as_slice();
+            while trimmed.ends_with(b"\n") || trimmed.ends_with(b"\r") {
+                trimmed = &trimmed[..trimmed.len() - 1];
+            }
+            if let Ok(s) = std::str::from_utf8(trimmed)
+                && let Ok(parsed) = serde_json::from_str::<WalLine>(s)
                 && let Ok(payload) = serde_json::to_vec(&parsed.event)
                 && sha256_hex(&payload) == parsed.sha256
             {
@@ -1075,9 +1079,7 @@ impl EventStore {
             revision: 1,
             updated_at: now_timestamp(),
         };
-        let seq = self
-            .append(StoredEvent::IssueCreated(issue.clone()))
-            .map_err(|_| ErrorCode::Internal)?;
+        let next_seq = Sequence(self.state.high_water + 1);
         let inbox_item = InboxItem {
             issue_id: issue.issue_id,
             issue_key: key,
@@ -1086,12 +1088,17 @@ impl EventStore {
             archived: false,
             subscribed: true,
             snoozed_until: None,
-            latest_sequence: seq,
+            latest_sequence: next_seq,
         };
-        let _ = self.append(StoredEvent::InboxUpdated {
-            principal: owner_principal,
-            item: inbox_item.clone(),
-        });
+        let seq = self
+            .append(StoredEvent::Batch(vec![
+                StoredEvent::IssueCreated(issue.clone()),
+                StoredEvent::InboxUpdated {
+                    principal: owner_principal,
+                    item: inbox_item.clone(),
+                },
+            ]))
+            .map_err(|_| ErrorCode::Internal)?;
         self.record_broadcast(BroadcastEvent {
             sequence: seq,
             target_hint: EventTargetHint::Issue {
@@ -1103,6 +1110,114 @@ impl EventStore {
             },
             peer_tainted: false,
             inbox_principal: None,
+        });
+        self.record_broadcast(BroadcastEvent {
+            sequence: seq,
+            target_hint: EventTargetHint::Inbox,
+            event: SomadEvent::InboxUpdated { item: inbox_item },
+            peer_tainted: false,
+            inbox_principal: Some(owner_principal),
+        });
+        Ok((issue, seq))
+    }
+
+    /// Creates an issue, inbox item, and `CommandRecorded` entry atomically in a single WAL line.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_issue_with_command(
+        &mut self,
+        project_id: ProjectId,
+        title: String,
+        description: String,
+        priority: IssuePriority,
+        parent_id: Option<IssueId>,
+        stage: Option<u32>,
+        owner_principal: Uuid,
+        command_id: CommandId,
+        request_digest: String,
+    ) -> Result<(IssueRecord, Sequence), ErrorCode> {
+        let project = self
+            .state
+            .projects
+            .get(&project_id)
+            .ok_or(ErrorCode::NotFound)?
+            .clone();
+        let next_num = self
+            .state
+            .issue_counters
+            .get(&project_id)
+            .copied()
+            .unwrap_or(0)
+            + 1;
+        let key_str = format!("{}-{next_num}", project.key_prefix);
+        let key = IssueKey::parse(&key_str).map_err(|_| ErrorCode::Malformed)?;
+        let initial_status = self
+            .state
+            .workflows
+            .get(&project_id)
+            .and_then(|w| w.columns.first())
+            .map_or_else(|| "backlog".to_owned(), |c| c.key.clone());
+        let issue = IssueRecord {
+            issue_id: IssueId::new_v4(),
+            key: key.clone(),
+            project_id,
+            title: title.clone(),
+            description,
+            status: initial_status,
+            priority,
+            parent_id,
+            stage,
+            blocked_by: Vec::new(),
+            properties: BTreeMap::new(),
+            revision: 1,
+            updated_at: now_timestamp(),
+        };
+        let next_seq = Sequence(self.state.high_water + 1);
+        let inbox_item = InboxItem {
+            issue_id: issue.issue_id,
+            issue_key: key,
+            title,
+            unread: true,
+            archived: false,
+            subscribed: true,
+            snoozed_until: None,
+            latest_sequence: next_seq,
+        };
+        let response = SomadResponse::Issue {
+            issue: issue.clone(),
+        };
+        let seq = self
+            .append(StoredEvent::Batch(vec![
+                StoredEvent::IssueCreated(issue.clone()),
+                StoredEvent::InboxUpdated {
+                    principal: owner_principal,
+                    item: inbox_item.clone(),
+                },
+                StoredEvent::CommandRecorded {
+                    principal: owner_principal,
+                    command_id: command_id.as_uuid(),
+                    request_digest,
+                    response,
+                },
+            ]))
+            .map_err(|_| ErrorCode::Internal)?;
+        self.record_broadcast(BroadcastEvent {
+            sequence: seq,
+            target_hint: EventTargetHint::Issue {
+                project_id,
+                issue_id: issue.issue_id,
+            },
+            event: SomadEvent::IssueUpdated {
+                issue: issue.clone(),
+            },
+            peer_tainted: false,
+            inbox_principal: None,
+        });
+        self.record_broadcast(BroadcastEvent {
+            sequence: seq,
+            target_hint: EventTargetHint::Inbox,
+            event: SomadEvent::InboxUpdated { item: inbox_item },
+            peer_tainted: false,
+            inbox_principal: Some(owner_principal),
         });
         Ok((issue, seq))
     }
@@ -1343,6 +1458,59 @@ impl EventStore {
             inbox_principal: Some(principal),
         });
         Ok(item)
+    }
+
+    /// Creates a new `TaskRunRecord` in `Queued` state and records `CommandRecorded` atomically
+    /// in a single WAL line so concurrent retries return the exact same `run_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_run_with_command(
+        &mut self,
+        issue_id: IssueId,
+        bot_id: BotId,
+        host_id: HostId,
+        principal: Uuid,
+        command_id: CommandId,
+        request_digest: String,
+    ) -> Result<(TaskRunRecord, Sequence), ErrorCode> {
+        let project_id = self
+            .state
+            .issues
+            .get(&issue_id)
+            .ok_or(ErrorCode::NotFound)?
+            .project_id;
+        let run = TaskRunRecord {
+            run_id: RunId::new_v4(),
+            issue_id,
+            bot_id,
+            host_id,
+            state: RunState::Queued,
+            started_at: now_timestamp(),
+            finished_at: None,
+            latest_run_seq: 0,
+        };
+        let response = SomadResponse::Run { run: run.clone() };
+        let seq = self
+            .append(StoredEvent::Batch(vec![
+                StoredEvent::RunUpdated(run.clone()),
+                StoredEvent::CommandRecorded {
+                    principal,
+                    command_id: command_id.as_uuid(),
+                    request_digest,
+                    response,
+                },
+            ]))
+            .map_err(|_| ErrorCode::Internal)?;
+        self.record_broadcast(BroadcastEvent {
+            sequence: seq,
+            target_hint: EventTargetHint::Issue {
+                project_id,
+                issue_id,
+            },
+            event: SomadEvent::RunUpdated { run: run.clone() },
+            peer_tainted: false,
+            inbox_principal: None,
+        });
+        Ok((run, seq))
     }
 
     /// Creates a new `TaskRunRecord` in `Queued` state.

@@ -70,6 +70,12 @@ impl EngramConnector for DisabledEngramConnector {
 /// inside Synapse `ClientHello` without altering `crates/synapse`.
 pub const SCOPE_ASSERTION_CAP_PREFIX: &str = "scope_assertion:";
 
+/// Prefix used on forward-compatible `Capability::Other` to request durable revocation invalidation.
+pub const INVALIDATE_GEN_CAP_PREFIX: &str = "invalidate_policy_generation:";
+
+/// Prefix required in `ServerHello.capabilities` to acknowledge durable revocation invalidation.
+pub const INVALIDATE_ACK_CAP_PREFIX: &str = "policy_generation_acked:";
+
 /// Synapse wire client connecting to a running `engramd` Unix socket or TCP endpoint.
 #[derive(Debug, Clone)]
 pub enum EngramEndpoint {
@@ -317,11 +323,91 @@ impl EngramConnector for WireEngramConnector {
         issuer: HostId,
         min_generation: u64,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
-        // Real `engramd` generation-invalidation RPC lands in OOS-8; verify reachability and send
-        // the invalidation marker via forward-compatible `Capability::Other`.
+        // Never treat a plain MountList success as a revocation acknowledgement (Finding #5).
+        // Require the explicit `policy_generation_acked:<issuer>:<min_generation>` capability echo.
         Box::pin(async move {
-            let _ = (issuer, min_generation);
-            self.exchange(EngramRequest::MountList, None).await.is_ok()
+            let req_cap = Capability::Other(format!(
+                "{INVALIDATE_GEN_CAP_PREFIX}{issuer}:{min_generation}"
+            ));
+            let ack_cap = Capability::Other(format!(
+                "{INVALIDATE_ACK_CAP_PREFIX}{issuer}:{min_generation}"
+            ));
+            let hello = EngramClientFrame::Hello(ClientHello {
+                wire_version: WIRE_MAJOR,
+                protocol_version: synapse::PROTOCOL_VERSION.to_owned(),
+                service: ServiceKind::Engramd,
+                client: ClientInfo {
+                    name: engram_client::CLIENT_NAME.to_owned(),
+                    version: env!("CARGO_PKG_VERSION").to_owned(),
+                },
+                requested_capabilities: [req_cap].into_iter().collect(),
+                auth: None,
+            });
+            match &self.endpoint {
+                EngramEndpoint::Unix(path) => {
+                    let Ok(Ok(mut stream)) =
+                        tokio::time::timeout(self.timeout, UnixStream::connect(path)).await
+                    else {
+                        return false;
+                    };
+                    if write_async_frame(&mut stream, &hello, MAX_HELLO_BYTES)
+                        .await
+                        .is_err()
+                    {
+                        return false;
+                    }
+                    let mut decoder = pre_auth_decoder();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        if let Ok(Some(EngramServerFrame::Hello(h))) =
+                            decoder.try_next::<EngramServerFrame>()
+                        {
+                            return h.service == ServiceKind::Engramd
+                                && h.capabilities.contains(&ack_cap);
+                        }
+                        let Ok(Ok(n)) =
+                            tokio::time::timeout(self.timeout, stream.read(&mut buf)).await
+                        else {
+                            return false;
+                        };
+                        if n == 0 || decoder.push(&buf[..n]).is_err() {
+                            return false;
+                        }
+                    }
+                }
+                EngramEndpoint::Tcp(addr) => {
+                    let Ok(Ok(mut stream)) =
+                        tokio::time::timeout(self.timeout, tokio::net::TcpStream::connect(addr))
+                            .await
+                    else {
+                        return false;
+                    };
+                    if write_async_frame(&mut stream, &hello, MAX_HELLO_BYTES)
+                        .await
+                        .is_err()
+                    {
+                        return false;
+                    }
+                    let mut decoder = pre_auth_decoder();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        if let Ok(Some(EngramServerFrame::Hello(h))) =
+                            decoder.try_next::<EngramServerFrame>()
+                        {
+                            return h.service == ServiceKind::Engramd
+                                && h.capabilities.contains(&ack_cap);
+                        }
+                        let Ok(Ok(n)) =
+                            tokio::time::timeout(self.timeout, stream.read(&mut buf)).await
+                        else {
+                            return false;
+                        };
+                        if n == 0 || decoder.push(&buf[..n]).is_err() {
+                            return false;
+                        }
+                    }
+                }
+            }
         })
     }
 }

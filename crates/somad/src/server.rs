@@ -917,7 +917,7 @@ impl SomadNode {
                     return Ok((cached, Vec::new()));
                 }
                 let (issue, _) = store
-                    .create_issue(
+                    .create_issue_with_command(
                         project_id,
                         title,
                         description,
@@ -925,15 +925,14 @@ impl SomadNode {
                         parent_id,
                         stage,
                         ctx.principal_uuid,
+                        command_id,
+                        full_digest,
                     )
                     .map_err(|c| map_err(c, "create issue failed"))?;
                 for evt in store.drain_broadcasts() {
                     let _ = self.events_tx.send(evt);
                 }
                 let resp = SomadResponse::Issue { issue };
-                store
-                    .record_command(ctx.principal_uuid, command_id, full_digest, resp.clone())
-                    .map_err(|_| map_err(ErrorCode::Internal, "command record persist failed"))?;
                 Ok((resp, Vec::new()))
             }
             SomadRequest::TransitionIssue {
@@ -1069,7 +1068,14 @@ impl SomadNode {
                     return Ok((cached, Vec::new()));
                 }
                 let (run, _) = store
-                    .start_run(issue_id, bot_id, HostId::from_uuid(policy.host_id))
+                    .start_run_with_command(
+                        issue_id,
+                        bot_id,
+                        HostId::from_uuid(policy.host_id),
+                        ctx.principal_uuid,
+                        command_id,
+                        full_digest,
+                    )
                     .map_err(|c| map_err(c, "start run failed"))?;
                 let run_id = run.run_id;
                 for evt in store.drain_broadcasts() {
@@ -1082,10 +1088,6 @@ impl SomadNode {
                     .await
                     .map_err(|c| map_err(c, "finish run failed"))?;
                 let resp = SomadResponse::Run { run };
-                let mut store = self.store.write().await;
-                store
-                    .record_command(ctx.principal_uuid, command_id, full_digest, resp.clone())
-                    .map_err(|_| map_err(ErrorCode::Internal, "command record persist failed"))?;
                 Ok((resp, Vec::new()))
             }
             SomadRequest::CancelRun { command_id, run_id } => {
@@ -1276,10 +1278,9 @@ impl SomadNode {
                 command_id,
                 mutation,
             } => {
-                let digest = sha256_hex(format!("inbox|{mutation:?}").as_bytes());
                 let mut store = self.store.write().await;
                 if let Some(cached) = store
-                    .check_command(ctx.principal_uuid, command_id, &digest)
+                    .check_command(ctx.principal_uuid, command_id, &full_digest)
                     .map_err(|c| map_err(c, "command id check failed"))?
                 {
                     return Ok((cached, Vec::new()));
@@ -1287,8 +1288,13 @@ impl SomadNode {
                 let item = store
                     .apply_inbox_mutation(ctx.principal_uuid, mutation)
                     .map_err(|c| map_err(c, "inbox mutation failed"))?;
+                for evt in store.drain_broadcasts() {
+                    let _ = self.events_tx.send(evt);
+                }
                 let resp = SomadResponse::InboxItem { item };
-                let _ = store.record_command(ctx.principal_uuid, command_id, digest, resp.clone());
+                store
+                    .record_command(ctx.principal_uuid, command_id, full_digest, resp.clone())
+                    .map_err(|_| map_err(ErrorCode::Internal, "command record persist failed"))?;
                 Ok((resp, Vec::new()))
             }
             SomadRequest::GetApproval { approval_id } => {
@@ -1307,13 +1313,9 @@ impl SomadNode {
                 base_revision,
                 decision,
             } => {
-                let digest = sha256_hex(
-                    format!("decide_approval|{approval_id}|{base_revision}|{decision:?}")
-                        .as_bytes(),
-                );
                 let mut store = self.store.write().await;
                 if let Some(cached) = store
-                    .check_command(ctx.principal_uuid, command_id, &digest)
+                    .check_command(ctx.principal_uuid, command_id, &full_digest)
                     .map_err(|c| map_err(c, "command id check failed"))?
                 {
                     return Ok((cached, Vec::new()));
@@ -1340,8 +1342,13 @@ impl SomadNode {
                 let approval = store
                     .apply_approval_decision(approval_id, base_revision, decision)
                     .map_err(|c| map_err(c, "apply approval decision failed"))?;
+                for evt in store.drain_broadcasts() {
+                    let _ = self.events_tx.send(evt);
+                }
                 let resp = SomadResponse::Approval { approval };
-                let _ = store.record_command(ctx.principal_uuid, command_id, digest, resp.clone());
+                store
+                    .record_command(ctx.principal_uuid, command_id, full_digest, resp.clone())
+                    .map_err(|_| map_err(ErrorCode::Internal, "command record persist failed"))?;
                 Ok((resp, Vec::new()))
             }
             SomadRequest::SendChatMessage {
@@ -1349,10 +1356,9 @@ impl SomadNode {
                 thread_id,
                 text,
             } => {
-                let digest = sha256_hex(format!("chat|{thread_id}|{text}").as_bytes());
                 let mut store = self.store.write().await;
                 if let Some(cached) = store
-                    .check_command(ctx.principal_uuid, command_id, &digest)
+                    .check_command(ctx.principal_uuid, command_id, &full_digest)
                     .map_err(|c| map_err(c, "command id check failed"))?
                 {
                     return Ok((cached, Vec::new()));
@@ -1365,14 +1371,16 @@ impl SomadNode {
                 let (turn, seq) = store
                     .commit_turn(thread_id, origin, text.clone(), false)
                     .map_err(|c| map_err(c, "chat commit failed"))?;
-                if let Some(evt) = store.retained_events().back().cloned() {
+                for evt in store.drain_broadcasts() {
                     let _ = self.events_tx.send(evt);
                 }
                 let resp = SomadResponse::ChatAccepted {
                     turn_id: turn.turn_id,
                     sequence: seq,
                 };
-                let _ = store.record_command(ctx.principal_uuid, command_id, digest, resp.clone());
+                store
+                    .record_command(ctx.principal_uuid, command_id, full_digest, resp.clone())
+                    .map_err(|_| map_err(ErrorCode::Internal, "command record persist failed"))?;
                 let delta_chunks = vec![text];
                 Ok((
                     resp,
@@ -1505,13 +1513,21 @@ impl SomadNode {
                 ))
             }
             SomadRequest::EngramDocGateway(gw_req) => {
+                let req_workspace_id = match &gw_req {
+                    synapse::somad::EngramDocGatewayRequest::ListMounts => None,
+                    synapse::somad::EngramDocGatewayRequest::GetDoc { workspace_id, .. }
+                    | synapse::somad::EngramDocGatewayRequest::ListDocs { workspace_id, .. }
+                    | synapse::somad::EngramDocGatewayRequest::SearchDocs {
+                        workspace_id, ..
+                    } => *workspace_id,
+                };
                 let caller = AuthPrincipal::local_human(policy.host_id, ctx.principal_uuid);
                 let viewers = [caller].into_iter().collect();
                 let auth_ctx = AuthContext {
                     actor: caller,
                     delegators: vec![caller],
                     channel_viewers: viewers,
-                    workspace_id: None,
+                    workspace_id: req_workspace_id,
                     peer_ceiling: None,
                     hops: 0,
                     worker_depth: 0,
