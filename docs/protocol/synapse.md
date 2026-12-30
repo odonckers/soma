@@ -644,7 +644,7 @@ Independent Stage 2 plugins MUST encode and decode these canonical shapes (all t
 
 > *Proposed Synapse v0.1+ negotiated extension ([ADR-0012](../adr/0012-profiles-spaces-and-bot-configurable-layout.md), [profiles-spaces.md](../architecture/profiles-spaces.md)). Unnegotiated callers MUST fail closed with `ErrorCode::UnsupportedCapability`. Shipped `bot_harness_overrides` (§8.1) remains strictly separate and preserves local-human `circle:owner`/direct-`approve` restrictions and write-only `env_keys` redaction.*
 
-The proposed `"profiles_spaces"` capability exposes `list_profiles`, `get_profile`, `create_profile`, `update_profile`, `delete_profile`, `list_spaces`, `create_space`, `update_space`, `reorder_spaces`, `delete_space`, `place_bot`, `reorder_team_folder`, `update_bot_persona`, and `Catalog` events carrying `profile_id` and `layout_revision`. Layout/persona rights (`profile_layout:write`) MUST NOT mutate `harness`, `provider`, `allowed_vaults`, `vault_ceiling`, or rebind a bot's `profile_id`.
+The proposed `"profiles_spaces"` capability exposes `list_profiles`, `get_profile`, `create_profile`, `update_profile`, `delete_profile`, `list_spaces`, `create_space`, `update_space`, `reorder_spaces`, `delete_space`, `place_bot`, `reorder_team_folder`, `update_bot_persona`, and `Catalog` events carrying `profile_id`, `layout_revision`, and host-qualified `(target_host_id, bot_id | squad_id)`. Execution-setting changes (`harness`, `provider`, `providers`) on either a bot or a Profile MUST satisfy the full §8.1 local-human gate (`LocalUnixOwner` + `Operator` + local human + `circle:owner`/direct `approve`); remote human owners and bots holding `profile_layout:write` fail closed with `forbidden`.
 
 ---
 

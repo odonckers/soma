@@ -339,15 +339,16 @@ Every surface below obeys these **shared state rules** unless overridden inline:
 
 ### 6.1 Sidebar
 
-Canonical navigation order on **both** Soma Desktop and Soma TUI (mirrored identically in the TUI `22`-col sidebar and `g` switcher). When the proposed `profiles_spaces` capability is negotiated ([profiles-spaces.md](../architecture/profiles-spaces.md), [ADR-0012](../adr/0012-profiles-spaces-and-bot-configurable-layout.md)), **Profile → Space** and its team folders / standalone bots sit above the destination list while preserving the exact destination order below:
+Canonical navigation order on **both** Soma Desktop and Soma TUI (mirrored identically in the TUI `22`-col sidebar and `g` switcher). When the proposed `profiles_spaces` capability is negotiated ([profiles-spaces.md](../architecture/profiles-spaces.md), [ADR-0012](../adr/0012-profiles-spaces-and-bot-configurable-layout.md)), **Profile → Workspace → Space** and its team folders / standalone bots sit above the destination list while preserving the exact destination order below:
 
 ```text
-[Profile / Node Switcher]    Work ▾  (soma@local · ● External | Peers: 1)
+[Profile / Node Switcher]    Work ▾  (soma-local · ● External | Peers: 1)
+[Workspace Switcher]         ws: oos ▾  (2 local · ⇧⌘W / g w)
 [Space Switcher]             [AC] Acme Core ▾  (1/2)
 [Quick Jump  ⌘K / :]         [New Issue  c]
 ──────────────────────────────────────────────────────────
 Team & Bots (Space)          ▾ [S] Soma Core (3)  → lead pinned first (clara)
-                               ○ dr-eggbot        → standalone (peer:acme-nas)
+                               ○ dr-eggbot        → standalone (acme-nas)
 ──────────────────────────────────────────────────────────
 Inbox            (unread)     → Tabs: Inbox · Snoozed · Archived
 Approvals        (pending)    → Neutral-focus review sheet / queue
