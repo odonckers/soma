@@ -413,11 +413,15 @@ fn handle_inbox_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
             }
         }
         KeyCode::Char('z') => {
-            if let Some(undo) = app.inbox_undo.take()
-                && undo.at.elapsed() <= Duration::from_secs(10)
-            {
-                app.inbox.insert(undo.issue_id, undo.previous);
-                app.set_banner("Restored inbox item", false);
+            if let Some(undo) = app.inbox_undo.take() {
+                if undo.at.elapsed() <= Duration::from_secs(10)
+                    && app.inbox.get(&undo.issue_id).is_some_and(|i| i.archived)
+                {
+                    // Server already persisted Archive and Synapse has no Unarchive op.
+                    app.set_banner("Cannot undo: archive already persisted on server", true);
+                } else {
+                    app.set_banner("Nothing to undo", false);
+                }
             }
         }
         _ => {}
@@ -665,6 +669,7 @@ fn handle_chat_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
                         sent_after_seq,
                     },
                 );
+                app.pending_chats.insert(command_id);
                 cmds.push(BackendCmd::SendChat {
                     key: key.clone(),
                     command_id,
@@ -750,6 +755,7 @@ fn submit_current_chat_draft(app: &mut App) -> Vec<BackendCmd> {
             sent_after_seq,
         },
     );
+    app.pending_chats.insert(cmd_id);
     app.compose_active = false;
     vec![BackendCmd::SendChat {
         key: key.clone(),
@@ -1001,8 +1007,10 @@ fn handle_issue_detail_key(
                 .cloned()
                 && let Some(challenge_id) = handoff.review_challenge_id
             {
+                let cmd_id = fresh_cmd_id();
+                app.pending_handoffs.insert(cmd_id);
                 return vec![BackendCmd::ReviewPeerHandoff {
-                    command_id: fresh_cmd_id(),
+                    command_id: cmd_id,
                     handoff_id: handoff.handoff_id,
                     challenge_id,
                     accept: true,
@@ -1256,9 +1264,11 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
                     app.modal = Some(ModalOverlay::Move(m));
                     return Vec::new();
                 }
+                let cmd_id = fresh_cmd_id();
+                app.pending_transitions.insert(cmd_id);
                 app.modal = None;
                 vec![BackendCmd::TransitionIssue {
-                    command_id: fresh_cmd_id(),
+                    command_id: cmd_id,
                     issue_id: m.issue_id,
                     base_revision: m.base_revision,
                     to_status: target.key,
@@ -1423,9 +1433,11 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
             {
                 match crate::state::App::parse_qualified_address(&m.to_address) {
                     Ok(to) => {
+                        let cmd_id = fresh_cmd_id();
+                        app.pending_handoffs.insert(cmd_id);
                         app.modal = None;
                         return vec![BackendCmd::CreatePeerHandoff {
-                            command_id: fresh_cmd_id(),
+                            command_id: cmd_id,
                             direction: m.direction,
                             to,
                             issue_id: m.issue_id,

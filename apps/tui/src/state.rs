@@ -716,6 +716,12 @@ pub struct App {
     pub create_issue_drafts: BTreeMap<ProjectId, CreateIssueModal>,
     /// In-flight `ApplyInboxMutation` operations keyed by `CommandId` (cleared on reset, #1).
     pub pending_inbox: BTreeSet<CommandId>,
+    /// In-flight `TransitionIssue` operations keyed by `CommandId` (cleared on reset).
+    pub pending_transitions: BTreeSet<CommandId>,
+    /// In-flight `SendChat` operations keyed by `CommandId` (cleared on reset).
+    pub pending_chats: BTreeSet<CommandId>,
+    /// In-flight peer handoff operations keyed by `CommandId` (cleared on reset).
+    pub pending_handoffs: BTreeSet<CommandId>,
     /// In-flight `CreateIssue` operations keyed by `CommandId` (cleared on reset, #2 & #4).
     pub pending_creates: BTreeMap<CommandId, (ProjectId, String, String, IssuePriority)>,
     /// Preserved `CommandId` per `(project_id, title, description, priority_tag)` for idempotent retry (#4).
@@ -810,6 +816,9 @@ impl App {
             comment_cmd_ids: BTreeMap::new(),
             create_issue_drafts: BTreeMap::new(),
             pending_inbox: BTreeSet::new(),
+            pending_transitions: BTreeSet::new(),
+            pending_chats: BTreeSet::new(),
+            pending_handoffs: BTreeSet::new(),
             pending_creates: BTreeMap::new(),
             create_issue_cmd_ids: BTreeMap::new(),
             stream_gap_notice: None,
@@ -1598,6 +1607,9 @@ impl App {
         self.comment_cmd_ids.clear();
         self.create_issue_drafts.clear();
         self.pending_inbox.clear();
+        self.pending_transitions.clear();
+        self.pending_chats.clear();
+        self.pending_handoffs.clear();
         self.pending_creates.clear();
         self.create_issue_cmd_ids.clear();
         self.approvals.clear();

@@ -86,13 +86,21 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
             }
         }
         BackendMsg::TransitionDone(Ok(issue)) => {
-            let key = issue.key.as_str().to_owned();
-            let status = issue.status.clone();
-            app.issues.insert(issue.issue_id, issue);
-            app.set_banner(format!("Moved {key} -> {status}"), false);
+            // Discard stale TransitionDone arriving after VisibilityRevoked / StateReset.
+            if let Some(&cid) = app.pending_transitions.iter().next() {
+                app.pending_transitions.remove(&cid);
+                let key = issue.key.as_str().to_owned();
+                let status = issue.status.clone();
+                app.issues.insert(issue.issue_id, issue);
+                app.restore_issue_cursor_from_selected();
+                app.set_banner(format!("Moved {key} -> {status}"), false);
+            }
         }
         BackendMsg::TransitionDone(Err(err)) => {
-            app.set_banner(format!("Move failed: {err}"), true);
+            if let Some(&cid) = app.pending_transitions.iter().next() {
+                app.pending_transitions.remove(&cid);
+                app.set_banner(format!("Move failed: {err}"), true);
+            }
         }
         BackendMsg::CreateIssueDone {
             command_id,
@@ -168,11 +176,17 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
             }
         }
         BackendMsg::HandoffDone(Ok(handoff)) => {
-            app.handoffs.insert(handoff.handoff_id, handoff);
-            app.set_banner("Peer handoff updated", false);
+            if let Some(&cid) = app.pending_handoffs.iter().next() {
+                app.pending_handoffs.remove(&cid);
+                app.handoffs.insert(handoff.handoff_id, handoff);
+                app.set_banner("Peer handoff updated", false);
+            }
         }
         BackendMsg::HandoffDone(Err(err)) => {
-            app.set_banner(format!("Handoff failed: {err}"), true);
+            if let Some(&cid) = app.pending_handoffs.iter().next() {
+                app.pending_handoffs.remove(&cid);
+                app.set_banner(format!("Handoff failed: {err}"), true);
+            }
         }
         BackendMsg::InboxMutationDone {
             command_id,
@@ -196,82 +210,103 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
             command_id,
             text,
             result,
-        } => match result {
-            ChatSendOutcome::Accepted { turn_id, sequence } => {
-                // Clear draft only if unchanged since send.
-                if app.drafts.get(&key).is_some_and(|d| d == &text) {
-                    app.drafts.remove(&key);
+        } => {
+            // Discard stale chat completions arriving after StateReset / VisibilityRevoked.
+            if !app.pending_chats.contains(&command_id) {
+                return Vec::new();
+            }
+            if !matches!(result, ChatSendOutcome::Unknown(_)) {
+                app.pending_chats.remove(&command_id);
+            }
+            match result {
+                ChatSendOutcome::Accepted { turn_id, sequence } => {
+                    // Clear draft only if unchanged since send.
+                    if app.drafts.get(&key).is_some_and(|d| d == &text) {
+                        app.drafts.remove(&key);
+                    }
+                    app.deliveries
+                        .insert(key, DeliveryState::Delivered { turn_id, sequence });
+                    app.set_banner("Message delivered", false);
                 }
-                app.deliveries
-                    .insert(key, DeliveryState::Delivered { turn_id, sequence });
-                app.set_banner("Message delivered", false);
+                ChatSendOutcome::Rejected(message) => {
+                    app.deliveries.insert(
+                        key,
+                        DeliveryState::Rejected {
+                            message: message.clone(),
+                        },
+                    );
+                    app.set_banner(format!("Send rejected (draft preserved): {message}"), true);
+                }
+                ChatSendOutcome::Unknown(message) => {
+                    let sent_after_seq = match app.deliveries.get(&key) {
+                        Some(DeliveryState::Sending { sent_after_seq, .. }) => *sent_after_seq,
+                        _ => app
+                            .sessions
+                            .iter()
+                            .find(|s| s.thread_id == key.thread_id)
+                            .map_or(synapse::ids::Sequence(0), |s| s.latest_sequence),
+                    };
+                    app.deliveries.insert(
+                        key,
+                        DeliveryState::Unknown {
+                            command_id,
+                            text,
+                            sent_after_seq,
+                            message: message.clone(),
+                        },
+                    );
+                    app.set_banner(
+                        format!("Unknown delivery (draft preserved): {message}"),
+                        true,
+                    );
+                }
             }
-            ChatSendOutcome::Rejected(message) => {
-                app.deliveries.insert(
-                    key,
-                    DeliveryState::Rejected {
-                        message: message.clone(),
-                    },
-                );
-                app.set_banner(format!("Send rejected (draft preserved): {message}"), true);
-            }
-            ChatSendOutcome::Unknown(message) => {
-                let sent_after_seq = match app.deliveries.get(&key) {
-                    Some(DeliveryState::Sending { sent_after_seq, .. }) => *sent_after_seq,
-                    _ => app
-                        .sessions
-                        .iter()
-                        .find(|s| s.thread_id == key.thread_id)
-                        .map_or(synapse::ids::Sequence(0), |s| s.latest_sequence),
-                };
-                app.deliveries.insert(
-                    key,
-                    DeliveryState::Unknown {
-                        command_id,
-                        text,
-                        sent_after_seq,
-                        message: message.clone(),
-                    },
-                );
-                app.set_banner(
-                    format!("Unknown delivery (draft preserved): {message}"),
-                    true,
-                );
-            }
-        },
+        }
         BackendMsg::ApprovalResult {
             approval_id,
             outcome,
-        } => match outcome {
-            ApprovalSendOutcome::Decided(record) => {
-                app.approvals.insert(approval_id, record);
-                app.approval_locks.remove(&approval_id);
-                app.set_banner("Approval decision recorded", false);
+        } => {
+            // Discard stale approval results after reset/revocation.
+            if !app.approval_locks.contains_key(&approval_id) {
+                return Vec::new();
             }
-            ApprovalSendOutcome::Rejected(msg) => {
-                // Keep lock active until the authoritative refresh returns (#4).
-                if let Some(lock) = app.approval_locks.get_mut(&approval_id) {
-                    lock.in_flight = false;
-                    lock.unknown_outcome = true;
-                    lock.message = Some(format!("rejected; refreshing: {msg}"));
+            match outcome {
+                ApprovalSendOutcome::Decided(record) => {
+                    app.approvals.insert(approval_id, record);
+                    app.approval_locks.remove(&approval_id);
+                    app.set_banner("Approval decision recorded", false);
                 }
-                app.set_banner(format!("Approval rejected: {msg}"), true);
-                return vec![BackendCmd::RefreshApproval { approval_id }];
-            }
-            ApprovalSendOutcome::Unknown(msg) => {
-                if let Some(lock) = app.approval_locks.get_mut(&approval_id) {
-                    lock.in_flight = false;
-                    lock.unknown_outcome = true;
-                    lock.message = Some(msg.clone());
+                ApprovalSendOutcome::Rejected(msg) => {
+                    // Keep lock active until the authoritative refresh returns (#4).
+                    if let Some(lock) = app.approval_locks.get_mut(&approval_id) {
+                        lock.in_flight = false;
+                        lock.unknown_outcome = true;
+                        lock.message = Some(format!("rejected; refreshing: {msg}"));
+                    }
+                    app.set_banner(format!("Approval rejected: {msg}"), true);
+                    return vec![BackendCmd::RefreshApproval { approval_id }];
                 }
-                app.set_banner(msg, true);
-                return vec![BackendCmd::RefreshApproval { approval_id }];
+                ApprovalSendOutcome::Unknown(msg) => {
+                    if let Some(lock) = app.approval_locks.get_mut(&approval_id) {
+                        lock.in_flight = false;
+                        lock.unknown_outcome = true;
+                        lock.message = Some(msg.clone());
+                    }
+                    app.set_banner(msg, true);
+                    return vec![BackendCmd::RefreshApproval { approval_id }];
+                }
             }
-        },
+        }
         BackendMsg::ApprovalRefreshed {
             approval_id,
             result: Ok(record),
         } => {
+            // Discard stale refreshes after reset/revocation cleared the queue.
+            if !app.approvals.contains_key(&approval_id)
+                && !app.approval_locks.contains_key(&approval_id)
+            {
+                return Vec::new();
+            }
             let decided = record.state != synapse::somad::ApprovalState::Pending;
             app.approvals.insert(approval_id, record);
             // Reconcile lock against the authoritative refresh: clear if decided OR
