@@ -1447,4 +1447,28 @@ fn pass12_project_lead_thread_binding_requires_authorized_session() {
         c,
         BackendCmd::SelectThread { thread_id } if *thread_id == tid_a
     )));
+
+    // Pressing `n` in Project Chat does not hijack the thread subscription away from tid_b.
+    assert!(handle_key(&mut app, key(KeyCode::Char('n'))).is_empty());
+    assert_eq!(app.active_session().map(|s| s.thread_id), Some(tid_b));
+
+    // Returning to ordinary Chat via `g c` restores the subscription to tid_a.
+    let gc_cmds = [
+        handle_key(&mut app, key(KeyCode::Char('g'))),
+        handle_key(&mut app, key(KeyCode::Char('c'))),
+    ]
+    .concat();
+    assert!(gc_cmds.iter().any(|c| matches!(
+        c,
+        BackendCmd::SelectThread { thread_id } if *thread_id == tid_a
+    )));
+
+    // Opening the project via command palette `:OOS Enter` subscribes to tid_b.
+    handle_key(&mut app, key(KeyCode::Char(':')));
+    handle_paste(&mut app, "OOS");
+    let pal_cmds = handle_key(&mut app, key(KeyCode::Enter));
+    assert!(pal_cmds.iter().any(|c| matches!(
+        c,
+        BackendCmd::SelectThread { thread_id } if *thread_id == tid_b
+    )));
 }

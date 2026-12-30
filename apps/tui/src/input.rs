@@ -244,6 +244,11 @@ fn activate_nav_item(app: &mut App, item: NavItem) -> Vec<BackendCmd> {
         }
         NavItem::Chat => {
             app.main_view = MainView::Chat;
+            if let Some(session) = app.active_session() {
+                return vec![BackendCmd::SelectThread {
+                    thread_id: session.thread_id,
+                }];
+            }
         }
         NavItem::Docs => {
             app.main_view = MainView::Docs;
@@ -643,6 +648,10 @@ fn handle_chat_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
             app.chat_scroll = app.chat_scroll.saturating_sub(1);
         }
         KeyCode::Char('n') => {
+            // Project Chat is pinned to the project's lead session; only ordinary Chat cycles.
+            if app.main_view == MainView::ProjectChat {
+                return Vec::new();
+            }
             // Cycle active session cleanly while preserving per-target drafts.
             if !app.sessions.is_empty() {
                 let idx = app
@@ -1520,7 +1529,13 @@ fn apply_palette_action(app: &mut App, action: &PaletteAction) -> Vec<BackendCmd
             app.inspector = InspectorView::IssuesCompanion;
             app.inspector_open = true;
             app.record_recency(pid.to_string());
-            vec![BackendCmd::SelectProject { project_id: pid }]
+            let mut cmds = vec![BackendCmd::SelectProject { project_id: pid }];
+            if let Some(session) = app.active_session() {
+                cmds.push(BackendCmd::SelectThread {
+                    thread_id: session.thread_id,
+                });
+            }
+            cmds
         }
         PaletteAction::OpenIssue(iid) => {
             app.push_nav_snapshot();
