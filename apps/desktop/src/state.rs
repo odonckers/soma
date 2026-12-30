@@ -696,6 +696,7 @@ pub struct DesktopState {
     pub move_picker_focus: usize,
     pub show_create_issue: bool,
     pub create_issue_title: String,
+    pub create_issue_project_id: Option<ProjectId>,
 
     pub builtin_view: BuiltinView,
     pub roster_tab: RosterTab,
@@ -792,6 +793,7 @@ impl Default for DesktopState {
             move_picker_focus: 0,
             show_create_issue: false,
             create_issue_title: String::new(),
+            create_issue_project_id: None,
 
             builtin_view: BuiltinView::AllIssues,
             roster_tab: RosterTab::Agents,
@@ -901,6 +903,7 @@ impl DesktopState {
         self.move_picker_focus = 0;
         self.show_create_issue = false;
         self.create_issue_title.clear();
+        self.create_issue_project_id = None;
         self.approval_review = ApprovalReviewState::default();
         self.active_run_count = None;
         self.synced = false;
@@ -1055,6 +1058,7 @@ impl DesktopState {
         self.move_picker_focus = 0;
         self.show_create_issue = false;
         self.create_issue_title.clear();
+        self.create_issue_project_id = None;
         false
     }
 

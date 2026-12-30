@@ -251,6 +251,7 @@ impl SomaBridge {
             cmd,
             BridgeCommand::DecideApproval { .. }
                 | BridgeCommand::SendChatMessage { .. }
+                | BridgeCommand::CreateIssue { .. }
                 | BridgeCommand::TransitionIssue { .. }
                 | BridgeCommand::ApplyInboxMutation { .. }
         );

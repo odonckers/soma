@@ -565,6 +565,10 @@ impl SomaDesktopApp {
                 }
                 "b" if mods.alt => {
                     self.state.inspector_open = !self.state.inspector_open;
+                    if !self.state.inspector_open {
+                        self.state.move_picker = None;
+                        self.state.move_picker_focus = 0;
+                    }
                     cx.notify();
                     return;
                 }
@@ -765,6 +769,7 @@ impl SomaDesktopApp {
             } else if self.state.show_create_issue {
                 self.state.show_create_issue = false;
                 self.state.create_issue_title.clear();
+                self.state.create_issue_project_id = None;
             } else if self.state.show_command_palette {
                 self.state.show_command_palette = false;
             } else if self.state.show_help_overlay {
@@ -784,7 +789,26 @@ impl SomaDesktopApp {
             return;
         }
 
-        if !mods.platform && !mods.control && self.state.show_create_issue {
+        if !mods.platform && !mods.control && self.state.show_command_palette {
+            if key == "backspace" {
+                self.state.command_query.pop();
+                cx.notify();
+                return;
+            }
+            if let Some(ch) = event.keystroke.key_char.as_deref() {
+                self.state.command_query.push_str(ch);
+                cx.notify();
+                return;
+            }
+            return;
+        }
+
+        if !mods.platform
+            && !mods.control
+            && !self.state.show_help_overlay
+            && !self.state.show_quit_sheet
+            && self.state.show_create_issue
+        {
             if key == "backspace" {
                 self.state.create_issue_title.pop();
                 cx.notify();
@@ -792,25 +816,29 @@ impl SomaDesktopApp {
             }
             if key == "enter" && !event.is_held {
                 let title = self.state.create_issue_title.trim().to_owned();
-                let project_id = match self.state.destination {
-                    Destination::Project(pid) => Some(pid),
-                    _ => self.state.projects.first().map(|p| p.project_id),
-                };
+                let project_id = self.state.create_issue_project_id;
                 if !self.state.synced {
                     self.state.status_banner =
                         Some("Reconnect sync in progress — wait before creating.".to_owned());
                 } else if let Some(pid) = project_id
                     && !title.is_empty()
                 {
-                    let _ = self.send_command(BridgeCommand::CreateIssue {
+                    match self.send_command(BridgeCommand::CreateIssue {
                         command_id: soma_client::new_command_id(),
                         project_id: pid,
                         title,
                         description: String::new(),
                         priority: synapse::somad::IssuePriority::Medium,
-                    });
-                    self.state.show_create_issue = false;
-                    self.state.create_issue_title.clear();
+                    }) {
+                        Ok(()) => {
+                            self.state.show_create_issue = false;
+                            self.state.create_issue_title.clear();
+                            self.state.create_issue_project_id = None;
+                        }
+                        Err(err) => {
+                            self.state.status_banner = Some(err);
+                        }
+                    }
                 }
                 cx.notify();
                 return;
@@ -867,19 +895,6 @@ impl SomaDesktopApp {
             return;
         }
 
-        if !mods.platform && !mods.control && self.state.show_command_palette {
-            if key == "backspace" {
-                self.state.command_query.pop();
-                cx.notify();
-                return;
-            }
-            if let Some(ch) = event.keystroke.key_char.as_deref() {
-                self.state.command_query.push_str(ch);
-                cx.notify();
-                return;
-            }
-        }
-
         if !mods.platform
             && !mods.control
             && !self.state.show_command_palette
@@ -916,59 +931,66 @@ impl SomaDesktopApp {
                 "c" if !chat_visible && !event.is_held => {
                     self.state.show_create_issue = true;
                     self.state.create_issue_title.clear();
+                    self.state.create_issue_project_id = match self.state.destination {
+                        Destination::Project(pid) => Some(pid),
+                        _ => self.state.projects.first().map(|p| p.project_id),
+                    };
                     cx.notify();
                 }
                 "m" if !chat_visible && !event.is_held => {
-                    let visible_issue_id =
-                        self.state
-                            .inspector_issue_id
-                            .or(match self.state.destination {
-                                Destination::Inbox => {
-                                    let now_utc = now_rfc3339_utc();
-                                    let ids: Vec<IssueId> = self
-                                        .state
-                                        .inbox_items
-                                        .values()
-                                        .filter(|i| match self.state.inbox_tab {
-                                            InboxTab::Inbox => {
-                                                !i.archived && !is_snooze_active(i, &now_utc)
-                                            }
-                                            InboxTab::Snoozed => {
-                                                !i.archived && is_snooze_active(i, &now_utc)
-                                            }
-                                            InboxTab::Archived => i.archived,
-                                        })
-                                        .map(|i| i.issue_id)
-                                        .collect();
-                                    self.state
-                                        .inbox_selected_issue
-                                        .filter(|id| ids.contains(id))
-                                }
-                                Destination::Project(pid) => {
-                                    self.state.selected_issue_id.filter(|id| {
-                                        self.state.issues.get(id).is_some_and(|iss| {
-                                            iss.project_id == pid
-                                                && self
-                                                    .state
-                                                    .project_filter_priority
-                                                    .is_none_or(|pr| iss.priority == pr)
-                                        })
-                                    })
-                                }
-                                Destination::Views => self.state.selected_issue_id.filter(|id| {
-                                    self.state.issues.get(id).is_some_and(|iss| {
-                                        match self.state.builtin_view {
-                                            BuiltinView::Working => iss.status == "in_progress",
-                                            BuiltinView::MyIssues => iss
-                                                .properties
-                                                .get("assignee")
-                                                .is_some_and(|a| a == &self.state.account_id),
-                                            BuiltinView::AllIssues => true,
+                    let inspector_visible =
+                        self.state.inspector_open || self.state.layout() != PaneLayout::ThreePane;
+                    let visible_issue_id = self
+                        .state
+                        .inspector_issue_id
+                        .filter(|_| inspector_visible)
+                        .or(match self.state.destination {
+                            Destination::Inbox => {
+                                let now_utc = now_rfc3339_utc();
+                                let ids: Vec<IssueId> = self
+                                    .state
+                                    .inbox_items
+                                    .values()
+                                    .filter(|i| match self.state.inbox_tab {
+                                        InboxTab::Inbox => {
+                                            !i.archived && !is_snooze_active(i, &now_utc)
                                         }
+                                        InboxTab::Snoozed => {
+                                            !i.archived && is_snooze_active(i, &now_utc)
+                                        }
+                                        InboxTab::Archived => i.archived,
                                     })
-                                }),
-                                _ => None,
-                            });
+                                    .map(|i| i.issue_id)
+                                    .collect();
+                                self.state
+                                    .inbox_selected_issue
+                                    .filter(|id| ids.contains(id))
+                            }
+                            Destination::Project(pid) => {
+                                self.state.selected_issue_id.filter(|id| {
+                                    self.state.issues.get(id).is_some_and(|iss| {
+                                        iss.project_id == pid
+                                            && self
+                                                .state
+                                                .project_filter_priority
+                                                .is_none_or(|pr| iss.priority == pr)
+                                    })
+                                })
+                            }
+                            Destination::Views => self.state.selected_issue_id.filter(|id| {
+                                self.state.issues.get(id).is_some_and(|iss| {
+                                    match self.state.builtin_view {
+                                        BuiltinView::Working => iss.status == "in_progress",
+                                        BuiltinView::MyIssues => iss
+                                            .properties
+                                            .get("assignee")
+                                            .is_some_and(|a| a == &self.state.account_id),
+                                        BuiltinView::AllIssues => true,
+                                    }
+                                })
+                            }),
+                            _ => None,
+                        });
                     if let Some(issue_id) = visible_issue_id
                         && let Some(issue) = self.state.issues.get(&issue_id)
                     {
@@ -1396,6 +1418,14 @@ impl SomaDesktopApp {
         }
 
         if self.state.show_create_issue {
+            let bound_label = self
+                .state
+                .create_issue_project_id
+                .and_then(|pid| self.state.projects.iter().find(|pr| pr.project_id == pid))
+                .map_or_else(
+                    || "(no project)".to_owned(),
+                    |pr| format!("# {} ({})", pr.name, pr.key_prefix),
+                );
             let title_text = if self.state.create_issue_title.is_empty() {
                 "Type issue title…".to_owned()
             } else {
@@ -1415,7 +1445,7 @@ impl SomaDesktopApp {
                         div()
                             .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
                             .text_color(color(p.text))
-                            .child(format!("New issue: {title_text}")),
+                            .child(format!("New issue in {bound_label}: {title_text}")),
                     )
                     .child(
                         div()
@@ -1426,6 +1456,7 @@ impl SomaDesktopApp {
                                     cx.listener(|this, _, _, cx| {
                                         this.state.show_create_issue = false;
                                         this.state.create_issue_title.clear();
+                                        this.state.create_issue_project_id = None;
                                         cx.notify();
                                     }),
                                 ),
@@ -1434,23 +1465,31 @@ impl SomaDesktopApp {
                                 toolbar_button("create-submit", "Create (Return)", p, scale)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let title = this.state.create_issue_title.trim().to_owned();
-                                        let project_id = match this.state.destination {
-                                            Destination::Project(pid) => Some(pid),
-                                            _ => this.state.projects.first().map(|p| p.project_id),
-                                        };
-                                        if this.state.synced
-                                            && let Some(pid) = project_id
+                                        let project_id = this.state.create_issue_project_id;
+                                        if !this.state.synced {
+                                            this.state.status_banner = Some(
+                                                "Reconnect sync in progress — wait before creating."
+                                                    .to_owned(),
+                                            );
+                                        } else if let Some(pid) = project_id
                                             && !title.is_empty()
                                         {
-                                            let _ = this.send_command(BridgeCommand::CreateIssue {
+                                            match this.send_command(BridgeCommand::CreateIssue {
                                                 command_id: soma_client::new_command_id(),
                                                 project_id: pid,
                                                 title,
                                                 description: String::new(),
                                                 priority: synapse::somad::IssuePriority::Medium,
-                                            });
-                                            this.state.show_create_issue = false;
-                                            this.state.create_issue_title.clear();
+                                            }) {
+                                                Ok(()) => {
+                                                    this.state.show_create_issue = false;
+                                                    this.state.create_issue_title.clear();
+                                                    this.state.create_issue_project_id = None;
+                                                }
+                                                Err(err) => {
+                                                    this.state.status_banner = Some(err);
+                                                }
+                                            }
                                         }
                                         cx.notify();
                                     })),
