@@ -34,6 +34,7 @@ By default, **Soma Node** (`soma`) embeds and manages **Engram** (`engram`) for 
 
 ## Design Specifications
 
+- [Soma Design System](DESIGN.md) — canonical brand identity, all-size logo system (`assets/brand/`), visual language summary, WCAG 2.1 contrast floors, and cross-client architecture.
 - [Synapse Open Wire Protocol Specification](docs/protocol/synapse.md) — versioned wire protocol, framing, replay, visibility, and dual-scope document/memory contracts for `somad` and `engramd`.
 - [Soma Desktop & Soma TUI Design and Interaction Specification](docs/design/soma-clients.md) — canonical Phase 3 visual, layout, keyboard, and verification contract for Soma Desktop (GPUI) and Soma TUI (Ratatui).
 

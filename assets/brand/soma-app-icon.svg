@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-label="Soma app icon">
+  <title>Soma App Icon</title>
+  <defs>
+    <filter id="icon-shadow" x="-10%" y="-8%" width="120%" height="124%">
+      <feDropShadow dx="0" dy="18" stdDeviation="20" flood-color="#090C12" flood-opacity="0.32"/>
+    </filter>
+    <filter id="mark-depth" x="-14%" y="-14%" width="128%" height="134%">
+      <feDropShadow dx="0" dy="12" stdDeviation="14" flood-color="#060911" flood-opacity="0.48"/>
+    </filter>
+    <linearGradient id="bg-base" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#222D45"/>
+      <stop offset="50%" stop-color="#141A26"/>
+      <stop offset="100%" stop-color="#0D111A"/>
+    </linearGradient>
+    <linearGradient id="bg-sheen" x1="512" y1="100" x2="512" y2="540" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4F8DFF" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#151B27" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="rim-highlight" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.30"/>
+      <stop offset="28%" stop-color="#FFFFFF" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.02"/>
+    </linearGradient>
+    <linearGradient id="icon-arc-a" x1="120" y1="120" x2="640" y2="700" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#79BDFF"/>
+      <stop offset="55%" stop-color="#2A85FF"/>
+      <stop offset="100%" stop-color="#0A59C7"/>
+    </linearGradient>
+    <linearGradient id="icon-arc-b" x1="384" y1="324" x2="904" y2="904" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F5F8FF"/>
+      <stop offset="55%" stop-color="#D4E0FF"/>
+      <stop offset="100%" stop-color="#9EB4FF"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Apple macOS HIG 824x824 optical squircle centered on 1024x1024 canvas -->
+  <g filter="url(#icon-shadow)">
+    <rect x="100" y="100" width="824" height="824" rx="185.4" ry="185.4" fill="url(#bg-base)"/>
+  </g>
+  <rect x="100" y="100" width="824" height="824" rx="185.4" ry="185.4" fill="url(#bg-sheen)"/>
+
+  <!-- Layered Soma interlocking S mark (64% of canvas -> ~553 px diameter inside 824 px squircle) -->
+  <g transform="translate(512 512) scale(0.64) translate(-512 -512)" filter="url(#mark-depth)">
+    <path fill="url(#icon-arc-a)" d="M 837.53 228.00 L 512.00 228.00 A 166.00 166.00 0 0 0 512.00 560.00 A 70.00 70.00 0 0 1 512.00 700.00 L 123.05 700.00 A 432.00 432.00 0 0 1 837.53 228.00 Z"/>
+    <path fill="url(#icon-arc-b)" d="M 186.47 796.00 L 512.00 796.00 A 166.00 166.00 0 0 0 512.00 464.00 A 70.00 70.00 0 0 1 512.00 324.00 L 900.95 324.00 A 432.00 432.00 0 0 1 186.47 796.00 Z"/>
+  </g>
+
+  <!-- Subtle glass inner rim highlight -->
+  <rect x="101.5" y="101.5" width="821" height="821" rx="184" ry="184" fill="none" stroke="url(#rim-highlight)" stroke-width="3"/>
+</svg>

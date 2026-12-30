@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-label="Soma mark">
+  <title>Soma</title>
+  <defs>
+    <linearGradient id="soma-arc-a" x1="120" y1="120" x2="640" y2="700" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2A85FF"/>
+      <stop offset="100%" stop-color="#1668E3"/>
+    </linearGradient>
+    <linearGradient id="soma-arc-b" x1="384" y1="324" x2="904" y2="904" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6B7BFF"/>
+      <stop offset="100%" stop-color="#4658E2"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#soma-arc-a)" d="M 837.53 228.00 L 512.00 228.00 A 166.00 166.00 0 0 0 512.00 560.00 A 70.00 70.00 0 0 1 512.00 700.00 L 123.05 700.00 A 432.00 432.00 0 0 1 837.53 228.00 Z"/>
+  <path fill="url(#soma-arc-b)" d="M 186.47 796.00 L 512.00 796.00 A 166.00 166.00 0 0 0 512.00 464.00 A 70.00 70.00 0 0 1 512.00 324.00 L 900.95 324.00 A 432.00 432.00 0 0 1 186.47 796.00 Z"/>
+</svg>
