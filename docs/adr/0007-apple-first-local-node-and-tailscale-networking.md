@@ -8,6 +8,7 @@ superseded_by: null
 affects:
   - docs/design/soma-clients.md
   - docs/architecture/onboarding-discovery.md
+  - docs/architecture/group-chat-pairing.md
   - DESIGN.md
 ---
 

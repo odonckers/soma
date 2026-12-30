@@ -5,8 +5,8 @@
 | **Spec ID** | `SOMA-SPEC-AUTHZ` |
 | **Version** | `1.0.0` |
 | **Status** | Living Specification |
-| **Governing ADRs** | [ADR-0005](../adr/0005-engram-dual-scope-documents-and-vaults.md), [ADR-0006](../adr/0006-circles-vaults-obo-federated-authorization.md), [ADR-0008](../adr/0008-cognitect-adrs-and-openid-living-specifications.md), [ADR-0009](../adr/0009-glass-box-xdg-and-zero-friction-ux.md), [ADR-0010](../adr/0010-interoperable-task-backends.md), [ADR-0011](../adr/0011-shared-terminology-and-context-aware-glossaries.md), [ADR-0012](../adr/0012-profiles-spaces-and-bot-configurable-layout.md) |
-| **Normative References** | RFC 2119, RFC 8174, [`.ael/system.k`](../../.ael/system.k), [synapse.md](../protocol/synapse.md), [onboarding-discovery.md](onboarding-discovery.md), [terminology.md](terminology.md), [profiles-spaces.md](profiles-spaces.md) |
+| **Governing ADRs** | [ADR-0005](../adr/0005-engram-dual-scope-documents-and-vaults.md), [ADR-0006](../adr/0006-circles-vaults-obo-federated-authorization.md), [ADR-0008](../adr/0008-cognitect-adrs-and-openid-living-specifications.md), [ADR-0009](../adr/0009-glass-box-xdg-and-zero-friction-ux.md), [ADR-0010](../adr/0010-interoperable-task-backends.md), [ADR-0011](../adr/0011-shared-terminology-and-context-aware-glossaries.md), [ADR-0012](../adr/0012-profiles-spaces-and-bot-configurable-layout.md), [ADR-0013](../adr/0013-pairing-mode-multi-human-group-chat.md) |
+| **Normative References** | RFC 2119, RFC 8174, [`.ael/system.k`](../../.ael/system.k), [synapse.md](../protocol/synapse.md), [onboarding-discovery.md](onboarding-discovery.md), [terminology.md](terminology.md), [profiles-spaces.md](profiles-spaces.md), [group-chat-pairing.md](group-chat-pairing.md) |
 
 This document defines Soma's unified authorization, memory-scoping, and cross-stack federation model. It enables a single self-hostable stack—**Soma Node** (`soma` / `somad`) and **Engram** (`engram` / `engramd`)—to scale from **personal** workstations to **families** and **organizations** with deny-by-default security and zero runtime backdoors.
 
@@ -814,7 +814,7 @@ Every invocation, queued task, and cross-host hop carries an immutable, server-c
 
 - `actor: Principal` — the executing bot.
 - `delegators: Vec<Principal>` — the full, untruncated chain `[d_0, d_1, ..., d_{k-1}]`, where `d_0` is the originating `human` (or pre-authorized schedule owner verified live at fire time) and `d_1..d_{k-1}` are intermediate bots.
-- `channel_viewers: BTreeSet<PrincipalId>` — server-resolved live membership of the channel or thread (`Priming M2`).
+- `channel_viewers: BTreeSet<PrincipalId>` — server-resolved live membership of the channel or thread (`Priming M2`). For multi-human `SessionKind::GroupRoom` sessions ([group-chat-pairing.md](group-chat-pairing.md) §1.3, `ADR-0013`), `channel_viewers` MUST equal the full non-revoked human room roster $V(R) = M_{\text{humans}}(R)$ (plus any active read-only `Observer` subscribers $O_{\text{live}}(R)$)—never `{caller}` alone and never online-only sockets.
 - `workspace_id: Option<WorkspaceId>` — active workspace context, if any.
 - `peer_ceiling: Option<PeerCeiling>` — inbound peer grant ceiling on cross-host turns.
 - `hops: u8` — monotonically increasing bot-to-bot hop count.
@@ -835,7 +835,7 @@ EffectiveTier(A, D, V, target) = min(
 )
 ```
 
-where `PeerMaxTier <= act` (never `approve`) and an empty or unknown `V` evaluates to `none` (fail closed). Actions requiring `approve` when `EffectiveTier == act` and listed in `ask_before` transition to `HeldForApproval`, bound to `(AuthContext, payload_sha256, policy_generation)`. Approval requests are single-flight and idempotent, matching the UI approval contract in [soma-clients.md](../design/soma-clients.md).
+where `PeerMaxTier <= act` (never `approve`) and an empty or unknown `V` evaluates to `none` (fail closed). Actions requiring `approve` when `EffectiveTier == act` and listed in `ask_before` transition to `HeldForApproval`, bound to `(AuthContext, payload_sha256, policy_generation)` (and `bound_roster_revision` inside multi-human group rooms per [group-chat-pairing.md](group-chat-pairing.md) §4.4). Approval requests are single-flight and idempotent, matching the UI approval contract in [soma-clients.md](../design/soma-clients.md).
 
 #### Vault Effective Permissions (`actor ∩ delegator ∩ viewers ∩ workspace ∩ peer`)
 

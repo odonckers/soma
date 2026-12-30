@@ -620,7 +620,7 @@ tracker_untrusted_external_taint = ael.Invariant("tracker_untrusted_external_tai
 synapse_wire_ownership = ael.Decision("synapse_wire_ownership") {
     title = "Split Synapse wire ownership between somad and engram"
     statement = "Expose all client-facing capabilities over Synapse, cleanly partitioned between somad (live orchestration) and engramd (durable memory, recall, priming, docs)."
-    rationale = "See ADR-0003, ADR-0004, ADR-0005, ADR-0009, ADR-0011, and ADR-0012."
+    rationale = "See ADR-0003, ADR-0004, ADR-0005, ADR-0009, ADR-0011, ADR-0012, and ADR-0013."
     rejected_alternatives = {
         monolithic_daemon = "Couples durable Markdown memory indexing and priming lifecycle directly to live orchestration restarts and locks."
     }
@@ -684,7 +684,7 @@ external_harness_boundary = ael.Decision("external_harness_boundary") {
 obo_capability_envelope = ael.Decision("obo_capability_envelope") {
     title = "Single-owner authz split with signed ScopeAssertion envelope"
     statement = "somad exclusively owns principals, circles, bots, live viewers, and peers, and mints Ed25519-signed ScopeAssertions (TTL <= 60s); engramd exclusively owns vaults and enforces pre-retrieval index ceilings."
-    rationale = "See ADR-0006, ADR-0009, ADR-0011, and ADR-0012."
+    rationale = "See ADR-0006, ADR-0009, ADR-0011, ADR-0012, and ADR-0013."
     rejected_alternatives = {
         replicated_circles = "Replicating [circles] in both daemons creates revocation drift windows and couples engramd to somad peer orchestration."
     }

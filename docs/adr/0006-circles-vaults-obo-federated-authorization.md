@@ -10,6 +10,7 @@ affects:
   - docs/architecture/onboarding-discovery.md
   - docs/architecture/terminology.md
   - docs/architecture/profiles-spaces.md
+  - docs/architecture/group-chat-pairing.md
   - docs/protocol/synapse.md
   - .ael/system.k
 ---
