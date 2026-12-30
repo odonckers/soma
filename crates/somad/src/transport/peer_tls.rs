@@ -61,6 +61,27 @@ pub struct PeerAuthProof {
     pub channel_binding_sig_hex: String,
 }
 
+/// Application-level federated handoff request carried over verified mTLS 1.3 `synapse-peer/1`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerHandoffRequest {
+    pub auth: PeerAuthProof,
+    pub sender_command_id: CommandId,
+    pub sender_kind: crate::config::PrincipalKind,
+    pub sender_id: Uuid,
+    pub target_bot_slug: String,
+    pub issue_id: synapse::ids::IssueId,
+    pub hops: u8,
+}
+
+/// Application-level receipt returned by a receiving `somad` over `synapse-peer/1`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerHandoffResponse {
+    pub ok: bool,
+    pub code: Option<ErrorCode>,
+    pub dedup_id: Uuid,
+    pub receipt_hash: Option<String>,
+}
+
 /// Peer revocation acknowledgement target (typically `engramd` via `engram_bridge`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RevokeOutcome {

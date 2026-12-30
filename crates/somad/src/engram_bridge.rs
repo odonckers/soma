@@ -76,15 +76,19 @@ pub const INVALIDATE_GEN_CAP_PREFIX: &str = "invalidate_policy_generation:";
 /// Prefix required in `ServerHello.capabilities` to acknowledge durable revocation invalidation.
 pub const INVALIDATE_ACK_CAP_PREFIX: &str = "policy_generation_acked:";
 
-/// Synapse wire client connecting to a running `engramd` Unix socket or TCP endpoint.
-#[derive(Debug, Clone)]
+/// Synapse wire client connecting to a running `engramd` Unix socket or mTLS TCP endpoint.
+#[derive(Clone)]
 pub enum EngramEndpoint {
     Unix(PathBuf),
-    Tcp(String),
+    Tcp {
+        addr: String,
+        tls_config: std::sync::Arc<rustls::ClientConfig>,
+        server_name: String,
+    },
 }
 
-/// Synapse wire client connecting to a running `engramd` Unix socket or TCP endpoint.
-#[derive(Debug, Clone)]
+/// Synapse wire client connecting to a running `engramd` Unix socket or mTLS TCP endpoint.
+#[derive(Clone)]
 pub struct WireEngramConnector {
     endpoint: EngramEndpoint,
     timeout: Duration,
@@ -98,9 +102,18 @@ impl WireEngramConnector {
         }
     }
 
-    pub fn new_tcp(addr: String) -> Self {
+    /// Creates a remote `engramd` connector enforcing TLS 1.3 mTLS (`docs/architecture/authorization.md` §1.6).
+    pub fn new_tcp_mtls(
+        addr: String,
+        tls_config: std::sync::Arc<rustls::ClientConfig>,
+        server_name: String,
+    ) -> Self {
         Self {
-            endpoint: EngramEndpoint::Tcp(addr),
+            endpoint: EngramEndpoint::Tcp {
+                addr,
+                tls_config,
+                server_name,
+            },
             timeout: Duration::from_secs(5),
         }
     }
@@ -218,13 +231,23 @@ impl WireEngramConnector {
                     .map_err(|_| ErrorCode::EngramUnavailable)?;
                 self.exchange_stream(stream, req, assertion).await
             }
-            EngramEndpoint::Tcp(addr) => {
-                let stream =
-                    tokio::time::timeout(self.timeout, tokio::net::TcpStream::connect(addr))
-                        .await
-                        .map_err(|_| ErrorCode::EngramUnavailable)?
-                        .map_err(|_| ErrorCode::EngramUnavailable)?;
-                self.exchange_stream(stream, req, assertion).await
+            EngramEndpoint::Tcp {
+                addr,
+                tls_config,
+                server_name,
+            } => {
+                let raw = tokio::time::timeout(self.timeout, tokio::net::TcpStream::connect(addr))
+                    .await
+                    .map_err(|_| ErrorCode::EngramUnavailable)?
+                    .map_err(|_| ErrorCode::EngramUnavailable)?;
+                let domain = rustls_pki_types::ServerName::try_from(server_name.clone())
+                    .map_err(|_| ErrorCode::Malformed)?;
+                let connector = tokio_rustls::TlsConnector::from(tls_config.clone());
+                let tls_stream = tokio::time::timeout(self.timeout, connector.connect(domain, raw))
+                    .await
+                    .map_err(|_| ErrorCode::EngramUnavailable)?
+                    .map_err(|_| ErrorCode::EngramUnavailable)?;
+                self.exchange_stream(tls_stream, req, assertion).await
             }
         }
     }
@@ -323,14 +346,11 @@ impl EngramConnector for WireEngramConnector {
         issuer: HostId,
         min_generation: u64,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
-        // Never treat a plain MountList success as a revocation acknowledgement (Finding #5).
-        // Require the explicit `policy_generation_acked:<issuer>:<min_generation>` capability echo.
+        // Request the invalidation capability and require Synapse's intersection echo of the exact
+        // same `req_cap` in `ServerHello.capabilities` (never a plain MountList success).
         Box::pin(async move {
             let req_cap = Capability::Other(format!(
                 "{INVALIDATE_GEN_CAP_PREFIX}{issuer}:{min_generation}"
-            ));
-            let ack_cap = Capability::Other(format!(
-                "{INVALIDATE_ACK_CAP_PREFIX}{issuer}:{min_generation}"
             ));
             let hello = EngramClientFrame::Hello(ClientHello {
                 wire_version: WIRE_MAJOR,
@@ -340,7 +360,7 @@ impl EngramConnector for WireEngramConnector {
                     name: engram_client::CLIENT_NAME.to_owned(),
                     version: env!("CARGO_PKG_VERSION").to_owned(),
                 },
-                requested_capabilities: [req_cap].into_iter().collect(),
+                requested_capabilities: [req_cap.clone()].into_iter().collect(),
                 auth: None,
             });
             match &self.endpoint {
@@ -363,7 +383,7 @@ impl EngramConnector for WireEngramConnector {
                             decoder.try_next::<EngramServerFrame>()
                         {
                             return h.service == ServiceKind::Engramd
-                                && h.capabilities.contains(&ack_cap);
+                                && h.capabilities.contains(&req_cap);
                         }
                         let Ok(Ok(n)) =
                             tokio::time::timeout(self.timeout, stream.read(&mut buf)).await
@@ -375,10 +395,24 @@ impl EngramConnector for WireEngramConnector {
                         }
                     }
                 }
-                EngramEndpoint::Tcp(addr) => {
-                    let Ok(Ok(mut stream)) =
+                EngramEndpoint::Tcp {
+                    addr,
+                    tls_config,
+                    server_name,
+                } => {
+                    let Ok(Ok(raw)) =
                         tokio::time::timeout(self.timeout, tokio::net::TcpStream::connect(addr))
                             .await
+                    else {
+                        return false;
+                    };
+                    let Ok(domain) = rustls_pki_types::ServerName::try_from(server_name.clone())
+                    else {
+                        return false;
+                    };
+                    let connector = tokio_rustls::TlsConnector::from(tls_config.clone());
+                    let Ok(Ok(mut stream)) =
+                        tokio::time::timeout(self.timeout, connector.connect(domain, raw)).await
                     else {
                         return false;
                     };
@@ -395,7 +429,7 @@ impl EngramConnector for WireEngramConnector {
                             decoder.try_next::<EngramServerFrame>()
                         {
                             return h.service == ServiceKind::Engramd
-                                && h.capabilities.contains(&ack_cap);
+                                && h.capabilities.contains(&req_cap);
                         }
                         let Ok(Ok(n)) =
                             tokio::time::timeout(self.timeout, stream.read(&mut buf)).await

@@ -159,7 +159,18 @@ impl SomadNode {
                 sock,
             )))
         } else if let Some(tcp_addr) = &config.engram.tcp_addr {
-            Arc::new(WireEngramConnector::new_tcp(tcp_addr.clone()))
+            // Remote `engramd` requires TLS 1.3 mTLS; never pass plaintext TCP to Synapse.
+            let pinned = config.peers.values().next().map_or_else(
+                || tls_identity.spki_sha256_hex(),
+                |p| p.tls_spki_sha256.clone(),
+            );
+            let tls_cfg =
+                crate::transport::peer_tls::build_peer_client_config(&tls_identity, pinned)?;
+            Arc::new(WireEngramConnector::new_tcp_mtls(
+                tcp_addr.clone(),
+                tls_cfg,
+                config.host.name.clone(),
+            ))
         } else {
             Arc::new(DisabledEngramConnector)
         };
@@ -949,7 +960,12 @@ impl SomadNode {
                     return Ok((cached, Vec::new()));
                 }
                 let (issue, auto_bot, _) = store
-                    .transition_issue(issue_id, base_revision, &to_status)
+                    .transition_issue_with_command(
+                        issue_id,
+                        base_revision,
+                        &to_status,
+                        Some((ctx.principal_uuid, command_id, full_digest)),
+                    )
                     .map_err(|c| map_err(c, "transition failed"))?;
                 let auto_run_id = if let Some(bot_id) = auto_bot {
                     let (run, _) = store
@@ -963,9 +979,6 @@ impl SomadNode {
                     let _ = self.events_tx.send(evt);
                 }
                 let resp = SomadResponse::Issue { issue };
-                store
-                    .record_command(ctx.principal_uuid, command_id, full_digest, resp.clone())
-                    .map_err(|_| map_err(ErrorCode::Internal, "command record persist failed"))?;
                 drop(store);
                 if let Some((run_id, bot_id)) = auto_run_id {
                     let _ = self.execute_and_finish_run(run_id, issue_id, bot_id).await;
@@ -997,22 +1010,20 @@ impl SomadNode {
                     ctx.principal_uuid,
                 );
                 let (comment, _) = store
-                    .add_comment(
+                    .add_comment_with_command(
                         issue_id,
                         parent_comment_id,
                         origin,
                         &body,
                         actions,
                         &humans_by_slug,
+                        Some((ctx.principal_uuid, command_id, full_digest)),
                     )
                     .map_err(|c| map_err(c, "add comment failed"))?;
                 for evt in store.drain_broadcasts() {
                     let _ = self.events_tx.send(evt);
                 }
                 let resp = SomadResponse::Comment { comment };
-                store
-                    .record_command(ctx.principal_uuid, command_id, full_digest, resp.clone())
-                    .map_err(|_| map_err(ErrorCode::Internal, "command record persist failed"))?;
                 Ok((resp, Vec::new()))
             }
             SomadRequest::StartRun {
@@ -1051,12 +1062,52 @@ impl SomadNode {
                     active_handoff_ancestors: vec![target_bot.id],
                     policy_generation: policy.policy_generation,
                 };
-                let scope =
-                    evaluate_effective_scope(&policy, &auth_ctx, &target_bot.slug, &[], None);
+                let scope = evaluate_effective_scope(
+                    &policy,
+                    &auth_ctx,
+                    &target_bot.slug,
+                    &[],
+                    Some("start_run"),
+                );
                 if scope.tier < crate::config::BotCapTier::Act {
                     return Err(map_err(
                         ErrorCode::Forbidden,
                         "insufficient effective tier to start bot run",
+                    ));
+                }
+                if scope.ask_before_required {
+                    let approval_id = synapse::ids::ApprovalId::new_v4();
+                    let record = synapse::somad::ApprovalRecord {
+                        approval_id,
+                        requester: QualifiedAddress::parse(&format!(
+                            "{}@{}",
+                            target_bot.slug, policy.daemon_name
+                        ))
+                        .map_err(|_| map_err(ErrorCode::Malformed, "invalid requester address"))?,
+                        host_id: HostId::from_uuid(policy.host_id),
+                        requested_action: "start_run".to_owned(),
+                        scope: format!("issue:{issue_id}"),
+                        consequences: format!("Start bot run for {}", target_bot.slug),
+                        state: synapse::somad::ApprovalState::Pending,
+                        revision: 1,
+                        expires_at: crate::fs_util::format_unix_secs(
+                            crate::fs_util::now_unix_secs() + 300,
+                        ),
+                    };
+                    let meta = crate::store::ApprovalMeta {
+                        target_bot_slug: target_bot.slug.clone(),
+                        payload_sha256: full_digest.clone(),
+                        policy_generation: policy.policy_generation,
+                        required_approver_circles: Vec::new(),
+                    };
+                    let mut store = self.store.write().await;
+                    let _ = store.create_approval(record, meta);
+                    for evt in store.drain_broadcasts() {
+                        let _ = self.events_tx.send(evt);
+                    }
+                    return Err(map_err(
+                        ErrorCode::Forbidden,
+                        &format!("approval required: {approval_id}"),
                     ));
                 }
 
@@ -1065,6 +1116,17 @@ impl SomadNode {
                     .check_command(ctx.principal_uuid, command_id, &full_digest)
                     .map_err(|c| map_err(c, "command id check failed"))?
                 {
+                    // Return the latest live/completed TaskRunRecord, never a stale queued reservation.
+                    if let SomadResponse::Run { run } = &cached
+                        && let Some(latest) = store.state().runs.get(&run.run_id)
+                    {
+                        return Ok((
+                            SomadResponse::Run {
+                                run: latest.clone(),
+                            },
+                            Vec::new(),
+                        ));
+                    }
                     return Ok((cached, Vec::new()));
                 }
                 let (run, _) = store
@@ -1074,7 +1136,7 @@ impl SomadNode {
                         HostId::from_uuid(policy.host_id),
                         ctx.principal_uuid,
                         command_id,
-                        full_digest,
+                        full_digest.clone(),
                     )
                     .map_err(|c| map_err(c, "start run failed"))?;
                 let run_id = run.run_id;
@@ -1084,7 +1146,12 @@ impl SomadNode {
                 drop(store);
 
                 let run = self
-                    .execute_and_finish_run(run_id, issue_id, bot_id)
+                    .execute_and_finish_run_with_command(
+                        run_id,
+                        issue_id,
+                        bot_id,
+                        Some((ctx.principal_uuid, command_id, full_digest)),
+                    )
                     .await
                     .map_err(|c| map_err(c, "finish run failed"))?;
                 let resp = SomadResponse::Run { run };
@@ -1369,7 +1436,13 @@ impl SomadNode {
                     ctx.principal_uuid,
                 );
                 let (turn, seq) = store
-                    .commit_turn(thread_id, origin, text.clone(), false)
+                    .commit_turn_with_command(
+                        thread_id,
+                        origin,
+                        text.clone(),
+                        false,
+                        Some((ctx.principal_uuid, command_id, full_digest)),
+                    )
                     .map_err(|c| map_err(c, "chat commit failed"))?;
                 for evt in store.drain_broadcasts() {
                     let _ = self.events_tx.send(evt);
@@ -1378,9 +1451,6 @@ impl SomadNode {
                     turn_id: turn.turn_id,
                     sequence: seq,
                 };
-                store
-                    .record_command(ctx.principal_uuid, command_id, full_digest, resp.clone())
-                    .map_err(|_| map_err(ErrorCode::Internal, "command record persist failed"))?;
                 let delta_chunks = vec![text];
                 Ok((
                     resp,
@@ -1572,6 +1642,18 @@ impl SomadNode {
         issue_id: synapse::ids::IssueId,
         bot_id: BotId,
     ) -> Result<synapse::somad::TaskRunRecord, ErrorCode> {
+        self.execute_and_finish_run_with_command(run_id, issue_id, bot_id, None)
+            .await
+    }
+
+    /// Same as [`Self::execute_and_finish_run`], optionally updating `CommandRecorded` atomically.
+    pub async fn execute_and_finish_run_with_command(
+        &self,
+        run_id: synapse::ids::RunId,
+        issue_id: synapse::ids::IssueId,
+        bot_id: BotId,
+        command: Option<(Uuid, synapse::ids::CommandId, String)>,
+    ) -> Result<synapse::somad::TaskRunRecord, ErrorCode> {
         let output = self
             .executor
             .execute_run(run_id, issue_id, bot_id, format!("issue:{issue_id}"))
@@ -1585,11 +1667,109 @@ impl SomadNode {
         } else {
             synapse::somad::RunState::Failed
         };
-        let run = store.finish_run(run_id, final_state)?;
+        let run = store.finish_run_with_command(run_id, final_state, command)?;
         for evt in store.drain_broadcasts() {
             let _ = self.events_tx.send(evt);
         }
         Ok(run)
+    }
+
+    /// Reconciles any `Queued` or `Running` runs stranded by a crash after reservation.
+    pub async fn reconcile_unfinished_runs(&self) {
+        let pending: Vec<(synapse::ids::RunId, synapse::ids::IssueId, BotId)> = {
+            let store = self.store.read().await;
+            store
+                .state()
+                .runs
+                .values()
+                .filter(|r| {
+                    matches!(
+                        r.state,
+                        synapse::somad::RunState::Queued | synapse::somad::RunState::Running
+                    )
+                })
+                .map(|r| (r.run_id, r.issue_id, r.bot_id))
+                .collect()
+        };
+        for (run_id, issue_id, bot_id) in pending {
+            let _ = self.execute_and_finish_run(run_id, issue_id, bot_id).await;
+        }
+    }
+
+    /// Handles an authenticated inbound `PeerTls` handoff request (`INV-AUTH-09`, `INV-AUTH-10`).
+    pub async fn handle_inbound_peer_handoff(
+        &self,
+        req: &crate::transport::peer_tls::PeerHandoffRequest,
+        channel_binding: &[u8; 32],
+        dedup_id: Uuid,
+    ) -> crate::transport::peer_tls::PeerHandoffResponse {
+        use crate::transport::peer_tls::{PeerHandoffResponse, verify_peer_auth_proof};
+        let reject = |code: ErrorCode| PeerHandoffResponse {
+            ok: false,
+            code: Some(code),
+            dedup_id,
+            receipt_hash: None,
+        };
+        let Some(rec) = self.peers.get_by_enrollment(req.auth.enrollment_id).await else {
+            return reject(ErrorCode::Unauthenticated);
+        };
+        if let Err(code) = verify_peer_auth_proof(&rec, &req.auth, channel_binding) {
+            return reject(code);
+        }
+        let policy = self.policy.read().await.clone();
+        let caller = AuthPrincipal {
+            issuer: rec.host_id,
+            kind: req.sender_kind,
+            id: req.sender_id,
+        };
+        let ceiling = match crate::authz::evaluate_bilateral_peer_grant(
+            &policy,
+            rec.host_id,
+            &caller,
+            &req.target_bot_slug,
+            crate::config::PeerAction::HandOff,
+            req.hops,
+            crate::fs_util::now_unix_secs(),
+        ) {
+            Ok(c) => c,
+            Err(code) => return reject(code),
+        };
+        let mut store = self.store.write().await;
+        if let Some(existing) = store.state().peer_receipts.get(&dedup_id) {
+            return PeerHandoffResponse {
+                ok: true,
+                code: None,
+                dedup_id,
+                receipt_hash: Some(existing.receipt_hash.clone()),
+            };
+        }
+        let receipt_hash = sha256_hex(
+            format!(
+                "{dedup_id}|{}|{}|{}|{}",
+                ceiling.enrollment_id,
+                ceiling.grant_revision,
+                policy.policy_generation,
+                req.issue_id
+            )
+            .as_bytes(),
+        );
+        if store
+            .append(crate::store::StoredEvent::PeerReceiptRecorded {
+                dedup_id,
+                enrollment_id: ceiling.enrollment_id,
+                grant_revision: ceiling.grant_revision,
+                receipt_hash: receipt_hash.clone(),
+            })
+            .is_err()
+        {
+            return reject(ErrorCode::Internal);
+        }
+        PeerHandoffResponse {
+            ok: true,
+            code: None,
+            dedup_id,
+            receipt_hash: Some(receipt_hash),
+        }
     }
 
     /// Replays any durable `pending_invalidation` markers to `engramd` at startup (`INV-AUTH-10`).
@@ -1620,6 +1800,7 @@ impl SomadNode {
 
     /// Runs the Unix socket listener, optional TCP `PairedTls` listeners, and optional
     /// mTLS `PeerTls` federation listeners until Ctrl-C / SIGTERM.
+    #[allow(clippy::too_many_lines)]
     pub async fn serve(
         self: Arc<Self>,
         unix_path: PathBuf,
@@ -1627,6 +1808,7 @@ impl SomadNode {
         peer_addrs: Vec<std::net::SocketAddr>,
     ) -> std::io::Result<()> {
         self.replay_pending_invalidations().await;
+        self.reconcile_unfinished_runs().await;
         let unix_listener = LocalUnixListener::bind(&unix_path)?;
         let node_unix = Arc::clone(&self);
         let unix_task = tokio::spawn(async move {
@@ -1663,7 +1845,7 @@ impl SomadNode {
                     let node = Arc::clone(&node_tcp);
                     tokio::spawn(async move {
                         if let Ok(tls_stream) = acceptor.accept(raw_stream).await {
-                            node.serve_paired_tls_stream(tls_stream, peer_addr.ip())
+                            Box::pin(node.serve_paired_tls_stream(tls_stream, peer_addr.ip()))
                                 .await;
                         }
                     });
@@ -1700,16 +1882,48 @@ impl SomadNode {
                     let acceptor = acceptor.clone();
                     let node = Arc::clone(&node_peer);
                     tokio::spawn(async move {
-                        if let Ok(Ok(tls_stream)) =
+                        if let Ok(Ok(mut tls_stream)) =
                             tokio::time::timeout(HANDSHAKE_DEADLINE, acceptor.accept(raw_stream))
                                 .await
                         {
                             let (_, conn) = tls_stream.get_ref();
-                            if conn.alpn_protocol() == Some(crate::transport::peer_tls::PEER_ALPN)
-                                && crate::transport::peer_tls::export_channel_binding(conn).is_ok()
-                            {
-                                let _ = node.peers.is_offline_fail_closed();
+                            if conn.alpn_protocol() != Some(crate::transport::peer_tls::PEER_ALPN) {
+                                return;
                             }
+                            let Ok(cb) = crate::transport::peer_tls::export_channel_binding(conn)
+                            else {
+                                return;
+                            };
+                            let mut dec = pre_auth_decoder();
+                            let mut buf = [0u8; 4096];
+                            let req_opt = loop {
+                                if let Ok(Some(req)) =
+                                    dec.try_next::<crate::transport::peer_tls::PeerHandoffRequest>()
+                                {
+                                    break Some(req);
+                                }
+                                let Ok(Ok(n)) = tokio::time::timeout(
+                                    HANDSHAKE_DEADLINE,
+                                    tls_stream.read(&mut buf),
+                                )
+                                .await
+                                else {
+                                    break None;
+                                };
+                                if n == 0 || dec.push(&buf[..n]).is_err() {
+                                    break None;
+                                }
+                            };
+                            let Some(req) = req_opt else {
+                                return;
+                            };
+                            let dedup_id = crate::transport::peer_tls::peer_dedup_command_id(
+                                HostId::from_uuid(req.auth.host_id),
+                                req.sender_command_id,
+                            );
+                            let resp = node.handle_inbound_peer_handoff(&req, &cb, dedup_id).await;
+                            let _ =
+                                write_async_frame(&mut tls_stream, &resp, MAX_FRAME_BYTES).await;
                         }
                     });
                 }

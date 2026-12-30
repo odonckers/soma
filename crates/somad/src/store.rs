@@ -1258,12 +1258,14 @@ impl EventStore {
         })
     }
 
-    /// Transitions an issue with `base_revision` optimistic concurrency check.
-    pub fn transition_issue(
+    /// Atomic transition with optional `CommandRecorded` in a single WAL line.
+    #[allow(clippy::too_many_arguments)]
+    pub fn transition_issue_with_command(
         &mut self,
         issue_id: IssueId,
         base_revision: u64,
         to_status: &str,
+        command: Option<(Uuid, CommandId, String)>,
     ) -> Result<(IssueRecord, Option<BotId>, Sequence), ErrorCode> {
         let preview = self.preview_transition(issue_id, to_status)?;
         let mut issue = self
@@ -1278,9 +1280,22 @@ impl EventStore {
         to_status.clone_into(&mut issue.status);
         issue.revision += 1;
         issue.updated_at = now_timestamp();
-        let seq = self
-            .append(StoredEvent::IssueUpdated(issue.clone()))
-            .map_err(|_| ErrorCode::Internal)?;
+        let event = if let Some((principal, command_id, request_digest)) = command {
+            StoredEvent::Batch(vec![
+                StoredEvent::IssueUpdated(issue.clone()),
+                StoredEvent::CommandRecorded {
+                    principal,
+                    command_id: command_id.as_uuid(),
+                    request_digest,
+                    response: SomadResponse::Issue {
+                        issue: issue.clone(),
+                    },
+                },
+            ])
+        } else {
+            StoredEvent::IssueUpdated(issue.clone())
+        };
+        let seq = self.append(event).map_err(|_| ErrorCode::Internal)?;
         self.record_broadcast(BroadcastEvent {
             sequence: seq,
             target_hint: EventTargetHint::Issue {
@@ -1301,9 +1316,20 @@ impl EventStore {
         Ok((issue, auto_run_bot, seq))
     }
 
-    /// Adds a threaded comment and fans out `PersonMentioned` / `InboxUpdated` for `@<slug>`.
+    /// Transitions an issue with `base_revision` optimistic concurrency check.
+    pub fn transition_issue(
+        &mut self,
+        issue_id: IssueId,
+        base_revision: u64,
+        to_status: &str,
+    ) -> Result<(IssueRecord, Option<BotId>, Sequence), ErrorCode> {
+        self.transition_issue_with_command(issue_id, base_revision, to_status, None)
+    }
+
+    /// Adds a threaded comment atomically with `CommandRecorded`, then fans out
+    /// distinct monotonic `PersonMentioned` / `InboxUpdated` events for `@<slug>`.
     #[allow(clippy::too_many_arguments)]
-    pub fn add_comment(
+    pub fn add_comment_with_command(
         &mut self,
         issue_id: IssueId,
         parent_comment_id: Option<ItemId>,
@@ -1311,6 +1337,7 @@ impl EventStore {
         body: &str,
         actions: Vec<ReplyAction>,
         humans_by_slug: &BTreeMap<String, Uuid>,
+        command: Option<(Uuid, CommandId, String)>,
     ) -> Result<(IssueComment, Sequence), ErrorCode> {
         let issue = self
             .state
@@ -1327,9 +1354,22 @@ impl EventStore {
             actions,
             created_at: now_timestamp(),
         };
-        let seq = self
-            .append(StoredEvent::CommentAdded(comment.clone()))
-            .map_err(|_| ErrorCode::Internal)?;
+        let event = if let Some((principal, command_id, request_digest)) = command {
+            StoredEvent::Batch(vec![
+                StoredEvent::CommentAdded(comment.clone()),
+                StoredEvent::CommandRecorded {
+                    principal,
+                    command_id: command_id.as_uuid(),
+                    request_digest,
+                    response: SomadResponse::Comment {
+                        comment: comment.clone(),
+                    },
+                },
+            ])
+        } else {
+            StoredEvent::CommentAdded(comment.clone())
+        };
+        let seq = self.append(event).map_err(|_| ErrorCode::Internal)?;
         self.record_broadcast(BroadcastEvent {
             sequence: seq,
             target_hint: EventTargetHint::Issue {
@@ -1587,11 +1627,12 @@ impl EventStore {
         Ok(line)
     }
 
-    /// Updates a run's lifecycle state.
-    pub fn finish_run(
+    /// Updates a run's lifecycle state and optionally refreshes its cached `CommandRecorded` result atomically.
+    pub fn finish_run_with_command(
         &mut self,
         run_id: RunId,
         state: RunState,
+        command: Option<(Uuid, CommandId, String)>,
     ) -> Result<TaskRunRecord, ErrorCode> {
         let mut run = self
             .state
@@ -1612,9 +1653,20 @@ impl EventStore {
             .get(&run.issue_id)
             .map(|i| i.project_id)
             .ok_or(ErrorCode::NotFound)?;
-        let seq = self
-            .append(StoredEvent::RunUpdated(run.clone()))
-            .map_err(|_| ErrorCode::Internal)?;
+        let event = if let Some((principal, command_id, request_digest)) = command {
+            StoredEvent::Batch(vec![
+                StoredEvent::RunUpdated(run.clone()),
+                StoredEvent::CommandRecorded {
+                    principal,
+                    command_id: command_id.as_uuid(),
+                    request_digest,
+                    response: SomadResponse::Run { run: run.clone() },
+                },
+            ])
+        } else {
+            StoredEvent::RunUpdated(run.clone())
+        };
+        let seq = self.append(event).map_err(|_| ErrorCode::Internal)?;
         self.record_broadcast(BroadcastEvent {
             sequence: seq,
             target_hint: EventTargetHint::Issue {
@@ -1628,13 +1680,23 @@ impl EventStore {
         Ok(run)
     }
 
-    /// Commits a chat turn into durable storage and emits `TurnCommitted`.
-    pub fn commit_turn(
+    /// Updates a run's lifecycle state.
+    pub fn finish_run(
+        &mut self,
+        run_id: RunId,
+        state: RunState,
+    ) -> Result<TaskRunRecord, ErrorCode> {
+        self.finish_run_with_command(run_id, state, None)
+    }
+
+    /// Commits a chat turn atomically with an optional `CommandRecorded` receipt.
+    pub fn commit_turn_with_command(
         &mut self,
         thread_id: ThreadId,
         origin: Origin,
         text: String,
         peer_tainted: bool,
+        command: Option<(Uuid, CommandId, String)>,
     ) -> Result<(TurnRecord, Sequence), ErrorCode> {
         if !self.state.sessions.contains_key(&thread_id) {
             return Err(ErrorCode::NotFound);
@@ -1651,12 +1713,29 @@ impl EventStore {
             sequence: next_seq,
             created_at: now_timestamp(),
         };
-        let seq = self
-            .append(StoredEvent::TurnCommitted {
+        let event = if let Some((principal, command_id, request_digest)) = command {
+            StoredEvent::Batch(vec![
+                StoredEvent::TurnCommitted {
+                    turn: turn.clone(),
+                    peer_tainted,
+                },
+                StoredEvent::CommandRecorded {
+                    principal,
+                    command_id: command_id.as_uuid(),
+                    request_digest,
+                    response: SomadResponse::ChatAccepted {
+                        turn_id,
+                        sequence: next_seq,
+                    },
+                },
+            ])
+        } else {
+            StoredEvent::TurnCommitted {
                 turn: turn.clone(),
                 peer_tainted,
-            })
-            .map_err(|_| ErrorCode::Internal)?;
+            }
+        };
+        let seq = self.append(event).map_err(|_| ErrorCode::Internal)?;
         self.record_broadcast(BroadcastEvent {
             sequence: seq,
             target_hint: EventTargetHint::Thread(thread_id),
