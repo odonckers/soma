@@ -12,9 +12,9 @@ use synapse::replay::{DenseRunLogTracker, ResyncReason, RunLogStep};
 use synapse::somad::{
     ActivityEntry, ApprovalDecision, ApprovalRecord, ApprovalState, AutopilotRecord, BotDescriptor,
     GatewayDocSummary, HandoffDirection, HostDescriptor, InboxItem, IssueComment, IssuePriority,
-    IssueRecord, PeerHandoffRecord, Presence, ProjectRecord, RunLogLine, SessionRecord, SomadEvent,
-    SomadSnapshot, SquadRecord, TaskRunRecord, TransitionPreview, TurnDeltaFrame, TurnRecord,
-    WorkflowColumn, WorkflowDefinition, WorkspaceRecord,
+    IssueRecord, PeerHandoffRecord, Presence, ProjectChatBinding, ProjectRecord, RunLogLine,
+    SessionRecord, SomadEvent, SomadSnapshot, SquadRecord, TaskRunRecord, TransitionPreview,
+    TurnDeltaFrame, TurnRecord, WorkflowColumn, WorkflowDefinition, WorkspaceRecord,
 };
 use synapse::visibility::Origin;
 use unicode_segmentation::UnicodeSegmentation;
@@ -679,6 +679,8 @@ pub struct App {
     pub active_thread_id: Option<ThreadId>,
     /// Authoritative mapping from project ID to its Lead Agent thread ID.
     pub project_threads: BTreeMap<ProjectId, ThreadId>,
+    /// Node-verified private project chat bindings paired with their owning session record.
+    pub project_chats: BTreeMap<ProjectId, (ProjectChatBinding, SessionRecord)>,
     pub turns_by_thread: BTreeMap<ThreadId, Vec<TurnRecord>>,
     pub streaming_by_thread: BTreeMap<ThreadId, BTreeMap<(TurnId, ItemId), String>>,
     pub squads: Vec<SquadRecord>,
@@ -795,6 +797,7 @@ impl App {
             sessions: Vec::new(),
             active_thread_id: None,
             project_threads: BTreeMap::new(),
+            project_chats: BTreeMap::new(),
             turns_by_thread: BTreeMap::new(),
             streaming_by_thread: BTreeMap::new(),
             squads: Vec::new(),
@@ -889,9 +892,19 @@ impl App {
         self.project_threads.insert(project_id, thread_id);
     }
 
+    pub fn upsert_project_chat(&mut self, binding: ProjectChatBinding, session: SessionRecord) {
+        self.project_threads
+            .insert(binding.project_id, binding.thread_id);
+        self.project_chats
+            .insert(binding.project_id, (binding, session));
+    }
+
     pub fn active_session(&self) -> Option<&SessionRecord> {
         if self.main_view == MainView::ProjectChat {
             let pid = self.active_project_id?;
+            if let Some((_, session)) = self.project_chats.get(&pid) {
+                return Some(session);
+            }
             let tid = self.project_threads.get(&pid).copied()?;
             return self.sessions.iter().find(|s| s.thread_id == tid);
         }
@@ -1378,6 +1391,7 @@ impl App {
                 self.active_workspace_id
                     .get_or_insert(workspace.workspace_id);
                 self.project_threads.clear();
+                self.project_chats.clear();
                 for proj in &projects {
                     if let Some(tid) = proj.lead_thread_id {
                         self.project_threads.insert(proj.project_id, tid);
@@ -1488,6 +1502,23 @@ impl App {
                 self.hosts.insert(host.host_id, host);
                 if offline {
                     self.set_banner(format!("Peer {name} offline; local work usable"), false);
+                }
+            }
+            SomadEvent::ProjectUpdated { project } => {
+                if let Some(tid) = project.lead_thread_id {
+                    self.project_threads.insert(project.project_id, tid);
+                } else {
+                    self.project_threads.remove(&project.project_id);
+                    self.project_chats.remove(&project.project_id);
+                }
+                if let Some(existing) = self
+                    .projects
+                    .iter_mut()
+                    .find(|p| p.project_id == project.project_id)
+                {
+                    *existing = project;
+                } else {
+                    self.projects.push(project);
                 }
             }
             SomadEvent::BotUpdated { bot } => {
@@ -1643,6 +1674,7 @@ impl App {
         self.sessions.clear();
         self.active_thread_id = None;
         self.project_threads.clear();
+        self.project_chats.clear();
         self.turns_by_thread.clear();
         self.streaming_by_thread.clear();
         self.drafts.clear();

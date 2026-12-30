@@ -17,9 +17,9 @@ use synapse::somad::{
     ActivityEntry, ApprovalDecision, ApprovalRecord, ApprovalState, AutopilotRecord, BotDescriptor,
     ExecutionMode, HandoffDirection, HandoffStatus, HostDescriptor, InboxItem, InboxMutation,
     IssueComment, IssuePriority, IssueRecord, PeerHandoffRecord, ProjectRecord, ProjectResource,
-    ReplyAction, RunLogLine, RunState, SavedView, SessionRecord, SomadEvent, SomadResponse,
-    SomadSnapshot, SomadSubscriptionTarget, SquadRecord, TaskRunRecord, TransitionPreview,
-    TurnRecord, WorkflowColumn, WorkflowDefinition, WorkspaceRecord,
+    ReplyAction, RunLogLine, RunState, SavedView, SessionKind, SessionRecord, SomadEvent,
+    SomadResponse, SomadSnapshot, SomadSubscriptionTarget, SquadRecord, TaskRunRecord,
+    TransitionPreview, TurnRecord, WorkflowColumn, WorkflowDefinition, WorkspaceRecord,
 };
 use synapse::visibility::{Origin, Principal, PrincipalSubject};
 use uuid::Uuid;
@@ -54,6 +54,10 @@ pub enum StoredEvent {
     SquadUpserted(SquadRecord),
     AutopilotUpserted(AutopilotRecord),
     SessionCreated(SessionRecord),
+    ProjectChatSessionCreated {
+        session: SessionRecord,
+        owner_principal: Uuid,
+    },
     IssueCreated(IssueRecord),
     IssueUpdated(IssueRecord),
     CommentAdded(IssueComment),
@@ -152,6 +156,8 @@ pub struct StoreState {
     pub approvals: BTreeMap<ApprovalId, ApprovalRecord>,
     pub approval_meta: BTreeMap<ApprovalId, ApprovalMeta>,
     pub sessions: BTreeMap<ThreadId, SessionRecord>,
+    #[serde(default)]
+    pub session_owners: BTreeMap<ThreadId, Uuid>,
     pub turns: BTreeMap<ThreadId, Vec<TurnRecord>>,
     pub squads: BTreeMap<SquadId, SquadRecord>,
     pub autopilots: BTreeMap<AutopilotId, AutopilotRecord>,
@@ -219,6 +225,7 @@ impl StoreState {
             approvals: BTreeMap::new(),
             approval_meta: BTreeMap::new(),
             sessions: BTreeMap::new(),
+            session_owners: BTreeMap::new(),
             turns: BTreeMap::new(),
             squads: BTreeMap::new(),
             autopilots: BTreeMap::new(),
@@ -253,6 +260,14 @@ impl StoreState {
             }
             StoredEvent::SessionCreated(sess) => {
                 self.sessions.entry(sess.thread_id).or_insert(sess);
+            }
+            StoredEvent::ProjectChatSessionCreated {
+                session,
+                owner_principal,
+            } => {
+                self.session_owners
+                    .insert(session.thread_id, owner_principal);
+                self.sessions.entry(session.thread_id).or_insert(session);
             }
             StoredEvent::IssueCreated(issue) => {
                 let counter = self.issue_counters.entry(issue.project_id).or_insert(0);
@@ -698,6 +713,7 @@ impl EventStore {
                     resources: Vec::new(),
                     saved_views: Vec::new(),
                     lead_thread_id: None,
+                    private_chat: None,
                     revision: 1,
                 }))?;
                 self.append(StoredEvent::WorkflowUpserted(default_workflow(proj_id)))?;
@@ -735,16 +751,13 @@ impl EventStore {
                 proj.id
                     .unwrap_or_else(|| Uuid::new_v5(&host_id, format!("proj:{slug}").as_bytes())),
             );
-            let desired_lead_thread_id = proj.lead_bot.as_deref().map(|bot_slug| {
-                ThreadId::from_uuid(Uuid::new_v5(
-                    &host_id,
-                    format!("thread:{bot_slug}").as_bytes(),
-                ))
-            });
             if let Some(existing) = self.state.projects.get(&proj_id).cloned() {
-                if existing.lead_thread_id != desired_lead_thread_id {
+                // Static bootstrap records never alias standing bot threads (`thread:{bot_slug}`).
+                // Per-viewer `private_chat` / `lead_thread_id` bindings are computed dynamically.
+                if existing.lead_thread_id.is_some() || existing.private_chat.is_some() {
                     let mut updated = existing;
-                    updated.lead_thread_id = desired_lead_thread_id;
+                    updated.lead_thread_id = None;
+                    updated.private_chat = None;
                     updated.revision = updated.revision.saturating_add(1);
                     self.append(StoredEvent::ProjectUpserted(updated))?;
                 }
@@ -773,7 +786,8 @@ impl EventStore {
                             filter_expr: v.filter_expr.clone(),
                         })
                         .collect(),
-                    lead_thread_id: desired_lead_thread_id,
+                    lead_thread_id: None,
+                    private_chat: None,
                     revision: 1,
                 }))?;
                 let wf = if proj.workflow.is_empty() {
@@ -889,6 +903,9 @@ impl EventStore {
                     title: bot.display_name.clone().unwrap_or_else(|| slug.clone()),
                     peer_tainted: false,
                     latest_sequence: Sequence(0),
+                    kind: SessionKind::Standing {
+                        bot_id: Some(BotId::from_uuid(bot.id)),
+                    },
                 }))?;
                 if let Some(s) = self.state.sessions.get_mut(&thread_id) {
                     s.latest_sequence = seq;
@@ -897,6 +914,52 @@ impl EventStore {
         }
 
         Ok(())
+    }
+
+    /// Returns the owning viewer principal UUID for a `SessionKind::ProjectChat` thread, if any.
+    pub fn session_owner(&self, thread_id: ThreadId) -> Option<Uuid> {
+        self.state.session_owners.get(&thread_id).copied()
+    }
+
+    /// Ensures a durable per-`(project_id, owner_principal, lead_bot_id)` private project chat
+    /// session exists in the WAL and materialized state without aliasing standing bot threads.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_project_chat_session(
+        &mut self,
+        session_id: SessionId,
+        thread_id: ThreadId,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        lead_bot_id: BotId,
+        title: String,
+        owner_principal: Uuid,
+    ) -> Result<SessionRecord, ErrorCode> {
+        if let Some(existing) = self.state.sessions.get(&thread_id) {
+            return Ok(existing.clone());
+        }
+        let mut session = SessionRecord {
+            session_id,
+            thread_id,
+            title,
+            peer_tainted: false,
+            latest_sequence: Sequence(0),
+            kind: SessionKind::ProjectChat {
+                workspace_id,
+                project_id,
+                lead_bot_id,
+            },
+        };
+        let seq = self
+            .append(StoredEvent::ProjectChatSessionCreated {
+                session: session.clone(),
+                owner_principal,
+            })
+            .map_err(|_| ErrorCode::Internal)?;
+        session.latest_sequence = seq;
+        if let Some(s) = self.state.sessions.get_mut(&thread_id) {
+            s.latest_sequence = seq;
+        }
+        Ok(session)
     }
 
     /// Checks `CommandId` idempotency rules.

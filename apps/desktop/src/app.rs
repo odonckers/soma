@@ -285,6 +285,7 @@ impl SomaDesktopApp {
                 squads,
                 autopilots,
                 sessions,
+                project_chats,
                 mounts,
                 docs,
                 engram_available,
@@ -319,6 +320,7 @@ impl SomaDesktopApp {
                     self.state.active_session_id = sessions.first().map(|s| s.session_id);
                 }
                 self.state.sessions = sessions;
+                self.state.project_chats = project_chats;
                 self.state.mounts = mounts;
                 self.state.docs = docs;
                 self.state.engram_available = engram_available;
@@ -459,6 +461,18 @@ impl SomaDesktopApp {
                         *slot = bot;
                     } else {
                         self.state.bots.push(bot);
+                    }
+                }
+                SomadEvent::ProjectUpdated { project } => {
+                    if let Some(slot) = self
+                        .state
+                        .projects
+                        .iter_mut()
+                        .find(|p| p.project_id == project.project_id)
+                    {
+                        *slot = project;
+                    } else {
+                        self.state.projects.push(project);
                     }
                 }
                 SomadEvent::TurnCommitted {
@@ -647,6 +661,7 @@ impl SomaDesktopApp {
             BridgeEvent::VisibilityRevoked => {
                 self.state
                     .purge_all_docs_for_policy_change(self.state.policy_generation + 1);
+                let _ = self.send_command(BridgeCommand::Resync);
             }
             BridgeEvent::Error(err) => {
                 self.state.status_banner = Some(err);
@@ -728,11 +743,12 @@ impl SomaDesktopApp {
                         entry.push(turn);
                     }
                 }
-                if !self
-                    .state
-                    .sessions
-                    .iter()
-                    .any(|s| s.session_id == session.session_id)
+                if matches!(session.kind, synapse::somad::SessionKind::Standing { .. })
+                    && !self
+                        .state
+                        .sessions
+                        .iter()
+                        .any(|s| s.session_id == session.session_id)
                 {
                     self.state.sessions.push(session);
                 }
@@ -793,34 +809,18 @@ impl SomaDesktopApp {
                     return;
                 }
                 "enter"
-                    if self.state.destination == Destination::Chat
-                        && !self.state.show_command_palette
+                    if !self.state.show_command_palette
                         && !self.state.show_help_overlay
                         && !self.state.show_quit_sheet
                         && self.state.approval_review.open_approval_id.is_none()
-                        && (self.state.layout() == PaneLayout::ThreePane
-                            || self.state.inspector_issue_id.is_none()) =>
+                        && (self.state.destination == Destination::Chat
+                            && (self.state.layout() == PaneLayout::ThreePane
+                                || self.state.inspector_issue_id.is_none())
+                            || matches!(self.state.destination, Destination::Project(pid)
+                                if !self.state.focused_board_list
+                                    && self.state.verified_project_chat(pid).is_some())) =>
                 {
-                    if let Some(session) = self
-                        .state
-                        .active_session_id
-                        .and_then(|sid| self.state.sessions.iter().find(|s| s.session_id == sid))
-                        .or_else(|| self.state.sessions.first())
-                    {
-                        let thread_id = session.thread_id;
-                        let session_id = session.session_id;
-                        let host_id = self
-                            .state
-                            .hosts
-                            .first()
-                            .map_or_else(HostId::new_v4, |h| h.host_id);
-                        let draft_key = DraftKey {
-                            account_id: self.state.account_id.clone(),
-                            host_id,
-                            workspace_id: self.state.active_workspace_id,
-                            session_id,
-                            thread_id,
-                        };
+                    if let Some((draft_key, thread_id)) = self.state.active_chat_target() {
                         let text = self.state.draft_for(&draft_key).to_owned();
                         if !text.is_empty() && self.state.synced {
                             if let Some(command_id) = self.state.begin_chat_send(draft_key.clone())
@@ -1154,21 +1154,42 @@ impl SomaDesktopApp {
                     return;
                 }
             }
-            let chat_visible = self.state.destination == Destination::Chat
+            let standalone_chat_visible = self.state.destination == Destination::Chat
                 && (self.state.layout() == PaneLayout::ThreePane
                     || self.state.inspector_issue_id.is_none());
+            let project_chat_visible = matches!(
+                self.state.destination,
+                Destination::Project(pid)
+                    if !self.state.focused_board_list
+                        && self.state.verified_project_chat(pid).is_some()
+            );
+            let chat_visible = standalone_chat_visible || project_chat_visible;
+            let strict_compose =
+                standalone_chat_visible || (project_chat_visible && self.state.compose_focused);
+            if project_chat_visible
+                && self.state.compose_focused
+                && (key == "escape" || key == "tab")
+            {
+                self.state.compose_focused = false;
+                cx.notify();
+                return;
+            }
             match key {
-                "v" if !chat_visible => {
+                "e" if project_chat_visible && !self.state.compose_focused && !event.is_held => {
+                    self.state.compose_focused = true;
+                    cx.notify();
+                }
+                "v" if !strict_compose => {
                     self.state.toggle_issue_view_mode();
                     cx.notify();
                 }
-                "f" if !chat_visible => {
+                "f" if !strict_compose => {
                     for buf in self.state.run_logs.values_mut() {
                         buf.resume_tail();
                     }
                     cx.notify();
                 }
-                "c" if !chat_visible && !event.is_held => {
+                "c" if !strict_compose && !event.is_held => {
                     self.state.show_create_issue = true;
                     self.state.create_issue_title.clear();
                     self.state.create_issue_project_id = if let Destination::Project(pid) =
@@ -1191,7 +1212,7 @@ impl SomaDesktopApp {
                     };
                     cx.notify();
                 }
-                "m" if !chat_visible && !event.is_held => {
+                "m" if !strict_compose && !event.is_held => {
                     let inspector_visible =
                         self.state.inspector_open || self.state.layout() != PaneLayout::ThreePane;
                     let visible_issue_id = self
@@ -1357,24 +1378,7 @@ impl SomaDesktopApp {
                     }
                 }
                 _ if chat_visible => {
-                    if let Some(session) = self
-                        .state
-                        .active_session_id
-                        .and_then(|sid| self.state.sessions.iter().find(|s| s.session_id == sid))
-                        .or_else(|| self.state.sessions.first())
-                    {
-                        let host_id = self
-                            .state
-                            .hosts
-                            .first()
-                            .map_or_else(HostId::new_v4, |h| h.host_id);
-                        let draft_key = DraftKey {
-                            account_id: self.state.account_id.clone(),
-                            host_id,
-                            workspace_id: self.state.active_workspace_id,
-                            session_id: session.session_id,
-                            thread_id: session.thread_id,
-                        };
+                    if let Some((draft_key, _)) = self.state.active_chat_target() {
                         if key == "backspace" {
                             let mut buf = self.state.draft_for(&draft_key).to_owned();
                             buf.pop();
@@ -3185,22 +3189,66 @@ impl SomaDesktopApp {
 
         if self.state.project_companion == ProjectCompanionView::Overview {
             let res_count = project.map_or(0, |pr| pr.resources.len());
-            root = root
-                .child(info_card(
-                    "Project Overview",
-                    &format!(
-                        "{} issue(s) · Progress: {progress_label} · {res_count} resource(s)",
-                        all_proj_issues.len()
-                    ),
-                    p,
-                    scale,
-                ))
-                .child(info_card(
-                    "Lead Agent Chat",
-                    "No verified project thread binding is exposed by Synapse yet; sending is disabled here so messages cannot route to an unrelated session. Use Chat in the sidebar for standing sessions.",
+            root = root.child(info_card(
+                "Project Overview",
+                &format!(
+                    "{} issue(s) · Progress: {progress_label} · {res_count} resource(s)",
+                    all_proj_issues.len()
+                ),
+                p,
+                scale,
+            ));
+            if let Some((binding, _)) = self.state.verified_project_chat(pid) {
+                let audience = if binding.peer_tainted {
+                    format!(
+                        "Peer-tainted · Project: {} · Private Lead Agent ({})",
+                        project.map_or("Project", |pr| pr.name.as_str()),
+                        binding.lead_display_name
+                    )
+                } else {
+                    format!(
+                        "Project: {} · Private Lead Agent ({})",
+                        project.map_or("Project", |pr| pr.name.as_str()),
+                        binding.lead_display_name
+                    )
+                };
+                let host_id = self
+                    .state
+                    .hosts
+                    .first()
+                    .map_or_else(HostId::new_v4, |h| h.host_id);
+                let draft_key = DraftKey {
+                    account_id: self.state.account_id.clone(),
+                    host_id,
+                    workspace_id: Some(binding.workspace_id),
+                    session_id: binding.session_id,
+                    thread_id: binding.thread_id,
+                };
+                let draft = self.state.draft_for(&draft_key);
+                let turn_count = self
+                    .state
+                    .thread_turns
+                    .get(&binding.thread_id)
+                    .map_or(0, Vec::len);
+                let mode_hint = if self.state.compose_focused {
+                    "Composing (Esc/Tab to browse · ⌘Return to send)"
+                } else {
+                    "Press e to compose · ⌘Return to send"
+                };
+                root = root.child(info_card(
+                    &audience,
+                    &format!("{turn_count} turn(s) · Draft: \"{draft}\" · {mode_hint}"),
                     p,
                     scale,
                 ));
+            } else {
+                root = root.child(info_card(
+                    "Lead Agent Chat",
+                    "No verified private project thread binding is available from somad for your account; sending is disabled here so messages cannot route to an unrelated session. Use Chat in the sidebar for standing sessions.",
+                    p,
+                    scale,
+                ));
+            }
             return root;
         }
 
@@ -4231,6 +4279,43 @@ impl SomaDesktopApp {
 
         if self.state.inspector_issue_id.is_some() {
             insp = insp.child(self.render_issue_detail_content(p, scale, cx));
+        } else if let Destination::Project(pid) = self.state.destination {
+            let proj_name = self
+                .state
+                .projects
+                .iter()
+                .find(|pr| pr.project_id == pid)
+                .map_or("Project", |pr| pr.name.as_str());
+            let issue_count = self
+                .state
+                .issues
+                .values()
+                .filter(|i| i.project_id == pid)
+                .count();
+            let chat_status = if let Some((binding, _)) = self.state.verified_project_chat(pid) {
+                format!(
+                    "Private Lead Agent verified: {} ({})",
+                    binding.lead_display_name, binding.lead_bot_slug
+                )
+            } else {
+                "No verified private project chat binding (composer disabled).".to_owned()
+            };
+            insp = insp
+                .child(heading(&format!("{proj_name} Companion"), p, scale))
+                .child(info_card(
+                    "View Mode",
+                    &format!(
+                        "{:?} · {issue_count} issue(s) · Press v to toggle List/Board",
+                        if self.state.focused_board_list {
+                            self.state.focused_issue_mode
+                        } else {
+                            self.state.companion_issue_mode
+                        }
+                    ),
+                    p,
+                    scale,
+                ))
+                .child(info_card("Project Chat", &chat_status, p, scale));
         } else {
             insp = insp
                 .child(heading("Inspector", p, scale))

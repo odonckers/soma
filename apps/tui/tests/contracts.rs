@@ -104,6 +104,7 @@ fn seeded_app() -> (
         resources: vec![],
         saved_views: vec![],
         lead_thread_id: None,
+        private_chat: None,
         revision: 1,
     };
     let workflow = WorkflowDefinition {
@@ -198,6 +199,7 @@ fn seeded_app() -> (
             title: "Lead Agent".to_owned(),
             peer_tainted: false,
             latest_sequence: Sequence(1),
+            kind: synapse::somad::SessionKind::default(),
         },
         turns: vec![],
     });
@@ -975,6 +977,7 @@ fn vex_second_pass_regressions_all_fixed() {
         title: "Soma Auditor".to_owned(),
         peer_tainted: false,
         latest_sequence: Sequence(0),
+        kind: synapse::somad::SessionKind::default(),
     };
     let proj_id = app.projects[0].project_id;
     app.apply_snapshot(SomadSnapshot::Thread {

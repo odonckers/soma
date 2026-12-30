@@ -88,6 +88,13 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
                 app.upsert_sessions(sessions);
             }
         }
+        BackendMsg::ProjectChatsResolved { epoch, chats } => {
+            if epoch == app.reset_epoch {
+                for (_, (binding, session)) in chats {
+                    app.upsert_project_chat(binding, session);
+                }
+            }
+        }
         BackendMsg::Event { sequence, event } => {
             app.apply_event(sequence, event);
         }

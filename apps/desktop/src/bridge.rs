@@ -18,9 +18,9 @@ use synapse::ids::{
 use synapse::replay::ResyncReason;
 use synapse::somad::{
     ApprovalDecision, ApprovalRecord, AutopilotRecord, BotDescriptor, GatewayDocSummary,
-    HostDescriptor, InboxItem, InboxMutation, IssuePriority, IssueRecord, ProjectRecord,
-    RunLogLine, SessionRecord, SomadEvent, SomadSnapshot, SomadSubscriptionTarget, SquadRecord,
-    TaskRunRecord, WorkflowDefinition, WorkspaceRecord,
+    HostDescriptor, InboxItem, InboxMutation, IssuePriority, IssueRecord, ProjectChatBinding,
+    ProjectRecord, RunLogLine, SessionRecord, SomadEvent, SomadSnapshot, SomadSubscriptionTarget,
+    SquadRecord, TaskRunRecord, WorkflowDefinition, WorkspaceRecord,
 };
 use tokio::sync::mpsc as tokio_mpsc;
 
@@ -101,6 +101,7 @@ pub enum BridgeEvent {
         squads: Vec<SquadRecord>,
         autopilots: Vec<AutopilotRecord>,
         sessions: Vec<SessionRecord>,
+        project_chats: std::collections::BTreeMap<ProjectId, (ProjectChatBinding, SessionRecord)>,
         mounts: Vec<String>,
         docs: Vec<GatewayDocSummary>,
         engram_available: bool,
@@ -466,6 +467,27 @@ async fn fetch_and_send_snapshot(
         }
     }
 
+    let mut project_chats: std::collections::BTreeMap<
+        ProjectId,
+        (ProjectChatBinding, SessionRecord),
+    > = std::collections::BTreeMap::new();
+    for p in &projects {
+        if let Ok(Some((binding, session, sub))) =
+            conn.subscribe_project_chat(p.project_id, None, 0).await
+        {
+            if let Ok((hist_session, turns)) =
+                conn.get_thread_history(binding.thread_id, None, 100).await
+            {
+                let _ = tx.send(BridgeEvent::LiveSnapshot(SomadSnapshot::Thread {
+                    session: hist_session,
+                    turns,
+                }));
+            }
+            thread_subs.insert(binding.thread_id, sub);
+            project_chats.insert(p.project_id, (binding, session));
+        }
+    }
+
     let _ = tx.send(BridgeEvent::SyncSnapshot {
         hosts,
         bots,
@@ -478,6 +500,7 @@ async fn fetch_and_send_snapshot(
         squads,
         autopilots,
         sessions,
+        project_chats,
         mounts,
         docs,
         engram_available,
@@ -942,6 +965,27 @@ async fn sync_and_stream(
                                 }
                                 Err(err) => (Vec::new(), Vec::new(), false, Some(err.to_string())),
                             };
+                        let mut project_chats: std::collections::BTreeMap<
+                            ProjectId,
+                            (ProjectChatBinding, SessionRecord),
+                        > = std::collections::BTreeMap::new();
+                        for p in &projects {
+                            if let Ok(Some((binding, session))) =
+                                conn.resolve_project_chat(p.project_id).await
+                            {
+                                if let Ok((hist_session, turns)) =
+                                    conn.get_thread_history(binding.thread_id, None, 100).await
+                                {
+                                    let _ = tx.send(BridgeEvent::LiveSnapshot(
+                                        SomadSnapshot::Thread {
+                                            session: hist_session,
+                                            turns,
+                                        },
+                                    ));
+                                }
+                                project_chats.insert(p.project_id, (binding, session));
+                            }
+                        }
                         let _ = tx.send(BridgeEvent::SyncSnapshot {
                             hosts,
                             bots,
@@ -954,6 +998,7 @@ async fn sync_and_stream(
                             squads,
                             autopilots,
                             sessions,
+                            project_chats,
                             mounts,
                             docs,
                             engram_available,

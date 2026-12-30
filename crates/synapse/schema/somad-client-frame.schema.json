@@ -826,6 +826,22 @@
           "properties": {
             "method": {
               "type": "string",
+              "const": "resolve_project_chat"
+            },
+            "project_id": {
+              "$ref": "#/$defs/ProjectId"
+            }
+          },
+          "required": [
+            "method",
+            "project_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
               "const": "get_workflow"
             },
             "project_id": {
