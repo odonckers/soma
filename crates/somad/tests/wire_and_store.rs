@@ -254,7 +254,7 @@ async fn unix_socket_and_paired_tls_enforce_pairing_and_operator_isolation() {
     let node_unix = Arc::clone(&node);
     let unix_task = tokio::spawn(async move {
         let (stream, _) = listener.accept_verified().await.unwrap();
-        node_unix.serve_unix_stream(stream).await;
+        Box::pin(node_unix.serve_unix_stream(stream)).await;
     });
 
     let mut client = UnixStream::connect(&sock_path).await.unwrap();

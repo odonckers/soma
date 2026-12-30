@@ -2055,6 +2055,62 @@ impl EventStore {
         Ok(appr)
     }
 
+    /// Creates a peer handoff, optional hop/ancestor state, and `CommandRecorded` atomically in one WAL line.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_peer_handoff_with_command(
+        &mut self,
+        direction: HandoffDirection,
+        from: QualifiedAddress,
+        to: QualifiedAddress,
+        issue_id: IssueId,
+        origin: Origin,
+        hop_state: Option<(u8, Vec<Uuid>)>,
+        command: (Uuid, CommandId, String),
+    ) -> Result<PeerHandoffRecord, ErrorCode> {
+        let handoff = PeerHandoffRecord {
+            handoff_id: ItemId::new_v4(),
+            direction,
+            from,
+            to,
+            issue_id,
+            origin,
+            status: HandoffStatus::PendingReview,
+            review_challenge_id: Some(Uuid::new_v4().to_string()),
+            receipt_hash: None,
+            updated_at: now_timestamp(),
+        };
+        let (principal, command_id, request_digest) = command;
+        let mut batch = vec![StoredEvent::PeerHandoffUpdated(handoff.clone())];
+        if let Some((hops, ancestors)) = hop_state {
+            batch.push(StoredEvent::IssueHopRecorded {
+                issue_id,
+                hops,
+                ancestors,
+            });
+        }
+        batch.push(StoredEvent::CommandRecorded {
+            principal,
+            command_id: command_id.as_uuid(),
+            request_digest,
+            response: SomadResponse::PeerHandoff {
+                handoff: handoff.clone(),
+            },
+        });
+        let seq = self
+            .append(StoredEvent::Batch(batch))
+            .map_err(|_| ErrorCode::Internal)?;
+        self.record_broadcast(BroadcastEvent {
+            sequence: seq,
+            target_hint: EventTargetHint::PeerHandoffs,
+            event: SomadEvent::PeerHandoffUpdated {
+                handoff: handoff.clone(),
+            },
+            peer_tainted: false,
+            inbox_principal: None,
+        });
+        Ok(handoff)
+    }
+
     /// Creates a peer handoff record with a single-use `review_challenge_id`.
     pub fn create_peer_handoff(
         &mut self,
@@ -2089,6 +2145,57 @@ impl EventStore {
             inbox_principal: None,
         });
         Ok(handoff)
+    }
+
+    /// Reviews a peer handoff atomically with `CommandRecorded` and optional delivery `receipt_hash`.
+    pub fn review_peer_handoff_with_command(
+        &mut self,
+        handoff_id: ItemId,
+        challenge_id: &str,
+        accept: bool,
+        receipt_hash: Option<String>,
+        command: (Uuid, CommandId, String),
+    ) -> Result<PeerHandoffRecord, ErrorCode> {
+        let mut h = self
+            .state
+            .peer_handoffs
+            .get(&handoff_id)
+            .ok_or(ErrorCode::NotFound)?
+            .clone();
+        if h.status != HandoffStatus::PendingReview {
+            return Err(ErrorCode::RevisionConflict);
+        }
+        if h.review_challenge_id.as_deref() != Some(challenge_id) {
+            return Err(ErrorCode::Forbidden);
+        }
+        h.review_challenge_id = None;
+        h.status = if accept {
+            HandoffStatus::Accepted
+        } else {
+            HandoffStatus::Rejected
+        };
+        h.receipt_hash = receipt_hash;
+        h.updated_at = now_timestamp();
+        let (principal, command_id, request_digest) = command;
+        let seq = self
+            .append(StoredEvent::Batch(vec![
+                StoredEvent::PeerHandoffUpdated(h.clone()),
+                StoredEvent::CommandRecorded {
+                    principal,
+                    command_id: command_id.as_uuid(),
+                    request_digest,
+                    response: SomadResponse::PeerHandoff { handoff: h.clone() },
+                },
+            ]))
+            .map_err(|_| ErrorCode::Internal)?;
+        self.record_broadcast(BroadcastEvent {
+            sequence: seq,
+            target_hint: EventTargetHint::PeerHandoffs,
+            event: SomadEvent::PeerHandoffUpdated { handoff: h.clone() },
+            peer_tainted: false,
+            inbox_principal: None,
+        });
+        Ok(h)
     }
 
     /// Reviews a peer handoff consuming its single-use `review_challenge_id`.

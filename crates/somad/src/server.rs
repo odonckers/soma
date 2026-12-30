@@ -1213,9 +1213,15 @@ impl SomadNode {
                 to,
                 issue_id,
             } => {
-                // Load persisted multi-hop chain & ancestors for this issue (`INV-AUTH-07`).
+                // Check command idempotency FIRST so identical retries never fail cycle checks.
                 let (persisted_hops, mut persisted_ancestors) = {
                     let store = self.store.read().await;
+                    if let Some(cached) = store
+                        .check_command(ctx.principal_uuid, command_id, &full_digest)
+                        .map_err(|c| map_err(c, "command id check failed"))?
+                    {
+                        return Ok((cached, Vec::new()));
+                    }
                     store.issue_hop_state(issue_id)
                 };
                 let mut next_hop_state: Option<(u8, Vec<Uuid>)> = None;
@@ -1342,20 +1348,20 @@ impl SomadNode {
                     ctx.principal_uuid,
                 );
                 let handoff = store
-                    .create_peer_handoff(direction, from, to, issue_id, origin)
+                    .create_peer_handoff_with_command(
+                        direction,
+                        from,
+                        to,
+                        issue_id,
+                        origin,
+                        next_hop_state,
+                        (ctx.principal_uuid, command_id, full_digest),
+                    )
                     .map_err(|c| map_err(c, "create handoff failed"))?;
-                if let Some((hops, ancestors)) = next_hop_state {
-                    store
-                        .record_issue_hop_state(issue_id, hops, ancestors)
-                        .map_err(|_| map_err(ErrorCode::Internal, "hop state persist failed"))?;
-                }
                 for evt in store.drain_broadcasts() {
                     let _ = self.events_tx.send(evt);
                 }
                 let resp = SomadResponse::PeerHandoff { handoff };
-                store
-                    .record_command(ctx.principal_uuid, command_id, full_digest, resp.clone())
-                    .map_err(|_| map_err(ErrorCode::Internal, "command record persist failed"))?;
                 Ok((resp, Vec::new()))
             }
             SomadRequest::ReviewPeerHandoff {
@@ -1374,21 +1380,67 @@ impl SomadNode {
                         "ReviewPeerHandoff requires LocalUnixOwner",
                     ));
                 }
-                let digest = sha256_hex(
-                    format!("review_handoff|{handoff_id}|{challenge_id}|{accept}").as_bytes(),
-                );
+                let target_handoff = {
+                    let store = self.store.read().await;
+                    if let Some(cached) = store
+                        .check_command(ctx.principal_uuid, command_id, &full_digest)
+                        .map_err(|c| map_err(c, "command id check failed"))?
+                    {
+                        return Ok((cached, Vec::new()));
+                    }
+                    store.state().peer_handoffs.get(&handoff_id).cloned()
+                };
+                // On accept of a cross-server handoff, attempt outbound mTLS 1.3 PeerTls delivery.
+                let mut receipt_hash: Option<String> = None;
+                if accept
+                    && let Some(ref h) = target_handoff
+                    && h.direction == synapse::somad::HandoffDirection::CrossServer
+                    && h.status == synapse::somad::HandoffStatus::PendingReview
+                    && h.review_challenge_id.as_deref() == Some(challenge_id.as_str())
+                    && let Some(peer) = policy
+                        .peers_by_alias
+                        .values()
+                        .find(|p| p.daemon_name == h.to.daemon())
+                        .cloned()
+                {
+                    let hops = {
+                        let store = self.store.read().await;
+                        store.issue_hop_state(h.issue_id).0.max(1)
+                    };
+                    if let Ok(resp) = self
+                        .send_outbound_peer_handoff(&peer, h, command_id, hops, ctx.principal_uuid)
+                        .await
+                    {
+                        if resp.ok {
+                            receipt_hash = resp.receipt_hash;
+                        } else {
+                            return Err(map_err(
+                                resp.code.unwrap_or(ErrorCode::Forbidden),
+                                "remote peer rejected cross-server handoff",
+                            ));
+                        }
+                    }
+                }
                 let mut store = self.store.write().await;
                 if let Some(cached) = store
-                    .check_command(ctx.principal_uuid, command_id, &digest)
+                    .check_command(ctx.principal_uuid, command_id, &full_digest)
                     .map_err(|c| map_err(c, "command id check failed"))?
                 {
                     return Ok((cached, Vec::new()));
                 }
                 let handoff = store
-                    .review_peer_handoff(handoff_id, &challenge_id, accept)
+                    .review_peer_handoff_with_command(
+                        handoff_id,
+                        &challenge_id,
+                        accept,
+                        receipt_hash,
+                        (ctx.principal_uuid, command_id, full_digest),
+                    )
                     .map_err(|c| map_err(c, "review handoff failed"))?;
+                for evt in store.drain_broadcasts() {
+                    let _ = self.events_tx.send(evt);
+                }
                 let resp = SomadResponse::PeerHandoff { handoff };
-                let _ = store.record_command(ctx.principal_uuid, command_id, digest, resp.clone());
                 Ok((resp, Vec::new()))
             }
             SomadRequest::ApplyInboxMutation {
@@ -1761,6 +1813,79 @@ impl SomadNode {
         }
     }
 
+    /// Sends an accepted cross-server handoff over mTLS 1.3 `PeerTls` (`ALPN synapse-peer/1`)
+    /// with RFC 9266 `EXPORTER-Channel-Binding` Ed25519 transcript proof.
+    pub async fn send_outbound_peer_handoff(
+        &self,
+        peer: &crate::authz::CompiledPeer,
+        handoff: &synapse::somad::PeerHandoffRecord,
+        command_id: synapse::ids::CommandId,
+        hops: u8,
+        sender_id: Uuid,
+    ) -> Result<crate::transport::peer_tls::PeerHandoffResponse, ErrorCode> {
+        const PEER_DELIVERY_DEADLINE: Duration = Duration::from_secs(2);
+        let client_cfg = crate::transport::peer_tls::build_peer_client_config(
+            &self.tls_identity,
+            peer.tls_spki_sha256.clone(),
+        )
+        .map_err(|_| ErrorCode::Unavailable)?;
+        let raw = tokio::time::timeout(
+            PEER_DELIVERY_DEADLINE,
+            tokio::net::TcpStream::connect(&peer.endpoint),
+        )
+        .await
+        .map_err(|_| ErrorCode::Unavailable)?
+        .map_err(|_| ErrorCode::Unavailable)?;
+        let domain = rustls_pki_types::ServerName::try_from(peer.daemon_name.clone())
+            .map_err(|_| ErrorCode::Malformed)?;
+        let connector = tokio_rustls::TlsConnector::from(client_cfg);
+        let mut tls_stream =
+            tokio::time::timeout(PEER_DELIVERY_DEADLINE, connector.connect(domain, raw))
+                .await
+                .map_err(|_| ErrorCode::Unavailable)?
+                .map_err(|_| ErrorCode::Unavailable)?;
+        let (_, conn) = tls_stream.get_ref();
+        let cb = crate::transport::peer_tls::export_channel_binding(conn)
+            .map_err(|_| ErrorCode::Unauthenticated)?;
+        let auth = crate::transport::peer_tls::build_peer_auth_proof(
+            self.config.host.id,
+            &self.config.host.name,
+            peer.enrollment_id,
+            &self.signing_key,
+            &cb,
+            "",
+        );
+        let req = crate::transport::peer_tls::PeerHandoffRequest {
+            auth,
+            sender_command_id: command_id,
+            sender_kind: crate::config::PrincipalKind::Human,
+            sender_id,
+            target_bot_slug: handoff.to.name().to_owned(),
+            issue_id: handoff.issue_id,
+            hops,
+        };
+        write_async_frame(&mut tls_stream, &req, MAX_FRAME_BYTES)
+            .await
+            .map_err(|_| ErrorCode::Unavailable)?;
+        let mut dec = pre_auth_decoder();
+        let mut buf = [0u8; 4096];
+        loop {
+            if let Ok(Some(resp)) =
+                dec.try_next::<crate::transport::peer_tls::PeerHandoffResponse>()
+            {
+                return Ok(resp);
+            }
+            let n = tokio::time::timeout(PEER_DELIVERY_DEADLINE, tls_stream.read(&mut buf))
+                .await
+                .map_err(|_| ErrorCode::Unavailable)?
+                .map_err(|_| ErrorCode::Unavailable)?;
+            if n == 0 {
+                return Err(ErrorCode::Unavailable);
+            }
+            dec.push(&buf[..n]).map_err(|_| ErrorCode::Malformed)?;
+        }
+    }
+
     /// Handles an authenticated inbound `PeerTls` handoff request (`INV-AUTH-09`, `INV-AUTH-10`).
     pub async fn handle_inbound_peer_handoff(
         &self,
@@ -1904,7 +2029,7 @@ impl SomadNode {
                     Ok((stream, _uid)) => {
                         let node = Arc::clone(&node_unix);
                         tokio::spawn(async move {
-                            node.serve_unix_stream(stream).await;
+                            Box::pin(node.serve_unix_stream(stream)).await;
                         });
                     }
                     Err(_) => {
