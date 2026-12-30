@@ -72,6 +72,42 @@ fn is_dir_nonempty(dir: &Path) -> std::io::Result<bool> {
     Ok(fs::read_dir(dir)?.next().is_some())
 }
 
+fn canonical_with_missing(path: &Path) -> std::io::Result<PathBuf> {
+    if path.exists() {
+        return fs::canonicalize(path);
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut existing = abs.as_path();
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        if let Some(name) = existing.file_name() {
+            tail.push(name.to_os_string());
+        }
+        let Some(parent) = existing.parent() else {
+            break;
+        };
+        existing = parent;
+    }
+    let mut base = fs::canonicalize(existing)?;
+    for comp in tail.into_iter().rev() {
+        base.push(comp);
+    }
+    Ok(base)
+}
+
+fn check_no_overlap(a: &Path, b: &Path, label: &str) -> Result<(), String> {
+    let ca = canonical_with_missing(a).map_err(|e| format!("canonicalize {label}: {e}"))?;
+    let cb = canonical_with_missing(b).map_err(|e| format!("canonicalize state_dir: {e}"))?;
+    if ca.starts_with(&cb) || cb.starts_with(&ca) {
+        return Err(format!("{label} and state_dir must not overlap"));
+    }
+    Ok(())
+}
+
 fn validate_backup_source(from: &Path, state_dir: &Path) -> Result<(), String> {
     if !from.is_dir() {
         return Err(format!(
@@ -79,30 +115,27 @@ fn validate_backup_source(from: &Path, state_dir: &Path) -> Result<(), String> {
             from.display()
         ));
     }
-    let canon_from = fs::canonicalize(from).map_err(|e| format!("canonicalize backup: {e}"))?;
-    let canon_state =
-        fs::canonicalize(state_dir).map_err(|e| format!("canonicalize state_dir: {e}"))?;
-    if canon_from.starts_with(&canon_state) || canon_state.starts_with(&canon_from) {
-        return Err("backup source and state_dir must not overlap".to_owned());
+    check_no_overlap(from, state_dir, "backup source")?;
+    let log_id_path = from.join("log_id");
+    if !log_id_path.is_file() {
+        return Err(format!(
+            "backup source {} is missing required log_id file",
+            from.display()
+        ));
     }
     Ok(())
 }
 
-fn clear_dir_except_lock(dir: &Path) -> std::io::Result<()> {
-    if !dir.exists() {
-        return Ok(());
-    }
-    for entry in fs::read_dir(dir)? {
+fn move_dir_entries_except_lock(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
         let entry = entry?;
         if entry.file_name() == "store.lock" {
             continue;
         }
-        let path = entry.path();
-        if entry.file_type()?.is_dir() {
-            fs::remove_dir_all(path)?;
-        } else {
-            fs::remove_file(path)?;
-        }
+        let from_p = entry.path();
+        let to_p = dst.join(entry.file_name());
+        fs::rename(from_p, to_p)?;
     }
     Ok(())
 }
@@ -138,6 +171,7 @@ fn print_banner() {
 }
 
 #[tokio::main]
+#[allow(clippy::too_many_lines)]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     if cli.version || cli.command.is_none() {
@@ -174,35 +208,71 @@ async fn main() -> ExitCode {
             Err(e) => Err(e),
         },
         Command::Backup { config, out } => match load_config_and_state(&config) {
-            Ok((_cfg, state_dir)) => match is_dir_nonempty(&out) {
-                Ok(true) => Err(format!(
-                    "backup destination {} is not empty; choose a fresh directory",
-                    out.display()
-                )),
-                Ok(false) => copy_dir_recursive(&state_dir, &out)
-                    .map(|()| println!("backed up {} -> {}", state_dir.display(), out.display()))
-                    .map_err(|e| e.to_string()),
-                Err(e) => Err(e.to_string()),
-            },
+            Ok((_cfg, state_dir)) => {
+                if let Err(e) = check_no_overlap(&out, &state_dir, "backup destination") {
+                    Err(e)
+                } else {
+                    match is_dir_nonempty(&out) {
+                        Ok(true) => Err(format!(
+                            "backup destination {} is not empty; choose a fresh directory",
+                            out.display()
+                        )),
+                        Ok(false) => copy_dir_recursive(&state_dir, &out)
+                            .map(|()| {
+                                println!("backed up {} -> {}", state_dir.display(), out.display());
+                            })
+                            .map_err(|e| e.to_string()),
+                        Err(e) => Err(e.to_string()),
+                    }
+                }
+            }
             Err(e) => Err(e),
         },
         Command::Restore { config, from } => match load_config_and_state(&config) {
-            Ok((_cfg, state_dir)) => {
+            Ok((cfg, state_dir)) => {
                 let lock = engram::store::StoreLock::acquire(&state_dir).map_err(|e| e.to_string());
                 match lock {
                     Ok(_guard) => validate_backup_source(&from, &state_dir).and_then(|()| {
-                        let stage = state_dir
-                            .parent()
-                            .unwrap_or(&state_dir)
-                            .join(format!(".restore-stage-{}", uuid::Uuid::now_v7()));
-                        let res = copy_dir_recursive(&from, &stage)
-                            .and_then(|()| clear_dir_except_lock(&state_dir))
-                            .and_then(|()| copy_dir_recursive(&stage, &state_dir));
+                        let id = uuid::Uuid::now_v7();
+                        let parent = state_dir.parent().unwrap_or(&state_dir);
+                        let stage = parent.join(format!(".restore-stage-{id}"));
+                        let prev = parent.join(format!(".restore-prev-{id}"));
+                        let stage_res = (|| -> Result<(), String> {
+                            copy_dir_recursive(&from, &stage).map_err(|e| e.to_string())?;
+                            // Validate the entire staged backup by opening it with EngramCore
+                            // before touching the live state_dir.
+                            let validated = EngramCore::open(cfg, stage.clone())
+                                .map_err(|e| format!("invalid backup contents: {e}"))?;
+                            drop(validated);
+                            // Rotate log_id so clients holding pre-rollback cursors resync.
+                            let rotated = uuid::Uuid::now_v7().to_string();
+                            engram::store::write_atomic_0600(
+                                &stage.join("log_id"),
+                                rotated.as_bytes(),
+                            )
+                            .map_err(|e| e.to_string())?;
+                            Ok(())
+                        })();
+                        if let Err(err) = stage_res {
+                            let _ = fs::remove_dir_all(&stage);
+                            return Err(err);
+                        }
+                        if let Err(e) = move_dir_entries_except_lock(&state_dir, &prev) {
+                            let _ = fs::remove_dir_all(&stage);
+                            let _ = fs::remove_dir_all(&prev);
+                            return Err(format!("failed to park existing state: {e}"));
+                        }
+                        if let Err(e) = move_dir_entries_except_lock(&stage, &state_dir) {
+                            // Roll back original state if installing staged replacement fails.
+                            let _ = move_dir_entries_except_lock(&prev, &state_dir);
+                            let _ = fs::remove_dir_all(&stage);
+                            let _ = fs::remove_dir_all(&prev);
+                            return Err(format!("failed to install restored state: {e}"));
+                        }
                         let _ = fs::remove_dir_all(&stage);
-                        res.map(|()| {
-                            println!("restored {} -> {}", from.display(), state_dir.display());
-                        })
-                        .map_err(|e| e.to_string())
+                        let _ = fs::remove_dir_all(&prev);
+                        println!("restored {} -> {}", from.display(), state_dir.display());
+                        Ok(())
                     }),
                     Err(e) => Err(e),
                 }

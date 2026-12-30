@@ -898,6 +898,11 @@ impl EngramCore {
                 {
                     return Ok(cached);
                 }
+                let active_ws = self.resolve_doc_workspace_for_action(
+                    scope,
+                    doc_id,
+                    &[VaultPerm::Read, VaultPerm::Write],
+                )?;
                 let doc = self
                     .doc_store
                     .move_doc(
@@ -906,7 +911,7 @@ impl EngramCore {
                         target_scope,
                         &scope.principal_id,
                         &scope.channel_viewers,
-                        scope.workspace_id,
+                        active_ws,
                     )
                     .map_err(|e| (e.code, e.message))?;
                 let summary = synapse::engram::DocSummary {
@@ -928,6 +933,8 @@ impl EngramCore {
 
             EngramRequest::DocHistory { doc_id, limit } => {
                 let allowed = self.allowed_mounts_for(scope);
+                let active_ws =
+                    self.resolve_doc_workspace_for_action(scope, doc_id, &[VaultPerm::Read])?;
                 let entries = self
                     .doc_store
                     .doc_history(
@@ -936,7 +943,7 @@ impl EngramCore {
                         limit,
                         &scope.principal_id,
                         &scope.channel_viewers,
-                        scope.workspace_id,
+                        active_ws,
                         &allowed,
                     )
                     .map_err(|e| (e.code, e.message))?;
@@ -959,6 +966,11 @@ impl EngramCore {
                 }
                 let allowed = self.allowed_mounts_for(scope);
                 let writable = self.writable_mounts_for(scope);
+                let active_ws = self.resolve_doc_workspace_for_action(
+                    scope,
+                    doc_id,
+                    &[VaultPerm::Read, VaultPerm::Write],
+                )?;
                 let doc = self
                     .doc_store
                     .restore_doc(
@@ -968,7 +980,7 @@ impl EngramCore {
                         target_revision,
                         &scope.principal_id,
                         &scope.channel_viewers,
-                        scope.workspace_id,
+                        active_ws,
                         &writable,
                         &allowed,
                     )
@@ -1094,6 +1106,8 @@ impl EngramCore {
 
             EngramRequest::DocCommentList { doc_id } => {
                 let allowed = self.allowed_mounts_for(scope);
+                let active_ws =
+                    self.resolve_doc_workspace_for_action(scope, doc_id, &[VaultPerm::Read])?;
                 let comments = self
                     .doc_store
                     .list_comments(
@@ -1101,7 +1115,7 @@ impl EngramCore {
                         doc_id,
                         &scope.principal_id,
                         &scope.channel_viewers,
-                        scope.workspace_id,
+                        active_ws,
                         &allowed,
                     )
                     .map_err(|e| (e.code, e.message))?;
@@ -1125,6 +1139,11 @@ impl EngramCore {
                     return Ok(cached);
                 }
                 let allowed = self.allowed_mounts_for(scope);
+                let active_ws = self.resolve_doc_workspace_for_action(
+                    scope,
+                    doc_id,
+                    &[VaultPerm::Read, VaultPerm::Write],
+                )?;
                 let origin = self.origin_for(scope);
                 let comment = self
                     .doc_store
@@ -1137,7 +1156,7 @@ impl EngramCore {
                         body,
                         &scope.principal_id,
                         &scope.channel_viewers,
-                        scope.workspace_id,
+                        active_ws,
                         &allowed,
                     )
                     .map_err(|e| (e.code, e.message))?;
@@ -1557,8 +1576,9 @@ impl EngramCore {
                     .put(new_mem)
                     .map_err(|e| (e.code, e.message))?;
                 self.index_mgr.invalidate(saved.meta.vault_id);
-                let _ = self.emit_event(EngramEvent::MemoryUpdated {
-                    memory: saved_old.to_wire(),
+                let _ = self.emit_event(EngramEvent::MemoryForgotten {
+                    id: old_id,
+                    mind: saved_old.meta.mind,
                 });
                 let wire = saved.to_wire();
                 let _ = self.emit_event(EngramEvent::MemoryUpdated {

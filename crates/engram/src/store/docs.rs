@@ -667,21 +667,25 @@ impl DocStore {
                     .and_then(|()| f.sync_all())
                     .map_err(|e| StoreError::new(ErrorCode::Internal, e.to_string()))?;
                 let doc_id = mounted_doc_id(mount_id, relative_path);
+                let mut sidecar = self.load_sidecar(doc_id);
+                let next_rev = sidecar
+                    .revisions
+                    .last()
+                    .map_or(1, |r| r.entry.revision.saturating_add(1));
                 let record = DocRecord {
                     doc_id,
                     scope,
                     title: title.clone(),
                     markdown_body: markdown_body.clone(),
                     front_matter: front_matter.clone(),
-                    revision: 1,
+                    revision: next_rev,
                     content_sha256: sha.clone(),
                     updated_at: now.clone(),
                     updated_by: caller_principal.to_owned(),
                 };
-                let mut sidecar = self.load_sidecar(doc_id);
                 sidecar.revisions.push(StoredDocRevision {
                     entry: DocRevisionEntry {
-                        revision: 1,
+                        revision: next_rev,
                         content_sha256: sha,
                         updated_at: now,
                         updated_by: caller_principal.to_owned(),
@@ -905,6 +909,15 @@ impl DocStore {
                 ErrorCode::ScopeMismatch,
                 "cannot move document across workspaces",
             ));
+        }
+        if let Some(fid) = folder_id
+            && self
+                .db
+                .folders
+                .get(&fid)
+                .is_none_or(|f| f.workspace_id != workspace_id)
+        {
+            return Err(StoreError::new(ErrorCode::NotFound, "folder not found"));
         }
         let mut updated = ws_doc;
         updated.folder_id = folder_id;
