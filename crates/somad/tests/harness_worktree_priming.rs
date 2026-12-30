@@ -380,6 +380,7 @@ print(json.dumps({"type":"result","usage":{"input_tokens":20,"output_tokens":10}
             .into_iter()
             .collect(),
         policy_generation: 2,
+        provider_fingerprint: "fp-work".to_owned(),
     };
     let wider: BTreeSet<String> = [
         "person:maya".to_owned(),
@@ -389,9 +390,10 @@ print(json.dumps({"type":"result","usage":{"input_tokens":20,"output_tokens":10}
     .into_iter()
     .collect();
     let narrower: BTreeSet<String> = ["person:maya".to_owned()].into_iter().collect();
-    assert!(binding.can_resume(HarnessKind::Codex, &work, &wider, 2));
-    assert!(!binding.can_resume(HarnessKind::Codex, &work, &narrower, 2));
-    assert!(!binding.can_resume(HarnessKind::Codex, &work, &wider, 3));
+    assert!(binding.can_resume(HarnessKind::Codex, &work, &wider, 2, "fp-work"));
+    assert!(!binding.can_resume(HarnessKind::Codex, &work, &wider, 2, "fp-personal"));
+    assert!(!binding.can_resume(HarnessKind::Codex, &work, &narrower, 2, "fp-work"));
+    assert!(!binding.can_resume(HarnessKind::Codex, &work, &wider, 3, "fp-work"));
 
     // Secret redaction on log lines.
     let redacted = redact_secrets("token=sdt_abc123 other=sbt_xyz999");

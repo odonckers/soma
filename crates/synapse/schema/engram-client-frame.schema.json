@@ -197,6 +197,7 @@
             "peer_handoffs",
             "device_pairing",
             "activity_query",
+            "bot_harness_overrides",
             "engram_doc_gateway",
             "engram_mounted_docs",
             "engram_workspace_docs",

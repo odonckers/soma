@@ -852,6 +852,43 @@ fn handle_rpc(id: RequestId, req: SomadRequest, state: &MockState) -> SomadServe
         SomadRequest::PruneActivity {
             through_sequence, ..
         } => SomadResponse::ActivityPruned { through_sequence },
+        SomadRequest::GetBotHarnessConfig { bot_id } => SomadResponse::BotHarnessConfig {
+            config: synapse::somad::BotHarnessConfigView {
+                bot_id,
+                slug: AgentSlug::parse("alice").unwrap(),
+                policy_generation: 1,
+                profile: None,
+                harness: Some("claude_code".to_owned()),
+                effective_kind: synapse::somad::HarnessKindWire::ClaudeCode,
+                bot_override: None,
+                effective_provider: synapse::somad::ProviderOverrideSummary::default(),
+            },
+        },
+        SomadRequest::SetBotHarnessConfig {
+            bot_id,
+            profile,
+            harness,
+            provider,
+            ..
+        } => {
+            let summary = provider.map(|ov| synapse::somad::ProviderOverrideSummary {
+                command: ov.command,
+                args: ov.args,
+                env_keys: ov.env.into_keys().collect(),
+            });
+            SomadResponse::BotHarnessConfig {
+                config: synapse::somad::BotHarnessConfigView {
+                    bot_id,
+                    slug: AgentSlug::parse("alice").unwrap(),
+                    policy_generation: 2,
+                    profile,
+                    harness,
+                    effective_kind: synapse::somad::HarnessKindWire::ClaudeCode,
+                    bot_override: summary.clone(),
+                    effective_provider: summary.unwrap_or_default(),
+                },
+            }
+        }
         SomadRequest::EngramDocGateway(EngramDocGatewayRequest::ListMounts) => {
             SomadResponse::GatewayMounts {
                 mount_ids: vec![state.mount_id],

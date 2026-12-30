@@ -583,6 +583,77 @@ pub struct GatewayDocSummary {
     pub updated_at: Timestamp,
 }
 
+/// Wire representation of a bot's effective harness adapter kind.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessKindWire {
+    Deterministic,
+    Antigravity,
+    Codex,
+    ClaudeCode,
+    Opencode,
+    MistralVibe,
+}
+
+/// Write-only per-bot provider command/args/env override sent over Synapse.
+///
+/// Custom `Debug` masks all `env` values as `"[REDACTED]"`.
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct BotProviderOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for BotProviderOverride {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_env: std::collections::BTreeMap<&str, &str> = self
+            .env
+            .keys()
+            .map(|k| (k.as_str(), "[REDACTED]"))
+            .collect();
+        f.debug_struct("BotProviderOverride")
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("env", &redacted_env)
+            .finish()
+    }
+}
+
+/// Redacted provider override summary returned over Synapse and stored in WAL responses.
+///
+/// Exposes sorted `env_keys` only — never raw environment variable values.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ProviderOverrideSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
+    #[serde(default)]
+    pub env_keys: BTreeSet<String>,
+}
+
+/// Redacted view of a bot's harness selection and effective 3-layer provider override.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotHarnessConfigView {
+    pub bot_id: BotId,
+    pub slug: AgentSlug,
+    pub policy_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    pub effective_kind: HarnessKindWire,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_override: Option<ProviderOverrideSummary>,
+    pub effective_provider: ProviderOverrideSummary,
+}
+
 /// Typed RPC requests accepted by `somad`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "method", rename_all = "snake_case")]
@@ -705,6 +776,25 @@ pub enum SomadRequest {
         command_id: CommandId,
         through_sequence: Sequence,
     },
+    GetBotHarnessConfig {
+        bot_id: BotId,
+    },
+    SetBotHarnessConfig {
+        command_id: CommandId,
+        bot_id: BotId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_policy_generation: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
+        #[serde(default)]
+        clear_profile: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        harness: Option<String>,
+        #[serde(default)]
+        clear_harness: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<BotProviderOverride>,
+    },
     EngramDocGateway(EngramDocGatewayRequest),
 }
 
@@ -784,6 +874,9 @@ pub enum SomadResponse {
     },
     ActivityPruned {
         through_sequence: Sequence,
+    },
+    BotHarnessConfig {
+        config: BotHarnessConfigView,
     },
     GatewayDocs {
         docs: Vec<GatewayDocSummary>,

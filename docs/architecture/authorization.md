@@ -251,7 +251,9 @@ Private keys and secrets MUST remain owner-only (`0600`) or use OS Keychain refe
 | `[circles.<slug>]` | table | — | `members` (principal refs) and/or `includes` (child `circle:<slug>` refs). |
 | `[[grants.bot]]` | array table | `[]` | `subjects`, `targets`, `tier` (`"observe" \| "chat" \| "act" \| "approve"`). |
 | `[[grants.vault]]` | array table | `[]` | `subjects`, `vaults`, `perms` (`read`, `prime`, `write`, `admin`). |
-| `[bots.<slug>]` | table | — | `id` (UUID), `contact`, `internal_senders` (UUIDs), `tier_ceiling` (max `"act"`), `vaults` map. |
+| `[harnesses]` | table | `{}` | Top-level harness defaults (`default`, `provider`, `providers.<kind>`, `profiles.<name>`). Layer 1 of the 3-layer provider override model (`command`, prepended `args`, key-wise merged `env`). |
+| `[profiles.<slug>]` | table | `{}` | Forward-compatible `OOS-24` middle layer (`id`, `display_name`, `harness`, `provider`, `providers.<kind>`). Layer 2 of the 3-layer provider override model. |
+| `[bots.<slug>]` | table | — | `id` (UUID), `contact`, `internal_senders` (UUIDs), `tier_ceiling` (max `"act"`), `vaults` map, optional `profile`, `harness`, and `provider` (`{ command, args, env }`, Layer 3). Persisted atomically at mode `0600` under `$XDG_CONFIG_HOME/soma/somad.toml` (`ADR-0009`). |
 | `[bots.<slug>.policy]` | table | `{}` | `upward`, `lateral`, `downward`, `cross_server`, `approvers`, `ask_before`, optional `max_hops`. |
 | `[peers.<alias>]` | table | — | `host_id`, `daemon_name`, `endpoint`, `tls_spki_sha256`, `ed25519_pubkey_sha256`, `enrollment_id`, `grant_revision`. |
 | `[[peers.<alias>.inbound_grants]]` | array table | `[]` | `id`, `allowed_callers`, `target_bots`, `allowed_actions`, `max_tier`, `max_hops`, `vault_ceiling` (default `{}`), `expires_at`. |
@@ -941,6 +943,7 @@ Live tear-down sequence (in exact order):
 | `T6` | Multi-hop loop & sub-worker hop-reset laundering | Bot chains cycle indefinitely or spawn sub-workers to reset `hops = 0`. | Strict hop increment, cycle rejection, no reset across workers, `worker_depth` / `workers_per_task` caps. | `INV-AUTH-07` |
 | `T7` | Cross-stack peer over-trust & remote approval spoofing | Compromised peer host injects Circle members, reads local vaults, or spoofs `approve`. | Pinned mTLS + RFC 9266 proof, bilateral grants, `vault_ceiling = {}` default, local human-only `approve`. | `INV-AUTH-02`, `INV-AUTH-09` |
 | `T8` | Mounted-dir symlink / `..` path traversal escape | Crafted doc path or symlink escapes a `mounted_dir` vault root or writes to a `read_only` mount. | `O_NOFOLLOW` resolution confined to vault root, reject `..`, hard clamp `read_only => {read, prime}`. | `INV-AUTH-04` |
+| `T9` | Provider override hijack, shell injection, or secret leak | Untrusted caller mutates `bots.<slug>.provider`, supplies relative `./claude` inside a worktree, injects shell metacharacters or `LD_*`/`DYLD_*`/`BASH_ENV`, leaks `env` secrets, or reuses `--resume` across profiles. | Direct `argv` spawn (never `sh -c`), reject relative paths with separators, `LocalUnixOwner` + owner/`approve`-only Synapse mutation, write-only `env` redaction (`env_keys` only on wire/WAL), `0600` TOML persistence, and SHA-256 `provider_fingerprint` check in `can_resume`. | `INV-AUTH-02`, `per_bot_provider_override_isolation` |
 
 ### 6.2 Residual Boundaries
 

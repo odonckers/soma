@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 use super::{
     CancellationToken, HarnessError, HarnessEvent, HarnessPermissionMediator, HarnessTurnOutcome,
     HarnessTurnRequest, HarnessUsage, PermissionDecision, PermissionOption, PermissionRequest,
-    build_harness_command, emit_log, terminate_process_group,
+    build_harness_command, emit_log_with_env, format_spawn_error, terminate_process_group,
 };
 
 /// Executes a single turn against an ACP stdio subprocess.
@@ -31,15 +31,17 @@ pub async fn run_acp_turn(
 ) -> Result<HarnessTurnOutcome, HarnessError> {
     let started = Instant::now();
     let mut cmd = build_harness_command(bin, &req.cwd, &req.profile.env);
+    if let Some(ref prepend_args) = req.profile.args {
+        cmd.args(prepend_args);
+    }
     cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = cmd.spawn().map_err(|e| HarnessError::Spawn {
-        bin: bin.display().to_string(),
-        reason: e.to_string(),
-    })?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format_spawn_error(bin, &req.bot_slug, &e, &req.profile.env))?;
 
     let mut stdin = child
         .stdin
@@ -53,11 +55,12 @@ pub async fn run_acp_turn(
 
     let stderr_task = stderr.map(|err_pipe| {
         let sink_err = sink.clone();
+        let env_for_err = req.profile.env.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(err_pipe).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 if !line.trim().is_empty() {
-                    emit_log(&sink_err, "stderr", &line).await;
+                    emit_log_with_env(&sink_err, "stderr", &line, &env_for_err).await;
                 }
             }
         })
@@ -148,7 +151,16 @@ async fn run_acp_session(
         cancel,
     )
     .await?;
-    let _ = wait_response(reader, stdin, init_id, sink, mediator, cancel).await?;
+    let _ = wait_response(
+        reader,
+        stdin,
+        init_id,
+        sink,
+        mediator,
+        cancel,
+        &req.profile.env,
+    )
+    .await?;
 
     // 2. session/resume (if binding provided) or session/new
     let cwd_str = req.cwd.to_string_lossy().to_string();
@@ -169,7 +181,16 @@ async fn run_acp_session(
             cancel,
         )
         .await?;
-        let resp = wait_response(reader, stdin, res_id, sink, mediator, cancel).await;
+        let resp = wait_response(
+            reader,
+            stdin,
+            res_id,
+            sink,
+            mediator,
+            cancel,
+            &req.profile.env,
+        )
+        .await;
         match resp {
             Ok(v) => v
                 .get("result")
@@ -191,7 +212,16 @@ async fn run_acp_session(
                     cancel,
                 )
                 .await?;
-                let v = wait_response(reader, stdin, new_id, sink, mediator, cancel).await?;
+                let v = wait_response(
+                    reader,
+                    stdin,
+                    new_id,
+                    sink,
+                    mediator,
+                    cancel,
+                    &req.profile.env,
+                )
+                .await?;
                 v.get("result")
                     .and_then(|r| r.get("sessionId"))
                     .and_then(Value::as_str)
@@ -213,7 +243,16 @@ async fn run_acp_session(
             cancel,
         )
         .await?;
-        let v = wait_response(reader, stdin, new_id, sink, mediator, cancel).await?;
+        let v = wait_response(
+            reader,
+            stdin,
+            new_id,
+            sink,
+            mediator,
+            cancel,
+            &req.profile.env,
+        )
+        .await?;
         v.get("result")
             .and_then(|r| r.get("sessionId"))
             .and_then(Value::as_str)
@@ -278,7 +317,7 @@ async fn run_acp_session(
                             continue;
                         }
                         let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-                            emit_log(sink, "stdout", trimmed).await;
+                            emit_log_with_env(sink, "stdout", trimmed, &req.profile.env).await;
                             continue;
                         };
                         if val.get("method").is_none()
@@ -326,6 +365,7 @@ async fn wait_response(
     sink: &mpsc::Sender<HarnessEvent>,
     mediator: &Arc<dyn HarnessPermissionMediator>,
     cancel: &CancellationToken,
+    profile_env: &std::collections::BTreeMap<String, String>,
 ) -> Result<Value, HarnessError> {
     let mut dummy_reply = String::new();
     let mut dummy_usage = HarnessUsage::default();
@@ -341,7 +381,7 @@ async fn wait_response(
                     continue;
                 }
                 let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-                    emit_log(sink, "stdout", trimmed).await;
+                    emit_log_with_env(sink, "stdout", trimmed, profile_env).await;
                     continue;
                 };
                 if val.get("method").is_none()

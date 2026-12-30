@@ -178,10 +178,22 @@ async fn run(cmd: Commands) -> Result<(), Box<dyn std::error::Error + Send + Syn
             tailscale,
             no_engram,
         } => {
+            let explicit_state_dir = state_dir.is_some();
             let state_dir = state_dir.unwrap_or_else(default_state_dir);
             ensure_private_dir(&state_dir)?;
-            let cfg_path = config.unwrap_or_else(|| state_dir.join("somad.toml"));
+            let cfg_path = config.unwrap_or_else(|| {
+                if explicit_state_dir {
+                    state_dir.join("somad.toml")
+                } else {
+                    somad::config::default_xdg_config_path()
+                }
+            });
             if !cfg_path.exists() {
+                if let Some(parent) = cfg_path.parent().filter(|p| !p.as_os_str().is_empty())
+                    && !parent.exists()
+                {
+                    ensure_private_dir(parent)?;
+                }
                 let content = default_personal_config_toml(&state_dir, "local");
                 write_private_atomic(&cfg_path, content.as_bytes())?;
             }
@@ -245,9 +257,10 @@ async fn serve_from_config(
         peer_addrs.push(addr);
     }
 
-    let node = SomadNode::open(
+    let node = SomadNode::open_with_config_path(
         raw.clone(),
         base_dir,
+        cfg_path.to_path_buf(),
         state_dir.clone(),
         None,
         Duration::from_secs(1),

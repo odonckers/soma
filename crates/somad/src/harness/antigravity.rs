@@ -1,7 +1,6 @@
 //! `Antigravity` (`agy`) harness adapter supporting ACP stdio and headless stream-JSON.
 
 use std::future::Future;
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -35,12 +34,7 @@ impl HarnessAdapter for AntigravityAdapter {
                 effective_permission_mode(req.profile.permission_mode, req.effective_tier);
             match req.profile.transport {
                 HarnessTransportConfig::Auto | HarnessTransportConfig::Acp => {
-                    let bin = req
-                        .profile
-                        .acp_bin
-                        .clone()
-                        .or_else(|| req.profile.bin.clone())
-                        .unwrap_or_else(|| PathBuf::from("agy"));
+                    let bin = req.profile.effective_acp_bin("agy");
                     let mut args = vec!["acp".to_owned(), "--stdio".to_owned()];
                     if eff_mode == HarnessPermissionMode::ReadOnly {
                         args.push("--sandbox".to_owned());
@@ -51,11 +45,7 @@ impl HarnessAdapter for AntigravityAdapter {
                     run_acp_turn(&bin, &args, req, sink, mediator, cancel).await
                 }
                 HarnessTransportConfig::StreamJson => {
-                    let bin = req
-                        .profile
-                        .bin
-                        .clone()
-                        .unwrap_or_else(|| PathBuf::from("agy"));
+                    let bin = req.profile.effective_bin("agy");
                     let mut args = vec![
                         "--print".to_owned(),
                         "--output-format".to_owned(),

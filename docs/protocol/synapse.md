@@ -54,7 +54,7 @@ Synapse runs over any ordered, reliable byte stream:
   - **Paired devices (`TransportTrust::PairedTls`)**: First connection pairs using a Crockford base32 code (`0123456789ABCDEFGHJKMNPQRSTVWXYZ`, stripping `-` and whitespace, uppercasing, mapping `O -> 0` and `I`/`L -> 1`). Both sides compute HMAC-SHA256 bound to the 32 raw SHA-256 bytes of the server's TLS DER certificate using domain prefixes `"synapse-pair-client:"` and `"synapse-pair-server:"`.
   - **Federated peers (`TransportTrust::PeerTls`)**: Mutual TLS between `somad` daemons.
 
-Privileged operator actions (`activity_full_or_prune` and `peer_review_or_revoke`) require `TransportTrust::LocalUnixOwner` and `ConnectionRole::Operator`. They are rejected over `PairedTls`.
+Privileged operator actions (`activity_full_or_prune`, `peer_review_or_revoke`, and `bot_harness_config`) require `TransportTrust::LocalUnixOwner` and `ConnectionRole::Operator`. They are rejected over `PairedTls`, `LocalUnixScoped`, and `PeerTls`.
 
 ---
 
@@ -93,6 +93,7 @@ Servers validate `wire_version == 1` (`version_mismatch` on failure) and exact `
     "version": "0.1.0"
   },
   "requested_capabilities": [
+    "bot_harness_overrides",
     "cursor_replay",
     "somad_core",
     "turn_streaming_credit"
@@ -120,6 +121,7 @@ Servers validate `wire_version == 1` (`version_mismatch` on failure) and exact `
     "allowed_minds": []
   },
   "capabilities": [
+    "bot_harness_overrides",
     "cursor_replay",
     "somad_core",
     "turn_streaming_credit"
@@ -189,6 +191,60 @@ Top-level client frames (`SomadClientFrame`): `hello`, `request`, `subscribe`, `
 Top-level server frames (`SomadServerFrame`): `hello`, `response`, `subscribed`, `unsubscribed`, `snapshot`, `event`, `turn_delta`, `resync`, `error`, `ping`, `pong`.
 
 Chat history recovery is exposed via `list_sessions` (session picker), `get_thread_history` (paged prior `TurnRecord` history), and `SomadSnapshot::Thread { session, turns }`.
+
+Per-bot provider command, prepended `args`, and write-only `env` overrides are exposed over `get_bot_harness_config` and `set_bot_harness_config` (capability `bot_harness_overrides`). Callers MUST hold `TransportTrust::LocalUnixOwner`, `ConnectionRole::Operator`, an authenticated local human identity, and either node-owner membership (`circle:owner`) or direct `approve` grant on the target bot. Responses and WAL entries MUST return redacted `ProviderOverrideSummary` values containing sorted `env_keys` only — never raw environment variable values. Public directory entries (`BotDescriptor`) MUST NOT expose `command`, `args`, or `env`.
+
+```synapse-json:somad_client
+{
+  "frame": "request",
+  "id": 8,
+  "body": {
+    "method": "set_bot_harness_config",
+    "command_id": "01950000-0000-7000-8000-000000000099",
+    "bot_id": "01950000-0000-7000-8000-000000000020",
+    "expected_policy_generation": 3,
+    "profile": "work",
+    "clear_profile": false,
+    "harness": "claude_code",
+    "clear_harness": false,
+    "provider": {
+      "command": "/opt/bin/claude-work",
+      "args": ["--profile", "work"],
+      "env": {
+        "CLAUDE_CONFIG_DIR": "/Users/owner/.claude-work"
+      }
+    }
+  }
+}
+```
+
+```synapse-json:somad_server
+{
+  "frame": "response",
+  "id": 8,
+  "body": {
+    "result": "bot_harness_config",
+    "config": {
+      "bot_id": "01950000-0000-7000-8000-000000000020",
+      "slug": "work-coder",
+      "policy_generation": 4,
+      "profile": "work",
+      "harness": "claude_code",
+      "effective_kind": "claude_code",
+      "bot_override": {
+        "command": "/opt/bin/claude-work",
+        "args": ["--profile", "work"],
+        "env_keys": ["CLAUDE_CONFIG_DIR"]
+      },
+      "effective_provider": {
+        "command": "/opt/bin/claude-work",
+        "args": ["--profile", "work"],
+        "env_keys": ["CLAUDE_CONFIG_DIR"]
+      }
+    }
+  }
+}
+```
 
 ```synapse-json:somad_client
 {

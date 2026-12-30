@@ -6,15 +6,87 @@ use synapse::ids::{
 };
 use synapse::somad::{
     ActivityEntry, ApprovalDecision, ApprovalRecord, AutopilotRecord, BotDescriptor,
-    EngramDocGatewayRequest, GatewayDocSummary, HandoffDirection, HostDescriptor, InboxItem,
-    InboxMutation, IssueComment, IssuePriority, IssueRecord, PeerHandoffRecord, ProjectChatBinding,
-    ProjectRecord, ReplyAction, SessionRecord, SomadRequest, SomadResponse,
-    SomadSubscriptionTarget, SquadRecord, TaskRunRecord, TransitionPreview, TurnRecord,
-    WorkflowDefinition, WorkspaceRecord,
+    BotHarnessConfigView, BotProviderOverride, EngramDocGatewayRequest, GatewayDocSummary,
+    HandoffDirection, HostDescriptor, InboxItem, InboxMutation, IssueComment, IssuePriority,
+    IssueRecord, PeerHandoffRecord, ProjectChatBinding, ProjectRecord, ReplyAction, SessionRecord,
+    SomadRequest, SomadResponse, SomadSubscriptionTarget, SquadRecord, TaskRunRecord,
+    TransitionPreview, TurnRecord, WorkflowDefinition, WorkspaceRecord,
 };
 
 use crate::connection::{HostConnection, SubscriptionHandle};
 use crate::error::ClientError;
+
+/// Parameters for [`HostConnection::set_bot_harness_config`].
+#[derive(Debug, Clone)]
+pub struct SetBotHarnessConfigParams {
+    pub bot_id: BotId,
+    pub expected_policy_generation: Option<u64>,
+    pub profile: Option<String>,
+    pub clear_profile: bool,
+    pub harness: Option<String>,
+    pub clear_harness: bool,
+    pub provider: Option<BotProviderOverride>,
+}
+
+impl SetBotHarnessConfigParams {
+    pub fn new(bot_id: BotId) -> Self {
+        Self {
+            bot_id,
+            expected_policy_generation: None,
+            profile: None,
+            clear_profile: false,
+            harness: None,
+            clear_harness: false,
+            provider: None,
+        }
+    }
+
+    #[must_use]
+    pub fn expected_policy_generation(mut self, generation: u64) -> Self {
+        self.expected_policy_generation = Some(generation);
+        self
+    }
+
+    #[must_use]
+    pub fn profile(mut self, profile: impl Into<String>) -> Self {
+        self.profile = Some(profile.into());
+        self.clear_profile = false;
+        self
+    }
+
+    #[must_use]
+    pub fn clear_profile(mut self) -> Self {
+        self.profile = None;
+        self.clear_profile = true;
+        self
+    }
+
+    #[must_use]
+    pub fn harness(mut self, harness: impl Into<String>) -> Self {
+        self.harness = Some(harness.into());
+        self.clear_harness = false;
+        self
+    }
+
+    #[must_use]
+    pub fn clear_harness(mut self) -> Self {
+        self.harness = None;
+        self.clear_harness = true;
+        self
+    }
+
+    #[must_use]
+    pub fn provider(mut self, provider: BotProviderOverride) -> Self {
+        self.provider = Some(provider);
+        self
+    }
+
+    #[must_use]
+    pub fn clear_provider(mut self) -> Self {
+        self.provider = None;
+        self
+    }
+}
 
 /// Generates a fresh client-safe `UUIDv7` [`CommandId`] (never `UUIDv5`).
 pub fn new_command_id() -> CommandId {
@@ -508,6 +580,42 @@ impl HostConnection {
         {
             SomadResponse::ActivityPruned { through_sequence } => Ok(through_sequence),
             other => Err(unexpected("activity_pruned", &other)),
+        }
+    }
+
+    pub async fn get_bot_harness_config(
+        &self,
+        bot_id: BotId,
+    ) -> Result<BotHarnessConfigView, ClientError> {
+        match self
+            .request(SomadRequest::GetBotHarnessConfig { bot_id })
+            .await?
+        {
+            SomadResponse::BotHarnessConfig { config } => Ok(config),
+            other => Err(unexpected("bot_harness_config", &other)),
+        }
+    }
+
+    pub async fn set_bot_harness_config(
+        &self,
+        command_id: CommandId,
+        params: SetBotHarnessConfigParams,
+    ) -> Result<BotHarnessConfigView, ClientError> {
+        match self
+            .request(SomadRequest::SetBotHarnessConfig {
+                command_id,
+                bot_id: params.bot_id,
+                expected_policy_generation: params.expected_policy_generation,
+                profile: params.profile,
+                clear_profile: params.clear_profile,
+                harness: params.harness,
+                clear_harness: params.clear_harness,
+                provider: params.provider,
+            })
+            .await?
+        {
+            SomadResponse::BotHarnessConfig { config } => Ok(config),
+            other => Err(unexpected("bot_harness_config", &other)),
         }
     }
 
