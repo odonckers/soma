@@ -597,3 +597,347 @@ fn approval_safety_invariants_and_revocation_purge() {
     assert!(app.approvals.is_empty());
     assert_eq!(app.docs.len(), 0);
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn vex_review_regressions_all_fixed() {
+    use soma_tui::client::ApprovalSendOutcome;
+    use synapse::ids::PersonId;
+
+    // 1. Project chat targets only its bound thread; unmapped project shows Unknown & isolates draft.
+    let (mut app, _, _, _, _, _, tid, _) = seeded_app();
+    let proj_a = app.projects[0].project_id;
+    app.bind_project_thread(proj_a, tid);
+    let mut proj_b = app.projects[0].clone();
+    proj_b.project_id = ProjectId::new_v4();
+    proj_b.name = "Second".to_owned();
+    proj_b.key_prefix = "SEC".to_owned();
+    app.projects.push(proj_b.clone());
+
+    app.main_view = MainView::ProjectChat;
+    app.active_project_id = Some(proj_a);
+    app.compose_active = true;
+    handle_paste(&mut app, "draft for soma");
+    handle_key(&mut app, key(KeyCode::Esc));
+
+    app.active_project_id = Some(proj_b.project_id);
+    assert!(app.current_audience_label().starts_with("Unknown"));
+    assert_eq!(app.current_draft(), "");
+    app.compose_active = true;
+    assert!(handle_key(&mut app, ctrl('g')).is_empty());
+
+    // 2. VisibilityRevoked purges open comment editors and inbox undo records.
+    let (mut app, ..) = seeded_app();
+    handle_key(&mut app, key(KeyCode::Enter));
+    handle_key(&mut app, key(KeyCode::Char('e')));
+    handle_paste(&mut app, "secret reply");
+    app.apply_resync(ResyncReason::VisibilityRevoked, None);
+    assert!(app.modal.is_none());
+    assert!(!render_to_string(&mut app, 120, 36, Theme::color_unicode()).contains("secret reply"));
+    assert!(handle_key(&mut app, ctrl('g')).is_empty());
+
+    let (mut app, ..) = seeded_app();
+    handle_key(&mut app, key(KeyCode::Char('e')));
+    app.apply_resync(ResyncReason::VisibilityRevoked, None);
+    handle_key(&mut app, key(KeyCode::Char('z')));
+    assert!(app.inbox.is_empty());
+
+    // 3. Hidden inspector opens automatically when opening approval review; cannot submit invisibly.
+    let (mut app, host_id, ..) = seeded_app();
+    let aid = ApprovalId::new_v4();
+    let approval = ApprovalRecord {
+        approval_id: aid,
+        requester: QualifiedAddress::parse("chief@local").unwrap(),
+        host_id,
+        requested_action: "Promote".to_owned(),
+        scope: "circle:family".to_owned(),
+        consequences: "Expose".to_owned(),
+        state: ApprovalState::Pending,
+        revision: 1,
+        expires_at: ts("2099-01-01T00:00:00Z"),
+    };
+    app.apply_event(
+        Sequence(1),
+        SomadEvent::ApprovalUpdated {
+            approval: approval.clone(),
+        },
+    );
+    app.inspector_open = false;
+    app.open_approval_review(aid);
+    assert!(app.inspector_open);
+
+    // 4. Approval conflict keeps lock until refresh; timeout clears lock on authoritative Pending refresh.
+    handle_key(&mut app, key(KeyCode::Right));
+    handle_key(&mut app, key(KeyCode::Enter));
+    handle_key(&mut app, key(KeyCode::Right));
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::Enter)).as_slice(),
+        [BackendCmd::DecideApproval { .. }]
+    ));
+    apply_backend_msg(
+        &mut app,
+        BackendMsg::ApprovalResult {
+            approval_id: aid,
+            outcome: ApprovalSendOutcome::Rejected("conflict".to_owned()),
+        },
+    );
+    assert!(app.approval_locks.contains_key(&aid));
+    apply_backend_msg(
+        &mut app,
+        BackendMsg::ApprovalRefreshed {
+            approval_id: aid,
+            result: Ok(approval.clone()),
+        },
+    );
+    assert!(!app.approval_locks.contains_key(&aid));
+
+    // 5. Board actions target visible card in selected lane only.
+    let (mut app, _, _, _, parent, child, _, _) = seeded_app();
+    app.main_view = MainView::FocusedIssues;
+    app.issues_layout = IssuesLayout::Board;
+    app.focus = FocusPane::Main;
+    handle_key(&mut app, key(KeyCode::Right)); // in_progress lane (contains child OOS-12 only)
+    let cmds = handle_key(&mut app, key(KeyCode::Char('m')));
+    assert!(matches!(
+        cmds.as_slice(),
+        [BackendCmd::PreviewTransition { issue_id, .. }] if *issue_id == child
+    ));
+    assert_ne!(parent, child);
+
+    // 6. Move blocks submit without a matching preview.
+    let (mut app, ..) = seeded_app();
+    app.main_view = MainView::FocusedIssues;
+    app.focus = FocusPane::Main;
+    handle_key(&mut app, key(KeyCode::Char('m')));
+    handle_key(&mut app, key(KeyCode::Down));
+    assert!(handle_key(&mut app, key(KeyCode::Enter)).is_empty());
+
+    // 7. Lost ack reconciles on committed turn and unlocks edited draft send.
+    let (mut app, _, _, _, _, _, thread_id, _) = seeded_app();
+    app.main_view = MainView::Chat;
+    app.compose_active = true;
+    handle_paste(&mut app, "hello world");
+    let dk = app.current_draft_key().unwrap();
+    let sent = handle_key(&mut app, ctrl('g'));
+    let cmd_id = match &sent[0] {
+        BackendCmd::SendChat { command_id, .. } => *command_id,
+        _ => unreachable!(),
+    };
+    apply_backend_msg(
+        &mut app,
+        BackendMsg::ChatResult {
+            key: dk,
+            command_id: cmd_id,
+            text: "hello world".to_owned(),
+            result: ChatSendOutcome::Unknown("timeout".to_owned()),
+        },
+    );
+    let origin = Origin::new(
+        "owner",
+        Principal {
+            subject: PrincipalSubject::Person {
+                id: PersonId::new_v4(),
+            },
+            display_name: Some("owner".to_owned()),
+        },
+        DaemonName::parse("local").unwrap(),
+        vec![],
+    );
+    app.apply_event(
+        Sequence(2),
+        SomadEvent::TurnCommitted {
+            thread_id,
+            turn_id: TurnId::new_v4(),
+            item_id: ItemId::new_v4(),
+            origin,
+            text: "hello world".to_owned(),
+        },
+    );
+    assert!(!matches!(
+        app.current_delivery(),
+        DeliveryState::Unknown { .. }
+    ));
+    app.compose_active = true;
+    handle_paste(&mut app, "next message");
+    assert_eq!(handle_key(&mut app, ctrl('g')).len(), 1);
+
+    // 9. Paused log stays sequence-anchored when new lines arrive.
+    let (mut app, _, _, _, _, _, _, run_id) = seeded_app();
+    for seq in 1..=10u64 {
+        app.apply_event(
+            Sequence(seq),
+            SomadEvent::RunLogAppended {
+                line: RunLogLine {
+                    run_id,
+                    run_seq: seq,
+                    stream: "stdout".to_owned(),
+                    text: "row".to_owned(),
+                    timestamp: ts("2026-12-29T20:10:00Z"),
+                },
+            },
+        );
+    }
+    app.run_logs.get_mut(&run_id).unwrap().scroll_up(2);
+    let before = app.run_logs[&run_id].visible_entries(2);
+    app.apply_event(
+        Sequence(11),
+        SomadEvent::RunLogAppended {
+            line: RunLogLine {
+                run_id,
+                run_seq: 11,
+                stream: "stdout".to_owned(),
+                text: "row".to_owned(),
+                timestamp: ts("2026-12-29T20:10:00Z"),
+            },
+        },
+    );
+    let after = app.run_logs[&run_id].visible_entries(2);
+    assert_eq!(before, after);
+
+    // 10. 60x16 list window keeps focused cursor visible.
+    let (mut app, _, _, _, parent, _, _, _) = seeded_app();
+    for n in 13..=25u32 {
+        let mut item = app.issues[&parent].clone();
+        item.issue_id = IssueId::new_v4();
+        item.key = IssueKey::parse(&format!("OOS-{n}")).unwrap();
+        app.issues.insert(item.issue_id, item);
+    }
+    app.main_view = MainView::FocusedIssues;
+    app.focus = FocusPane::Main;
+    for _ in 0..14 {
+        handle_key(&mut app, key(KeyCode::Down));
+    }
+    let last_key = app.filtered_issues()[app.issue_cursor]
+        .key
+        .as_str()
+        .to_owned();
+    assert!(render_to_string(&mut app, 60, 16, Theme::color_unicode()).contains(&last_key));
+}
+
+#[test]
+fn interleaved_stream_pressure_search_paints_within_100ms() {
+    for cap in [500usize, 2000usize] {
+        let (mut app, _, _, _, _, _, _, run_id) = seeded_app();
+        app.max_log_lines = cap;
+        let mut within_100ms = 0usize;
+        for seq in 1..=6000u64 {
+            app.apply_event(
+                Sequence(seq),
+                SomadEvent::RunLogAppended {
+                    line: RunLogLine {
+                        run_id,
+                        run_seq: seq,
+                        stream: "stdout".to_owned(),
+                        text: "interleaved pressure line".to_owned(),
+                        timestamp: ts("2026-12-29T20:10:00Z"),
+                    },
+                },
+            );
+            if seq % 300 == 0 {
+                let start = Instant::now();
+                app.modal = Some(ModalOverlay::Palette {
+                    query: "OOS-12".to_owned(),
+                    cursor: 0,
+                    invoking_focus: FocusPane::Main,
+                });
+                let _ = render_to_string(&mut app, 120, 36, Theme::color_unicode());
+                app.modal = None;
+                if start.elapsed().as_millis() <= 100 {
+                    within_100ms += 1;
+                }
+            }
+        }
+        let log = app.run_logs.get(&run_id).unwrap();
+        assert!(log.peak_buffered <= cap);
+        assert!(
+            within_100ms >= 19,
+            "cap={cap}: expected >=19/20 <=100ms, got {within_100ms}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tls_authenticated_endpoint_accepts_valid_pin_and_rejects_wrong_pin() {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use sha2::{Digest, Sha256};
+    use soma_client::HostConnection;
+    use soma_tui::cli::Cli;
+    use std::fmt::Write as _;
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+
+    let rcgen::CertifiedKey { cert, key_pair } =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("self-signed cert");
+    let cert_der = cert.der().clone();
+    let pin: [u8; 32] = Sha256::digest(cert_der.as_ref()).into();
+    let mut pin_hex = String::with_capacity(64);
+    for b in &pin {
+        let _ = write!(pin_hex, "{b:02x}");
+    }
+    let wrong_hex = "ff".repeat(32);
+
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("tls protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(cert_der.to_vec())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der())),
+        )
+        .expect("server tls config");
+    let acceptor = TlsAcceptor::from(Arc::new(cfg));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr").to_string();
+
+    let server = tokio::spawn(async move {
+        // Accept two TLS handshakes: first succeeds TLS and gets EOF, second is rejected by client pin.
+        for _ in 0..2 {
+            if let Ok((tcp, _)) = listener.accept().await {
+                let _ = acceptor.accept(tcp).await;
+            }
+        }
+    });
+
+    let make_cli = |pin_s: String| Cli {
+        unix: None,
+        tcp: Some(addr.clone()),
+        host_label: "tls-test".to_owned(),
+        tls_server_name: Some("localhost".to_owned()),
+        tls_pin_sha256: Some(pin_s),
+        tls_ca_pem: None,
+        tls_pairing: false,
+        bearer: Some("test-bearer-token".to_owned()),
+        bearer_env: None,
+        scoped_agent: None,
+        pairing_code: None,
+        device_name: "soma-tui".to_owned(),
+        workspace: None,
+        account: "owner".to_owned(),
+        no_color: false,
+        ascii: false,
+        max_log_lines: 500,
+    };
+
+    // Valid pin passes TLS verification (fails only at Synapse EOF since stub server closes after TLS).
+    let valid_err = HostConnection::connect(make_cli(pin_hex).build_endpoint().unwrap())
+        .await
+        .expect_err("stub server closes after TLS");
+    assert!(
+        !matches!(valid_err, soma_client::ClientError::Tls(_)),
+        "valid pin must pass TLS verification, got {valid_err:?}"
+    );
+
+    // Wrong pin MUST fail closed with ClientError::Tls.
+    let bad_err = HostConnection::connect(make_cli(wrong_hex).build_endpoint().unwrap())
+        .await
+        .expect_err("wrong pin must be rejected");
+    assert!(
+        matches!(bad_err, soma_client::ClientError::Tls(_)),
+        "wrong pin must return ClientError::Tls, got {bad_err:?}"
+    );
+
+    let _ = server.await;
+}

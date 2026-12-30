@@ -217,6 +217,7 @@ pub fn spawn_backend(
         // Forward live connection events to the UI loop.
         let mut events = conn.subscribe_events();
         let evt_tx = tx.clone();
+        let conn_for_credits = conn.clone();
         let forward_task = tokio::spawn(async move {
             loop {
                 match events.recv().await {
@@ -263,6 +264,9 @@ pub fn spawn_backend(
                         let _ = evt_tx.send(BackendMsg::Event { sequence, event });
                     }
                     Ok(ConnectionEvent::TurnDelta(delta)) => {
+                        // Replenish ephemeral TurnDelta credits continuously so streams
+                        // never stop after the initial 64 chunks (#8).
+                        let _ = conn_for_credits.grant_credits(delta.subscription_id, 1);
                         let _ = evt_tx.send(BackendMsg::TurnDelta(delta));
                     }
                     Ok(ConnectionEvent::Resync {
@@ -402,18 +406,26 @@ async fn bootstrap_initial(
             }
         }
 
-        if let Ok(sessions) = conn.list_sessions(Some(ws_id), 50).await
-            && let Some(first) = sessions.first()
-        {
-            let _ = replace_sub(
-                conn,
-                &mut subs.thread,
-                SomadSubscriptionTarget::Thread {
-                    thread_id: first.thread_id,
-                },
-                64,
-            )
-            .await;
+        if let Ok(sessions) = conn.list_sessions(Some(ws_id), 50).await {
+            // Send all listed sessions so `n` can cycle and projects don't silently
+            // bind to an unrelated thread (#1).
+            for session in &sessions {
+                let _ = tx.send(BackendMsg::Snapshot(SomadSnapshot::Thread {
+                    session: session.clone(),
+                    turns: Vec::new(),
+                }));
+            }
+            if let Some(first) = sessions.first() {
+                let _ = replace_sub(
+                    conn,
+                    &mut subs.thread,
+                    SomadSubscriptionTarget::Thread {
+                        thread_id: first.thread_id,
+                    },
+                    64,
+                )
+                .await;
+            }
         }
 
         load_docs(conn, tx, Some(ws_id)).await;

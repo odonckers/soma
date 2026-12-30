@@ -708,20 +708,63 @@ fn handle_filter_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
     Vec::new()
 }
 
+#[allow(clippy::too_many_lines)]
 fn handle_issues_key(app: &mut App, key: KeyEvent, in_companion: bool) -> Vec<BackendCmd> {
     let list: Vec<_> = app.filtered_issues().into_iter().cloned().collect();
     match key.code {
         KeyCode::Char('v') => {
-            app.sync_selected_issue_from_cursor();
+            if app.issues_layout == IssuesLayout::List {
+                app.sync_selected_issue_from_cursor();
+            }
             app.issues_layout = app.issues_layout.toggle();
-            app.restore_issue_cursor_from_selected();
+            if app.issues_layout == IssuesLayout::Board {
+                // Keep selected_lane aligned with the selected issue if possible.
+                if let Some(sel) = app.selected_issue_id
+                    && let Some(issue) = app.issues.get(&sel)
+                {
+                    let cols = app.workflow_columns(issue.project_id);
+                    if let Some(pos) = cols.iter().position(|c| c.key == issue.status) {
+                        app.selected_lane = pos;
+                    }
+                }
+            } else {
+                app.restore_issue_cursor_from_selected();
+            }
         }
         KeyCode::Up | KeyCode::Char('k') => {
-            app.issue_cursor = app.issue_cursor.saturating_sub(1);
-            app.sync_selected_issue_from_cursor();
+            if app.issues_layout == IssuesLayout::Board {
+                let lane_issues: Vec<_> = app
+                    .board_issues_in_selected_lane()
+                    .into_iter()
+                    .map(|i| i.issue_id)
+                    .collect();
+                if let Some(cur) = app
+                    .selected_issue_id
+                    .and_then(|id| lane_issues.iter().position(|x| *x == id))
+                    && cur > 0
+                {
+                    app.selected_issue_id = Some(lane_issues[cur - 1]);
+                }
+            } else {
+                app.issue_cursor = app.issue_cursor.saturating_sub(1);
+                app.sync_selected_issue_from_cursor();
+            }
         }
         KeyCode::Down | KeyCode::Char('j') => {
-            if app.issue_cursor + 1 < list.len() {
+            if app.issues_layout == IssuesLayout::Board {
+                let lane_issues: Vec<_> = app
+                    .board_issues_in_selected_lane()
+                    .into_iter()
+                    .map(|i| i.issue_id)
+                    .collect();
+                let next = app
+                    .selected_issue_id
+                    .and_then(|id| lane_issues.iter().position(|x| *x == id))
+                    .map_or(0, |cur| (cur + 1).min(lane_issues.len().saturating_sub(1)));
+                if let Some(id) = lane_issues.get(next).copied() {
+                    app.selected_issue_id = Some(id);
+                }
+            } else if app.issue_cursor + 1 < list.len() {
                 app.issue_cursor += 1;
                 app.sync_selected_issue_from_cursor();
             }
@@ -729,6 +772,7 @@ fn handle_issues_key(app: &mut App, key: KeyEvent, in_companion: bool) -> Vec<Ba
         KeyCode::Left | KeyCode::Char('h') => {
             if app.issues_layout == IssuesLayout::Board {
                 app.selected_lane = app.selected_lane.saturating_sub(1);
+                app.sync_board_selection_to_lane();
             } else if app.main_view == MainView::Views {
                 let idx = ViewsFilter::ALL
                     .iter()
@@ -744,6 +788,7 @@ fn handle_issues_key(app: &mut App, key: KeyEvent, in_companion: bool) -> Vec<Ba
                     if app.selected_lane + 1 < count {
                         app.selected_lane += 1;
                     }
+                    app.sync_board_selection_to_lane();
                 }
             } else if app.main_view == MainView::Views {
                 let idx = ViewsFilter::ALL
@@ -759,7 +804,7 @@ fn handle_issues_key(app: &mut App, key: KeyEvent, in_companion: bool) -> Vec<Ba
             app.focus = FocusPane::Main;
         }
         KeyCode::Char('m') => {
-            if let Some(issue) = list.get(app.issue_cursor) {
+            if let Some(issue) = app.focused_issue().cloned() {
                 let targets = app.workflow_columns(issue.project_id);
                 if targets.is_empty() {
                     app.set_banner("No workflow columns configured", true);
@@ -784,7 +829,7 @@ fn handle_issues_key(app: &mut App, key: KeyEvent, in_companion: bool) -> Vec<Ba
             }
         }
         KeyCode::Enter => {
-            if let Some(issue) = list.get(app.issue_cursor) {
+            if let Some(issue) = app.focused_issue().cloned() {
                 let iid = issue.issue_id;
                 app.selected_issue_id = Some(iid);
                 app.push_nav_snapshot();
@@ -1110,6 +1155,19 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
             }
             KeyCode::Enter => {
                 let target = m.targets[m.cursor].clone();
+                // Require an authoritative matching preview for the selected target (#6).
+                let has_matching_preview = !m.loading_preview
+                    && m.preview
+                        .as_ref()
+                        .is_some_and(|p| p.issue_id == m.issue_id && p.to_status == target.key);
+                if !has_matching_preview {
+                    m.error = Some(format!(
+                        "Waiting for transition preview for '{}' before moving",
+                        target.key
+                    ));
+                    app.modal = Some(ModalOverlay::Move(m));
+                    return Vec::new();
+                }
                 let needs_warn =
                     m.preview.as_ref().is_some_and(|p| p.starts_run) || target.starts_run_on_enter;
                 if needs_warn && !m.focus_confirm {

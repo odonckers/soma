@@ -606,7 +606,15 @@ fn render_issues_collection(
     if issues.is_empty() {
         lines.push(Line::from(" No matching issues. Esc clears filter."));
     } else {
-        for (idx, issue) in issues.iter().enumerate() {
+        // Compute a scroll window that always keeps the focused row visible (#10).
+        let list_h = usize::from(area.height.saturating_sub(1)).max(1);
+        let cursor = app.issue_cursor.min(issues.len().saturating_sub(1));
+        let mut scroll = app.issue_scroll.min(cursor);
+        if cursor >= scroll + list_h {
+            scroll = cursor + 1 - list_h;
+        }
+        let end = (scroll + list_h).min(issues.len());
+        for (idx, issue) in issues.iter().enumerate().take(end).skip(scroll) {
             let is_cursor = focused_pane && app.issue_cursor == idx;
             let is_selected = app.selected_issue_id == Some(issue.issue_id);
             let prefix = theme.focus_select_prefix(is_cursor, is_selected);

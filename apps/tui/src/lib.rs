@@ -74,6 +74,9 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
         BackendMsg::TransitionPreview(preview) => {
             if let Some(ModalOverlay::Move(m)) = &mut app.modal
                 && m.issue_id == preview.issue_id
+                && m.targets
+                    .get(m.cursor)
+                    .is_some_and(|col| col.key == preview.to_status)
             {
                 m.preview = Some(preview);
                 m.loading_preview = false;
@@ -169,7 +172,12 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
                 app.set_banner("Approval decision recorded", false);
             }
             ApprovalSendOutcome::Rejected(msg) => {
-                app.approval_locks.remove(&approval_id);
+                // Keep lock active until the authoritative refresh returns (#4).
+                if let Some(lock) = app.approval_locks.get_mut(&approval_id) {
+                    lock.in_flight = false;
+                    lock.unknown_outcome = true;
+                    lock.message = Some(format!("rejected; refreshing: {msg}"));
+                }
                 app.set_banner(format!("Approval rejected: {msg}"), true);
                 return vec![BackendCmd::RefreshApproval { approval_id }];
             }
@@ -189,9 +197,17 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
         } => {
             let decided = record.state != synapse::somad::ApprovalState::Pending;
             app.approvals.insert(approval_id, record);
-            if decided {
+            // Reconcile lock against the authoritative refresh: clear if decided OR
+            // if no request is still in-flight (#4).
+            let should_clear = decided
+                || app
+                    .approval_locks
+                    .get(&approval_id)
+                    .is_some_and(|l| !l.in_flight);
+            if should_clear {
                 app.approval_locks.remove(&approval_id);
             }
+            app.reconcile_open_approval_review();
         }
         BackendMsg::ApprovalRefreshed {
             result: Err(err), ..

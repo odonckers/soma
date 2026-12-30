@@ -405,6 +405,8 @@ pub struct BoundedRunLog {
     pub peak_buffered: usize,
     pub follow: bool,
     pub scroll_offset_from_bottom: usize,
+    /// Bottom-most visible `run_seq` while paused so new appends never shift the viewport.
+    pub anchor_seq: Option<u64>,
     pub new_events_while_paused: usize,
     tracker: DenseRunLogTracker,
 }
@@ -419,6 +421,7 @@ impl BoundedRunLog {
             peak_buffered: 0,
             follow: true,
             scroll_offset_from_bottom: 0,
+            anchor_seq: None,
             new_events_while_paused: 0,
             tracker: DenseRunLogTracker::new(),
         }
@@ -488,11 +491,12 @@ impl BoundedRunLog {
                     self.evicted_through = evicted.run_seq;
                     self.tracker.evict_through(evicted.run_seq);
                 }
-                if !self.follow && self.scroll_offset_from_bottom > 0 {
-                    // Keep detached viewport pointing at the same content.
-                    self.scroll_offset_from_bottom = self
-                        .scroll_offset_from_bottom
-                        .min(self.lines.len().saturating_sub(1));
+                if !self.follow
+                    && let Some(anchor) = self.anchor_seq
+                    && anchor <= evicted.run_seq
+                {
+                    // Anchor line was evicted; clamp to oldest retained line.
+                    self.anchor_seq = self.lines.front().map(|l| l.run_seq);
                 }
             }
         }
@@ -506,25 +510,48 @@ impl BoundedRunLog {
             return;
         }
         let max_off = self.lines.len().saturating_sub(1);
-        self.scroll_offset_from_bottom = self
-            .scroll_offset_from_bottom
-            .saturating_add(amount)
-            .min(max_off);
+        let cur_idx = if let Some(anchor) = self.anchor_seq {
+            self.lines
+                .iter()
+                .rposition(|l| l.run_seq <= anchor)
+                .unwrap_or(0)
+        } else {
+            self.lines.len().saturating_sub(1)
+        };
+        let next_idx = cur_idx.saturating_sub(amount);
+        self.anchor_seq = self.lines.get(next_idx).map(|l| l.run_seq);
+        self.scroll_offset_from_bottom = max_off.saturating_sub(next_idx);
         if self.scroll_offset_from_bottom > 0 {
             self.follow = false;
         }
     }
 
     pub fn scroll_down(&mut self, amount: usize) {
-        self.scroll_offset_from_bottom = self.scroll_offset_from_bottom.saturating_sub(amount);
-        if self.scroll_offset_from_bottom == 0 {
+        if self.lines.is_empty() {
+            return;
+        }
+        let last_idx = self.lines.len().saturating_sub(1);
+        let cur_idx = if let Some(anchor) = self.anchor_seq {
+            self.lines
+                .iter()
+                .rposition(|l| l.run_seq <= anchor)
+                .unwrap_or(0)
+        } else {
+            last_idx
+        };
+        let next_idx = cur_idx.saturating_add(amount).min(last_idx);
+        if next_idx >= last_idx {
             self.resume_follow();
+        } else {
+            self.anchor_seq = self.lines.get(next_idx).map(|l| l.run_seq);
+            self.scroll_offset_from_bottom = last_idx.saturating_sub(next_idx);
         }
     }
 
     pub fn resume_follow(&mut self) {
         self.follow = true;
         self.scroll_offset_from_bottom = 0;
+        self.anchor_seq = None;
         self.new_events_while_paused = 0;
     }
 
@@ -542,11 +569,13 @@ impl BoundedRunLog {
             return Vec::new();
         }
         let mut all: Vec<String> = Vec::with_capacity(self.lines.len() + 4);
+        let mut seq_by_row: Vec<Option<u64>> = Vec::with_capacity(self.lines.len() + 4);
         if self.evicted_through > 0 {
             all.push(format!(
                 "-- {} earlier lines evicted (cap {}) --",
                 self.evicted_through, self.max_lines
             ));
+            seq_by_row.push(None);
         }
         let missing = self.tracker.missing_ranges();
         let mut prev_seq = self.evicted_through;
@@ -555,13 +584,24 @@ impl BoundedRunLog {
                 if *s > prev_seq && *s < line.run_seq {
                     let count = e.saturating_sub(*s).saturating_add(1);
                     all.push(format!("-- {count} events unavailable (seq {s}..={e}) --"));
+                    seq_by_row.push(None);
                 }
             }
             all.push(format!("#{} [{}] {}", line.run_seq, line.stream, line.text));
+            seq_by_row.push(Some(line.run_seq));
             prev_seq = line.run_seq;
         }
         let total = all.len();
-        let end = total.saturating_sub(self.scroll_offset_from_bottom);
+        let end = if !self.follow
+            && let Some(anchor) = self.anchor_seq
+        {
+            seq_by_row
+                .iter()
+                .rposition(|s| s.is_some_and(|n| n <= anchor))
+                .map_or(total, |idx| idx + 1)
+        } else {
+            total
+        };
         let start = end.saturating_sub(height);
         all[start..end].to_vec()
     }
@@ -632,6 +672,8 @@ pub struct App {
     pub approval_cursor: usize,
     pub sessions: Vec<SessionRecord>,
     pub active_thread_id: Option<ThreadId>,
+    /// Authoritative mapping from project ID to its Lead Agent thread ID.
+    pub project_threads: BTreeMap<ProjectId, ThreadId>,
     pub turns_by_thread: BTreeMap<ThreadId, Vec<TurnRecord>>,
     pub streaming_by_thread: BTreeMap<ThreadId, BTreeMap<(TurnId, ItemId), String>>,
     pub squads: Vec<SquadRecord>,
@@ -722,6 +764,7 @@ impl App {
             approval_cursor: 0,
             sessions: Vec::new(),
             active_thread_id: None,
+            project_threads: BTreeMap::new(),
             turns_by_thread: BTreeMap::new(),
             streaming_by_thread: BTreeMap::new(),
             squads: Vec::new(),
@@ -801,7 +844,16 @@ impl App {
             .or_else(|| self.projects.first())
     }
 
+    pub fn bind_project_thread(&mut self, project_id: ProjectId, thread_id: ThreadId) {
+        self.project_threads.insert(project_id, thread_id);
+    }
+
     pub fn active_session(&self) -> Option<&SessionRecord> {
+        if self.main_view == MainView::ProjectChat {
+            let pid = self.active_project_id?;
+            let tid = self.project_threads.get(&pid).copied()?;
+            return self.sessions.iter().find(|s| s.thread_id == tid);
+        }
         self.active_thread_id
             .and_then(|tid| self.sessions.iter().find(|s| s.thread_id == tid))
             .or_else(|| self.sessions.first())
@@ -855,16 +907,21 @@ impl App {
 
     /// Audience label displayed directly above the composer (§6.6).
     pub fn current_audience_label(&self) -> String {
+        if self.main_view == MainView::ProjectChat {
+            let proj_name = self.active_project().map_or("project", |p| p.name.as_str());
+            return match self.active_session() {
+                Some(session) if session.peer_tainted => {
+                    format!("Peer-tainted · {proj_name} · {}", session.title)
+                }
+                Some(_) => format!("Project: {proj_name} · Private Lead Agent"),
+                None => format!("Unknown · no session mapped for {proj_name}"),
+            };
+        }
         let Some(session) = self.active_session() else {
-            return "No active session".to_owned();
+            return "Unknown · no active session".to_owned();
         };
         if session.peer_tainted {
             return format!("Peer-tainted · {}", session.title);
-        }
-        if self.main_view == MainView::ProjectChat
-            && let Some(proj) = self.active_project()
-        {
-            return format!("Project: {} · Private Lead Agent", proj.name);
         }
         format!("Private 1:1 · Only you & {}", session.title)
     }
@@ -1176,6 +1233,8 @@ impl App {
         self.approval_review = Some(state);
         self.main_view = MainView::Approvals;
         self.inspector = InspectorView::ApprovalReview { approval_id };
+        self.inspector_open = true;
+        self.focus = FocusPane::Inspector;
     }
 
     /// Validates whether an approval confirmation is still fresh and permitted.
@@ -1185,6 +1244,10 @@ impl App {
     ) -> Result<ApprovalRecord, String> {
         if self.is_undersized() {
             return Err("Resize terminal to >= 60x16 to review and decide".to_owned());
+        }
+        if matches!(classify_layout(self.cols, self.rows), LayoutMode::Wide) && !self.inspector_open
+        {
+            return Err("Open approval review inspector before confirming".to_owned());
         }
         if let Some(lock) = self.approval_locks.get(&review.approval_id)
             && (lock.in_flight || lock.unknown_outcome)
@@ -1217,6 +1280,7 @@ impl App {
 
     // ---- Snapshot & Event Application ----
 
+    #[allow(clippy::too_many_lines)]
     pub fn apply_snapshot(&mut self, snapshot: SomadSnapshot) {
         match snapshot {
             SomadSnapshot::Directory { hosts, bots } => {
@@ -1301,14 +1365,22 @@ impl App {
             }
             SomadSnapshot::Thread { session, turns } => {
                 let tid = session.thread_id;
+                let title_lower = session.title.to_ascii_lowercase();
                 if let Some(existing) = self.sessions.iter_mut().find(|s| s.thread_id == tid) {
                     *existing = session;
                 } else {
                     self.sessions.push(session);
                 }
                 self.active_thread_id.get_or_insert(tid);
+                // Auto-bind only when a project's name explicitly matches the session title.
+                for p in &self.projects {
+                    if title_lower.contains(&p.name.to_ascii_lowercase()) {
+                        self.project_threads.entry(p.project_id).or_insert(tid);
+                    }
+                }
                 self.turns_by_thread.insert(tid, turns);
                 self.streaming_by_thread.remove(&tid);
+                self.reconcile_unknown_deliveries(tid);
             }
             SomadSnapshot::Automation { squads, autopilots } => {
                 self.squads = squads;
@@ -1415,6 +1487,7 @@ impl App {
                 {
                     s.latest_sequence = sequence;
                 }
+                self.reconcile_unknown_deliveries(thread_id);
             }
             SomadEvent::SquadUpdated { squad } => {
                 if let Some(existing) = self
@@ -1461,7 +1534,7 @@ impl App {
         self.stream_gap_notice = Some(format!("Resync ({reason:?}) at seq {hw}"));
     }
 
-    /// Purges all cached issues, comments, docs, turns, drafts, and locks on `StateReset` or revocation.
+    /// Purges all cached issues, comments, docs, turns, drafts, editors, undo records, and locks.
     pub fn purge_cached_content(&mut self, reason: &str) {
         self.issues.clear();
         self.comments_by_issue.clear();
@@ -1469,6 +1542,9 @@ impl App {
         self.run_logs.clear();
         self.docs.clear();
         self.doc_mounts.clear();
+        self.sessions.clear();
+        self.active_thread_id = None;
+        self.project_threads.clear();
         self.turns_by_thread.clear();
         self.streaming_by_thread.clear();
         self.drafts.clear();
@@ -1477,11 +1553,19 @@ impl App {
         self.approval_locks.clear();
         self.approval_review = None;
         self.inbox.clear();
+        self.inbox_undo = None;
         self.handoffs.clear();
+        self.modal = None;
+        self.compose_active = false;
+        self.filter_active = false;
+        self.filter_query.clear();
+        self.back_stack.clear();
+        self.selected_issue_id = None;
+        self.stream_gap_notice = None;
         self.set_banner(reason.to_owned(), true);
     }
 
-    fn reconcile_open_approval_review(&mut self) {
+    pub fn reconcile_open_approval_review(&mut self) {
         let Some(review) = self.approval_review.clone() else {
             return;
         };
@@ -1491,6 +1575,78 @@ impl App {
         {
             r.stale_reason = Some(reason);
         }
+    }
+
+    /// Reconciles any `DeliveryState::Unknown` entry on `thread_id` once authoritative
+    /// history/commits confirm the message landed.
+    pub fn reconcile_unknown_deliveries(&mut self, thread_id: ThreadId) {
+        let Some(turns) = self.turns_by_thread.get(&thread_id) else {
+            return;
+        };
+        let keys: Vec<DraftKey> = self
+            .deliveries
+            .iter()
+            .filter_map(|(k, v)| match v {
+                DeliveryState::Unknown { .. } if k.thread_id == thread_id => Some(k.clone()),
+                _ => None,
+            })
+            .collect();
+        for key in keys {
+            if let Some(DeliveryState::Unknown { text, .. }) = self.deliveries.get(&key).cloned()
+                && let Some(matched) = turns.iter().rev().find(|t| t.text == text)
+            {
+                let turn_id = matched.turn_id;
+                let sequence = matched.sequence;
+                if self.drafts.get(&key).is_some_and(|d| d == &text) {
+                    self.drafts.remove(&key);
+                }
+                self.deliveries
+                    .insert(key, DeliveryState::Delivered { turn_id, sequence });
+            }
+        }
+    }
+
+    /// Returns visible issues belonging to the currently selected board lane.
+    pub fn board_issues_in_selected_lane(&self) -> Vec<&IssueRecord> {
+        let Some(pid) = self.active_project_id else {
+            return Vec::new();
+        };
+        let cols = self.workflow_columns(pid);
+        if cols.is_empty() {
+            return Vec::new();
+        }
+        let lane = self.selected_lane.min(cols.len().saturating_sub(1));
+        let key = &cols[lane].key;
+        self.filtered_issues()
+            .into_iter()
+            .filter(|i| &i.status == key)
+            .collect()
+    }
+
+    /// Returns the currently targeted issue for List or Board actions.
+    pub fn focused_issue(&self) -> Option<&IssueRecord> {
+        if self.issues_layout == IssuesLayout::Board {
+            let lane_issues = self.board_issues_in_selected_lane();
+            if lane_issues.is_empty() {
+                return None;
+            }
+            if let Some(sel) = self.selected_issue_id
+                && let Some(found) = lane_issues.iter().find(|i| i.issue_id == sel)
+            {
+                return Some(*found);
+            }
+            return lane_issues.first().copied();
+        }
+        self.filtered_issues().get(self.issue_cursor).copied()
+    }
+
+    /// Aligns `selected_issue_id` with the selected board lane (or `None` when empty).
+    pub fn sync_board_selection_to_lane(&mut self) {
+        let next = self
+            .board_issues_in_selected_lane()
+            .first()
+            .map(|i| i.issue_id);
+        self.selected_issue_id = next;
     }
 
     /// Helper formatting an origin author label cleanly.
