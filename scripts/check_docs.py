@@ -22,6 +22,7 @@ LIVING_SPECS = (
     "docs/architecture/authorization.md",
     "docs/architecture/onboarding-discovery.md",
     "docs/architecture/terminology.md",
+    "docs/architecture/profiles-spaces.md",
     "docs/design/soma-clients.md",
 )
 

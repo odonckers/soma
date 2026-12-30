@@ -251,11 +251,15 @@ Purpose: give Owen and Juno a concrete visual inventory and proposed end structu
 
 ### Information Architecture & Navigation Tree
 
-Both **Soma Desktop** (GPUI, `232 pt` adaptive sidebar) and **Soma TUI** (`soma`, Ratatui, `22`-col wide sidebar or `g` switcher) share one canonical hierarchy:
+Both **Soma Desktop** (GPUI, `232 pt` adaptive sidebar) and **Soma TUI** (`soma`, Ratatui, `22`-col wide sidebar or `g` switcher) share one canonical hierarchy (reconciled with [profiles-spaces.md](../architecture/profiles-spaces.md) / `ADR-0012`):
 
 ```text
-[Node / Workspace Switcher]   soma@local ▾   (● Online | Peers: 2)
-[Quick Jump  ⌘K / :]          [New Issue  c]
+[Profile / Node Switcher]    Work ▾  (soma@local · ● Online | Peers: 1)
+[Space Switcher]             [AC] Acme Core ▾  (1/2)
+[Quick Jump  ⌘K / :]         [New Issue  c]
+──────────────────────────────────────────────────────────
+Team & Bots (Space)          ▾ [S] Soma Core (3)  → lead pinned first (clara)
+                               ○ dr-eggbot        → standalone (peer:acme-nas)
 ──────────────────────────────────────────────────────────
 Inbox            (unread)     → Tabs: Inbox · Snoozed · Archived
 Approvals        (pending)    → Neutral-focus review sheet / queue

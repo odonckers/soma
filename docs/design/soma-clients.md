@@ -5,8 +5,8 @@
 | **Spec ID** | `SOMA-SPEC-CLIENTS` |
 | **Version** | `1.0.0` |
 | **Status** | Living Specification |
-| **Governing ADRs** | [ADR-0003](../adr/0003-synapse-open-wire-protocol.md), [ADR-0004](../adr/0004-unified-soma-canonical-naming.md), [ADR-0005](../adr/0005-engram-dual-scope-documents-and-vaults.md), [ADR-0007](../adr/0007-apple-first-local-node-and-tailscale-networking.md), [ADR-0008](../adr/0008-cognitect-adrs-and-openid-living-specifications.md), [ADR-0009](../adr/0009-glass-box-xdg-and-zero-friction-ux.md), [ADR-0010](../adr/0010-interoperable-task-backends.md), [ADR-0011](../adr/0011-shared-terminology-and-context-aware-glossaries.md) |
-| **Normative References** | RFC 2119, RFC 8174, [`.ael/system.k`](../../.ael/system.k), [DESIGN.md](../../DESIGN.md), [synapse.md](../protocol/synapse.md), [authorization.md](../architecture/authorization.md), [onboarding-discovery.md](../architecture/onboarding-discovery.md), [terminology.md](../architecture/terminology.md) |
+| **Governing ADRs** | [ADR-0003](../adr/0003-synapse-open-wire-protocol.md), [ADR-0004](../adr/0004-unified-soma-canonical-naming.md), [ADR-0005](../adr/0005-engram-dual-scope-documents-and-vaults.md), [ADR-0007](../adr/0007-apple-first-local-node-and-tailscale-networking.md), [ADR-0008](../adr/0008-cognitect-adrs-and-openid-living-specifications.md), [ADR-0009](../adr/0009-glass-box-xdg-and-zero-friction-ux.md), [ADR-0010](../adr/0010-interoperable-task-backends.md), [ADR-0011](../adr/0011-shared-terminology-and-context-aware-glossaries.md), [ADR-0012](../adr/0012-profiles-spaces-and-bot-configurable-layout.md) |
+| **Normative References** | RFC 2119, RFC 8174, [`.ael/system.k`](../../.ael/system.k), [DESIGN.md](../../DESIGN.md), [synapse.md](../protocol/synapse.md), [authorization.md](../architecture/authorization.md), [onboarding-discovery.md](../architecture/onboarding-discovery.md), [terminology.md](../architecture/terminology.md), [profiles-spaces.md](../architecture/profiles-spaces.md) |
 
 Canonical Phase 3 design and interaction contract for **Soma Desktop** (`apps/desktop`, Rust + GPUI desktop client / macOS `Soma.app`) and **Soma TUI** (`soma` / `apps/tui`, Rust + Ratatui terminal client) in **soma**.
 
@@ -218,8 +218,8 @@ Combined fit thresholds:
 ### 3.8 State Restoration
 
 Keep **view state** separate from **draft storage**:
-- **View state** (`focus target`, `scroll offset`, `active filters`, `selected IDs`): keyed by `(account_id, local_node_id, workspace_id, object_id)`.
-- **Draft storage** (unsent compose text): keyed by `(account_id, host_id, workspace_id, session_id, thread_id)`, where `host_id` records the origin/provenance host for peer work.
+- **View state** (`focus target`, `scroll offset`, `active filters`, `selected IDs`): keyed by `(account_id, profile_id, local_node_id, workspace_id, object_id)`.
+- **Draft storage** (unsent compose text): keyed by `(account_id, profile_id, host_id, workspace_id, session_id, thread_id)`, where `host_id` records the origin/provenance host for peer work and `profile_id` isolates drafts across Profiles ([profiles-spaces.md](../architecture/profiles-spaces.md)).
 
 Switching accounts on the same local node and workspace never exposes or restores another account's private Lead Agent draft. Switching workspaces or reconnecting restores only the active account's exact anchor and conversation/reply draft rather than resetting to row 0.
 
@@ -339,11 +339,15 @@ Every surface below obeys these **shared state rules** unless overridden inline:
 
 ### 6.1 Sidebar
 
-Canonical navigation order on **both** Soma Desktop and Soma TUI (mirrored identically in the TUI `22`-col sidebar and `g` switcher):
+Canonical navigation order on **both** Soma Desktop and Soma TUI (mirrored identically in the TUI `22`-col sidebar and `g` switcher). When the proposed `profiles_spaces` capability is negotiated ([profiles-spaces.md](../architecture/profiles-spaces.md), [ADR-0012](../adr/0012-profiles-spaces-and-bot-configurable-layout.md)), **Profile → Space** and its team folders / standalone bots sit above the destination list while preserving the exact destination order below:
 
 ```text
-[Local Node / Workspace Switcher]   soma@local ▾  (● External | Peers: 2)
-[Quick Jump  ⌘K / :]                [New Issue  c]
+[Profile / Node Switcher]    Work ▾  (soma@local · ● External | Peers: 1)
+[Space Switcher]             [AC] Acme Core ▾  (1/2)
+[Quick Jump  ⌘K / :]         [New Issue  c]
+──────────────────────────────────────────────────────────
+Team & Bots (Space)          ▾ [S] Soma Core (3)  → lead pinned first (clara)
+                               ○ dr-eggbot        → standalone (peer:acme-nas)
 ──────────────────────────────────────────────────────────
 Inbox            (unread)     → Tabs: Inbox · Snoozed · Archived
 Approvals        (pending)    → Neutral-focus review sheet / queue

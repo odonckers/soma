@@ -5,8 +5,8 @@
 | **Spec ID** | `SOMA-SPEC-ONBOARDING` |
 | **Version** | `1.0.0` |
 | **Status** | Living Specification |
-| **Governing ADRs** | [ADR-0003](../adr/0003-synapse-open-wire-protocol.md), [ADR-0005](../adr/0005-engram-dual-scope-documents-and-vaults.md), [ADR-0006](../adr/0006-circles-vaults-obo-federated-authorization.md), [ADR-0007](../adr/0007-apple-first-local-node-and-tailscale-networking.md), [ADR-0008](../adr/0008-cognitect-adrs-and-openid-living-specifications.md), [ADR-0009](../adr/0009-glass-box-xdg-and-zero-friction-ux.md) |
-| **Normative References** | RFC 2119, RFC 8174, RFC 9266, [`.ael/system.k`](../../.ael/system.k), [authorization.md](authorization.md), [synapse.md](../protocol/synapse.md), [soma-clients.md](../design/soma-clients.md) |
+| **Governing ADRs** | [ADR-0003](../adr/0003-synapse-open-wire-protocol.md), [ADR-0005](../adr/0005-engram-dual-scope-documents-and-vaults.md), [ADR-0006](../adr/0006-circles-vaults-obo-federated-authorization.md), [ADR-0007](../adr/0007-apple-first-local-node-and-tailscale-networking.md), [ADR-0008](../adr/0008-cognitect-adrs-and-openid-living-specifications.md), [ADR-0009](../adr/0009-glass-box-xdg-and-zero-friction-ux.md), [ADR-0012](../adr/0012-profiles-spaces-and-bot-configurable-layout.md) |
+| **Normative References** | RFC 2119, RFC 8174, RFC 9266, [`.ael/system.k`](../../.ael/system.k), [authorization.md](authorization.md), [synapse.md](../protocol/synapse.md), [profiles-spaces.md](profiles-spaces.md), [soma-clients.md](../design/soma-clients.md) |
 
 This document specifies how a human joins a **personal**, **family**, or **organization** Soma stack, immediately receives transparent ownership and access over their authorized **Engram** Vaults and memory, and discovers a live **catalog of authorized bots, teams/squads, workspaces, and Spaces**—all strictly over **Synapse** (`synapse`) with zero client-only state or out-of-band endpoints.
 
@@ -604,7 +604,7 @@ Owning a local workstation, accepting a family/org invite, or having `read`/`wri
 
 ### 5.1 Alignment with `OOS-24` (Profiles & Spaces)
 
-`OOS-24` (`docs/architecture/profiles-spaces.md`, **pending on `main`**) defines the Arc/Ardia-inspired **Profile → Spaces → Team Folders / Standalone Bots** sidebar hierarchy. This specification plugs directly into it:
+`OOS-24` ([profiles-spaces.md](profiles-spaces.md), [ADR-0012](../adr/0012-profiles-spaces-and-bot-configurable-layout.md)) defines the Arc/Ardia-inspired **Profile → Spaces → Team Folders / Standalone Bots** sidebar hierarchy. This specification plugs directly into it:
 
 - **Profile Isolation:** Each Profile scopes which nodes, Circles, bots, and Vaults are active for `actor ∩ delegator` evaluation. View state is keyed by `(account_id, profile_id, local_node_id, workspace_id, object_id)`. Unsent composer drafts are keyed by `(account_id, profile_id, host_id, workspace_id, session_id, thread_id)`. Including `profile_id` ensures two Profiles under the same account viewing the same host, workspace, session, and thread remain strictly disjoint and never leak drafts, cached Vault hits, or bots across Profiles.
 - **Server-Owned Spaces:** Spaces and placements (`team_folder` vs `standalone`) are stored on `somad` and served over Synapse. Newly enrolled family or organization peers populate authorized Spaces automatically without requiring manual local sidebar setup.

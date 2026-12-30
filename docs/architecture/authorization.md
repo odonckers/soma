@@ -5,8 +5,8 @@
 | **Spec ID** | `SOMA-SPEC-AUTHZ` |
 | **Version** | `1.0.0` |
 | **Status** | Living Specification |
-| **Governing ADRs** | [ADR-0005](../adr/0005-engram-dual-scope-documents-and-vaults.md), [ADR-0006](../adr/0006-circles-vaults-obo-federated-authorization.md), [ADR-0008](../adr/0008-cognitect-adrs-and-openid-living-specifications.md), [ADR-0009](../adr/0009-glass-box-xdg-and-zero-friction-ux.md), [ADR-0010](../adr/0010-interoperable-task-backends.md), [ADR-0011](../adr/0011-shared-terminology-and-context-aware-glossaries.md) |
-| **Normative References** | RFC 2119, RFC 8174, [`.ael/system.k`](../../.ael/system.k), [synapse.md](../protocol/synapse.md), [onboarding-discovery.md](onboarding-discovery.md), [terminology.md](terminology.md) |
+| **Governing ADRs** | [ADR-0005](../adr/0005-engram-dual-scope-documents-and-vaults.md), [ADR-0006](../adr/0006-circles-vaults-obo-federated-authorization.md), [ADR-0008](../adr/0008-cognitect-adrs-and-openid-living-specifications.md), [ADR-0009](../adr/0009-glass-box-xdg-and-zero-friction-ux.md), [ADR-0010](../adr/0010-interoperable-task-backends.md), [ADR-0011](../adr/0011-shared-terminology-and-context-aware-glossaries.md), [ADR-0012](../adr/0012-profiles-spaces-and-bot-configurable-layout.md) |
+| **Normative References** | RFC 2119, RFC 8174, [`.ael/system.k`](../../.ael/system.k), [synapse.md](../protocol/synapse.md), [onboarding-discovery.md](onboarding-discovery.md), [terminology.md](terminology.md), [profiles-spaces.md](profiles-spaces.md) |
 
 This document defines Soma's unified authorization, memory-scoping, and cross-stack federation model. It enables a single self-hostable stack—**Soma Node** (`soma` / `somad`) and **Engram** (`engram` / `engramd`)—to scale from **personal** workstations to **families** and **organizations** with deny-by-default security and zero runtime backdoors.
 
@@ -846,9 +846,12 @@ EffVaultPerms(v) = Norm(
     ∩ ⋂_{u in V} Grants(u)[v]
     ∩ WsCeiling(W, v)
     ∩ PeerCeiling(G_peer, v)
+    ∩ ProfileVaultCeiling(P, v)
     ∩ LocalVaultCeiling(v)
 )
 ```
+
+*Note ([ADR-0012](../adr/0012-profiles-spaces-and-bot-configurable-layout.md), [profiles-spaces.md](profiles-spaces.md)):* `ProfileVaultCeiling(P, v)` monotonically narrows access to Vaults, recall, and context inside active Profile `P`. Space membership grants zero permissions.
 
 where `Norm(P)` enforces:
 
