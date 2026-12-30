@@ -150,11 +150,16 @@ impl SomaDesktopApp {
                 self.state.last_synced_label = "Synced just now".to_owned();
             }
             BridgeEvent::LiveSnapshot(snapshot) => self.apply_live_snapshot(snapshot),
-            BridgeEvent::RunLogSnapshot { run, lines } => {
+            BridgeEvent::RunLogSnapshot {
+                run,
+                lines,
+                evicted_through,
+            } => {
                 let run_id = run.run_id;
                 self.state.runs.insert(run_id, run);
                 self.recompute_active_runs();
                 let buf = self.state.run_logs.entry(run_id).or_default();
+                buf.evicted_count = buf.evicted_count.max(evicted_through);
                 for line in lines {
                     buf.push(line);
                 }
@@ -383,11 +388,16 @@ impl SomaDesktopApp {
                 }
                 self.recompute_active_runs();
             }
-            SomadSnapshot::RunLog { run, lines, .. } => {
+            SomadSnapshot::RunLog {
+                run,
+                lines,
+                evicted_through,
+            } => {
                 let run_id = run.run_id;
                 self.state.runs.insert(run_id, run);
                 self.recompute_active_runs();
                 let buf = self.state.run_logs.entry(run_id).or_default();
+                buf.evicted_count = buf.evicted_count.max(evicted_through);
                 for line in lines {
                     buf.push(line);
                 }
@@ -599,6 +609,19 @@ impl SomaDesktopApp {
             }
             cx.notify();
             return;
+        }
+
+        if !mods.platform && !mods.control && self.state.show_command_palette {
+            if key == "backspace" {
+                self.state.command_query.pop();
+                cx.notify();
+                return;
+            }
+            if let Some(ch) = event.keystroke.key_char.as_deref() {
+                self.state.command_query.push_str(ch);
+                cx.notify();
+                return;
+            }
         }
 
         if !mods.platform
@@ -841,6 +864,7 @@ impl SomaDesktopApp {
                 sidebar_row(id, label, badge, active, p, scale).on_click(cx.listener(
                     move |this, _, _, cx| {
                         this.close_detail_and_unsubscribe();
+                        this.state.approval_review.dismiss();
                         this.state.destination = dest;
                         cx.notify();
                     },
@@ -870,6 +894,7 @@ impl SomaDesktopApp {
                 nav = nav.child(sidebar_row(&id, &label, None, active, p, scale).on_click(
                     cx.listener(move |this, _, _, cx| {
                         this.close_detail_and_unsubscribe();
+                        this.state.approval_review.dismiss();
                         this.state.destination = Destination::Project(pid);
                         this.state.focused_board_list = false;
                         cx.notify();
@@ -892,6 +917,7 @@ impl SomaDesktopApp {
                 sidebar_row(id, label, None, active, p, scale).on_click(cx.listener(
                     move |this, _, _, cx| {
                         this.close_detail_and_unsubscribe();
+                        this.state.approval_review.dismiss();
                         this.state.destination = dest;
                         cx.notify();
                     },
@@ -1150,8 +1176,7 @@ impl SomaDesktopApp {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.state.inbox_selected_issue = Some(issue_id);
                             this.state.inbox_return_anchor = Some(issue_id);
-                            this.state.open_issue_detail(issue_id, false);
-                            let _ = this.send_command(BridgeCommand::SubscribeIssue { issue_id });
+                            this.open_issue_and_subscribe(issue_id, false);
                             cx.notify();
                         }))
                         .child(
@@ -1917,8 +1942,7 @@ impl SomaDesktopApp {
                     .justify_between()
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.open_issue_detail(issue_id, false);
-                        let _ = this.send_command(BridgeCommand::SubscribeIssue { issue_id });
+                        this.open_issue_and_subscribe(issue_id, false);
                         cx.notify();
                     }))
                     .child(
@@ -2121,8 +2145,7 @@ impl SomaDesktopApp {
                 .justify_between()
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.state.open_issue_detail(issue_id, true);
-                    let _ = this.send_command(BridgeCommand::SubscribeIssue { issue_id });
+                    this.open_issue_and_subscribe(issue_id, true);
                     cx.notify();
                 }))
                 .child(
@@ -2897,12 +2920,18 @@ impl SomaDesktopApp {
                                     .flex()
                                     .gap(px(SPACE_8))
                                     .child(
-                                        toolbar_button("quit-cancel", "Cancel", p, scale).on_click(
-                                            cx.listener(|this, _, _, cx| {
+                                        toolbar_button("quit-cancel", "Cancel", p, scale)
+                                            .border_color(color(
+                                                if self.state.quit_focus == QuitFocus::Cancel {
+                                                    p.focus_ring
+                                                } else {
+                                                    p.border_strong
+                                                },
+                                            ))
+                                            .on_click(cx.listener(|this, _, _, cx| {
                                                 this.state.show_quit_sheet = false;
                                                 cx.notify();
-                                            }),
-                                        ),
+                                            })),
                                     )
                                     .child(
                                         toolbar_button(
@@ -2911,6 +2940,14 @@ impl SomaDesktopApp {
                                             p,
                                             scale,
                                         )
+                                        .border_color(color(
+                                            if self.state.quit_focus == QuitFocus::DetachKeepRunning
+                                            {
+                                                p.focus_ring
+                                            } else {
+                                                p.border_strong
+                                            },
+                                        ))
                                         .on_click(
                                             cx.listener(|this, _, _, cx| {
                                                 if let Some(b) = this.bridge.as_mut() {
@@ -2949,6 +2986,8 @@ impl SomaDesktopApp {
                         .bg(color(p.panel))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            this.close_detail_and_unsubscribe();
+                            this.state.approval_review.dismiss();
                             this.state.destination = dest;
                             this.state.show_command_palette = false;
                             cx.notify();

@@ -91,6 +91,7 @@ pub enum BridgeEvent {
     RunLogSnapshot {
         run: TaskRunRecord,
         lines: Vec<RunLogLine>,
+        evicted_through: u64,
     },
     ApprovalDecided {
         approval: ApprovalRecord,
@@ -218,7 +219,10 @@ impl SomaBridge {
 async fn fetch_and_send_snapshot(
     conn: &HostConnection,
     tx: &mpsc::Sender<BridgeEvent>,
-) -> Vec<soma_client::SubscriptionHandle> {
+) -> (
+    Vec<soma_client::SubscriptionHandle>,
+    std::collections::BTreeMap<ThreadId, soma_client::SubscriptionHandle>,
+) {
     let hosts = conn.list_hosts().await.unwrap_or_default();
     let bots = conn.list_bots().await.unwrap_or_default();
     let workspaces = conn.list_workspaces().await.unwrap_or_default();
@@ -321,6 +325,8 @@ async fn fetch_and_send_snapshot(
         Err(err) => (Vec::new(), Vec::new(), false, Some(err.to_string())),
     };
 
+    let mut thread_subs: std::collections::BTreeMap<ThreadId, soma_client::SubscriptionHandle> =
+        std::collections::BTreeMap::new();
     for s in &sessions {
         if let Ok((session, turns)) = conn.get_thread_history(s.thread_id, None, 100).await {
             let _ = tx.send(BridgeEvent::LiveSnapshot(SomadSnapshot::Thread {
@@ -338,7 +344,7 @@ async fn fetch_and_send_snapshot(
             )
             .await
         {
-            subs.push(sub);
+            thread_subs.insert(s.thread_id, sub);
         }
     }
 
@@ -360,7 +366,7 @@ async fn fetch_and_send_snapshot(
         engram_note,
     });
 
-    subs
+    (subs, thread_subs)
 }
 
 async fn unsubscribe_all(subs: &mut Vec<soma_client::SubscriptionHandle>) {
@@ -377,12 +383,10 @@ async fn sync_and_stream(
     epoch: &AtomicU64,
 ) -> Result<(), ClientError> {
     let mut events = conn.subscribe_events();
-    let mut subs = fetch_and_send_snapshot(&conn, tx).await;
+    let (mut subs, mut thread_subs) = fetch_and_send_snapshot(&conn, tx).await;
     let mut issue_subs: std::collections::BTreeMap<IssueId, soma_client::SubscriptionHandle> =
         std::collections::BTreeMap::new();
     let mut run_log_subs: std::collections::BTreeMap<RunId, soma_client::SubscriptionHandle> =
-        std::collections::BTreeMap::new();
-    let mut thread_subs: std::collections::BTreeMap<ThreadId, soma_client::SubscriptionHandle> =
         std::collections::BTreeMap::new();
     synced_flag.store(true, Ordering::Release);
 
@@ -513,6 +517,7 @@ async fn sync_and_stream(
                                 let _ = tx.send(BridgeEvent::RunLogSnapshot {
                                     run,
                                     lines: rl.lines.into_values().collect(),
+                                    evicted_through: rl.evicted_through,
                                 });
                             }
                             continue;
@@ -525,6 +530,7 @@ async fn sync_and_stream(
                                 let _ = tx.send(BridgeEvent::RunLogSnapshot {
                                     run,
                                     lines: rl.lines.into_values().collect(),
+                                    evicted_through: rl.evicted_through,
                                 });
                             }
                             run_log_subs.insert(run_id, sub);
@@ -566,7 +572,9 @@ async fn sync_and_stream(
                             let _ = sub.unsubscribe().await;
                         }
                         unsubscribe_all(&mut subs).await;
-                        subs = fetch_and_send_snapshot(&conn, tx).await;
+                        let (new_subs, new_threads) = fetch_and_send_snapshot(&conn, tx).await;
+                        subs = new_subs;
+                        thread_subs = new_threads;
                         synced_flag.store(true, Ordering::Release);
                     }
                 }
@@ -592,7 +600,9 @@ async fn sync_and_stream(
                         epoch.fetch_add(1, Ordering::AcqRel);
                         let _ = tx.send(BridgeEvent::Reconnected(Box::new(hello)));
                         unsubscribe_all(&mut subs).await;
-                        subs = fetch_and_send_snapshot(&conn, tx).await;
+                        let (new_subs, new_threads) = fetch_and_send_snapshot(&conn, tx).await;
+                        subs = new_subs;
+                        thread_subs = new_threads;
                         synced_flag.store(true, Ordering::Release);
                     }
                     Ok(ConnectionEvent::StateReset { .. }) => {
@@ -600,7 +610,9 @@ async fn sync_and_stream(
                         epoch.fetch_add(1, Ordering::AcqRel);
                         let _ = tx.send(BridgeEvent::StateReset);
                         unsubscribe_all(&mut subs).await;
-                        subs = fetch_and_send_snapshot(&conn, tx).await;
+                        let (new_subs, new_threads) = fetch_and_send_snapshot(&conn, tx).await;
+                        subs = new_subs;
+                        thread_subs = new_threads;
                         synced_flag.store(true, Ordering::Release);
                     }
                     Ok(ConnectionEvent::Resync { reason: ResyncReason::VisibilityRevoked, .. }) => {
