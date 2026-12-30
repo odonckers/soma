@@ -39,6 +39,8 @@ pub const DEFAULT_COMPACT_AFTER: u64 = 500;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct WalLine {
     sequence: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    end_sequence: Option<u64>,
     event: StoredEvent,
     sha256: String,
 }
@@ -482,7 +484,8 @@ impl EventStore {
                     break;
                 }
                 if parsed.sequence > snap_seq {
-                    state.apply(parsed.sequence, parsed.event);
+                    let final_seq = parsed.end_sequence.unwrap_or(parsed.sequence);
+                    state.apply(final_seq, parsed.event);
                     wal_entries_since_compact += 1;
                 }
                 valid_len += bytes_read as u64;
@@ -569,11 +572,20 @@ impl EventStore {
     /// Appends an event to the WAL with per-line SHA-256 and `fsync`, updates projections,
     /// and compacts to `snapshot.json` when threshold is crossed.
     pub fn append(&mut self, event: StoredEvent) -> std::io::Result<Sequence> {
-        let next_seq = self.state.high_water + 1;
+        self.append_with_span(event, 1)
+    }
+
+    /// Appends an event or batch atomically in a single WAL line, advancing `high_water` by `span`
+    /// so every visible event inside the batch receives a strictly increasing, durable `Sequence`.
+    pub fn append_with_span(&mut self, event: StoredEvent, span: u64) -> std::io::Result<Sequence> {
+        let span = span.max(1);
+        let first_seq = self.state.high_water + 1;
+        let last_seq = self.state.high_water + span;
         let payload = serde_json::to_vec(&event)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         let wal_line = WalLine {
-            sequence: next_seq,
+            sequence: first_seq,
+            end_sequence: (last_seq > first_seq).then_some(last_seq),
             event: event.clone(),
             sha256: sha256_hex(&payload),
         };
@@ -585,14 +597,14 @@ impl EventStore {
         file.write_all(&line)?;
         file.sync_all()?;
 
-        self.state.apply(next_seq, event);
+        self.state.apply(last_seq, event);
         self.wal_entries_since_compact += 1;
 
         if self.wal_entries_since_compact >= DEFAULT_COMPACT_AFTER {
             self.compact()?;
         }
 
-        Ok(Sequence(next_seq))
+        Ok(Sequence(first_seq))
     }
 
     /// Writes an atomic `0600` `snapshot.json` checkpoint and resets WAL compaction counter.
@@ -1371,8 +1383,9 @@ impl EventStore {
                 },
             });
         }
+        let span = if auto_run.is_some() { 2 } else { 1 };
         let seq = self
-            .append(StoredEvent::Batch(batch))
+            .append_with_span(StoredEvent::Batch(batch), span)
             .map_err(|_| ErrorCode::Internal)?;
         self.record_broadcast(BroadcastEvent {
             sequence: seq,
@@ -1387,8 +1400,9 @@ impl EventStore {
             inbox_principal: None,
         });
         if let Some(ref run) = auto_run {
+            let run_seq = Sequence(seq.0 + 1);
             self.record_broadcast(BroadcastEvent {
-                sequence: seq,
+                sequence: run_seq,
                 target_hint: EventTargetHint::Issue {
                     project_id: issue.project_id,
                     issue_id: issue.issue_id,
@@ -1441,9 +1455,14 @@ impl EventStore {
         };
         let next_seq = Sequence(self.state.high_water + 1);
         let mut batch = vec![StoredEvent::CommentAdded(comment.clone())];
-        let mut mentioned_items: Vec<(Uuid, InboxItem)> = Vec::new();
+        let mut mentioned_items: Vec<(Uuid, InboxItem, Sequence, Sequence)> = Vec::new();
+        let mut offset = 1u64;
         for slug in extract_mentions(body) {
             if let Some(&person_uuid) = humans_by_slug.get(&slug) {
+                let mention_seq = Sequence(next_seq.0 + offset);
+                offset += 1;
+                let inbox_seq = Sequence(next_seq.0 + offset);
+                offset += 1;
                 let item = InboxItem {
                     issue_id,
                     issue_key: issue.key.clone(),
@@ -1452,10 +1471,10 @@ impl EventStore {
                     archived: false,
                     subscribed: true,
                     snoozed_until: None,
-                    latest_sequence: next_seq,
+                    latest_sequence: inbox_seq,
                 };
                 batch.push(StoredEvent::ActivityAdded(ActivityEntry {
-                    sequence: next_seq,
+                    sequence: mention_seq,
                     origin: comment.origin.clone(),
                     action: "mention".to_owned(),
                     summary: format!("@{slug} on {}", issue.key),
@@ -1465,7 +1484,7 @@ impl EventStore {
                     principal: person_uuid,
                     item: item.clone(),
                 });
-                mentioned_items.push((person_uuid, item));
+                mentioned_items.push((person_uuid, item, mention_seq, inbox_seq));
             }
         }
         if let Some((principal, command_id, request_digest)) = command {
@@ -1479,7 +1498,7 @@ impl EventStore {
             });
         }
         let seq = self
-            .append(StoredEvent::Batch(batch))
+            .append_with_span(StoredEvent::Batch(batch), offset)
             .map_err(|_| ErrorCode::Internal)?;
         self.record_broadcast(BroadcastEvent {
             sequence: seq,
@@ -1493,20 +1512,20 @@ impl EventStore {
             peer_tainted: false,
             inbox_principal: None,
         });
-        for (person_uuid, item) in mentioned_items {
+        for (person_uuid, item, mention_seq, inbox_seq) in mentioned_items {
             self.record_broadcast(BroadcastEvent {
-                sequence: seq,
+                sequence: mention_seq,
                 target_hint: EventTargetHint::Inbox,
                 event: SomadEvent::PersonMentioned {
                     person_id: PersonId::from_uuid(person_uuid),
                     issue_id,
-                    sequence: seq,
+                    sequence: mention_seq,
                 },
                 peer_tainted: false,
                 inbox_principal: Some(person_uuid),
             });
             self.record_broadcast(BroadcastEvent {
-                sequence: seq,
+                sequence: inbox_seq,
                 target_hint: EventTargetHint::Inbox,
                 event: SomadEvent::InboxUpdated { item },
                 peer_tainted: false,
@@ -1901,6 +1920,100 @@ impl EventStore {
             hops,
             ancestors,
         })
+    }
+
+    /// Atomically commits approval decision, optional released `TaskRunRecord`, and
+    /// `CommandRecorded` receipt in a single WAL line so a crash can never lose approved work.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide_approval_with_command_and_run(
+        &mut self,
+        approval_id: ApprovalId,
+        base_revision: u64,
+        decision: ApprovalDecision,
+        host_id: HostId,
+        held_run: Option<HeldRun>,
+        decide_command: (Uuid, CommandId, String),
+    ) -> Result<(ApprovalRecord, Option<(TaskRunRecord, HeldRun)>), ErrorCode> {
+        let mut appr = self
+            .state
+            .approvals
+            .get(&approval_id)
+            .ok_or(ErrorCode::NotFound)?
+            .clone();
+        if appr.revision != base_revision || appr.state != ApprovalState::Pending {
+            return Err(ErrorCode::RevisionConflict);
+        }
+        appr.state = match decision {
+            ApprovalDecision::Approve => ApprovalState::Approved,
+            ApprovalDecision::Deny => ApprovalState::Denied,
+        };
+        appr.revision += 1;
+        let mut batch = vec![StoredEvent::ApprovalUpdated(appr.clone())];
+        let mut released: Option<(TaskRunRecord, HeldRun)> = None;
+        if decision == ApprovalDecision::Approve
+            && let Some(held) = held_run
+            && self
+                .check_command(held.principal, held.command_id, &held.request_digest)
+                .ok()
+                .flatten()
+                .is_none()
+        {
+            let run = TaskRunRecord {
+                run_id: RunId::new_v4(),
+                issue_id: held.issue_id,
+                bot_id: held.bot_id,
+                host_id,
+                state: RunState::Queued,
+                started_at: now_timestamp(),
+                finished_at: None,
+                latest_run_seq: 0,
+            };
+            batch.push(StoredEvent::RunUpdated(run.clone()));
+            batch.push(StoredEvent::CommandRecorded {
+                principal: held.principal,
+                command_id: held.command_id.as_uuid(),
+                request_digest: held.request_digest.clone(),
+                response: SomadResponse::Run { run: run.clone() },
+            });
+            released = Some((run, held));
+        }
+        let (d_principal, d_cmd, d_digest) = decide_command;
+        batch.push(StoredEvent::CommandRecorded {
+            principal: d_principal,
+            command_id: d_cmd.as_uuid(),
+            request_digest: d_digest,
+            response: SomadResponse::Approval {
+                approval: appr.clone(),
+            },
+        });
+        let span = if released.is_some() { 2 } else { 1 };
+        let seq = self
+            .append_with_span(StoredEvent::Batch(batch), span)
+            .map_err(|_| ErrorCode::Internal)?;
+        self.record_broadcast(BroadcastEvent {
+            sequence: seq,
+            target_hint: EventTargetHint::Approvals,
+            event: SomadEvent::ApprovalUpdated {
+                approval: appr.clone(),
+            },
+            peer_tainted: false,
+            inbox_principal: None,
+        });
+        if let Some((ref run, _)) = released
+            && let Some(project_id) = self.state.issues.get(&run.issue_id).map(|i| i.project_id)
+        {
+            self.record_broadcast(BroadcastEvent {
+                sequence: Sequence(seq.0 + 1),
+                target_hint: EventTargetHint::Issue {
+                    project_id,
+                    issue_id: run.issue_id,
+                },
+                event: SomadEvent::RunUpdated { run: run.clone() },
+                peer_tainted: false,
+                inbox_principal: None,
+            });
+        }
+        Ok((appr, released))
     }
 
     /// Applies an approval decision with `base_revision` optimistic concurrency check.

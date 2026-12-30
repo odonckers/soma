@@ -1213,11 +1213,21 @@ impl SomadNode {
                 to,
                 issue_id,
             } => {
+                // Load persisted multi-hop chain & ancestors for this issue (`INV-AUTH-07`).
+                let (persisted_hops, mut persisted_ancestors) = {
+                    let store = self.store.read().await;
+                    store.issue_hop_state(issue_id)
+                };
+                let mut next_hop_state: Option<(u8, Vec<Uuid>)> = None;
+
                 // Enforce directional/internal/hop policy before creating any handoff record.
                 if let Some(ref slug) = ctx.scoped_bot {
                     let caller_bot = policy
                         .bot_by_slug(slug.as_str())
                         .ok_or_else(|| map_err(ErrorCode::Forbidden, "unknown caller bot"))?;
+                    if !persisted_ancestors.contains(&caller_bot.id) {
+                        persisted_ancestors.push(caller_bot.id);
+                    }
                     if direction != synapse::somad::HandoffDirection::CrossServer {
                         let target_bot = policy
                             .bot_by_slug(to.name())
@@ -1240,13 +1250,13 @@ impl SomadNode {
                             .collect(),
                             workspace_id: None,
                             peer_ceiling: None,
-                            hops: 0,
+                            hops: persisted_hops,
                             worker_depth: 0,
                             workers_spawned: 0,
-                            active_handoff_ancestors: vec![caller_bot.id],
+                            active_handoff_ancestors: persisted_ancestors,
                             policy_generation: policy.policy_generation,
                         };
-                        crate::authz::advance_hop_context(
+                        let advanced = crate::authz::advance_hop_context(
                             &policy,
                             &base_ctx,
                             Some(&caller_bot.slug),
@@ -1255,6 +1265,7 @@ impl SomadNode {
                             None,
                         )
                         .map_err(|c| map_err(c, "hop limit or cycle check failed"))?;
+                        next_hop_state = Some((advanced.hops, advanced.active_handoff_ancestors));
                     } else if let Some(peer_alias) = policy
                         .peers_by_alias
                         .iter()
@@ -1274,6 +1285,9 @@ impl SomadNode {
                             .ok_or_else(|| {
                                 map_err(ErrorCode::Forbidden, "no outbound grant for remote target")
                             })?;
+                        let next_hops = persisted_hops
+                            .checked_add(1)
+                            .ok_or_else(|| map_err(ErrorCode::Forbidden, "hop overflow"))?;
                         crate::authz::evaluate_outbound_peer_grant(
                             &policy,
                             &peer_alias,
@@ -1281,10 +1295,11 @@ impl SomadNode {
                             &caller_bot.slug,
                             remote_id,
                             crate::config::PeerAction::HandOff,
-                            1,
+                            next_hops,
                             crate::fs_util::now_unix_secs(),
                         )
                         .map_err(|c| map_err(c, "outbound peer grant denied"))?;
+                        next_hop_state = Some((next_hops, persisted_ancestors));
                     } else {
                         return Err(map_err(ErrorCode::Forbidden, "unknown peer daemon"));
                     }
@@ -1329,6 +1344,11 @@ impl SomadNode {
                 let handoff = store
                     .create_peer_handoff(direction, from, to, issue_id, origin)
                     .map_err(|c| map_err(c, "create handoff failed"))?;
+                if let Some((hops, ancestors)) = next_hop_state {
+                    store
+                        .record_issue_hop_state(issue_id, hops, ancestors)
+                        .map_err(|_| map_err(ErrorCode::Internal, "hop state persist failed"))?;
+                }
                 for evt in store.drain_broadcasts() {
                     let _ = self.events_tx.send(evt);
                 }
@@ -1436,43 +1456,25 @@ impl SomadNode {
                     meta.policy_generation,
                 )
                 .map_err(|c| map_err(c, "approval decision denied"))?;
-                let approval = store
-                    .apply_approval_decision(approval_id, base_revision, decision)
+                let (approval, release_run) = store
+                    .decide_approval_with_command_and_run(
+                        approval_id,
+                        base_revision,
+                        decision,
+                        HostId::from_uuid(policy.host_id),
+                        meta.held_run,
+                        (ctx.principal_uuid, command_id, full_digest),
+                    )
                     .map_err(|c| map_err(c, "apply approval decision failed"))?;
-                let release_run = if decision == synapse::somad::ApprovalDecision::Approve
-                    && let Some(held) = meta.held_run.clone()
-                    && store
-                        .check_command(held.principal, held.command_id, &held.request_digest)
-                        .ok()
-                        .flatten()
-                        .is_none()
-                {
-                    let (run, _) = store
-                        .start_run_with_command(
-                            held.issue_id,
-                            held.bot_id,
-                            HostId::from_uuid(policy.host_id),
-                            held.principal,
-                            held.command_id,
-                            held.request_digest.clone(),
-                        )
-                        .map_err(|c| map_err(c, "release held run failed"))?;
-                    Some((run.run_id, held))
-                } else {
-                    None
-                };
                 for evt in store.drain_broadcasts() {
                     let _ = self.events_tx.send(evt);
                 }
                 let resp = SomadResponse::Approval { approval };
-                store
-                    .record_command(ctx.principal_uuid, command_id, full_digest, resp.clone())
-                    .map_err(|_| map_err(ErrorCode::Internal, "command record persist failed"))?;
                 drop(store);
-                if let Some((run_id, held)) = release_run {
+                if let Some((run, held)) = release_run {
                     let _ = self
                         .execute_and_finish_run_with_command(
-                            run_id,
+                            run.run_id,
                             held.issue_id,
                             held.bot_id,
                             Some((held.principal, held.command_id, held.request_digest)),
