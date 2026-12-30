@@ -1072,3 +1072,187 @@ workspace_id = "{ws_b}"
     drop(core);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn regression_rollback_on_io_fault_and_batch_rev_conflicts() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let chmod = |path: &std::path::Path, mode: u32| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let dir = tmp_dir("rollback-faults");
+    let mind_vault = VaultId::new_v4();
+    let ws = WorkspaceId::new_v4();
+    let ws_vault = VaultId::new_v4();
+    let cfg = EngramConfig::parse_toml(&format!(
+        r#"
+schema_version = 1
+mode = "personal"
+
+[server]
+id = "019412a0-0000-7000-8000-000000000009"
+name = "fault-engram"
+
+[vaults.notes]
+id = "{mind_vault}"
+kind = "agent_mind"
+
+[vaults.workspace]
+id = "{ws_vault}"
+kind = "workspace_docs"
+workspace_id = "{ws}"
+"#
+    ))
+    .unwrap();
+
+    let remember = |content: &str| EngramRequest::Remember {
+        command_id: CommandId::new_v7(),
+        kind: MemoryKind::Fact,
+        mind: MindScope::Person,
+        content: content.to_owned(),
+        source_type: "note".to_owned(),
+        source_trust: "owner".to_owned(),
+        valid_to: None,
+        payload: BTreeMap::new(),
+        vault_id: None,
+        channel_id: None,
+        subject_ids: Vec::new(),
+        cues: MemoryCues::default(),
+        outcome_signals: Vec::new(),
+        triggers: Vec::new(),
+        derived_from: Vec::new(),
+        classification: None,
+    };
+    let import = |bundle: String| EngramRequest::ImportMarkdown {
+        command_id: CommandId::new_v7(),
+        mind: MindScope::Person,
+        toml_markdown_bundle: bundle,
+    };
+
+    for (fault_kind, op, req) in [
+        ("ledger", "remember", remember("note")),
+        ("event", "remember", remember("note")),
+        ("ledger", "import", import("imported".to_owned())),
+        ("event", "import", import("imported".to_owned())),
+        (
+            "event",
+            "doc",
+            EngramRequest::DocCreate {
+                command_id: CommandId::new_v7(),
+                scope: synapse::visibility::DocumentScope::Workspace {
+                    workspace_id: ws,
+                    folder_id: None,
+                    visibility: synapse::visibility::WorkspaceDocVisibility::Workspace,
+                },
+                title: "first".to_owned(),
+                markdown_body: "created".to_owned(),
+                front_matter: BTreeMap::new(),
+            },
+        ),
+    ] {
+        let state = dir.join(format!("{fault_kind}-{op}"));
+        let mut core = EngramCore::open(cfg.clone(), state.clone()).unwrap();
+        let owner = core.owner.as_ref().unwrap().clone();
+        let scope = EffectiveScope::local_personal_owner(&cfg, &owner);
+        let events = state.join("events.jsonl");
+        fs::write(&events, "").unwrap();
+        fs::create_dir_all(state.join("minds").join(mind_vault.to_string())).unwrap();
+        if fault_kind == "ledger" {
+            chmod(&state, 0o500);
+        } else {
+            chmod(&events, 0o400);
+        }
+        let first_res = core.dispatch(&scope, req.clone());
+        chmod(&state, 0o700);
+        chmod(&events, 0o600);
+        assert!(
+            first_res.is_err(),
+            "{fault_kind}-{op} should fail when persistence target is read-only"
+        );
+        drop(core);
+
+        let mut core = EngramCore::open(cfg.clone(), state.clone()).unwrap();
+        assert_eq!(core.mind_store.all_memories().count(), 0);
+        assert!(core.event_log.high_water().is_none());
+        let retry_res = core.dispatch(&scope, req);
+        assert!(retry_res.is_ok(), "{fault_kind}-{op} retry should succeed");
+        assert_eq!(core.event_log.high_water().map(|s| s.0), Some(1));
+        if op == "doc" {
+            assert_eq!(core.mind_store.all_memories().count(), 0);
+        } else {
+            assert_eq!(core.mind_store.all_memories().count(), 1);
+        }
+        drop(core);
+    }
+
+    // Batch duplicate / intervening revision conflict checks.
+    let src_state = dir.join("batch-src");
+    let mut src = EngramCore::open(cfg.clone(), src_state).unwrap();
+    let owner = src.owner.as_ref().unwrap().clone();
+    let scope = EffectiveScope::local_personal_owner(&cfg, &owner);
+    let EngramResponse::Memory { memory } = src.dispatch(&scope, remember("first")).unwrap() else {
+        panic!("expected Memory");
+    };
+    let EngramResponse::MarkdownBundle { bundle: first, .. } = src
+        .dispatch(
+            &scope,
+            EngramRequest::ExportMarkdown {
+                mind: MindScope::Person,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected MarkdownBundle");
+    };
+    src.dispatch(
+        &scope,
+        EngramRequest::PatchMemory {
+            command_id: CommandId::new_v7(),
+            id: memory.id,
+            base_revision: 1,
+            content: "later".to_owned(),
+        },
+    )
+    .unwrap();
+    let EngramResponse::MarkdownBundle { bundle: later, .. } = src
+        .dispatch(
+            &scope,
+            EngramRequest::ExportMarkdown {
+                mind: MindScope::Person,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected MarkdownBundle");
+    };
+    let other = first.replace("first", "other");
+    drop(src);
+
+    let sep_state = dir.join("separated");
+    let mut sep = EngramCore::open(cfg.clone(), sep_state).unwrap();
+    assert_eq!(
+        sep.dispatch(&scope, import(format!("{first}{later}{other}")))
+            .unwrap_err()
+            .0,
+        ErrorCode::RevisionConflict
+    );
+    assert_eq!(sep.mind_store.all_memories().count(), 0);
+    assert!(sep.event_log.high_water().is_none());
+    drop(sep);
+
+    let rev_state = dir.join("reverse");
+    let mut rev = EngramCore::open(cfg.clone(), rev_state).unwrap();
+    let EngramResponse::Memories { memories } = rev
+        .dispatch(&scope, import(format!("{later}{first}")))
+        .unwrap()
+    else {
+        panic!("expected Memories");
+    };
+    assert_eq!(memories.len(), 1);
+    assert_eq!(memories[0].revision, 2);
+    assert_eq!(memories[0].content, "later");
+    drop(rev);
+
+    let _ = fs::remove_dir_all(&dir);
+}

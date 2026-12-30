@@ -306,6 +306,41 @@ impl EventLog {
         Ok(())
     }
 
+    /// Returns the current byte length of `events.jsonl` (0 if missing) and event count.
+    pub fn checkpoint(&self) -> (usize, u64) {
+        let len = fs::metadata(&self.path).map_or(0, |m| m.len());
+        (self.events.len(), len)
+    }
+
+    /// Rolls back any events appended since `checkpoint` (truncating `events.jsonl` and popping in-memory entries).
+    pub fn rollback_to(&mut self, checkpoint: (usize, u64)) -> Result<(), StoreError> {
+        let (prev_count, prev_len) = checkpoint;
+        if self.events.len() <= prev_count {
+            return Ok(());
+        }
+        self.events.truncate(prev_count);
+        if self.path.is_file() {
+            let f = OpenOptions::new()
+                .write(true)
+                .open(&self.path)
+                .map_err(|e| {
+                    StoreError::new(
+                        ErrorCode::Internal,
+                        format!("rollback open events.jsonl: {e}"),
+                    )
+                })?;
+            f.set_len(prev_len)
+                .and_then(|()| f.sync_all())
+                .map_err(|e| {
+                    StoreError::new(
+                        ErrorCode::Internal,
+                        format!("rollback truncate events.jsonl: {e}"),
+                    )
+                })?;
+        }
+        Ok(())
+    }
+
     /// Appends a new event with chained `previous -> sequence` and `fsync`s `events.jsonl`.
     pub fn append(&mut self, event: EngramEvent) -> Result<StoredEvent, StoreError> {
         let previous = self.high_water();

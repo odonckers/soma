@@ -245,6 +245,9 @@ pub fn mind_hash(mind: &MindScope) -> String {
     sha256_hex(&json)[..24].to_owned()
 }
 
+/// Previous state snapshot for rolling back a single memory slot.
+pub type MemoryRollback = (VaultId, MemoryId, Option<StoredMemory>);
+
 /// Manages unmerged Markdown mind vaults, clocks, and working-self files.
 #[derive(Debug)]
 pub struct MindStore {
@@ -408,6 +411,33 @@ impl MindStore {
         self.memories
             .insert((memory.meta.vault_id, memory.meta.id), memory.clone());
         Ok(memory)
+    }
+
+    /// Restores a memory slot to its previous state (rewriting `prev` or deleting the file if `None`).
+    pub fn restore_exact(
+        &mut self,
+        prev: Option<StoredMemory>,
+        vault_id: VaultId,
+        memory_id: MemoryId,
+    ) -> Result<(), StoreError> {
+        if let Some(mem) = prev {
+            let _ = self.put(mem)?;
+        } else {
+            self.memories.remove(&(vault_id, memory_id));
+            let path = self.memory_path(vault_id, memory_id);
+            if path.is_file() {
+                fs::remove_file(&path)
+                    .map_err(|e| StoreError::new(ErrorCode::Internal, e.to_string()))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Restores a batch of previously snapshotted memory slots.
+    pub fn restore_batch(&mut self, prevs: Vec<MemoryRollback>) {
+        for (vid, mid, prev) in prevs.into_iter().rev() {
+            let _ = self.restore_exact(prev, vid, mid);
+        }
     }
 
     /// Moves a memory record to `forgotten/` tombstone directory.
@@ -610,7 +640,7 @@ impl MindStore {
         written_by: &str,
         audience: RecordAudience,
         classification: DataClassification,
-    ) -> Result<Vec<StoredMemory>, StoreError> {
+    ) -> Result<(Vec<StoredMemory>, Vec<MemoryRollback>), StoreError> {
         use std::fs::{File, OpenOptions};
         use std::io::Write as _;
         use std::os::unix::fs::OpenOptionsExt as _;
@@ -666,6 +696,7 @@ impl MindStore {
         let m_hash = mind_hash(mind);
         let mut pending: Vec<StoredMemory> = Vec::with_capacity(chunks.len());
         let mut batch_vaults: BTreeMap<MemoryId, VaultId> = BTreeMap::new();
+        let mut batch_revs: BTreeMap<(MemoryId, u64), String> = BTreeMap::new();
         let mut batch_seen: BTreeMap<MemoryId, usize> = BTreeMap::new();
         for chunk in chunks {
             let mut mem = if is_length_prefixed {
@@ -756,9 +787,8 @@ impl MindStore {
             if mem.meta.audience.is_none() {
                 mem.meta.audience = Some(audience.clone());
             }
-            if let Some(&prev_idx) = batch_seen.get(&mem.meta.id) {
-                let prev = &pending[prev_idx];
-                if prev.meta.revision == mem.meta.revision && prev.content != mem.content {
+            if let Some(prev_content) = batch_revs.get(&(mem.meta.id, mem.meta.revision)) {
+                if prev_content != &mem.content {
                     return Err(StoreError::new(
                         ErrorCode::RevisionConflict,
                         format!(
@@ -767,10 +797,13 @@ impl MindStore {
                         ),
                     ));
                 }
-                if prev.meta.revision == mem.meta.revision && prev.content == mem.content {
-                    continue;
+                continue;
+            }
+            batch_revs.insert((mem.meta.id, mem.meta.revision), mem.content.clone());
+            if let Some(&prev_idx) = batch_seen.get(&mem.meta.id) {
+                if mem.meta.revision > pending[prev_idx].meta.revision {
+                    pending[prev_idx] = mem;
                 }
-                pending[prev_idx] = mem;
             } else {
                 batch_seen.insert(mem.meta.id, pending.len());
                 pending.push(mem);
@@ -887,10 +920,13 @@ impl MindStore {
             }
         }
 
+        let mut prev_states = Vec::with_capacity(pending.len());
         for mem in &pending {
-            self.memories
+            let prev = self
+                .memories
                 .insert((mem.meta.vault_id, mem.meta.id), mem.clone());
+            prev_states.push((mem.meta.vault_id, mem.meta.id, prev));
         }
-        Ok(pending)
+        Ok((pending, prev_states))
     }
 }

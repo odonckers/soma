@@ -467,6 +467,17 @@ impl DocStore {
         self.db.folders.get(&folder_id).map(|f| f.workspace_id)
     }
 
+    /// Removes a newly created workspace document and its sidecar during transaction rollback.
+    pub fn rollback_created_workspace_doc(&mut self, doc_id: DocId) {
+        if self.db.docs.remove(&doc_id).is_some() {
+            let _ = self.save_db();
+        }
+        let sidecar = self.sidecar_path(doc_id);
+        if sidecar.is_file() {
+            let _ = fs::remove_file(sidecar);
+        }
+    }
+
     /// Returns true if `doc_id` is a workspace document visible to `(caller_principal, viewers)`.
     pub fn is_workspace_doc_visible_by_id(
         &self,
