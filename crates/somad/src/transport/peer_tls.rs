@@ -93,10 +93,12 @@ pub enum RevokeOutcome {
     OfflineFailClosed,
 }
 
-/// Durable peer registry supporting offline fail-closed mode on uncertain `fsync`.
+/// Durable peer registry supporting offline fail-closed mode on uncertain `fsync`,
+/// coordinating concurrent writers across processes via `<state_dir>/peers.lock`.
 #[derive(Clone)]
 pub struct PeerRegistry {
     path: PathBuf,
+    lock_path: PathBuf,
     offline_fail_closed: Arc<AtomicBool>,
     entries: Arc<Mutex<BTreeMap<String, PeerEnrollmentRecord>>>,
 }
@@ -104,13 +106,51 @@ pub struct PeerRegistry {
 impl PeerRegistry {
     pub fn open(state_dir: &Path) -> std::io::Result<Self> {
         let path = state_dir.join("peers.json");
+        let lock_path = state_dir.join("peers.lock");
         let entries: BTreeMap<String, PeerEnrollmentRecord> =
             read_json_optional(&path)?.unwrap_or_default();
         Ok(Self {
             path,
+            lock_path,
             offline_fail_closed: Arc::new(AtomicBool::new(false)),
             entries: Arc::new(Mutex::new(entries)),
         })
+    }
+
+    async fn mutate_locked<T, F>(&self, f: F) -> std::io::Result<T>
+    where
+        F: FnOnce(&mut BTreeMap<String, PeerEnrollmentRecord>) -> (T, bool),
+    {
+        let mut guard = self.entries.lock().await;
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&self.lock_path)
+            .inspect_err(|_| self.mark_offline_fail_closed())?;
+        lock_file
+            .lock()
+            .inspect_err(|_| self.mark_offline_fail_closed())?;
+        let mut latest: BTreeMap<String, PeerEnrollmentRecord> =
+            match read_json_optional(&self.path) {
+                Ok(Some(map)) => map,
+                Ok(None) => BTreeMap::new(),
+                Err(err) => {
+                    let _ = lock_file.unlock();
+                    self.mark_offline_fail_closed();
+                    return Err(err);
+                }
+            };
+        let (out, dirty) = f(&mut latest);
+        if dirty && let Err(err) = write_json_atomic(&self.path, &latest) {
+            let _ = lock_file.unlock();
+            self.mark_offline_fail_closed();
+            return Err(err);
+        }
+        *guard = latest;
+        let _ = lock_file.unlock();
+        Ok(out)
     }
 
     pub fn is_offline_fail_closed(&self) -> bool {
@@ -150,12 +190,12 @@ impl PeerRegistry {
             ed25519_pubkey_sha256,
             spt_sha256,
         };
-        let mut guard = self.entries.lock().await;
-        guard.insert(alias, record.clone());
-        if let Err(err) = write_json_atomic(&self.path, &*guard) {
-            self.mark_offline_fail_closed();
-            return Err(err);
-        }
+        let rec_clone = record.clone();
+        self.mutate_locked(|map| {
+            map.insert(alias, rec_clone);
+            ((), true)
+        })
+        .await?;
         Ok((record, spt_secret))
     }
 
@@ -180,15 +220,12 @@ impl PeerRegistry {
         &self,
         alias: &str,
     ) -> std::io::Result<Option<PeerEnrollmentRecord>> {
-        let mut guard = self.entries.lock().await;
-        let removed = guard.remove(alias);
-        if removed.is_some()
-            && let Err(err) = write_json_atomic(&self.path, &*guard)
-        {
-            self.mark_offline_fail_closed();
-            return Err(err);
-        }
-        Ok(removed)
+        self.mutate_locked(|map| {
+            let removed = map.remove(alias);
+            let dirty = removed.is_some();
+            (removed, dirty)
+        })
+        .await
     }
 
     /// Removes only the entry matching `enrollment_id` (preserving any newer enrollment for the
@@ -197,22 +234,19 @@ impl PeerRegistry {
         &self,
         enrollment_id: Uuid,
     ) -> std::io::Result<Option<PeerEnrollmentRecord>> {
-        let mut guard = self.entries.lock().await;
-        let alias = guard
-            .iter()
-            .find(|(_, r)| r.enrollment_id == enrollment_id)
-            .map(|(k, _)| k.clone());
-        let Some(alias) = alias else {
-            return Ok(None);
-        };
-        let removed = guard.remove(&alias);
-        if removed.is_some()
-            && let Err(err) = write_json_atomic(&self.path, &*guard)
-        {
-            self.mark_offline_fail_closed();
-            return Err(err);
-        }
-        Ok(removed)
+        self.mutate_locked(|map| {
+            let alias = map
+                .iter()
+                .find(|(_, r)| r.enrollment_id == enrollment_id)
+                .map(|(k, _)| k.clone());
+            let Some(alias) = alias else {
+                return (None, false);
+            };
+            let removed = map.remove(&alias);
+            let dirty = removed.is_some();
+            (removed, dirty)
+        })
+        .await
     }
 
     pub async fn pinned_spkis(&self) -> Vec<String> {
