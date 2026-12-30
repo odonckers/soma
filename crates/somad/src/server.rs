@@ -139,7 +139,8 @@ pub struct SomadNode {
     pub audit: Mutex<Option<AuditLedger>>,
     pub events_tx: broadcast::Sender<BroadcastEvent>,
     pub turn_deltas_tx: broadcast::Sender<TurnDeltaBroadcast>,
-    pub thread_resync_tx: broadcast::Sender<ThreadId>,
+    pub thread_resync_tx: broadcast::Sender<(ThreadId, TurnId)>,
+    pub failed_turns: RwLock<BTreeSet<TurnId>>,
     pub resync_tx: broadcast::Sender<(Uuid, ResyncReason)>,
     pub active_runs: Mutex<BTreeMap<synapse::ids::RunId, CancellationToken>>,
     pub approval_waiters: Mutex<
@@ -254,6 +255,7 @@ impl SomadNode {
             events_tx,
             turn_deltas_tx,
             thread_resync_tx,
+            failed_turns: RwLock::new(BTreeSet::new()),
             resync_tx,
             active_runs: Mutex::new(BTreeMap::new()),
             approval_waiters: Mutex::new(BTreeMap::new()),
@@ -592,7 +594,7 @@ impl SomadNode {
             credits: CreditWindow,
         }
         let mut subs: BTreeMap<SubscriptionId, ActiveSub> = BTreeMap::new();
-        let mut committed_turns: BTreeSet<TurnId> = BTreeSet::new();
+        let mut closed_turns: BTreeSet<TurnId> = BTreeSet::new();
         let mut next_sub_id = 1u64;
         let mut events_rx = self.events_tx.subscribe();
         let mut deltas_rx = self.turn_deltas_tx.subscribe();
@@ -732,7 +734,11 @@ impl SomadNode {
                     }
                 }
                 resync_thread_res = thread_resync_rx.recv() => {
-                    let Ok(thread_id) = resync_thread_res else { continue };
+                    let Ok((thread_id, failed_turn_id)) = resync_thread_res else { continue };
+                    if closed_turns.len() > 1024 {
+                        closed_turns.clear();
+                    }
+                    closed_turns.insert(failed_turn_id);
                     let policy = self.policy.read().await.clone();
                     let actor = Self::caller_auth_principal(&policy, &ctx);
                     let target = SomadSubscriptionTarget::Thread { thread_id };
@@ -772,10 +778,10 @@ impl SomadNode {
                     let Ok((thread_id, turn_id, item_id, chunk_index, text_delta)) = delta_res else {
                         continue;
                     };
-                    if committed_turns.contains(&turn_id) {
+                    if closed_turns.contains(&turn_id) {
                         continue;
                     }
-                    let already_committed = {
+                    let is_closed = self.failed_turns.read().await.contains(&turn_id) || {
                         let store = self.store.read().await;
                         store
                             .state()
@@ -783,11 +789,11 @@ impl SomadNode {
                             .get(&thread_id)
                             .is_some_and(|turns| turns.iter().any(|t| t.turn_id == turn_id))
                     };
-                    if already_committed {
-                        if committed_turns.len() > 1024 {
-                            committed_turns.clear();
+                    if is_closed {
+                        if closed_turns.len() > 1024 {
+                            closed_turns.clear();
                         }
-                        committed_turns.insert(turn_id);
+                        closed_turns.insert(turn_id);
                         continue;
                     }
                     let mut out_deltas = Vec::new();
@@ -814,10 +820,10 @@ impl SomadNode {
                 evt_res = events_rx.recv() => {
                     let Ok(evt) = evt_res else { continue };
                     if let synapse::somad::SomadEvent::TurnCommitted { turn_id, .. } = evt.event {
-                        if committed_turns.len() > 1024 {
-                            committed_turns.clear();
+                        if closed_turns.len() > 1024 {
+                            closed_turns.clear();
                         }
-                        committed_turns.insert(turn_id);
+                        closed_turns.insert(turn_id);
                     }
                     let policy = self.policy.read().await.clone();
                     let actor = Self::caller_auth_principal(&policy, &ctx);
@@ -2858,7 +2864,13 @@ impl SomadNode {
 
         let Ok(outcome) = result else {
             if emitted_delta {
-                let _ = self.thread_resync_tx.send(thread_id);
+                let mut failed = self.failed_turns.write().await;
+                if failed.len() > 1024 {
+                    failed.clear();
+                }
+                failed.insert(turn_id);
+                drop(failed);
+                let _ = self.thread_resync_tx.send((thread_id, turn_id));
             }
             return;
         };
@@ -2912,8 +2924,14 @@ impl SomadNode {
                 })
                 .await;
         } else if emitted_delta {
-            // Clear any partial in-flight streaming buffers on clients without committing failed text.
-            let _ = self.thread_resync_tx.send(thread_id);
+            // Suppress any queued deltas for this failed turn and clear client in-flight buffers.
+            let mut failed = self.failed_turns.write().await;
+            if failed.len() > 1024 {
+                failed.clear();
+            }
+            failed.insert(turn_id);
+            drop(failed);
+            let _ = self.thread_resync_tx.send((thread_id, turn_id));
         }
     }
 
