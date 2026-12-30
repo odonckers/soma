@@ -131,16 +131,16 @@ impl SomaDesktopApp {
             self.state.status_banner = Some("Select a project before creating.".to_owned());
             return;
         };
-        if let Some(active_ws) = self.state.active_workspace_id
-            && self
-                .state
-                .projects
-                .iter()
-                .find(|p| p.project_id == project_id)
-                .is_some_and(|p| p.workspace_id != active_ws)
-        {
+        let project_matches_workspace = self.state.projects.iter().any(|p| {
+            p.project_id == project_id
+                && self
+                    .state
+                    .active_workspace_id
+                    .is_none_or(|active_ws| p.workspace_id == active_ws)
+        });
+        if !project_matches_workspace {
             self.state.status_banner = Some(
-                "Create draft belongs to another workspace — switch back or select a project here."
+                "Selected project is missing or belongs to another workspace — refresh or select a project here."
                     .to_owned(),
             );
             return;
@@ -1743,15 +1743,15 @@ impl SomaDesktopApp {
                                 ),
                         ),
                 );
-            let cross_workspace = active_ws.is_some_and(|ws| {
-                self.state
-                    .create_issue_project_id
-                    .and_then(|pid| self.state.projects.iter().find(|pr| pr.project_id == pid))
-                    .is_some_and(|pr| pr.workspace_id != ws)
-            });
+            let missing_or_cross_workspace =
+                self.state.create_issue_project_id.is_some_and(|pid| {
+                    !self.state.projects.iter().any(|pr| {
+                        pr.project_id == pid && active_ws.is_none_or(|ws| pr.workspace_id == ws)
+                    })
+                });
             if ws_projects.len() > 1
                 || self.state.create_issue_project_id.is_none()
-                || cross_workspace
+                || missing_or_cross_workspace
             {
                 let mut chips = div().flex().gap(px(SPACE_4)).items_center();
                 for (pid, label) in ws_projects {
