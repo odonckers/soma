@@ -5,7 +5,7 @@
 | **Spec ID** | `SOMA-SPEC-CLIENTS` |
 | **Version** | `1.0.0` |
 | **Status** | Living Specification |
-| **Governing ADRs** | [ADR-0003](../adr/0003-synapse-open-wire-protocol.md), [ADR-0004](../adr/0004-unified-soma-canonical-naming.md), [ADR-0005](../adr/0005-engram-dual-scope-documents-and-vaults.md), [ADR-0007](../adr/0007-apple-first-local-node-and-tailscale-networking.md), [ADR-0008](../adr/0008-cognitect-adrs-and-openid-living-specifications.md), [ADR-0009](../adr/0009-glass-box-xdg-and-zero-friction-ux.md) |
+| **Governing ADRs** | [ADR-0003](../adr/0003-synapse-open-wire-protocol.md), [ADR-0004](../adr/0004-unified-soma-canonical-naming.md), [ADR-0005](../adr/0005-engram-dual-scope-documents-and-vaults.md), [ADR-0007](../adr/0007-apple-first-local-node-and-tailscale-networking.md), [ADR-0008](../adr/0008-cognitect-adrs-and-openid-living-specifications.md), [ADR-0009](../adr/0009-glass-box-xdg-and-zero-friction-ux.md), [ADR-0010](../adr/0010-interoperable-task-backends.md) |
 | **Normative References** | RFC 2119, RFC 8174, [`.ael/system.k`](../../.ael/system.k), [DESIGN.md](../../DESIGN.md), [synapse.md](../protocol/synapse.md), [authorization.md](../architecture/authorization.md), [onboarding-discovery.md](../architecture/onboarding-discovery.md) |
 
 Canonical Phase 3 design and interaction contract for **Soma Desktop** (`apps/desktop`, Rust + GPUI desktop client / macOS `Soma.app`) and **Soma TUI** (`soma` / `apps/tui`, Rust + Ratatui terminal client) in **soma**.
@@ -60,7 +60,7 @@ The key words **"MUST"**, **"MUST NOT"**, **"REQUIRED"**, **"SHALL"**, **"SHALL 
 - Concrete visual tokens, layout breakpoints, focus/selection rules, motion rules, and terminal fallbacks for Soma Desktop and Soma TUI.
 - Structural evaluation of [multica-carryover.md](multica-carryover.md) and its 15 reference screenshots under `docs/design/assets/multica/`.
 - Stable, citable contracts for the full canonical navigation: `Inbox → Approvals → Chat → Docs / Vaults → Views → Pinned Projects → All Projects → Agents & Squads → Autopilot → Settings`.
-- Local **Soma Node** attach/lifecycle UX for Soma Desktop (`ExternalService` vs. `DesktopManaged`), Settings → Infrastructure views (**Soma Nodes**, **Circles**, **Vaults**, **Peer Grants**, **Tailscale**), and an **iOS Phase Alignment** note for `OOS-19`.
+- Local **Soma Node** attach/lifecycle UX for Soma Desktop (`ExternalService` vs. `DesktopManaged`), external tracker projection UX (`external_ref` badge/link, `TrackerHealth` inline banner, conflict/offline draft preservation, manual `Sync now` over Synapse `"external_trackers"`), Settings → Infrastructure views (**Soma Nodes**, **Trackers**, **Circles**, **Vaults**, **Peer Grants**, **Tailscale**), and an **iOS Phase Alignment** note for `OOS-19`.
 - Shared keyboard action table (`⌘/` for Help, `⌥⌘B` for Inspector), event-streaming semantics, reconnect reconciliation, and approval safety invariants.
 - Worked layouts for `OOS-4` across desktop and terminal viewports and a repeatable Phase 3 verification walkthrough.
 
@@ -69,7 +69,7 @@ The key words **"MUST"**, **"MUST NOT"**, **"REQUIRED"**, **"SHALL"**, **"SHALL 
 - No Synapse wire-protocol changes; missing capabilities are flagged explicitly in Section 7.
 - No Highlands/dither compatibility theme.
 - No live multi-cursor Collab WebSocket co-editing in v1 (optimistic revision checks with `--base-revision` ship first).
-- No direct client-to-external-node connections from Soma Desktop (cross-host federation runs node-to-node over Tailscale).
+- No direct client-to-external-node connections from Soma Desktop (cross-host federation runs node-to-node over Tailscale), and **zero direct client-to-tracker HTTP connections** (GitHub, GitLab, Redmine, and plugin sync run exclusively inside the project-owning `somad` per [ADR-0010](../adr/0010-interoperable-task-backends.md)).
 
 ---
 
@@ -262,7 +262,7 @@ Terminal cells cannot rely on a `2 pt` offset ring, so Soma TUI distinguishes fo
 ### 4.4 ASCII and No-Color Fallbacks
 
 - Respect `NO_COLOR`, `TERM=dumb`, and an explicit `--no-color` / `--ascii` flag.
-- In no-color mode, convey state via **text labels and markers** (`[RUNNING]`, `[BLOCKED]`, `[UNREAD]`, `[EXPIRED]`, `[OFFLINE]`, `>`, `*`), never color alone.
+- In no-color mode, convey state via **text labels and markers** (`[RUNNING]`, `[BLOCKED]`, `[UNREAD]`, `[EXPIRED]`, `[OFFLINE]`, `[SYNCING]`, `[RATE LIMITED]`, `[TRACKER OFFLINE]`, `[TRACKER AUTH FAILED]`, `[PENDING PUSH]`, `[CONFLICT]`, `>`, `*`), never color alone.
 - In ASCII mode, replace box-drawing characters (`│`, `─`, `┌`, `┐`, `└`, `┘`), bullets (`●`, `·`), arrows (`←`, `→`, `↑`, `↓`), and ellipses (`…`) with `|`, `-`, `+`, `*`, `.`, `<`, `>`, `^`, `v`, and `...`.
 
 ---
@@ -296,6 +296,7 @@ Rank authorized jumps by exact scoped ID, title prefix, then recency. Show works
 | Create item | `c` | `c` | Browse-only | Opens unified Create Issue sheet; suppressed inside any text editor, input, or IME composition |
 | Move issue / status | `m` | `m` | Browse-only | Opens workflow Move picker with run-start warning when applicable |
 | Switch List ↔ Board | `v` | `v` | Issues view | Applies inside Issues / List / Board view; preserves active filters and selected issue ID |
+| Sync project tracker | `⇧⌘R` | `R` | Browse-only (Project / Issues / Issue Detail) | Invokes idempotent `sync_project` for externally bound projects; single-flight per project; suppressed inside editors/IME |
 | Insert newline | `Return` | `Return` | Compose | Always inserts a newline in multi-line editors |
 | Send / Submit compose | `⌘Return` | `Ctrl-G` | Compose | Submits reply/comment; preserves draft text on error/offline |
 | Help / Keymap | `⌘/` | `?` | Global | Displays visible, context-filtered key help overlay |
@@ -388,6 +389,12 @@ Acknowledge only through the last displayed event. A later update keeps the grou
 - **Narrow viewports:** Stack vertically / switch in place (`Chat | Issues | Overview`) with explicit `< Back` controls.
 - **Preserved state:** Switching between `Chat`, `Issues` (List/Board), focused `Board/List`, and `Overview` preserves the active account's unsent **draft** (keyed by `(account_id, host_id, workspace_id, session_id, thread_id)`, including origin for peer work), **selection**, **active filters**, and **scroll offset**.
 - **Progress formula:** `done / (total − closed)` rounded down (100% strictly means every in-scope issue is done). When `total − closed == 0`, omit progress rather than dividing by zero. Project status stays independent from issue statuses.
+- **External tracker health strip (`TrackerHealth`):** When a project carries `tracker_binding` (`"external_trackers"` capability, [synapse.md](../protocol/synapse.md) §8.2), render a compact non-blocking header strip in `Issues` (Companion or focused Main) and `Overview`:
+  - `online`: quiet `secondary` metadata (`GitHub · odonckers/soma · Synced 12s ago` + `Sync now` button / `⇧⌘R` / `R`).
+  - `syncing`: `info` / `info_bg` (`[SYNCING]` in TUI), locking duplicate `Sync now` clicks for that `project_id` while keeping cached reads, navigation, and compose 100% responsive.
+  - `rate_limited`: `warning` / `warning_bg` (`[RATE LIMITED until HH:MM]` in TUI), displaying the authoritative `retry_after_at` reset time and suppressing manual retry spam until reset while keeping cached board/list reads and local runs usable.
+  - `offline`: `warning` / `warning_bg` (`[TRACKER OFFLINE]` in TUI), displaying `last_synced_at`, `pending_outbox_count` (when `write_mode == "offline_outbox"`), and explicit `Sync now` retry.
+  - `auth_failed`: `danger` / `danger_bg` (`[TRACKER AUTH FAILED]` in TUI), naming `tracker:<alias>` and linking to `Settings → Infrastructure → Trackers` without exposing any secret prefix, file path, or raw token bytes.
 
 | Property | Soma Desktop (GPUI) | Soma TUI (Ratatui) |
 |---|---|---|
@@ -425,6 +432,30 @@ Create opens a sheet or full editor (`c`) with project, optional parent and stag
 | Primary action | Edit metadata (with run-start warning), reply in thread (`⌘Return`), resolve/unresolve thread, expand/inspect run log | Drill into section/thread, compose reply (`Ctrl-G`), open full-pane run log |
 | Exit / Focus return | `Esc` exits editor first, then collapses inspector / pops detail back to source row with scroll intact | `Esc` exits compose → exits log/thread → pops back to source row |
 | Loading / Empty / Denied / Offline | Shared rules; missing `engram` doc links render an inline `engram unavailable` badge without failing `somad` metadata | Shared rules |
+
+#### External Tracker Badges, Split Assignees, Conflict Drafts, and Manual Sync (`ADR-0010`)
+
+When an issue belongs to an externally bound project (`external_ref != null` under Synapse capability `"external_trackers"`):
+
+1. **External Issue Reference Badge & Verified Link (`external_ref`):**
+   - Keep the Soma `IssueKey` (`GH-42`, `GL-42`, `OPS-1084`) as the canonical primary identifier across List, Board, Inbox, TUI columns, and `⌘K` / `:` Quick Find (`⌘K` / `:` MUST match both `GH-42` and `odonckers/soma#42` / `group/project#42`).
+   - Beside `IssueKey` in Issue Detail (and optionally as trailing `meta` in wide List rows), Soma Desktop renders a `mono` (`12/18 pt`, `6 pt` radius) pill badge showing provider + `external_ref.display` (`odonckers/soma#42 ↗`, `group/project#42 ↗`, `#1084 ↗`); Soma TUI renders `[odonckers/soma#42]` (`[...]` in ASCII/no-color) with an explicit `Open / Copy upstream URL` action in the Issue action menu.
+   - **URL scheme hygiene:** Clients MUST open external links exclusively when `external_ref.url` uses `https://` (or `http://` when `somad` explicitly reports an admin-configured `http://` tracker endpoint). Clients MUST disable external-open and render plain inert text if `url` is absent or uses any other scheme (`javascript:`, `data:`, `file:`, custom protocols).
+2. **Split Human vs. Bot Assignee & Upstream-Noise Composer Banner:**
+   - Render upstream `human_assignees` distinctly from Soma's local-overlay `bot_assignee` (e.g., `Agent: Kit (local overlay) · Upstream: odonckers`) so operators see that assigning `Kit` or `Soren` never consumes or requires an upstream GitHub/GitLab/Redmine user seat.
+   - Directly above the issue comment composer, render the upstream visibility scope alongside audience:
+     - Public external comment: `Posts upstream to GitLab · group/project#42`
+     - Confidential/internal note (`visibility: "internal"`, only offered when `capabilities.private_notes == true`): `Internal note · Confidential on GitLab (hidden from public readers)`
+     - When `capabilities.private_notes == false` (e.g., GitHub Issues), the `Internal note` toggle MUST be disabled with an explicit lock reason (`GitHub Issues has no private comments — posts are public to repo readers`) so confidential notes are never posted publicly by mistake.
+   - Runs, live logs, worktrees, approvals, and wakeups carry an explicit `Local Soma overlay` indicator when `post_run_summary_comment == false` (Soma-quiet default).
+3. **Conflict & Offline Draft Preservation (`revision_conflict` & `offline_outbox`):**
+   - **Write-through rejection (`Unavailable` / `TimedOut`) & unknown create outcome:** Preserve the user's unsent title, description, comment draft, or status move target intact in local draft storage (`(account_id, host_id, workspace_id, project_id, issue_id_or_command_id)`) and display an inline banner distinguishing a rejected write (safe to retry) from an unknown outcome (e.g., lost acknowledgement after `CreateIssue` or restart with an `in_flight` `ExternalCreateIntent`, where the client has no new `issue_id` yet). Unknown create outcomes MUST NOT offer a blind repost button; clients load pending intents via `list_create_intents`, reconcile via `sync_project` (matching the per-intent `correlation_marker`), and execute explicit operator choices over Synapse `resolve_create_intent` (`attach_existing`, `confirm_not_created_and_retry`, `discard`).
+   - **Upstream `revision_conflict`:** Never overwrite concurrent upstream edits or discard the user's draft. Freeze the unsent draft in place and present an inline `CONFLICT` comparison (`Upstream latest` vs. `Your draft`) with three explicit keyboard-accessible choices (`Back` / `Keep draft editing` focused first): `Apply mine on latest` (re-submitting against the refreshed `revision`), `Discard draft & keep upstream`, and `Copy my draft`.
+   - **Opt-in `offline_outbox` state (`sync_state`):** Queued local edits/comments render an explicit `warning` `[PENDING PUSH]` pill (`sync_state == "pending_push"`), never claim upstream delivery, and show `Run held until upstream confirms` if a transition awaits upstream flush; upstream flush conflicts render `danger` `[CONFLICT]` (`sync_state == "conflict"`) routing into the same comparison flow.
+4. **Manual `Sync now` Interaction Contract:**
+   - Invoking `Sync now` (header button, `⇧⌘R` in Desktop, `R` browse-only in TUI, or `⌘K` / `:sync`) sends `sync_project { command_id, project_id }` to local `somad`.
+   - While in flight, lock only that project's `Sync now` trigger (`[SYNCING]`); never block switching views, reading cached issues, scrolling logs, or typing in composers.
+   - Incoming `IssueUpdated` / `ProjectUpdated` stream deltas apply in place without resetting focus, selection, scroll anchor, or active drafts. Rate-limit or offline outcomes update the inline `TrackerHealth` strip—never modal error alerts.
 
 ### 6.6 Chat and Sessions
 
@@ -505,9 +536,10 @@ Three top-level sections inside Settings:
 |---|---|---|
 | **Account** | Profile, Preferences, Shortcuts, Notifications | Shortcut remapping UI (`⌘/`, `⌥⌘B`, chords), inbox auto-archive rules |
 | **Workspace** | General, Workflows, Labels, Properties, Quick Actions | Workspace settings on the local Soma Node; no SaaS Billing/Plans/Cloud PATs |
-| **Infrastructure** | **Soma Nodes**, **Circles**, **Vaults**, **Peer Grants**, **Tailscale Status** | Replaces Multica's single-server Daemon/Runtimes and Cloud Agents screens |
+| **Infrastructure** | **Soma Nodes**, **Trackers**, **Circles**, **Vaults**, **Peer Grants**, **Tailscale Status** | Replaces Multica's single-server Daemon/Runtimes and Cloud Agents screens |
 
 - **Soma Nodes:** Local node identity (`soma@local`), mode (`ExternalService` vs. `DesktopManaged`), binary/protocol version, transport (`Unix socket`), embedded/remote **Engram** status, declared harness adapters + concurrency caps, and lifecycle controls (attach/retry/restart — **never** offering to stop an `ExternalService`).
+- **Trackers:** Redacted view of configured `[trackers.<alias>]` providers (`soma`, `github`, `gitlab`, `redmine`, `plugin`), bound projects, `auth_kind`, Keychain/`0600` secret reference readiness (never secret values or raw paths), negotiated `TrackerCapabilities` matrix chips (`native_threads`, `scoped_labels`, `custom_statuses`, `sub_issues`, `blocking_relations`, `private_notes`, `optimistic_lock`, `webhooks`), live `TrackerHealth` state/rate-limit window, and manual `Sync now`.
 - **Circles:** Group membership DAG preview (`circle:owner`, `circle:family`, `circle:team-*`) and effective-tier summary.
 - **Vaults:** Configured `mounted_dir` and `workspace_docs` roots, `read_only`, `max_classification`, `write_policy`, and `required_approver_circles`.
 - **Peer Grants:** Enrolled federated peer nodes, pinned SPKI/Ed25519 digests, bilateral inbound/outbound grants, `expires_at`, `vault_ceiling`, and revocation status (`grant_revision` / `policy_generation`).
@@ -531,6 +563,7 @@ Clients never reach directly into daemon storage or infer permissions locally. *
 | Autopilot run history & webhook delivery replay | `somad` over `synapse` | Render read-only schedule summary with `History unavailable` if replay endpoints are missing |
 | Docs / Vaults (`mounted_dir`, `workspace_docs`, `--base-revision`, effective access, `VisibilityRevoked`) | `engram` over `synapse` | Flag `engram unavailable` inline on doc refs; keep `somad` Issues/Chat usable; purge cache on `VisibilityRevoked` |
 | Circles, Peer Grants, Tailscale reachability | `somad` over `synapse` | Show read-only/unavailable indicator if introspection endpoint is missing; peer loss leaves local node usable |
+| External Trackers (`external_ref`, `bot_assignee`, `tracker_health`, `sync_project`, capability `"external_trackers"`) | `somad` over `synapse` | When capability `"external_trackers"` is absent or `tracker_binding` is `None`, render standard built-in Soma project/issue chrome with zero external badges or `Sync now` controls; never talk directly to GitHub/GitLab/Redmine from clients |
 
 ---
 
@@ -729,6 +762,8 @@ for Soma Desktop (GPUI) and Soma TUI (Ratatui).
    - *Assert:* Arrival never steals focus from Chat; initial focus lands on a neutral control; confirmation lands on `Back`; expired approval cannot be approved; pre-submit `Esc` defers without deciding; post-submit `Esc` keeps the pending locked state across dismissal/reopening until reconciled; rapid double submission results in **exactly one** accepted decision reconciled from `somad`.
 10. **Local Soma Node lifecycle (Soma Desktop):** Test launching with an existing healthy `ExternalService`, confirmed absence (`DesktopManaged`), version mismatch, unexpected disconnect/reconnect, and `⌘Q` with active runs.
     - *Assert:* Existing healthy node is never duplicated or stopped; mismatch shows warning banner without killing the node; reconnect does not spawn a duplicate or replay mutations; quit prompt lands on **Cancel**.
+11. **External tracker projection, conflict draft, and `Sync now` (`ADR-0010`):** Open an externally bound project (`GH-*` or `GL-*`). Verify `external_ref` badge (`odonckers/soma#42` / `group/project#42`), split `bot_assignee` vs. upstream `human_assignees`, composer upstream-destination banner (including disabled `Internal note` lock on GitHub vs. enabled confidential note on GitLab), and non-disruptive `Sync now` (`⇧⌘R` / `R`) while typing a draft. Simulate `rate_limited`, `offline`, a `revision_conflict` edit, and a malformed `javascript:` `external_ref.url`.
+    - *Assert:* `Sync now` locks single-flight `[SYNCING]` without stealing focus or resetting scroll/drafts; `rate_limited` shows `retry_after_at` inline without modal popups; `revision_conflict` preserves the full user draft alongside refreshed upstream state; `javascript:` URL is rendered inert and never opened.
 
 ### 10.2 Required Future Implementation Evidence
 
@@ -758,6 +793,7 @@ Use a disposable workspace on the local node with one federated peer provenance 
 | Node lifecycle & peer loss | Disconnect the federated peer while editing locally; then drop/reconnect the local `soma` socket during active run streaming. | Peer loss leaves all local work usable. Local drop shows reconnect banner with zero duplicate spawn and zero silent mutation replay. |
 | Stream pressure | Feed 100 events per second for 60 seconds while scrolling back and invoking search 20 times. Repeat with a test history cap of 500 events to force eviction. | Preserve the reading anchor or show an explicit history boundary. Record peak buffered events and input-to-paint time. At least 19 of 20 search invocations paint within 100 ms on the recorded machine. |
 | Decision race | Change scope or expire a request after review opens. Hold `Return` through the change, then disconnect during a fresh decision. | Stale confirmation records zero decisions. A held key never activates `Confirm`. Reconnect shows the authoritative outcome before any retry. |
+| Tracker conflict & rate limit | Trigger `Sync now` twice rapidly while typing a reply on `GL-42`, transition `tracker_health` to `rate_limited`, then submit a stale `base_revision` description edit that returns `revision_conflict`. | Coalesces to one `sync_project` call with focus/draft untouched; `rate_limited` banner renders inline with `[RATE LIMITED]` text fallback in `NO_COLOR`; `revision_conflict` preserves 100% of draft bytes in `Upstream vs. Your draft` comparison with zero silent overwrite and zero orphan run dispatch. |
 
 ---
 
@@ -765,5 +801,6 @@ Use a disposable workspace on the local node with one federated peer provenance 
 
 - **Zero Client-Only State & Pure XDG Storage (`ADR-0003`, `ADR-0009`):** Neither Soma Desktop nor Soma TUI stores authoritative product state, credentials, or policies in opaque proprietary blobs or `~/Library/Application Support/Soma`. All durable state is served over Synapse by `somad`/`engramd` and stored under pure XDG paths (`~/.config/soma`, `~/.local/share/soma`, `~/.local/state/soma`, disposable `~/.cache/soma`).
 - **Human-Only Approval Safety:** Approval notifications MUST NOT steal focus, confirmation MUST default to `Back`, and duplicate or held-key activations MUST NOT bypass single-flight reconciliation with `somad`.
-- **Revocation & Cache Purge:** Upon `VisibilityRevoked`, both clients MUST purge cached document content, outlines, and drafts referencing the revoked scope immediately and MUST NOT silently replay queued mutations across reconnects.
-- **Scope & Audience Visibility:** Composers and Vault headers MUST render effective audience and provenance labels so users never accidentally write sensitive content into a broader Circle or peer-tainted context.
+- **Revocation & Cache Purge:** Upon `VisibilityRevoked`, both clients MUST purge cached document content, outlines, external tracker issue/comment bodies (including confidential `internal` notes), and drafts referencing the revoked scope immediately and MUST NOT silently replay queued mutations across reconnects.
+- **External Tracker Confinement & Link Hygiene (`ADR-0010`):** Clients MUST NEVER store tracker tokens or issue direct HTTP calls to GitHub, GitLab, Redmine, or third-party trackers. External `external_ref.url` actions MUST allow only `https://` (or node-declared admin `http://`) URLs, hard-blocking `javascript:`, `data:`, `file:`, and custom schemes, and comment composers MUST prominently distinguish public upstream comments from confidential internal notes (`private_notes`).
+- **Scope & Audience Visibility:** Composers and Vault headers MUST render effective audience and provenance labels so users never accidentally write sensitive content into a broader Circle, public upstream issue tracker, or peer-tainted context.

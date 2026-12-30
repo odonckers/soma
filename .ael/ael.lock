@@ -241,7 +241,7 @@
       },
       "verifier_files": {
         "scripts/test_check_boundaries.py": {
-          "content_hash": "93f47fe10fb3b4083be49eb96e275710761ede91234dd30d71f49b7aa8437869"
+          "content_hash": "79104b85a8529614beb2aeb2a6c4158ba654a558faa077d13425aa835124e8be"
         },
         "scripts/test_check_docs.py": {
           "content_hash": "ee9c45c7a576f9813db16f4ca3a4c336cb34e5c417d3b0da286c08d5819bf6c7"

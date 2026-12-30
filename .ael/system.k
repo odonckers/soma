@@ -28,6 +28,10 @@ clients = ael.Component("clients") {
             per = [ref.decision("external_harness_boundary")]
             reason = "Clients must not depend on agent loop harness implementations."
         }
+        ael.Forbid(ref.component("soma_trackers")) {
+            per = [ref.decision("interoperable_tracker_boundary")]
+            reason = "Clients interact with external trackers exclusively through somad over Synapse, never importing tracker adapters."
+        }
     ]
 }
 
@@ -47,6 +51,10 @@ sdks = ael.Component("sdks") {
             per = [ref.decision("external_harness_boundary")]
             reason = "SDK crates must not depend on agent harness crates."
         }
+        ael.Forbid(ref.component("soma_trackers")) {
+            per = [ref.decision("interoperable_tracker_boundary")]
+            reason = "SDK crates speak Synapse over the wire and must not depend on server-side tracker adapters."
+        }
         ael.Forbid(ref.component("clients")) {
             per = [ref.decision("client_sdk_boundary")]
             reason = "SDK crates are lower-level than clients and must not import UI apps."
@@ -58,9 +66,13 @@ sdks = ael.Component("sdks") {
 
 synapse = ael.Component("synapse") {
     title = "Synapse Wire Protocol"
-    statement = "Open wire protocol types and contracts shared by somad, engram, SDKs, and clients."
+    statement = "Open wire protocol types and contracts shared by somad, engram, tracker providers, SDKs, and clients."
     runtime = "in_process_rust_crate"
-    implements = [ref.interface("synapse_somad"), ref.interface("synapse_engram")]
+    implements = [
+        ref.interface("synapse_somad"),
+        ref.interface("synapse_engram"),
+        ref.interface("tracker_provider_protocol"),
+    ]
     forbids = [
         ael.Forbid(ref.component("somad")) {
             per = [ref.decision("synapse_wire_ownership")]
@@ -69,6 +81,10 @@ synapse = ael.Component("synapse") {
         ael.Forbid(ref.component("engram")) {
             per = [ref.decision("synapse_wire_ownership")]
             reason = "synapse is a leaf contract crate and must not depend on engram."
+        }
+        ael.Forbid(ref.component("soma_trackers")) {
+            per = [ref.decision("interoperable_tracker_boundary")]
+            reason = "synapse is the lowest-level contract crate and must not depend on soma-trackers."
         }
         ael.Forbid(ref.component("sdks")) {
             per = [ref.decision("synapse_wire_ownership")]
@@ -84,6 +100,47 @@ synapse = ael.Component("synapse") {
         }
     ]
     preserves = [ref.invariant("unsafe_code_forbidden")]
+}
+
+# Leaf interoperable tracker protocol and adapters
+
+soma_trackers = ael.Component("soma_trackers") {
+    title = "Soma Common Tracker Protocol & Adapters"
+    statement = "Leaf workspace crate (`crates/soma-trackers`) defining the normalized TrackerProvider contract, capability negotiation, compiled first-party adapters (Built-in, GitHub Issues, GitLab Issues, Redmine), and Stage 2 StdioTrackerProvider plugin bridge (ADR-0010)."
+    runtime = "in_process_rust_crate"
+    uses = [
+        ael.Use(ref.component("synapse")) {
+            purpose = "Reuse canonical Synapse binary framing, IDs, capability descriptors, and tracker-provider-frame schema contracts."
+            via = [ref.interface("tracker_provider_protocol")]
+        }
+    ]
+    consumes = [ref.interface("tracker_provider_protocol")]
+    forbids = [
+        ael.Forbid(ref.component("somad")) {
+            per = [ref.decision("interoperable_tracker_boundary")]
+            reason = "soma-trackers is a leaf adapter crate consumed by somad and must never import daemon internals."
+        }
+        ael.Forbid(ref.component("engram")) {
+            per = [ref.decision("somad_engram_isolation")]
+            reason = "soma-trackers must never depend on engram internals."
+        }
+        ael.Forbid(ref.component("sdks")) {
+            per = [ref.decision("interoperable_tracker_boundary")]
+            reason = "soma-trackers depends only on synapse framing/wire contracts, never client SDKs."
+        }
+        ael.Forbid(ref.component("heme")) {
+            per = [ref.decision("external_harness_boundary")]
+            reason = "soma-trackers must not depend on agent loop harnesses."
+        }
+        ael.Forbid(ref.component("clients")) {
+            per = [ref.decision("client_sdk_boundary")]
+            reason = "soma-trackers must not depend on client applications."
+        }
+    ]
+    preserves = [
+        ref.invariant("unsafe_code_forbidden"),
+        ref.invariant("tracker_secret_hygiene"),
+    ]
 }
 
 # Client SDKs
@@ -144,9 +201,16 @@ somad = ael.Component("somad") {
         ael.Use(ref.component("engram_client")) {
             purpose = "Query and write durable memory, recall, priming, and workspace docs via engram-client over Synapse."
         }
+        ael.Use(ref.component("soma_trackers")) {
+            purpose = "Synchronize per-project issues, comments, statuses, and relations across Built-in, GitHub, GitLab, Redmine, and stdio plugin tracker providers (ADR-0010)."
+        }
     ]
     implements = [ref.interface("synapse_somad")]
-    consumes = [ref.interface("synapse_engram"), ref.interface("external_harness")]
+    consumes = [
+        ref.interface("synapse_engram"),
+        ref.interface("external_harness"),
+        ref.interface("tracker_provider_protocol"),
+    ]
     forbids = [
         ael.Forbid(ref.component("engram")) {
             per = [ref.decision("somad_engram_isolation")]
@@ -173,6 +237,9 @@ somad = ael.Component("somad") {
         ref.invariant("early_turn_priming_degradation"),
         ref.invariant("worktree_and_harness_isolation"),
         ref.invariant("per_bot_provider_override_isolation"),
+        ref.invariant("tracker_obo_monotonic_intersection"),
+        ref.invariant("tracker_secret_hygiene"),
+        ref.invariant("tracker_untrusted_external_taint"),
     ]
 }
 
@@ -195,6 +262,10 @@ engram = ael.Component("engram") {
         ael.Forbid(ref.component("soma_client")) {
             per = [ref.decision("somad_engram_isolation")]
             reason = "engram must not depend on somad's client SDK."
+        }
+        ael.Forbid(ref.component("soma_trackers")) {
+            per = [ref.decision("interoperable_tracker_boundary")]
+            reason = "engram owns memory and documents only and must never depend on task tracker adapters."
         }
         ael.Forbid(ref.component("heme")) {
             per = [ref.decision("external_harness_boundary")]
@@ -231,6 +302,10 @@ heme = ael.Component("heme") {
         ael.Forbid(ref.component("engram")) {
             per = [ref.decision("external_harness_boundary")]
             reason = "heme must not depend directly on engram internals."
+        }
+        ael.Forbid(ref.component("soma_trackers")) {
+            per = [ref.decision("interoperable_tracker_boundary")]
+            reason = "heme must not depend on server-side tracker adapters."
         }
         ael.Forbid(ref.component("sdks")) {
             per = [ref.decision("external_harness_boundary")]
@@ -359,6 +434,18 @@ external_harness = ael.Interface("external_harness") {
     ]
 }
 
+tracker_provider_protocol = ael.Interface("tracker_provider_protocol") {
+    title = "Common Tracker Provider Protocol"
+    statement = "Normalized task, comment, status, relation, and capability-negotiation contract shared by compiled crates/soma-trackers adapters and Stage 2 out-of-process stdio plugins (`crates/synapse/schema/tracker-provider-frame.schema.json`, ADR-0010)."
+    mechanism = "plugin"
+    compatibility = "synapse 0.1.x"
+    delivery = "In-process Rust trait and Synapse 4-byte BE UTF-8 JSON stdio framing"
+    preserves = [
+        ref.invariant("tracker_secret_hygiene"),
+        ref.invariant("tracker_untrusted_external_taint"),
+    ]
+}
+
 # ==============================================================================
 # Invariants
 # ==============================================================================
@@ -369,6 +456,7 @@ unsafe_code_forbidden = ael.Invariant("unsafe_code_forbidden") {
     category = "safety"
     scope = [
         ref.component("synapse"),
+        ref.component("soma_trackers"),
         ref.component("somad"),
         ref.component("engram"),
         ref.component("soma_client"),
@@ -494,6 +582,37 @@ per_bot_provider_override_isolation = ael.Invariant("per_bot_provider_override_i
     scope = [ref.component("somad"), ref.interface("synapse_somad"), ref.interface("external_harness")]
 }
 
+tracker_obo_monotonic_intersection = ael.Invariant("tracker_obo_monotonic_intersection") {
+    aliases = ["INV-TRACKER-OBO"]
+    title = "Monotonic OBO tracker permission intersection (INV-TRACKER-OBO)"
+    statement = "Effective external tracker permissions never exceed actor ∩ delegators ∩ viewers ∩ workspace ∩ peer_ceiling ∩ credential_ceiling (PeerTls defaults to empty; bot outbound tracker mutations require EffectiveTier >= act) before loading credentials or issuing upstream requests (INV-TRACKER-OBO, ADR-0010)."
+    category = "security"
+    scope = [ref.component("somad"), ref.interface("synapse_somad")]
+}
+
+tracker_secret_hygiene = ael.Invariant("tracker_secret_hygiene") {
+    aliases = ["INV-TRACKER-SECRET-HYGIENE"]
+    title = "Tracker credential confinement, env scrubbing, and log redaction (INV-TRACKER-SECRET-HYGIENE)"
+    statement = "somad.toml stores zero inline tracker secrets (0600 owner-only files or OS Keychain references only), child coding harnesses never inherit tracker tokens, stdio plugins receive credentials only over stdin init frames (never CLI argv), and redact_secrets scrubs ghp_/ghs_/gho_/ghu_/github_pat_/glpat-/gloas-/gldt- and loaded secret values from logs, WAL events, and errors (INV-TRACKER-SECRET-HYGIENE, ADR-0010)."
+    category = "security"
+    scope = [
+        ref.component("somad"),
+        ref.component("soma_trackers"),
+        ref.interface("tracker_provider_protocol"),
+    ]
+}
+
+tracker_untrusted_external_taint = ael.Invariant("tracker_untrusted_external_taint") {
+    aliases = ["INV-TRACKER-UNTRUSTED-TAINT"]
+    title = "Inbound external tracker T4UntrustedExternal quarantine (INV-TRACKER-UNTRUSTED-TAINT)"
+    statement = "Inbound external tracker issues, comments, and transitions from unmapped or unauthorized external authors are stamped IntegrityTier::T4UntrustedExternal, never auto-start agent runs or satisfy human approvals, and monotonically taint human-dispatched turns via TaintLabel::observe_input so Engram blocks unapproved shared-mind or skill promotions (INV-TRACKER-UNTRUSTED-TAINT, ADR-0010)."
+    category = "security"
+    scope = [
+        ref.component("somad"),
+        ref.interface("tracker_provider_protocol"),
+    ]
+}
+
 # ==============================================================================
 # Decisions
 # ==============================================================================
@@ -575,6 +694,24 @@ obo_capability_envelope = ael.Decision("obo_capability_envelope") {
         ref.component("engram"),
         ref.interface("synapse_somad"),
         ref.interface("synapse_engram"),
+    ]
+}
+
+interoperable_tracker_boundary = ael.Decision("interoperable_tracker_boundary") {
+    title = "Universal common tracker protocol in leaf soma-trackers crate hosted by somad"
+    statement = "somad owns the canonical task projection, Sequence(u64) WAL, and Soma-native overlay while delegating external tracker synchronization to leaf crate crates/soma-trackers (compiled Built-in, GitHub, GitLab, and Redmine adapters in Stage 1 plus StdioTrackerProvider speaking tracker_provider_protocol in Stage 2)."
+    rationale = "See ADR-0003, ADR-0006, ADR-0009, and ADR-0010."
+    rejected_alternatives = {
+        dedicated_tasks_daemon = "Splits single-WAL causality between issue transitions and somad runs, approvals, and inbox across two LogIds without Engram's graceful offline degradation."
+        in_process_only_without_plugin_protocol = "Requires monorepo Rust changes and recompiling soma to integrate third-party or bespoke internal task trackers."
+        out_of_process_only_for_all_trackers = "Forces universal first-party trackers (GitHub, GitLab, Redmine) through child-process IPC, cross-pipe secrets, and extra Soma.app helper binary signing."
+    }
+    governs = [
+        ref.component("soma_trackers"),
+        ref.component("somad"),
+        ref.component("synapse"),
+        ref.interface("tracker_provider_protocol"),
+        ref.interface("synapse_somad"),
     ]
 }
 

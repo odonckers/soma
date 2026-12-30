@@ -13,9 +13,10 @@ from typing import Any
 # any unlisted workspace member fails closed.
 ALLOWED_DEPS: dict[str, frozenset[str]] = {
     "synapse": frozenset(),
+    "soma-trackers": frozenset({"synapse"}),
     "soma-client": frozenset({"synapse"}),
     "engram-client": frozenset({"synapse"}),
-    "somad": frozenset({"synapse", "engram-client"}),
+    "somad": frozenset({"synapse", "engram-client", "soma-trackers"}),
     "engram": frozenset({"synapse"}),
     "heme": frozenset(),
     "soma-desktop": frozenset({"soma-client", "synapse"}),
@@ -67,12 +68,14 @@ def load_metadata() -> dict[str, Any]:
 
 
 def main() -> int:
-    violations = check_metadata(load_metadata())
+    metadata = load_metadata()
+    violations = check_metadata(metadata)
     if violations:
         for violation in violations:
             print(f"boundary violation: {violation}", file=sys.stderr)
         return 1
-    print(f"cargo boundaries ok ({len(ALLOWED_DEPS)} crates checked)")
+    checked_count = len(metadata["workspace_members"])
+    print(f"cargo boundaries ok ({checked_count} crates checked)")
     return 0
 
 
