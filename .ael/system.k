@@ -172,6 +172,7 @@ somad = ael.Component("somad") {
         ref.invariant("atomic_revocation_fail_closed"),
         ref.invariant("early_turn_priming_degradation"),
         ref.invariant("worktree_and_harness_isolation"),
+        ref.invariant("per_bot_provider_override_isolation"),
     ]
 }
 
@@ -352,7 +353,10 @@ external_harness = ael.Interface("external_harness") {
     statement = "Uniform trait/protocol seam connecting external agent harnesses (and deferred heme) into somad without exposing daemon internals."
     mechanism = "plugin"
     compatibility = "unstable (pre-1.0)"
-    preserves = [ref.invariant("worktree_and_harness_isolation")]
+    preserves = [
+        ref.invariant("worktree_and_harness_isolation"),
+        ref.invariant("per_bot_provider_override_isolation"),
+    ]
 }
 
 # ==============================================================================
@@ -481,6 +485,13 @@ worktree_and_harness_isolation = ael.Invariant("worktree_and_harness_isolation")
     statement = "Parallel worktree runs never share a working tree, daemon state_dir paths are rejected as project repo locators, child environments are scrubbed, and process groups are terminated without unsafe code."
     category = "security"
     scope = [ref.component("somad"), ref.interface("external_harness")]
+}
+
+per_bot_provider_override_isolation = ael.Invariant("per_bot_provider_override_isolation") {
+    title = "Isolated direct-argv per-bot provider overrides with redacted owner-only mutation"
+    statement = "Per-bot provider overrides layer Global -> Profile -> Per-bot cleanly, spawn via direct argv without shell interpolation, reject relative paths containing separators and forbidden env keys, fingerprint provider overrides on session resume, redact env values from wire/WAL/logs/diagnostics, persist somad.toml at mode 0600, and restrict Synapse reads/mutations to LocalUnixOwner humans holding owner or direct approve authority."
+    category = "security"
+    scope = [ref.component("somad"), ref.interface("synapse_somad"), ref.interface("external_harness")]
 }
 
 # ==============================================================================
@@ -746,5 +757,14 @@ impl.Bind(ref.invariant("worktree_and_harness_isolation")) {
         impl.symbol("acquire_execution_workspace", file = "crates/somad/src/worktree.rs"),
         impl.symbol("dispatch_harness_turn", file = "crates/somad/src/harness/mod.rs"),
         impl.file("crates/somad/tests/harness_worktree_priming.rs"),
+    ]
+}
+
+impl.Bind(ref.invariant("per_bot_provider_override_isolation")) {
+    verified_by = [
+        impl.symbol("validate_provider_override", file = "crates/somad/src/config.rs"),
+        impl.symbol("resolve_bot_harness_profile", file = "crates/somad/src/config.rs"),
+        impl.symbol("authorize_bot_harness_admin", file = "crates/somad/src/server.rs"),
+        impl.file("crates/somad/tests/provider_overrides.rs"),
     ]
 }

@@ -39,7 +39,7 @@
     "invariant.early_turn_priming_degradation": {
       "verifier_files": {
         "crates/somad/tests/harness_worktree_priming.rs": {
-          "content_hash": "93bbe9a07701ed8d5bed878a07f9b15e893287568af6b5fe4c854f18f13e4853"
+          "content_hash": "171e696abcfb9f9c0abd88da210c642fdf5b6adc3108ef53d27e8081b375e351"
         }
       },
       "verifier_symbols": {
@@ -164,6 +164,30 @@
         }
       }
     },
+    "invariant.per_bot_provider_override_isolation": {
+      "verifier_files": {
+        "crates/somad/tests/provider_overrides.rs": {
+          "content_hash": "11bd086096f603a72c5d51c1ad2c8dd056232652cf203289081eed983e3a5a83"
+        }
+      },
+      "verifier_symbols": {
+        "crates::somad::src::config::resolve_bot_harness_profile": {
+          "file": "crates/somad/src/config.rs",
+          "signature_hash": "e00c46bedb8679bace5cd4587f346ece9dd7f2fd93b25121c539116aca74956a",
+          "body_hash": "7c51c31e54f5d68e14f7e166c65d6637e8f97012cef724d84b39de489c8146ba"
+        },
+        "crates::somad::src::config::validate_provider_override": {
+          "file": "crates/somad/src/config.rs",
+          "signature_hash": "54fc374c707443dd3d7e4d7b4b799946f71dd534a203e1d88ba748a43d9344c2",
+          "body_hash": "5eff39fbec276944ca4b84b6c8a1fc75f671df06b4d78e030e548dfc2b650d80"
+        },
+        "crates::somad::src::server::authorize_bot_harness_admin": {
+          "file": "crates/somad/src/server.rs",
+          "signature_hash": "1f6cfa9e9e7f5e79cf4111bce738120c354801863e648d9a51e94e99df5d0197",
+          "body_hash": "9222bb5595f32a50eadc2b34f393ee801189e4f9fdf2916b95f9d427a9d0922f"
+        }
+      }
+    },
     "invariant.unsafe_code_forbidden": {
       "verifier_files": {
         "Cargo.toml": {
@@ -188,7 +212,7 @@
     "invariant.worktree_and_harness_isolation": {
       "verifier_files": {
         "crates/somad/tests/harness_worktree_priming.rs": {
-          "content_hash": "93bbe9a07701ed8d5bed878a07f9b15e893287568af6b5fe4c854f18f13e4853"
+          "content_hash": "171e696abcfb9f9c0abd88da210c642fdf5b6adc3108ef53d27e8081b375e351"
         }
       },
       "verifier_symbols": {
@@ -378,7 +402,7 @@
       },
       "verifier_files": {
         "crates/somad/tests/harness_worktree_priming.rs": {
-          "content_hash": "93bbe9a07701ed8d5bed878a07f9b15e893287568af6b5fe4c854f18f13e4853"
+          "content_hash": "171e696abcfb9f9c0abd88da210c642fdf5b6adc3108ef53d27e8081b375e351"
         }
       }
     }
