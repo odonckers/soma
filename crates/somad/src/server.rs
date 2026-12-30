@@ -82,6 +82,8 @@ pub fn somad_offered_capabilities() -> BTreeSet<Capability> {
 }
 
 /// Shared runtime state for a running `soma` (Soma Node) instance.
+type ActivePeerConnMap = BTreeMap<Uuid, Vec<(u64, tokio::sync::oneshot::Sender<()>)>>;
+
 pub struct SomadNode {
     pub state_dir: PathBuf,
     pub instance_id: String,
@@ -100,7 +102,7 @@ pub struct SomadNode {
     pub events_tx: broadcast::Sender<BroadcastEvent>,
     pub resync_tx: broadcast::Sender<(Uuid, ResyncReason)>,
     pub in_flight_handoffs: Mutex<BTreeSet<ItemId>>,
-    pub active_peer_conns: Mutex<BTreeMap<Uuid, Vec<tokio::task::AbortHandle>>>,
+    pub active_peer_conns: Mutex<ActivePeerConnMap>,
 }
 
 impl SomadNode {
@@ -2071,54 +2073,99 @@ impl SomadNode {
         }
     }
 
-    /// Revokes a peer enrollment live inside the running node (`INV-AUTH-10`):
-    /// persists removal + epoch bump, aborts active `PeerTls` sockets, emits `VisibilityRevoked`
-    /// resync frames, cancels pending peer handoffs, and notifies the configured Engram connector
-    /// using the local host issuer.
+    /// Revokes a peer enrollment live inside the running node (`INV-AUTH-10`, §5.3):
+    /// 1. `fsync` registry removal + bumped `policy_generation` + `pending_invalidation = true`,
+    ///    and publish the bumped generation to the live `self.policy`.
+    /// 2. Close active `PeerTls` connections bound to `enrollment_id`.
+    /// 3. Emit `ResyncFrame { reason: VisibilityRevoked }` on subscribed client streams.
+    /// 4. Durably cancel pending cross-server handoffs targeting that peer (fail closed on error).
+    /// 5. Push `InvalidatePolicyGeneration` to the configured Engram connector using local `host.id`.
+    /// 6. Clear `pending_invalidation` with `fsync`.
     pub async fn revoke_peer(
         &self,
         alias: &str,
     ) -> Result<crate::transport::peer_tls::RevokeOutcome, String> {
+        use crate::transport::peer_tls::RevokeOutcome;
         let Some(peer) = self.peers.get(alias).await else {
             return Err(format!("peer '{alias}' not found"));
         };
         let eid = peer.enrollment_id;
         let daemon_name = peer.daemon_name.clone();
-        let active_handles = {
+
+        // Step 1: persist registry removal + bumped policy_generation + pending_invalidation = true.
+        if self.peers.remove_and_persist(alias).await.is_err() {
+            self.peers.mark_offline_fail_closed();
+            return Ok(RevokeOutcome::OfflineFailClosed);
+        }
+        let new_gen = {
+            let mut guard = self.epoch_store.lock().await;
+            if let Ok(g) = guard.begin_revocation(eid) {
+                g
+            } else {
+                self.peers.mark_offline_fail_closed();
+                return Ok(RevokeOutcome::OfflineFailClosed);
+            }
+        };
+        // Publish the committed generation to the live compiled policy before any further work.
+        let new_policy = Arc::new(
+            CompiledPolicy::compile(&self.config, self.owner.as_ref(), new_gen)
+                .map_err(|e| format!("failed to recompile policy at generation {new_gen}: {e}"))?,
+        );
+        *self.policy.write().await = new_policy;
+
+        // Step 2: immediately signal and close active PeerTls connections bound to enrollment_id.
+        let active_cancels = {
             let mut conns = self.active_peer_conns.lock().await;
             conns.remove(&eid).unwrap_or_default()
         };
-        let resync_tx = self.resync_tx.clone();
-        let cancelled = {
+        for (_, cancel_tx) in active_cancels {
+            let _ = cancel_tx.send(());
+        }
+
+        // Step 3: emit ResyncFrame { reason: VisibilityRevoked }.
+        let _ = self.resync_tx.send((eid, ResyncReason::VisibilityRevoked));
+
+        // Step 4: durably cancel pending peer handoffs; fail closed if WAL append fails.
+        {
             let mut store = self.store.write().await;
-            let ids = store.cancel_pending_handoffs_for_peer(&daemon_name);
+            if store
+                .cancel_pending_handoffs_for_peer(&daemon_name)
+                .is_err()
+            {
+                self.peers.mark_offline_fail_closed();
+                return Ok(RevokeOutcome::OfflineFailClosed);
+            }
             for evt in store.drain_broadcasts() {
                 let _ = self.events_tx.send(evt);
             }
-            ids
-        };
-        let _ = cancelled;
-        let new_gen_hint = self.epoch_store.lock().await.generation().saturating_add(1);
+        }
+
+        // Step 5: push InvalidatePolicyGeneration to configured Engram connector (local host issuer).
         let local_host_id = HostId::from_uuid(self.config.host.id);
-        let outcome = crate::transport::peer_tls::revoke_enrollment(
-            &self.peers,
-            &self.epoch_store,
-            alias,
-            eid,
-            |_| {
-                for handle in active_handles {
-                    handle.abort();
-                }
-            },
-            |id| {
-                let _ = resync_tx.send((id, ResyncReason::VisibilityRevoked));
-            },
-            |_| {},
-            self.engram
-                .invalidate_policy_generation(local_host_id, new_gen_hint),
-        )
-        .await;
-        Ok(outcome)
+        let engram_acked = self
+            .engram
+            .invalidate_policy_generation(local_host_id, new_gen)
+            .await;
+        if !engram_acked {
+            return Ok(RevokeOutcome::PendingEngramAck {
+                new_generation: new_gen,
+            });
+        }
+
+        // Step 6: clear pending_invalidation with fsync.
+        if self
+            .epoch_store
+            .lock()
+            .await
+            .complete_revocation(eid)
+            .is_err()
+        {
+            self.peers.mark_offline_fail_closed();
+            return Ok(RevokeOutcome::OfflineFailClosed);
+        }
+        Ok(RevokeOutcome::Completed {
+            new_generation: new_gen,
+        })
     }
 
     /// Replays any durable `pending_invalidation` markers to `engramd` at startup (`INV-AUTH-10`).
@@ -2283,6 +2330,7 @@ impl SomadNode {
         let peer_sem = Arc::new(tokio::sync::Semaphore::new(
             crate::transport::peer_tls::MAX_PEER_HANDLERS,
         ));
+        let next_conn_id = Arc::new(std::sync::atomic::AtomicU64::new(1));
         for addr in peer_addrs {
             let listener = TcpListener::bind(addr).await?;
             let pinned_spkis = self.peers.pinned_spkis().await;
@@ -2293,6 +2341,7 @@ impl SomadNode {
             let acceptor = tokio_rustls::TlsAcceptor::from(server_cfg);
             let node_peer = Arc::clone(&self);
             let sem = Arc::clone(&peer_sem);
+            let conn_ids = Arc::clone(&next_conn_id);
             tcp_tasks.push(tokio::spawn(async move {
                 loop {
                     let Ok((raw_stream, _peer_addr)) = listener.accept().await else {
@@ -2308,6 +2357,7 @@ impl SomadNode {
                     };
                     let acceptor = acceptor.clone();
                     let node = Arc::clone(&node_peer);
+                    let conn_id = conn_ids.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let handle = tokio::spawn(async move {
                         if let Ok(Ok(mut tls_stream)) =
                             tokio::time::timeout(HANDSHAKE_DEADLINE, acceptor.accept(raw_stream))
@@ -2344,13 +2394,33 @@ impl SomadNode {
                             let Some(req) = req_opt else {
                                 return;
                             };
+                            let eid = req.auth.enrollment_id;
+                            let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
+                            node.active_peer_conns
+                                .lock()
+                                .await
+                                .entry(eid)
+                                .or_default()
+                                .push((conn_id, cancel_tx));
                             let dedup_id = crate::transport::peer_tls::peer_dedup_command_id(
                                 HostId::from_uuid(req.auth.host_id),
                                 req.sender_command_id,
                             );
-                            let resp = node.handle_inbound_peer_handoff(&req, &cb, dedup_id).await;
-                            let _ =
-                                write_async_frame(&mut tls_stream, &resp, MAX_FRAME_BYTES).await;
+                            tokio::select! {
+                                _ = &mut cancel_rx => {}
+                                () = async {
+                                    let resp = node.handle_inbound_peer_handoff(&req, &cb, dedup_id).await;
+                                    let _ =
+                                        write_async_frame(&mut tls_stream, &resp, MAX_FRAME_BYTES).await;
+                                } => {}
+                            }
+                            let mut conns = node.active_peer_conns.lock().await;
+                            if let Some(entries) = conns.get_mut(&eid) {
+                                entries.retain(|(id, _)| *id != conn_id);
+                                if entries.is_empty() {
+                                    conns.remove(&eid);
+                                }
+                            }
                         }
                     });
                     drop(handle);

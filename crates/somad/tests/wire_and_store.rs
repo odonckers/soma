@@ -695,10 +695,32 @@ async fn two_live_nodes_peer_handoff_allowed_and_denied_and_live_revoke() {
 
     srv_task.await.unwrap();
 
-    // 3) Live revoke cancels pending handoff, emits VisibilityRevoked, and notifies local host_id.
+    // 3) Live revoke closes active peer connection, updates live policy generation,
+    // cancels pending handoff, emits VisibilityRevoked, and notifies local host_id.
+    let gen_before = node_a.policy.read().await.policy_generation;
+    let peer_b_enr = node_a.peers.get("node-b").await.unwrap().enrollment_id;
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+    node_a
+        .active_peer_conns
+        .lock()
+        .await
+        .entry(peer_b_enr)
+        .or_default()
+        .push((42, cancel_tx));
+
     let mut resync_rx = node_a.resync_tx.subscribe();
     let outcome = node_a.revoke_peer("node-b").await.unwrap();
-    assert!(matches!(outcome, RevokeOutcome::Completed { .. }));
+    let RevokeOutcome::Completed { new_generation } = outcome else {
+        panic!("expected Completed, got {outcome:?}");
+    };
+    assert!(new_generation > gen_before);
+    assert_eq!(node_a.policy.read().await.policy_generation, new_generation);
+    assert!(
+        cancel_rx.await.is_ok(),
+        "active peer connection must be signaled closed"
+    );
+    assert!(node_a.active_peer_conns.lock().await.is_empty());
+
     let (_, reason) = resync_rx.recv().await.unwrap();
     assert_eq!(reason, ResyncReason::VisibilityRevoked);
     let h_after = node_a
@@ -714,6 +736,7 @@ async fn two_live_nodes_peer_handoff_allowed_and_denied_and_live_revoke() {
     let inv = invalidated_a.lock().await;
     assert_eq!(inv.len(), 1);
     assert_eq!(inv[0].0, HostId::from_uuid(node_a.config.host.id));
+    assert_eq!(inv[0].1, new_generation);
 
     let _ = std::fs::remove_dir_all(&dir_a);
     let _ = std::fs::remove_dir_all(&dir_b);

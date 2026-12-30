@@ -2176,7 +2176,12 @@ impl EventStore {
     }
 
     /// Cancels any pending cross-server handoffs targeting a revoked peer daemon.
-    pub fn cancel_pending_handoffs_for_peer(&mut self, daemon_name: &str) -> Vec<ItemId> {
+    /// Propagates any WAL persistence failure so revocation never reports completion
+    /// while a pending handoff remains uncancelled.
+    pub fn cancel_pending_handoffs_for_peer(
+        &mut self,
+        daemon_name: &str,
+    ) -> std::io::Result<Vec<ItemId>> {
         let targets: Vec<PeerHandoffRecord> = self
             .state
             .peer_handoffs
@@ -2193,18 +2198,17 @@ impl EventStore {
             h.review_challenge_id = None;
             h.status = HandoffStatus::Revoked;
             h.updated_at = now_timestamp();
-            if let Ok(seq) = self.append(StoredEvent::PeerHandoffUpdated(h.clone())) {
-                self.record_broadcast(BroadcastEvent {
-                    sequence: seq,
-                    target_hint: EventTargetHint::PeerHandoffs,
-                    event: SomadEvent::PeerHandoffUpdated { handoff: h.clone() },
-                    peer_tainted: false,
-                    inbox_principal: None,
-                });
-                cancelled.push(h.handoff_id);
-            }
+            let seq = self.append(StoredEvent::PeerHandoffUpdated(h.clone()))?;
+            self.record_broadcast(BroadcastEvent {
+                sequence: seq,
+                target_hint: EventTargetHint::PeerHandoffs,
+                event: SomadEvent::PeerHandoffUpdated { handoff: h.clone() },
+                peer_tainted: false,
+                inbox_principal: None,
+            });
+            cancelled.push(h.handoff_id);
         }
-        cancelled
+        Ok(cancelled)
     }
 
     /// Reviews a peer handoff atomically with `CommandRecorded` and optional delivery `receipt_hash`.
