@@ -1308,6 +1308,20 @@ struct PolicyEpochFile {
     pending_revoked_enrollments: Vec<Uuid>,
     #[serde(default)]
     pending_revoked_daemons: Vec<String>,
+    #[serde(default)]
+    pending_revoked_by_enrollment: BTreeMap<Uuid, String>,
+}
+
+impl PolicyEpochFile {
+    fn sync_daemons(&mut self) {
+        let mut daemons: Vec<String> = Vec::new();
+        for d in self.pending_revoked_by_enrollment.values() {
+            if !d.is_empty() && !daemons.contains(d) {
+                daemons.push(d.clone());
+            }
+        }
+        self.pending_revoked_daemons = daemons;
+    }
 }
 
 /// Manages strictly monotonically increasing `policy_generation` and crash-replay markers,
@@ -1326,6 +1340,7 @@ impl PolicyEpochStore {
                 pending_invalidation: false,
                 pending_revoked_enrollments: Vec::new(),
                 pending_revoked_daemons: Vec::new(),
+                pending_revoked_by_enrollment: BTreeMap::new(),
             }),
         )
     }
@@ -1380,6 +1395,14 @@ impl PolicyEpochStore {
         self.state.pending_revoked_daemons.clone()
     }
 
+    pub fn pending_revoked_by_enrollment(&self) -> Vec<(Uuid, String)> {
+        self.state
+            .pending_revoked_by_enrollment
+            .iter()
+            .map(|(k, v)| (*k, v.clone()))
+            .collect()
+    }
+
     /// Increments `policy_generation` and persists with `fsync`.
     pub fn bump(&mut self) -> std::io::Result<u64> {
         let (state, new_gen) = Self::with_lock(&self.path, &self.lock_path, |state| {
@@ -1395,7 +1418,7 @@ impl PolicyEpochStore {
         self.begin_revocation_with_daemon(enrollment_id, "")
     }
 
-    /// Step 1 of `revoke_enrollment` with durable daemon name for crash-replay handoff cancellation.
+    /// Step 1 of `revoke_enrollment` with durable daemon name scoped to `enrollment_id`.
     pub fn begin_revocation_with_daemon(
         &mut self,
         enrollment_id: Uuid,
@@ -1407,18 +1430,28 @@ impl PolicyEpochStore {
             if !state.pending_revoked_enrollments.contains(&enrollment_id) {
                 state.pending_revoked_enrollments.push(enrollment_id);
             }
-            if !daemon_name.is_empty()
-                && !state
-                    .pending_revoked_daemons
-                    .iter()
-                    .any(|d| d == daemon_name)
-            {
-                state.pending_revoked_daemons.push(daemon_name.to_owned());
+            if !daemon_name.is_empty() {
+                state
+                    .pending_revoked_by_enrollment
+                    .insert(enrollment_id, daemon_name.to_owned());
+                state.sync_daemons();
             }
             Ok(state.policy_generation)
         })?;
         self.state = state;
         Ok(new_gen)
+    }
+
+    /// Clears the pending cancellation daemon entry for `enrollment_id` once its handoffs have
+    /// been durably cancelled, preventing delayed Engram acks from cancelling replacement work.
+    pub fn clear_pending_daemon(&mut self, enrollment_id: Uuid) -> std::io::Result<()> {
+        let (state, ()) = Self::with_lock(&self.path, &self.lock_path, |state| {
+            state.pending_revoked_by_enrollment.remove(&enrollment_id);
+            state.sync_daemons();
+            Ok(())
+        })?;
+        self.state = state;
+        Ok(())
     }
 
     /// Step 6 of `revoke_enrollment`: clear `pending_invalidation` after `engramd` ack, `fsync`.
@@ -1427,9 +1460,8 @@ impl PolicyEpochStore {
             state
                 .pending_revoked_enrollments
                 .retain(|id| *id != enrollment_id);
-            if state.pending_revoked_enrollments.is_empty() {
-                state.pending_revoked_daemons.clear();
-            }
+            state.pending_revoked_by_enrollment.remove(&enrollment_id);
+            state.sync_daemons();
             state.pending_invalidation = !state.pending_revoked_enrollments.is_empty();
             Ok(())
         })?;

@@ -533,6 +533,18 @@ async fn handle_peer_action(
                         "revocation failed fsync; peer subsystem offline fail-closed".into(),
                     );
                 }
+                if epoch
+                    .lock()
+                    .await
+                    .clear_pending_daemon(peer.enrollment_id)
+                    .is_err()
+                {
+                    registry.mark_offline_fail_closed();
+                    let _ = state_lock.unlock();
+                    return Err(
+                        "revocation failed fsync; peer subsystem offline fail-closed".into(),
+                    );
+                }
             }
             // Release cross-process state lock BEFORE waiting on Engram (Step 4).
             let _ = state_lock.unlock();

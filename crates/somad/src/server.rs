@@ -2154,6 +2154,18 @@ impl SomadNode {
                 let _ = self.events_tx.send(evt);
             }
         }
+        // Clear this enrollment's pending cancellation daemon entry immediately so a delayed
+        // Engram ack or later restart cannot cancel handoffs created for a replacement enrollment.
+        if self
+            .epoch_store
+            .lock()
+            .await
+            .clear_pending_daemon(eid)
+            .is_err()
+        {
+            self.peers.mark_offline_fail_closed();
+            return Ok(RevokeOutcome::OfflineFailClosed);
+        }
 
         // Step 5: push InvalidatePolicyGeneration to configured Engram connector (local host issuer).
         let local_host_id = HostId::from_uuid(self.config.host.id);
@@ -2189,14 +2201,14 @@ impl SomadNode {
     /// 2. Durably cancels pending handoffs for any `pending_revoked_daemons` (fail closed if WAL fails).
     /// 3. Pushes `InvalidatePolicyGeneration` to `engramd` and clears the marker only after all succeed.
     pub async fn replay_pending_invalidations(&self) {
-        let (pending, generation, host_id, pending_ids, pending_daemons) = {
+        let (pending, generation, host_id, pending_ids, pending_by_enr) = {
             let epoch = self.epoch_store.lock().await;
             (
                 epoch.pending_invalidation(),
                 epoch.generation(),
                 HostId::from_uuid(self.config.host.id),
                 epoch.pending_revoked_ids(),
-                epoch.pending_revoked_daemons(),
+                epoch.pending_revoked_by_enrollment(),
             )
         };
         if !pending {
@@ -2213,16 +2225,28 @@ impl SomadNode {
                 return;
             }
         }
-        if !pending_daemons.is_empty() {
-            let mut store = self.store.write().await;
-            for daemon_name in &pending_daemons {
-                if store.cancel_pending_handoffs_for_peer(daemon_name).is_err() {
+        if !pending_by_enr.is_empty() {
+            for (eid, daemon_name) in &pending_by_enr {
+                {
+                    let mut store = self.store.write().await;
+                    if store.cancel_pending_handoffs_for_peer(daemon_name).is_err() {
+                        self.peers.mark_offline_fail_closed();
+                        return;
+                    }
+                    for evt in store.drain_broadcasts() {
+                        let _ = self.events_tx.send(evt);
+                    }
+                }
+                if self
+                    .epoch_store
+                    .lock()
+                    .await
+                    .clear_pending_daemon(*eid)
+                    .is_err()
+                {
                     self.peers.mark_offline_fail_closed();
                     return;
                 }
-            }
-            for evt in store.drain_broadcasts() {
-                let _ = self.events_tx.send(evt);
             }
         }
         if self
