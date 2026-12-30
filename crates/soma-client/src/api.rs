@@ -1,0 +1,519 @@
+//! Typed RPC helper methods on [`HostConnection`] covering the full `SomadRequest` surface.
+
+use synapse::ids::{
+    ApprovalId, BotId, CommandId, DocId, FolderId, IssueId, ItemId, MountId, ProjectId,
+    QualifiedAddress, RelativeDocPath, RunId, Sequence, ThreadId, Timestamp, TurnId, WorkspaceId,
+};
+use synapse::somad::{
+    ActivityEntry, ApprovalDecision, ApprovalRecord, AutopilotRecord, BotDescriptor,
+    EngramDocGatewayRequest, GatewayDocSummary, HandoffDirection, HostDescriptor, InboxItem,
+    InboxMutation, IssueComment, IssuePriority, IssueRecord, PeerHandoffRecord, ProjectRecord,
+    ReplyAction, SessionRecord, SomadRequest, SomadResponse, SquadRecord, TaskRunRecord,
+    TransitionPreview, TurnRecord, WorkflowDefinition, WorkspaceRecord,
+};
+
+use crate::connection::HostConnection;
+use crate::error::ClientError;
+
+/// Generates a fresh client-safe `UUIDv7` [`CommandId`] (never `UUIDv5`).
+pub fn new_command_id() -> CommandId {
+    CommandId::new_v7()
+}
+
+fn unexpected(expected: &str, got: &SomadResponse) -> ClientError {
+    ClientError::Protocol(format!("expected {expected} response, got {got:?}"))
+}
+
+impl HostConnection {
+    pub async fn list_hosts(&self) -> Result<Vec<HostDescriptor>, ClientError> {
+        match self.request(SomadRequest::ListHosts).await? {
+            SomadResponse::Hosts { hosts } => Ok(hosts),
+            other => Err(unexpected("hosts", &other)),
+        }
+    }
+
+    pub async fn list_bots(&self) -> Result<Vec<BotDescriptor>, ClientError> {
+        match self.request(SomadRequest::ListBots).await? {
+            SomadResponse::Bots { bots } => Ok(bots),
+            other => Err(unexpected("bots", &other)),
+        }
+    }
+
+    pub async fn resolve_bot(
+        &self,
+        query: impl Into<String>,
+    ) -> Result<BotDescriptor, ClientError> {
+        match self
+            .request(SomadRequest::ResolveBot {
+                query: query.into(),
+            })
+            .await?
+        {
+            SomadResponse::Bot { bot } => Ok(bot),
+            other => Err(unexpected("bot", &other)),
+        }
+    }
+
+    pub async fn list_workspaces(&self) -> Result<Vec<WorkspaceRecord>, ClientError> {
+        match self.request(SomadRequest::ListWorkspaces).await? {
+            SomadResponse::Workspaces { workspaces } => Ok(workspaces),
+            other => Err(unexpected("workspaces", &other)),
+        }
+    }
+
+    pub async fn list_projects(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<Vec<ProjectRecord>, ClientError> {
+        match self
+            .request(SomadRequest::ListProjects { workspace_id })
+            .await?
+        {
+            SomadResponse::Projects { projects } => Ok(projects),
+            other => Err(unexpected("projects", &other)),
+        }
+    }
+
+    pub async fn get_workflow(
+        &self,
+        project_id: ProjectId,
+    ) -> Result<WorkflowDefinition, ClientError> {
+        match self
+            .request(SomadRequest::GetWorkflow { project_id })
+            .await?
+        {
+            SomadResponse::Workflow { workflow } => Ok(workflow),
+            other => Err(unexpected("workflow", &other)),
+        }
+    }
+
+    pub async fn preview_transition(
+        &self,
+        issue_id: IssueId,
+        to_status: impl Into<String>,
+    ) -> Result<TransitionPreview, ClientError> {
+        match self
+            .request(SomadRequest::PreviewTransition {
+                issue_id,
+                to_status: to_status.into(),
+            })
+            .await?
+        {
+            SomadResponse::TransitionPreview { preview } => Ok(preview),
+            other => Err(unexpected("transition_preview", &other)),
+        }
+    }
+
+    pub async fn get_issue(&self, issue_id: IssueId) -> Result<IssueRecord, ClientError> {
+        match self.request(SomadRequest::GetIssue { issue_id }).await? {
+            SomadResponse::Issue { issue } => Ok(issue),
+            other => Err(unexpected("issue", &other)),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_issue(
+        &self,
+        command_id: CommandId,
+        project_id: ProjectId,
+        title: impl Into<String>,
+        description: impl Into<String>,
+        priority: IssuePriority,
+        parent_id: Option<IssueId>,
+        stage: Option<u32>,
+    ) -> Result<IssueRecord, ClientError> {
+        match self
+            .request(SomadRequest::CreateIssue {
+                command_id,
+                project_id,
+                title: title.into(),
+                description: description.into(),
+                priority,
+                parent_id,
+                stage,
+            })
+            .await?
+        {
+            SomadResponse::Issue { issue } => Ok(issue),
+            other => Err(unexpected("issue", &other)),
+        }
+    }
+
+    pub async fn transition_issue(
+        &self,
+        command_id: CommandId,
+        issue_id: IssueId,
+        base_revision: u64,
+        to_status: impl Into<String>,
+    ) -> Result<IssueRecord, ClientError> {
+        match self
+            .request(SomadRequest::TransitionIssue {
+                command_id,
+                issue_id,
+                base_revision,
+                to_status: to_status.into(),
+            })
+            .await?
+        {
+            SomadResponse::Issue { issue } => Ok(issue),
+            other => Err(unexpected("issue", &other)),
+        }
+    }
+
+    pub async fn add_comment(
+        &self,
+        command_id: CommandId,
+        issue_id: IssueId,
+        parent_comment_id: Option<ItemId>,
+        body: impl Into<String>,
+        actions: Vec<ReplyAction>,
+    ) -> Result<IssueComment, ClientError> {
+        match self
+            .request(SomadRequest::AddComment {
+                command_id,
+                issue_id,
+                parent_comment_id,
+                body: body.into(),
+                actions,
+            })
+            .await?
+        {
+            SomadResponse::Comment { comment } => Ok(comment),
+            other => Err(unexpected("comment", &other)),
+        }
+    }
+
+    pub async fn start_run(
+        &self,
+        command_id: CommandId,
+        issue_id: IssueId,
+        bot_id: BotId,
+    ) -> Result<TaskRunRecord, ClientError> {
+        match self
+            .request(SomadRequest::StartRun {
+                command_id,
+                issue_id,
+                bot_id,
+            })
+            .await?
+        {
+            SomadResponse::Run { run } => Ok(run),
+            other => Err(unexpected("run", &other)),
+        }
+    }
+
+    pub async fn cancel_run(
+        &self,
+        command_id: CommandId,
+        run_id: RunId,
+    ) -> Result<TaskRunRecord, ClientError> {
+        match self
+            .request(SomadRequest::CancelRun { command_id, run_id })
+            .await?
+        {
+            SomadResponse::Run { run } => Ok(run),
+            other => Err(unexpected("run", &other)),
+        }
+    }
+
+    pub async fn create_peer_handoff(
+        &self,
+        command_id: CommandId,
+        direction: HandoffDirection,
+        to: QualifiedAddress,
+        issue_id: IssueId,
+    ) -> Result<PeerHandoffRecord, ClientError> {
+        match self
+            .request(SomadRequest::CreatePeerHandoff {
+                command_id,
+                direction,
+                to,
+                issue_id,
+            })
+            .await?
+        {
+            SomadResponse::PeerHandoff { handoff } => Ok(handoff),
+            other => Err(unexpected("peer_handoff", &other)),
+        }
+    }
+
+    pub async fn review_peer_handoff(
+        &self,
+        command_id: CommandId,
+        handoff_id: ItemId,
+        challenge_id: impl Into<String>,
+        accept: bool,
+    ) -> Result<PeerHandoffRecord, ClientError> {
+        match self
+            .request(SomadRequest::ReviewPeerHandoff {
+                command_id,
+                handoff_id,
+                challenge_id: challenge_id.into(),
+                accept,
+            })
+            .await?
+        {
+            SomadResponse::PeerHandoff { handoff } => Ok(handoff),
+            other => Err(unexpected("peer_handoff", &other)),
+        }
+    }
+
+    pub async fn apply_inbox_mutation(
+        &self,
+        command_id: CommandId,
+        mutation: InboxMutation,
+    ) -> Result<InboxItem, ClientError> {
+        match self
+            .request(SomadRequest::ApplyInboxMutation {
+                command_id,
+                mutation,
+            })
+            .await?
+        {
+            SomadResponse::InboxItem { item } => Ok(item),
+            other => Err(unexpected("inbox_item", &other)),
+        }
+    }
+
+    pub async fn get_approval(
+        &self,
+        approval_id: ApprovalId,
+    ) -> Result<ApprovalRecord, ClientError> {
+        match self
+            .request(SomadRequest::GetApproval { approval_id })
+            .await?
+        {
+            SomadResponse::Approval { approval } => Ok(approval),
+            other => Err(unexpected("approval", &other)),
+        }
+    }
+
+    pub async fn decide_approval(
+        &self,
+        command_id: CommandId,
+        approval_id: ApprovalId,
+        base_revision: u64,
+        decision: ApprovalDecision,
+    ) -> Result<ApprovalRecord, ClientError> {
+        match self
+            .request(SomadRequest::DecideApproval {
+                command_id,
+                approval_id,
+                base_revision,
+                decision,
+            })
+            .await?
+        {
+            SomadResponse::Approval { approval } => Ok(approval),
+            other => Err(unexpected("approval", &other)),
+        }
+    }
+
+    pub async fn send_chat_message(
+        &self,
+        command_id: CommandId,
+        thread_id: ThreadId,
+        text: impl Into<String>,
+    ) -> Result<(TurnId, Sequence), ClientError> {
+        match self
+            .request(SomadRequest::SendChatMessage {
+                command_id,
+                thread_id,
+                text: text.into(),
+            })
+            .await?
+        {
+            SomadResponse::ChatAccepted { turn_id, sequence } => Ok((turn_id, sequence)),
+            other => Err(unexpected("chat_accepted", &other)),
+        }
+    }
+
+    pub async fn list_sessions(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        limit: u32,
+    ) -> Result<Vec<SessionRecord>, ClientError> {
+        match self
+            .request(SomadRequest::ListSessions {
+                workspace_id,
+                limit,
+            })
+            .await?
+        {
+            SomadResponse::Sessions { sessions } => Ok(sessions),
+            other => Err(unexpected("sessions", &other)),
+        }
+    }
+
+    pub async fn get_thread_history(
+        &self,
+        thread_id: ThreadId,
+        before: Option<Sequence>,
+        limit: u32,
+    ) -> Result<(SessionRecord, Vec<TurnRecord>), ClientError> {
+        match self
+            .request(SomadRequest::GetThreadHistory {
+                thread_id,
+                before,
+                limit,
+            })
+            .await?
+        {
+            SomadResponse::ThreadHistory { session, turns } => Ok((session, turns)),
+            other => Err(unexpected("thread_history", &other)),
+        }
+    }
+
+    pub async fn list_squads(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<Vec<SquadRecord>, ClientError> {
+        match self
+            .request(SomadRequest::ListSquads { workspace_id })
+            .await?
+        {
+            SomadResponse::Squads { squads } => Ok(squads),
+            other => Err(unexpected("squads", &other)),
+        }
+    }
+
+    pub async fn list_autopilots(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<Vec<AutopilotRecord>, ClientError> {
+        match self
+            .request(SomadRequest::ListAutopilots { workspace_id })
+            .await?
+        {
+            SomadResponse::Autopilots { autopilots } => Ok(autopilots),
+            other => Err(unexpected("autopilots", &other)),
+        }
+    }
+
+    pub async fn create_pairing_code(
+        &self,
+        command_id: CommandId,
+        label: impl Into<String>,
+    ) -> Result<(String, Timestamp), ClientError> {
+        match self
+            .request(SomadRequest::CreatePairingCode {
+                command_id,
+                label: label.into(),
+            })
+            .await?
+        {
+            SomadResponse::PairingCode { code, expires_at } => Ok((code, expires_at)),
+            other => Err(unexpected("pairing_code", &other)),
+        }
+    }
+
+    pub async fn query_activity(
+        &self,
+        after: Option<Sequence>,
+        limit: u32,
+        include_full: bool,
+    ) -> Result<Vec<ActivityEntry>, ClientError> {
+        match self
+            .request(SomadRequest::QueryActivity {
+                after,
+                limit,
+                include_full,
+            })
+            .await?
+        {
+            SomadResponse::Activity { entries } => Ok(entries),
+            other => Err(unexpected("activity", &other)),
+        }
+    }
+
+    pub async fn prune_activity(
+        &self,
+        command_id: CommandId,
+        through_sequence: Sequence,
+    ) -> Result<Sequence, ClientError> {
+        match self
+            .request(SomadRequest::PruneActivity {
+                command_id,
+                through_sequence,
+            })
+            .await?
+        {
+            SomadResponse::ActivityPruned { through_sequence } => Ok(through_sequence),
+            other => Err(unexpected("activity_pruned", &other)),
+        }
+    }
+
+    pub async fn engram_doc_gateway(
+        &self,
+        req: EngramDocGatewayRequest,
+    ) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::EngramDocGateway(req)).await
+    }
+
+    pub async fn gateway_list_mounts(&self) -> Result<Vec<MountId>, ClientError> {
+        match self
+            .engram_doc_gateway(EngramDocGatewayRequest::ListMounts)
+            .await?
+        {
+            SomadResponse::GatewayMounts { mount_ids } => Ok(mount_ids),
+            other => Err(unexpected("gateway_mounts", &other)),
+        }
+    }
+
+    pub async fn gateway_get_doc(
+        &self,
+        doc_id: DocId,
+        workspace_id: Option<WorkspaceId>,
+    ) -> Result<Vec<GatewayDocSummary>, ClientError> {
+        match self
+            .engram_doc_gateway(EngramDocGatewayRequest::GetDoc {
+                doc_id,
+                workspace_id,
+            })
+            .await?
+        {
+            SomadResponse::GatewayDocs { docs } => Ok(docs),
+            other => Err(unexpected("gateway_docs", &other)),
+        }
+    }
+
+    pub async fn gateway_list_docs(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        mount_id: Option<MountId>,
+        folder_id: Option<FolderId>,
+        prefix: Option<RelativeDocPath>,
+    ) -> Result<Vec<GatewayDocSummary>, ClientError> {
+        match self
+            .engram_doc_gateway(EngramDocGatewayRequest::ListDocs {
+                workspace_id,
+                mount_id,
+                folder_id,
+                prefix,
+            })
+            .await?
+        {
+            SomadResponse::GatewayDocs { docs } => Ok(docs),
+            other => Err(unexpected("gateway_docs", &other)),
+        }
+    }
+
+    pub async fn gateway_search_docs(
+        &self,
+        query: impl Into<String>,
+        workspace_id: Option<WorkspaceId>,
+        limit: u32,
+    ) -> Result<Vec<GatewayDocSummary>, ClientError> {
+        match self
+            .engram_doc_gateway(EngramDocGatewayRequest::SearchDocs {
+                query: query.into(),
+                workspace_id,
+                limit,
+            })
+            .await?
+        {
+            SomadResponse::GatewayDocs { docs } => Ok(docs),
+            other => Err(unexpected("gateway_docs", &other)),
+        }
+    }
+}

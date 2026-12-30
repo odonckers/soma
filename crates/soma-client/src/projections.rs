@@ -1,0 +1,538 @@
+//! Deterministic live projections updated from `SomadSnapshot`, `SomadEvent`, and `TurnDeltaFrame`.
+
+use std::collections::BTreeMap;
+
+use synapse::ids::{
+    ApprovalId, AutopilotId, BotId, HostId, IssueId, ItemId, ProjectId, RunId, Sequence, SquadId,
+    Timestamp, TurnId,
+};
+use synapse::replay::{DenseRunLogTracker, RunLogStep, StreamStep, SubscriptionStreamState};
+use synapse::somad::{
+    ApprovalRecord, AutopilotRecord, BotDescriptor, HostDescriptor, InboxItem, IssueComment,
+    IssueRecord, PeerHandoffRecord, ProjectRecord, RunLogLine, SessionRecord, SomadEvent,
+    SomadSnapshot, SquadRecord, TaskRunRecord, TurnDeltaFrame, TurnRecord, WorkflowDefinition,
+    WorkspaceRecord,
+};
+
+/// Live projection of federated hosts and bots.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DirectoryProjection {
+    pub hosts: BTreeMap<HostId, HostDescriptor>,
+    pub bots: BTreeMap<BotId, BotDescriptor>,
+}
+
+impl DirectoryProjection {
+    pub fn apply_snapshot(&mut self, hosts: Vec<HostDescriptor>, bots: Vec<BotDescriptor>) {
+        self.hosts = hosts.into_iter().map(|h| (h.host_id, h)).collect();
+        self.bots = bots.into_iter().map(|b| (b.bot_id, b)).collect();
+    }
+
+    pub fn apply_event(&mut self, event: &SomadEvent) {
+        match event {
+            SomadEvent::HostUpdated { host } => {
+                self.hosts.insert(host.host_id, host.clone());
+            }
+            SomadEvent::BotUpdated { bot } => {
+                self.bots.insert(bot.bot_id, bot.clone());
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Live projection of a workspace and its projects.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkspaceProjection {
+    pub workspace: Option<WorkspaceRecord>,
+    pub projects: BTreeMap<ProjectId, ProjectRecord>,
+}
+
+impl WorkspaceProjection {
+    pub fn apply_snapshot(&mut self, workspace: WorkspaceRecord, projects: Vec<ProjectRecord>) {
+        self.workspace = Some(workspace);
+        self.projects = projects.into_iter().map(|p| (p.project_id, p)).collect();
+    }
+}
+
+/// Live projection of a project board, workflow, and issues.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProjectProjection {
+    pub project: Option<ProjectRecord>,
+    pub workflow: Option<WorkflowDefinition>,
+    pub issues: BTreeMap<IssueId, IssueRecord>,
+}
+
+impl ProjectProjection {
+    pub fn apply_snapshot(
+        &mut self,
+        project: ProjectRecord,
+        workflow: WorkflowDefinition,
+        issues: Vec<IssueRecord>,
+    ) {
+        self.project = Some(project);
+        self.workflow = Some(workflow);
+        self.issues = issues.into_iter().map(|i| (i.issue_id, i)).collect();
+    }
+
+    pub fn apply_event(&mut self, event: &SomadEvent) {
+        if let SomadEvent::IssueUpdated { issue } = event {
+            self.issues.insert(issue.issue_id, issue.clone());
+        }
+    }
+}
+
+/// Live projection of a single issue, its threaded comments, and task runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IssueProjection {
+    pub issue: Option<IssueRecord>,
+    pub comments: Vec<IssueComment>,
+    pub runs: BTreeMap<RunId, TaskRunRecord>,
+}
+
+impl IssueProjection {
+    pub fn apply_snapshot(
+        &mut self,
+        issue: IssueRecord,
+        comments: Vec<IssueComment>,
+        runs: Vec<TaskRunRecord>,
+    ) {
+        self.issue = Some(issue);
+        self.comments = comments;
+        self.runs = runs.into_iter().map(|r| (r.run_id, r)).collect();
+    }
+
+    pub fn apply_event(&mut self, event: &SomadEvent) {
+        match event {
+            SomadEvent::IssueUpdated { issue } => {
+                self.issue = Some(issue.clone());
+            }
+            SomadEvent::CommentAdded { comment } => {
+                if !self
+                    .comments
+                    .iter()
+                    .any(|c| c.comment_id == comment.comment_id)
+                {
+                    self.comments.push(comment.clone());
+                }
+            }
+            SomadEvent::RunUpdated { run } => {
+                self.runs.insert(run.run_id, run.clone());
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Live projection of a dense-sequenced task run log (`run_seq: 1..`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunLogProjection {
+    pub run: Option<TaskRunRecord>,
+    pub lines: BTreeMap<u64, RunLogLine>,
+    pub evicted_through: u64,
+    tracker: DenseRunLogTracker,
+}
+
+impl RunLogProjection {
+    pub fn apply_snapshot(
+        &mut self,
+        run: TaskRunRecord,
+        lines: Vec<RunLogLine>,
+        evicted_through: u64,
+    ) {
+        self.run = Some(run);
+        self.evicted_through = evicted_through;
+        self.tracker = DenseRunLogTracker::new();
+        self.tracker.evict_through(evicted_through);
+        self.lines.clear();
+        for line in lines {
+            if matches!(
+                self.tracker.observe(line.run_seq),
+                RunLogStep::Apply | RunLogStep::Gap { .. }
+            ) {
+                self.lines.insert(line.run_seq, line);
+            }
+        }
+    }
+
+    /// Applies a `RunUpdated` or `RunLogAppended` event, returning any newly detected gap.
+    pub fn apply_event(&mut self, event: &SomadEvent) -> Option<(u64, u64)> {
+        match event {
+            SomadEvent::RunUpdated { run } => {
+                self.run = Some(run.clone());
+                None
+            }
+            SomadEvent::RunLogAppended { line } => match self.tracker.observe(line.run_seq) {
+                RunLogStep::Apply => {
+                    self.lines.insert(line.run_seq, line.clone());
+                    None
+                }
+                RunLogStep::Gap { start, end } => {
+                    self.lines.insert(line.run_seq, line.clone());
+                    Some((start, end))
+                }
+                RunLogStep::Duplicate => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Currently missing contiguous `run_seq` ranges `(start..=end)`.
+    pub fn missing_ranges(&self) -> &[(u64, u64)] {
+        self.tracker.missing_ranges()
+    }
+
+    /// Total count of unavailable log lines across all known gaps.
+    pub fn unavailable_count(&self) -> u64 {
+        self.tracker.unavailable_count()
+    }
+}
+
+/// Live projection of the issue-grouped inbox.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InboxProjection {
+    pub items: BTreeMap<IssueId, InboxItem>,
+}
+
+impl InboxProjection {
+    pub fn apply_snapshot(&mut self, items: Vec<InboxItem>) {
+        self.items = items.into_iter().map(|i| (i.issue_id, i)).collect();
+    }
+
+    pub fn apply_event(&mut self, event: &SomadEvent) {
+        if let SomadEvent::InboxUpdated { item } = event {
+            self.items.insert(item.issue_id, item.clone());
+        }
+    }
+}
+
+/// Live projection of single-flight approvals.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ApprovalsProjection {
+    pub approvals: BTreeMap<ApprovalId, ApprovalRecord>,
+}
+
+impl ApprovalsProjection {
+    pub fn apply_snapshot(&mut self, approvals: Vec<ApprovalRecord>) {
+        self.approvals = approvals.into_iter().map(|a| (a.approval_id, a)).collect();
+    }
+
+    pub fn apply_event(&mut self, event: &SomadEvent) {
+        if let SomadEvent::ApprovalUpdated { approval } = event {
+            self.approvals
+                .insert(approval.approval_id, approval.clone());
+        }
+    }
+}
+
+/// Live projection of a chat session/thread with durable turns and ephemeral streaming deltas.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ThreadProjection {
+    pub session: Option<SessionRecord>,
+    pub turns: Vec<TurnRecord>,
+    /// In-flight ephemeral streaming buffers keyed by `(turn_id, item_id)`.
+    pub streaming_buffers: BTreeMap<(TurnId, ItemId), String>,
+}
+
+impl ThreadProjection {
+    pub fn apply_snapshot(&mut self, session: SessionRecord, turns: Vec<TurnRecord>) {
+        self.session = Some(session);
+        self.turns = turns;
+        self.streaming_buffers.clear();
+    }
+
+    #[allow(clippy::missing_panics_doc)]
+    pub fn apply_event(&mut self, sequence: Sequence, event: &SomadEvent) {
+        if let SomadEvent::TurnCommitted {
+            thread_id,
+            turn_id,
+            item_id,
+            origin,
+            text,
+        } = event
+        {
+            self.streaming_buffers.remove(&(*turn_id, *item_id));
+            if !self
+                .turns
+                .iter()
+                .any(|t| t.turn_id == *turn_id && t.item_id == *item_id)
+            {
+                self.turns.push(TurnRecord {
+                    turn_id: *turn_id,
+                    thread_id: *thread_id,
+                    item_id: *item_id,
+                    origin: origin.clone(),
+                    text: text.clone(),
+                    sequence,
+                    created_at: Timestamp::parse("1970-01-01T00:00:00Z")
+                        .expect("epoch timestamp is valid"),
+                });
+            }
+            if let Some(session) = &mut self.session
+                && sequence > session.latest_sequence
+            {
+                session.latest_sequence = sequence;
+            }
+        }
+    }
+
+    /// Appends an ephemeral credit-gated `TurnDeltaFrame` into the live buffer.
+    pub fn apply_turn_delta(&mut self, delta: &TurnDeltaFrame) {
+        self.streaming_buffers
+            .entry((delta.turn_id, delta.item_id))
+            .or_default()
+            .push_str(&delta.text_delta);
+    }
+}
+
+/// Live projection of workspace squads and autopilots.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AutomationProjection {
+    pub squads: BTreeMap<SquadId, SquadRecord>,
+    pub autopilots: BTreeMap<AutopilotId, AutopilotRecord>,
+}
+
+impl AutomationProjection {
+    pub fn apply_snapshot(&mut self, squads: Vec<SquadRecord>, autopilots: Vec<AutopilotRecord>) {
+        self.squads = squads.into_iter().map(|s| (s.squad_id, s)).collect();
+        self.autopilots = autopilots
+            .into_iter()
+            .map(|a| (a.autopilot_id, a))
+            .collect();
+    }
+
+    pub fn apply_event(&mut self, event: &SomadEvent) {
+        match event {
+            SomadEvent::SquadUpdated { squad } => {
+                self.squads.insert(squad.squad_id, squad.clone());
+            }
+            SomadEvent::AutopilotUpdated { autopilot } => {
+                self.autopilots
+                    .insert(autopilot.autopilot_id, autopilot.clone());
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Live projection of federated peer handoffs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PeerHandoffsProjection {
+    pub handoffs: BTreeMap<ItemId, PeerHandoffRecord>,
+}
+
+impl PeerHandoffsProjection {
+    pub fn apply_snapshot(&mut self, handoffs: Vec<PeerHandoffRecord>) {
+        self.handoffs = handoffs.into_iter().map(|h| (h.handoff_id, h)).collect();
+    }
+
+    pub fn apply_event(&mut self, event: &SomadEvent) {
+        if let SomadEvent::PeerHandoffUpdated { handoff } = event {
+            self.handoffs.insert(handoff.handoff_id, handoff.clone());
+        }
+    }
+}
+
+/// Tagged state projection covering every `SomadSubscriptionTarget`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectionState {
+    Empty,
+    Directory(DirectoryProjection),
+    Workspace(WorkspaceProjection),
+    Project(ProjectProjection),
+    Issue(IssueProjection),
+    RunLog(RunLogProjection),
+    Inbox(InboxProjection),
+    Approvals(ApprovalsProjection),
+    Thread(ThreadProjection),
+    Automation(AutomationProjection),
+    PeerHandoffs(PeerHandoffsProjection),
+}
+
+impl ProjectionState {
+    pub fn apply_snapshot(&mut self, snapshot: SomadSnapshot) {
+        match snapshot {
+            SomadSnapshot::Directory { hosts, bots } => {
+                let mut proj = DirectoryProjection::default();
+                proj.apply_snapshot(hosts, bots);
+                *self = Self::Directory(proj);
+            }
+            SomadSnapshot::Workspace {
+                workspace,
+                projects,
+            } => {
+                let mut proj = WorkspaceProjection::default();
+                proj.apply_snapshot(workspace, projects);
+                *self = Self::Workspace(proj);
+            }
+            SomadSnapshot::Project {
+                project,
+                workflow,
+                issues,
+            } => {
+                let mut proj = ProjectProjection::default();
+                proj.apply_snapshot(project, workflow, issues);
+                *self = Self::Project(proj);
+            }
+            SomadSnapshot::Issue {
+                issue,
+                comments,
+                runs,
+            } => {
+                let mut proj = IssueProjection::default();
+                proj.apply_snapshot(issue, comments, runs);
+                *self = Self::Issue(proj);
+            }
+            SomadSnapshot::RunLog {
+                run,
+                lines,
+                evicted_through,
+            } => {
+                let mut proj = RunLogProjection::default();
+                proj.apply_snapshot(run, lines, evicted_through);
+                *self = Self::RunLog(proj);
+            }
+            SomadSnapshot::Inbox { items } => {
+                let mut proj = InboxProjection::default();
+                proj.apply_snapshot(items);
+                *self = Self::Inbox(proj);
+            }
+            SomadSnapshot::Approvals { approvals } => {
+                let mut proj = ApprovalsProjection::default();
+                proj.apply_snapshot(approvals);
+                *self = Self::Approvals(proj);
+            }
+            SomadSnapshot::Thread { session, turns } => {
+                let mut proj = ThreadProjection::default();
+                proj.apply_snapshot(session, turns);
+                *self = Self::Thread(proj);
+            }
+            SomadSnapshot::Automation { squads, autopilots } => {
+                let mut proj = AutomationProjection::default();
+                proj.apply_snapshot(squads, autopilots);
+                *self = Self::Automation(proj);
+            }
+            SomadSnapshot::PeerHandoffs { handoffs } => {
+                let mut proj = PeerHandoffsProjection::default();
+                proj.apply_snapshot(handoffs);
+                *self = Self::PeerHandoffs(proj);
+            }
+        }
+    }
+
+    #[allow(clippy::missing_panics_doc)]
+    pub fn apply_event(&mut self, sequence: Sequence, event: &SomadEvent) {
+        match self {
+            Self::Directory(proj) => proj.apply_event(event),
+            Self::Project(proj) => proj.apply_event(event),
+            Self::Issue(proj) => proj.apply_event(event),
+            Self::RunLog(proj) => {
+                let _ = proj.apply_event(event);
+            }
+            Self::Inbox(proj) => proj.apply_event(event),
+            Self::Approvals(proj) => proj.apply_event(event),
+            Self::Thread(proj) => proj.apply_event(sequence, event),
+            Self::Automation(proj) => proj.apply_event(event),
+            Self::PeerHandoffs(proj) => proj.apply_event(event),
+            Self::Empty | Self::Workspace(_) => {}
+        }
+    }
+
+    pub fn apply_turn_delta(&mut self, delta: &TurnDeltaFrame) {
+        if let Self::Thread(proj) = self {
+            proj.apply_turn_delta(delta);
+        }
+    }
+}
+
+/// Outcome of applying a live event envelope to a [`SubscriptionProjection`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectionStep {
+    /// Snapshot or event was applied and state updated.
+    Applied,
+    /// Duplicate or already-applied sequence was ignored.
+    Duplicate,
+    /// Sparse sequence continuity broke; caller must resubscribe from a snapshot.
+    GapResyncNeeded,
+}
+
+/// Combines `synapse::replay::SubscriptionStreamState` with a typed [`ProjectionState`].
+#[derive(Debug, Clone)]
+pub struct SubscriptionProjection {
+    stream: SubscriptionStreamState,
+    state: ProjectionState,
+}
+
+impl Default for SubscriptionProjection {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SubscriptionProjection {
+    pub fn new() -> Self {
+        Self::with_cursor(None)
+    }
+
+    pub fn with_cursor(initial_cursor: Option<Sequence>) -> Self {
+        Self {
+            stream: SubscriptionStreamState::new(initial_cursor),
+            state: ProjectionState::Empty,
+        }
+    }
+
+    /// Current typed projection state.
+    pub fn state(&self) -> &ProjectionState {
+        &self.state
+    }
+
+    /// Last durably applied sequence cursor, if any.
+    pub fn last_applied(&self) -> Option<Sequence> {
+        self.stream.last_applied()
+    }
+
+    /// Clears all cached projection state and stream cursor.
+    pub fn reset(&mut self) {
+        self.stream = SubscriptionStreamState::new(None);
+        self.state = ProjectionState::Empty;
+    }
+
+    /// Records the `subscribed` acknowledgment (tolerating frames before or after ack).
+    pub fn on_subscribed(&mut self, resumed: bool) {
+        self.stream.on_subscribed(resumed);
+    }
+
+    /// Applies an authoritative snapshot and advances the replay cursor.
+    pub fn on_snapshot(&mut self, at_sequence: Option<Sequence>, snapshot: SomadSnapshot) {
+        self.stream.on_snapshot(at_sequence);
+        self.state.apply_snapshot(snapshot);
+    }
+
+    /// Applies a sparse durable event, suppressing duplicates and flagging gaps.
+    ///
+    /// Returns [`ProjectionStep::GapResyncNeeded`] if no baseline snapshot or
+    /// projection state exists yet, preventing the cursor from advancing past
+    /// an event that cannot be projected.
+    pub fn on_event(
+        &mut self,
+        previous: Option<Sequence>,
+        sequence: Sequence,
+        event: &SomadEvent,
+    ) -> ProjectionStep {
+        if matches!(self.state, ProjectionState::Empty) {
+            return ProjectionStep::GapResyncNeeded;
+        }
+        match self.stream.on_event(previous, sequence) {
+            StreamStep::Apply => {
+                self.state.apply_event(sequence, event);
+                ProjectionStep::Applied
+            }
+            StreamStep::Duplicate => ProjectionStep::Duplicate,
+            StreamStep::GapResyncNeeded => ProjectionStep::GapResyncNeeded,
+        }
+    }
+
+    /// Appends an ephemeral credit-gated turn delta (does not advance sequence cursor).
+    pub fn on_turn_delta(&mut self, delta: &TurnDeltaFrame) {
+        self.state.apply_turn_delta(delta);
+    }
+}

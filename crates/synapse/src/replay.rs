@@ -119,13 +119,19 @@ pub fn evaluate_server_resume(
             reason: ResyncReason::LogRotated,
         };
     }
-    if let Some(min_seq) = min_retained_seq
-        && cursor.0.saturating_add(1) < min_seq.0
-    {
-        return ServerResumePlan::SnapshotAt {
-            snapshot_at: Some(hw),
-            reason: ResyncReason::Behind,
+    if cursor < hw {
+        let Some(min_seq) = min_retained_seq else {
+            return ServerResumePlan::SnapshotAt {
+                snapshot_at: Some(hw),
+                reason: ResyncReason::Behind,
+            };
         };
+        if cursor.0.saturating_add(1) < min_seq.0 {
+            return ServerResumePlan::SnapshotAt {
+                snapshot_at: Some(hw),
+                reason: ResyncReason::Behind,
+            };
+        }
     }
     ServerResumePlan::ReplayAfter(cursor)
 }

@@ -695,6 +695,7 @@ dependencies = [
  "aws-lc-rs",
  "log",
  "once_cell",
+ "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
@@ -884,6 +885,18 @@ dependencies = [
 [[package]]
 name = "soma-client"
 version = "0.1.0"
+dependencies = [
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2",
+ "synapse",
+ "tokio",
+ "tokio-rustls",
+ "uuid",
+]
 
 [[package]]
 name = "soma-desktop"
