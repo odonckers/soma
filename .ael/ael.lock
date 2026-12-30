@@ -167,7 +167,7 @@
     "invariant.per_bot_provider_override_isolation": {
       "verifier_files": {
         "crates/somad/tests/provider_overrides.rs": {
-          "content_hash": "6775119ef208061e172d699e38444ab3ffa713313f2bdae856e71b048972ef74"
+          "content_hash": "9bd22f8f70af20a5c11e6fab809278937a01f404d96fdddc7eca4c2b436c546d"
         }
       },
       "verifier_symbols": {

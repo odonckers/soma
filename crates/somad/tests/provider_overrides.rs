@@ -1302,3 +1302,178 @@ locator = "{repo_dir}"
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn tool_activity_redacts_provider_env_secrets_in_run_log_and_wal() {
+    let dir = short_temp_dir("s28-tool-redact");
+    let repo_dir = dir.join("repo");
+    init_git_repo(&repo_dir);
+
+    let secret_tok = "vex-tool-secret-445566";
+    let acp_shim = dir.join("acp-tool-opencode");
+    write_executable(
+        &acp_shim,
+        &format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"acp-s1"}}}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"tool_call","toolCallId":"tc-1","title":"run {secret_tok}","kind":"execute","status":"completed"}}}}}}'
+      printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}'
+      exit 0
+      ;;
+  esac
+done
+"#
+        ),
+    );
+
+    let jsonl_shim = dir.join("jsonl-tool-claude");
+    write_executable(
+        &jsonl_shim,
+        &format!(
+            "#!/bin/sh\ncat >/dev/null\nprintf '{{\"type\":\"tool_call_update\",\"toolCallId\":\"tc-2\",\"kind\":\"execute\",\"title\":\"exec\",\"status\":\"failed {secret_tok}\"}}\\n'\nprintf '{{\"type\":\"error\",\"is_error\":true,\"message\":\"plain failure\"}}\\n'\n"
+        ),
+    );
+
+    let host_id = Uuid::now_v7();
+    let ws_id = Uuid::now_v7();
+    let proj_id = Uuid::now_v7();
+    let acp_bot_id = Uuid::now_v7();
+    let jsonl_bot_id = Uuid::now_v7();
+
+    let toml_text = format!(
+        r#"
+schema_version = 1
+mode = "personal"
+
+[host]
+id = "{host_id}"
+name = "soma-tool"
+key_file = "keys/host.key"
+listen_unix = "run/somad.sock"
+
+[worktrees]
+root_dir = "worktrees"
+cleanup = "always"
+
+[bots.acp-bot]
+id = "{acp_bot_id}"
+contact = "public"
+tier_ceiling = "act"
+
+[bots.acp-bot.harness]
+kind = "opencode"
+transport = "acp"
+acp_bin = "{acp_shim}"
+env = {{ WORK_API_TOKEN = "{secret_tok}" }}
+
+[bots.jsonl-bot]
+id = "{jsonl_bot_id}"
+contact = "public"
+tier_ceiling = "act"
+
+[bots.jsonl-bot.harness]
+kind = "claude_code"
+bin = "{jsonl_shim}"
+env = {{ WORK_API_TOKEN = "{secret_tok}" }}
+
+[workspaces.ws]
+id = "{ws_id}"
+display_name = "WS"
+
+[projects.proj]
+id = "{proj_id}"
+workspace = "ws"
+key_prefix = "PRJ"
+name = "Proj"
+
+[[projects.proj.resources]]
+kind = "git_repo"
+label = "repo"
+locator = "{repo_dir}"
+"#,
+        acp_shim = acp_shim.display(),
+        jsonl_shim = jsonl_shim.display(),
+        repo_dir = repo_dir.display(),
+    );
+
+    let cfg_path = dir.join("somad.toml");
+    fs::write(&cfg_path, &toml_text).unwrap();
+    let raw = parse_config(&toml_text).expect("parse config");
+    let node = SomadNode::open_with_config_path(
+        raw,
+        &dir,
+        cfg_path,
+        dir.clone(),
+        None,
+        Duration::from_millis(10),
+    )
+    .expect("open node");
+    let ctx = owner_ctx(&node).await;
+
+    for (label, bot_id, expected_state) in [
+        ("acp-tool", acp_bot_id, RunState::Succeeded),
+        ("jsonl-tool", jsonl_bot_id, RunState::Failed),
+    ] {
+        let issue_id =
+            create_issue_for_project(&node, &ctx, ProjectId::from_uuid(proj_id), label).await;
+        let (resp, _) = dispatch(
+            &node,
+            &ctx,
+            SomadRequest::StartRun {
+                command_id: CommandId::new_v7(),
+                issue_id,
+                bot_id: BotId::from_uuid(bot_id),
+            },
+        )
+        .await
+        .expect("start run");
+        let run_id = match resp {
+            SomadResponse::Run { run } => run.run_id,
+            other => panic!("unexpected: {other:?}"),
+        };
+        let done = wait_for_run_terminal(&node, run_id).await;
+        assert_eq!(done.state, expected_state, "{label} state mismatch");
+
+        let tool_lines = {
+            let store = node.store.read().await;
+            store
+                .state()
+                .run_logs
+                .get(&run_id)
+                .map(|b| {
+                    b.lines
+                        .iter()
+                        .filter(|l| l.stream == "tool")
+                        .map(|l| l.text.clone())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+        assert!(!tool_lines.is_empty(), "{label} should emit tool log line");
+        let joined = tool_lines.join("\n");
+        assert!(
+            !joined.contains(secret_tok),
+            "{label} tool stream leaked secret: {joined}"
+        );
+        assert!(
+            joined.contains("[REDACTED]"),
+            "{label} tool stream missing redaction marker: {joined}"
+        );
+    }
+
+    let wal_text = fs::read_to_string(dir.join("events.wal.jsonl")).unwrap_or_default();
+    assert!(
+        !wal_text.contains(secret_tok),
+        "events.wal.jsonl leaked tool secret"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

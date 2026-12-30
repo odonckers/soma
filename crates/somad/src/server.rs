@@ -2868,12 +2868,15 @@ impl SomadNode {
         let node_for_events = Arc::clone(self);
         let daemon_name_for_log = policy.daemon_name.clone();
         let bot_slug_for_log = bot_slug.clone();
+        let profile_env_for_log = profile.env.clone();
         let log_task = tokio::spawn(async move {
             while let Some(ev) = ev_rx.recv().await {
                 let mut store = node_for_events.store.write().await;
                 match ev {
                     HarnessEvent::LogLine { stream, text } => {
-                        let _ = store.append_run_log(run_id, &stream, text);
+                        let redacted =
+                            crate::harness::redact_secrets_with_env(&text, &profile_env_for_log);
+                        let _ = store.append_run_log(run_id, &stream, redacted);
                     }
                     HarnessEvent::ToolActivity {
                         call_id,
@@ -2881,21 +2884,24 @@ impl SomadNode {
                         kind,
                         status,
                     } => {
-                        let _ = store.append_run_log(
-                            run_id,
-                            "tool",
-                            format!("{call_id} {kind} {name} [{status}]"),
-                        );
+                        let line = format!("{call_id} {kind} {name} [{status}]");
+                        let redacted =
+                            crate::harness::redact_secrets_with_env(&line, &profile_env_for_log);
+                        let _ = store.append_run_log(run_id, "tool", redacted);
                     }
                     HarnessEvent::Usage(usage) => {
                         if let Ok(json) = serde_json::to_string(&usage) {
-                            let _ = store.append_run_log(run_id, "usage", json.clone());
+                            let redacted = crate::harness::redact_secrets_with_env(
+                                &json,
+                                &profile_env_for_log,
+                            );
+                            let _ = store.append_run_log(run_id, "usage", redacted.clone());
                             let origin = EventStore::local_bot_origin(
                                 &daemon_name_for_log,
                                 &bot_slug_for_log,
                                 bot_id.as_uuid(),
                             );
-                            let _ = store.append_activity(origin, "harness.usage", json);
+                            let _ = store.append_activity(origin, "harness.usage", redacted);
                         }
                     }
                     HarnessEvent::SessionEstablished { .. } | HarnessEvent::TextDelta { .. } => {}
