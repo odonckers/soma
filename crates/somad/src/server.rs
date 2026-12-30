@@ -86,6 +86,7 @@ pub fn somad_offered_capabilities() -> BTreeSet<Capability> {
         Capability::PeerHandoffs,
         Capability::DevicePairing,
         Capability::ActivityQuery,
+        Capability::BotHarnessOverrides,
         Capability::EngramDocGateway,
     ]
     .into_iter()
@@ -116,9 +117,118 @@ pub fn build_engram_connector(
 type ActivePeerConnMap = BTreeMap<Uuid, Vec<(u64, tokio::sync::oneshot::Sender<()>)>>;
 type TurnDeltaBroadcast = (ThreadId, TurnId, ItemId, u32, String);
 
+/// Authorizes reading or mutating a bot's harness/provider override configuration.
+///
+/// Fails closed unless the caller is:
+/// 1. On `TransportTrust::LocalUnixOwner` with `ConnectionRole::Operator`, zero `scoped_bot`,
+///    and zero `delegators`.
+/// 2. An authenticated local `PrincipalKind::Human`.
+/// 3. Either the node owner (`owner.owner_id == ctx.principal_uuid` or member of `circle:owner`)
+///    or a direct holder of `BotCapTier::Approve` on `target_bot_slug`.
+pub fn authorize_bot_harness_admin(
+    policy: &CompiledPolicy,
+    owner: Option<&crate::config::OwnerRecord>,
+    ctx: &ConnectionContext,
+    target_bot_slug: &str,
+) -> Result<(), &'static str> {
+    if !can_perform_operator_action(
+        ctx.trust,
+        &ctx.role,
+        PrivilegedOperatorAction::BotHarnessConfig,
+    ) {
+        return Err("bot harness config requires LocalUnixOwner operator connection");
+    }
+    if ctx.scoped_bot.is_some() {
+        return Err("scoped bot connections may not access bot harness config");
+    }
+    if !ctx.delegators.is_empty() {
+        return Err("delegated connections may not access bot harness config");
+    }
+    if !policy.humans_by_id.contains_key(&ctx.principal_uuid) {
+        return Err("bot harness config requires an authenticated local human principal");
+    }
+    if owner.is_some_and(|o| o.owner_id == ctx.principal_uuid) {
+        return Ok(());
+    }
+    let actor = AuthPrincipal::local_human(policy.host_id, ctx.principal_uuid);
+    if policy
+        .circles
+        .get("owner")
+        .is_some_and(|members| members.contains(&actor))
+    {
+        return Ok(());
+    }
+    let has_direct_approve = policy.bot_grants.iter().any(|(subjects, targets, tier)| {
+        *tier >= crate::config::BotCapTier::Approve
+            && subjects.contains(&actor)
+            && targets.contains(target_bot_slug)
+    });
+    if has_direct_approve {
+        return Ok(());
+    }
+    Err("bot harness config requires node owner or direct approve grant on target bot")
+}
+
+fn harness_kind_wire(kind: crate::config::HarnessKindConfig) -> synapse::somad::HarnessKindWire {
+    use crate::config::HarnessKindConfig;
+    use synapse::somad::HarnessKindWire;
+    match kind {
+        HarnessKindConfig::Deterministic => HarnessKindWire::Deterministic,
+        HarnessKindConfig::Antigravity => HarnessKindWire::Antigravity,
+        HarnessKindConfig::Codex => HarnessKindWire::Codex,
+        HarnessKindConfig::ClaudeCode => HarnessKindWire::ClaudeCode,
+        HarnessKindConfig::Opencode => HarnessKindWire::Opencode,
+        HarnessKindConfig::MistralVibe => HarnessKindWire::MistralVibe,
+    }
+}
+
+fn build_bot_harness_config_view(
+    cfg: &SomadConfig,
+    bot_slug: &str,
+    bot_id: BotId,
+    policy_generation: u64,
+) -> Option<synapse::somad::BotHarnessConfigView> {
+    let bot = cfg.bots.get(bot_slug)?;
+    let slug = AgentSlug::parse(bot_slug).ok()?;
+    let harness_label = bot.harness.as_ref().map(|sel| match sel {
+        crate::config::BotHarnessSelection::Name(name) => name.clone(),
+        crate::config::BotHarnessSelection::Inline(_) => "inline".to_owned(),
+    });
+    let bot_override = bot
+        .provider
+        .as_ref()
+        .map(|ov| synapse::somad::ProviderOverrideSummary {
+            command: ov.command.clone(),
+            args: ov.args.clone(),
+            env_keys: ov.env.keys().cloned().collect(),
+        });
+    let eff = crate::config::resolve_bot_harness_profile(cfg, bot_slug);
+    let eff_cmd = eff
+        .command
+        .clone()
+        .or_else(|| eff.acp_bin.as_ref().map(|p| p.display().to_string()))
+        .or_else(|| eff.bin.as_ref().map(|p| p.display().to_string()));
+    let effective_provider = synapse::somad::ProviderOverrideSummary {
+        command: eff_cmd,
+        args: eff.args.clone(),
+        env_keys: eff.env.keys().cloned().collect(),
+    };
+    Some(synapse::somad::BotHarnessConfigView {
+        bot_id,
+        slug,
+        policy_generation,
+        profile: bot.profile.clone(),
+        harness: harness_label,
+        effective_kind: harness_kind_wire(eff.kind),
+        bot_override,
+        effective_provider,
+    })
+}
+
 /// Shared runtime state for a running `soma` (Soma Node) instance.
 pub struct SomadNode {
     pub state_dir: PathBuf,
+    pub config_path: PathBuf,
     pub instance_id: String,
     pub config: SomadConfig,
     /// Current live configuration kept in lockstep with `policy` under `policy_reload_lock`.
@@ -155,10 +265,31 @@ pub struct SomadNode {
 }
 
 impl SomadNode {
-    /// Initializes a `SomadNode` from validated config and persistent `<state_dir>`.
+    /// Initializes a `SomadNode` from validated config and persistent `<state_dir>`,
+    /// defaulting `config_path` to `config_base_dir.join("somad.toml")`.
     pub fn open(
         config: SomadConfig,
         config_base_dir: &Path,
+        state_dir: PathBuf,
+        engram_override: Option<Arc<dyn EngramConnector>>,
+        pairing_failure_delay: Duration,
+    ) -> Result<Arc<Self>, Box<dyn std::error::Error + Send + Sync>> {
+        Self::open_with_config_path(
+            config,
+            config_base_dir,
+            config_base_dir.join("somad.toml"),
+            state_dir,
+            engram_override,
+            pairing_failure_delay,
+        )
+    }
+
+    /// Initializes a `SomadNode` with an explicit `config_path` for atomic `0600` TOML
+    /// persistence on Synapse config mutations (`ADR-0009`).
+    pub fn open_with_config_path(
+        config: SomadConfig,
+        config_base_dir: &Path,
+        config_path: PathBuf,
         state_dir: PathBuf,
         engram_override: Option<Arc<dyn EngramConnector>>,
         pairing_failure_delay: Duration,
@@ -236,6 +367,7 @@ impl SomadNode {
         let live_config = RwLock::new(config.clone());
         Ok(Arc::new(Self {
             state_dir,
+            config_path,
             instance_id: Uuid::now_v7().to_string(),
             config,
             live_config,
@@ -528,7 +660,7 @@ impl SomadNode {
         self.run_authenticated_loop(stream, decoder, conn_ctx).await;
     }
 
-    async fn owner_principal_identity(&self) -> (String, Uuid) {
+    pub async fn owner_principal_identity(&self) -> (String, Uuid) {
         if let Some(owner) = &self.owner {
             return ("human:owner".to_owned(), owner.owner_id);
         }
@@ -1036,7 +1168,7 @@ impl SomadNode {
     }
 
     #[allow(clippy::too_many_lines)]
-    async fn handle_request(
+    pub async fn handle_request(
         self: &Arc<Self>,
         ctx: &ConnectionContext,
         id: RequestId,
@@ -2158,6 +2290,208 @@ impl SomadNode {
                     Vec::new(),
                 ))
             }
+            SomadRequest::GetBotHarnessConfig { bot_id } => {
+                let policy = self.policy.read().await.clone();
+                let Some(bot_slug) = policy.bots_by_id.get(&bot_id.as_uuid()).cloned() else {
+                    return Err(map_err(ErrorCode::NotFound, "bot not found"));
+                };
+                if let Err(reason) =
+                    authorize_bot_harness_admin(&policy, self.owner.as_ref(), ctx, &bot_slug)
+                {
+                    if let Some(ref mut ledger) = *self.audit.lock().await {
+                        let _ = ledger.record(
+                            policy.policy_generation,
+                            ctx.principal_uuid,
+                            "bot_harness_config.read",
+                            &bot_slug,
+                            false,
+                            reason,
+                        );
+                    }
+                    return Err(map_err(ErrorCode::Forbidden, reason));
+                }
+                let live_cfg = self.live_config.read().await.clone();
+                let Some(view) = build_bot_harness_config_view(
+                    &live_cfg,
+                    &bot_slug,
+                    bot_id,
+                    policy.policy_generation,
+                ) else {
+                    return Err(map_err(ErrorCode::NotFound, "bot not found in live config"));
+                };
+                if let Some(ref mut ledger) = *self.audit.lock().await {
+                    let _ = ledger.record(
+                        policy.policy_generation,
+                        ctx.principal_uuid,
+                        "bot_harness_config.read",
+                        &bot_slug,
+                        true,
+                        "authorized",
+                    );
+                }
+                Ok((SomadResponse::BotHarnessConfig { config: view }, Vec::new()))
+            }
+            SomadRequest::SetBotHarnessConfig {
+                command_id,
+                bot_id,
+                expected_policy_generation,
+                ref profile,
+                clear_profile,
+                ref harness,
+                clear_harness,
+                ref provider,
+            } => {
+                let policy_snapshot = self.policy.read().await.clone();
+                let Some(bot_slug) = policy_snapshot.bots_by_id.get(&bot_id.as_uuid()).cloned()
+                else {
+                    return Err(map_err(ErrorCode::NotFound, "bot not found"));
+                };
+                if let Err(reason) = authorize_bot_harness_admin(
+                    &policy_snapshot,
+                    self.owner.as_ref(),
+                    ctx,
+                    &bot_slug,
+                ) {
+                    if let Some(ref mut ledger) = *self.audit.lock().await {
+                        let _ = ledger.record(
+                            policy_snapshot.policy_generation,
+                            ctx.principal_uuid,
+                            "bot_harness_config.write",
+                            &bot_slug,
+                            false,
+                            reason,
+                        );
+                    }
+                    return Err(map_err(ErrorCode::Forbidden, reason));
+                }
+                if (clear_profile && profile.is_some()) || (clear_harness && harness.is_some()) {
+                    return Err(map_err(
+                        ErrorCode::Malformed,
+                        "contradictory clear_* flag and value in SetBotHarnessConfig",
+                    ));
+                }
+
+                let full_digest =
+                    crate::fs_util::sha256_hex(&serde_json::to_vec(&req).unwrap_or_default());
+                let _reload_guard = self.policy_reload_lock.lock().await;
+                if let Some(cached) = self
+                    .store
+                    .read()
+                    .await
+                    .check_command(ctx.principal_uuid, command_id, &full_digest)
+                    .map_err(|c| map_err(c, "command id check failed"))?
+                {
+                    return Ok((cached, Vec::new()));
+                }
+
+                let current_gen = self.policy.read().await.policy_generation;
+                if let Some(expected) = expected_policy_generation
+                    && expected != current_gen
+                {
+                    return Err(map_err(
+                        ErrorCode::RevisionConflict,
+                        &format!("expected policy_generation {expected}, current is {current_gen}"),
+                    ));
+                }
+
+                let mut candidate = self.live_config.read().await.clone();
+                let Some(bot_cfg) = candidate.bots.get_mut(&bot_slug) else {
+                    return Err(map_err(ErrorCode::NotFound, "bot not found in live config"));
+                };
+                if clear_profile {
+                    bot_cfg.profile = None;
+                } else if let Some(prof_name) = profile {
+                    bot_cfg.profile = Some(prof_name.clone());
+                }
+                if clear_harness {
+                    bot_cfg.harness = None;
+                } else if let Some(harness_name) = harness {
+                    bot_cfg.harness = Some(crate::config::BotHarnessSelection::Name(
+                        harness_name.clone(),
+                    ));
+                }
+                bot_cfg.provider =
+                    provider
+                        .as_ref()
+                        .map(|p| crate::config::ProviderOverrideConfig {
+                            command: p.command.clone(),
+                            args: p.args.clone(),
+                            env: p.env.clone(),
+                        });
+
+                let rendered = crate::config::serialize_config_toml(&candidate)
+                    .map_err(|e| map_err(ErrorCode::Malformed, &e.to_string()))?;
+                let parsed = crate::config::parse_config(&rendered)
+                    .map_err(|e| map_err(ErrorCode::Malformed, &e.to_string()))?;
+                let _validated = crate::config::validate_and_expand(&parsed, self.owner.as_ref())
+                    .map_err(|e| map_err(ErrorCode::Malformed, &e.to_string()))?;
+                // Compile before bumping epoch or touching disk.
+                let _check_policy =
+                    CompiledPolicy::compile(&parsed, self.owner.as_ref(), current_gen)
+                        .map_err(|e| map_err(ErrorCode::Malformed, &e.to_string()))?;
+
+                let new_gen = {
+                    let mut guard = self.epoch_store.lock().await;
+                    guard.bump().map_err(|e| {
+                        map_err(ErrorCode::Internal, &format!("epoch bump failed: {e}"))
+                    })?
+                };
+                let new_policy = Arc::new(
+                    CompiledPolicy::compile(&parsed, self.owner.as_ref(), new_gen)
+                        .map_err(|e| map_err(ErrorCode::Internal, &e.to_string()))?,
+                );
+                if let Some(parent) = self
+                    .config_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                {
+                    ensure_private_dir(parent)
+                        .map_err(|e| map_err(ErrorCode::Internal, &e.to_string()))?;
+                }
+                crate::fs_util::write_private_atomic(&self.config_path, rendered.as_bytes())
+                    .map_err(|e| {
+                        map_err(ErrorCode::Internal, &format!("config write failed: {e}"))
+                    })?;
+
+                *self.live_config.write().await = parsed.clone();
+                *self.policy.write().await = new_policy.clone();
+
+                let view = build_bot_harness_config_view(&parsed, &bot_slug, bot_id, new_gen)
+                    .ok_or_else(|| map_err(ErrorCode::Internal, "missing updated bot config"))?;
+                let resp = SomadResponse::BotHarnessConfig {
+                    config: view.clone(),
+                };
+                let mut store = self.store.write().await;
+                let origin = EventStore::local_human_origin(
+                    &new_policy.daemon_name,
+                    &ctx.principal_id,
+                    ctx.principal_uuid,
+                );
+                let summary = format!(
+                    "bot={bot_slug} kind={:?} cmd={:?} env_keys={:?} gen={new_gen}",
+                    view.effective_kind,
+                    view.effective_provider.command,
+                    view.effective_provider.env_keys
+                );
+                let _ = store.append_activity(origin, "bot.harness_config.updated", summary);
+                let _ =
+                    store.record_command(ctx.principal_uuid, command_id, full_digest, resp.clone());
+                for evt in store.drain_broadcasts() {
+                    let _ = self.events_tx.send(evt);
+                }
+                drop(store);
+                if let Some(ref mut ledger) = *self.audit.lock().await {
+                    let _ = ledger.record(
+                        new_gen,
+                        ctx.principal_uuid,
+                        "bot_harness_config.write",
+                        &bot_slug,
+                        true,
+                        "updated",
+                    );
+                }
+                Ok((resp, Vec::new()))
+            }
             SomadRequest::EngramDocGateway(gw_req) => {
                 let req_workspace_id = match &gw_req {
                     synapse::somad::EngramDocGatewayRequest::ListMounts => None,
@@ -2493,6 +2827,7 @@ impl SomadNode {
 
         // 3. Dispatch uniform harness adapter.
         let adapter = adapter_for_profile(&profile);
+        let provider_fp = crate::harness::compute_provider_fingerprint(adapter.kind(), &profile);
         let resume_session_id = existing_binding
             .as_ref()
             .filter(|b| {
@@ -2501,6 +2836,7 @@ impl SomadNode {
                     &ws.cwd,
                     &viewer_strs,
                     policy.policy_generation,
+                    &provider_fp,
                 )
             })
             .map(|b| b.external_session_id.clone());
@@ -2610,7 +2946,10 @@ impl SomadNode {
                 false,
                 String::new(),
                 None,
-                Some(err.to_string()),
+                Some(crate::harness::redact_secrets_with_env(
+                    &err.to_string(),
+                    &profile.env,
+                )),
             ),
         };
 
@@ -2621,7 +2960,10 @@ impl SomadNode {
             if let Some(d) = diag
                 && final_state == synapse::somad::RunState::Failed
             {
-                let _ = store.append_run_log(run_id, "stderr", d);
+                let _ = store.append_run_log(run_id, "stderr", d.clone());
+                let origin =
+                    EventStore::local_bot_origin(&policy.daemon_name, &bot_slug, bot_id.as_uuid());
+                let _ = store.append_activity(origin, "harness.run.failed", d);
             }
             if report.path.exists() || report.removed {
                 let _ = store.append_run_log(
@@ -2649,6 +2991,7 @@ impl SomadNode {
                         cwd: report.path,
                         audience_principals: viewer_strs,
                         policy_generation: policy.policy_generation,
+                        provider_fingerprint: provider_fp,
                     },
                 );
             }
@@ -2793,6 +3136,7 @@ impl SomadNode {
         };
 
         let adapter = adapter_for_profile(&profile);
+        let provider_fp = crate::harness::compute_provider_fingerprint(adapter.kind(), &profile);
         let existing_binding = self
             .store
             .read()
@@ -2806,7 +3150,15 @@ impl SomadNode {
         let _ = ensure_private_dir(&cwd);
         let resume_session_id = existing_binding
             .as_ref()
-            .filter(|b| b.can_resume(adapter.kind(), &cwd, &viewer_strs, policy.policy_generation))
+            .filter(|b| {
+                b.can_resume(
+                    adapter.kind(),
+                    &cwd,
+                    &viewer_strs,
+                    policy.policy_generation,
+                    &provider_fp,
+                )
+            })
             .map(|b| b.external_session_id.clone());
 
         let turn_id = TurnId::new_v4();
@@ -2832,6 +3184,7 @@ impl SomadNode {
             permission_mode: effective_permission_mode(profile.permission_mode, eff_scope.tier),
             ask_before: bot.ask_before.iter().cloned().collect(),
         });
+        let profile_env_for_err = profile.env.clone();
         let req = HarnessTurnRequest {
             run_id: synapse::ids::RunId::new_v4(),
             issue_id: None,
@@ -2862,17 +3215,30 @@ impl SomadNode {
             .and_then(Result::ok)
             .unwrap_or(true);
 
-        let Ok(outcome) = result else {
-            if emitted_delta {
-                let mut failed = self.failed_turns.write().await;
-                if failed.len() > 1024 {
-                    failed.clear();
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                let diag =
+                    crate::harness::redact_secrets_with_env(&err.to_string(), &profile_env_for_err);
+                let origin =
+                    EventStore::local_bot_origin(&policy.daemon_name, &bot.slug, bot_id.as_uuid());
+                let mut store = self.store.write().await;
+                let _ = store.append_activity(origin, "harness.turn.failed", diag);
+                for evt in store.drain_broadcasts() {
+                    let _ = self.events_tx.send(evt);
                 }
-                failed.insert(turn_id);
-                drop(failed);
-                let _ = self.thread_resync_tx.send((thread_id, turn_id));
+                drop(store);
+                if emitted_delta {
+                    let mut failed = self.failed_turns.write().await;
+                    if failed.len() > 1024 {
+                        failed.clear();
+                    }
+                    failed.insert(turn_id);
+                    drop(failed);
+                    let _ = self.thread_resync_tx.send((thread_id, turn_id));
+                }
+                return;
             }
-            return;
         };
         if outcome.succeeded && !outcome.cancelled && !outcome.reply_text.is_empty() {
             let origin =
@@ -2897,6 +3263,7 @@ impl SomadNode {
                         cwd,
                         audience_principals: viewer_strs,
                         policy_generation: policy.policy_generation,
+                        provider_fingerprint: provider_fp,
                     },
                 );
             }
