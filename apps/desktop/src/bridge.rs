@@ -12,13 +12,15 @@ use std::time::Duration;
 use soma_client::{ClientError, ConnectionEvent, HostConnection, ProjectionState};
 use synapse::error::ErrorCode;
 use synapse::handshake::ServerHello;
-use synapse::ids::{ApprovalId, CommandId, DocId, IssueId, RunId, ThreadId, WorkspaceId};
+use synapse::ids::{
+    ApprovalId, CommandId, DocId, IssueId, ProjectId, RunId, ThreadId, WorkspaceId,
+};
 use synapse::replay::ResyncReason;
 use synapse::somad::{
     ApprovalDecision, ApprovalRecord, AutopilotRecord, BotDescriptor, GatewayDocSummary,
-    HostDescriptor, InboxItem, InboxMutation, IssueRecord, ProjectRecord, RunLogLine,
-    SessionRecord, SomadEvent, SomadSnapshot, SomadSubscriptionTarget, SquadRecord, TaskRunRecord,
-    WorkflowDefinition, WorkspaceRecord,
+    HostDescriptor, InboxItem, InboxMutation, IssuePriority, IssueRecord, ProjectRecord,
+    RunLogLine, SessionRecord, SomadEvent, SomadSnapshot, SomadSubscriptionTarget, SquadRecord,
+    TaskRunRecord, WorkflowDefinition, WorkspaceRecord,
 };
 use tokio::sync::mpsc as tokio_mpsc;
 
@@ -37,6 +39,13 @@ pub enum BridgeCommand {
         command_id: CommandId,
         thread_id: ThreadId,
         text: String,
+    },
+    CreateIssue {
+        command_id: CommandId,
+        project_id: ProjectId,
+        title: String,
+        description: String,
+        priority: IssuePriority,
     },
     TransitionIssue {
         command_id: CommandId,
@@ -502,6 +511,36 @@ async fn sync_and_stream(
                                     error: err.to_string(),
                                     unknown_outcome,
                                 });
+                            }
+                        }
+                    }
+                    BridgeCommand::CreateIssue {
+                        command_id,
+                        project_id,
+                        title,
+                        description,
+                        priority,
+                    } => {
+                        if stale_or_unsynced {
+                            let _ = tx.send(BridgeEvent::Error(
+                                "Reconnect sync in progress — issue creation blocked until synced."
+                                    .to_owned(),
+                            ));
+                            continue;
+                        }
+                        match conn
+                            .create_issue(command_id, project_id, title, description, priority, None, None)
+                            .await
+                        {
+                            Ok(issue) => {
+                                let _ = tx.send(BridgeEvent::LiveEvent(SomadEvent::IssueUpdated {
+                                    issue,
+                                }));
+                            }
+                            Err(err) => {
+                                let _ = tx.send(BridgeEvent::Error(format!(
+                                    "Create issue failed: {err}"
+                                )));
                             }
                         }
                     }

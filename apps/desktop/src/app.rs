@@ -91,6 +91,8 @@ impl SomaDesktopApp {
                 let _ = self.send_command(BridgeCommand::UnsubscribeRunLog { run_id });
             }
         }
+        self.state.move_picker = None;
+        self.state.move_picker_focus = 0;
         self.state.close_issue_detail();
     }
 
@@ -760,6 +762,9 @@ impl SomaDesktopApp {
         if key == "escape" {
             if self.state.show_quit_sheet {
                 self.state.show_quit_sheet = false;
+            } else if self.state.show_create_issue {
+                self.state.show_create_issue = false;
+                self.state.create_issue_title.clear();
             } else if self.state.show_command_palette {
                 self.state.show_command_palette = false;
             } else if self.state.show_help_overlay {
@@ -774,6 +779,89 @@ impl SomaDesktopApp {
                 self.state.log_search_focused = false;
             } else if self.state.inspector_issue_id.is_some() {
                 self.close_detail_and_unsubscribe();
+            }
+            cx.notify();
+            return;
+        }
+
+        if !mods.platform && !mods.control && self.state.show_create_issue {
+            if key == "backspace" {
+                self.state.create_issue_title.pop();
+                cx.notify();
+                return;
+            }
+            if key == "enter" && !event.is_held {
+                let title = self.state.create_issue_title.trim().to_owned();
+                let project_id = match self.state.destination {
+                    Destination::Project(pid) => Some(pid),
+                    _ => self.state.projects.first().map(|p| p.project_id),
+                };
+                if !self.state.synced {
+                    self.state.status_banner =
+                        Some("Reconnect sync in progress — wait before creating.".to_owned());
+                } else if let Some(pid) = project_id
+                    && !title.is_empty()
+                {
+                    let _ = self.send_command(BridgeCommand::CreateIssue {
+                        command_id: soma_client::new_command_id(),
+                        project_id: pid,
+                        title,
+                        description: String::new(),
+                        priority: synapse::somad::IssuePriority::Medium,
+                    });
+                    self.state.show_create_issue = false;
+                    self.state.create_issue_title.clear();
+                }
+                cx.notify();
+                return;
+            }
+            if let Some(ch) = event.keystroke.key_char.as_deref() {
+                self.state.create_issue_title.push_str(ch);
+                cx.notify();
+                return;
+            }
+            return;
+        }
+
+        if !mods.platform
+            && !mods.control
+            && !self.state.show_command_palette
+            && !self.state.show_help_overlay
+            && !self.state.show_quit_sheet
+            && self.state.approval_review.open_approval_id.is_none()
+            && let Some((issue_id, base_revision, from_status)) = self.state.move_picker.clone()
+        {
+            let allowed = self.state.allowed_transitions(issue_id);
+            let total_choices = allowed.len() + 1;
+            match key {
+                "tab" if mods.shift => {
+                    self.state.move_picker_focus =
+                        (self.state.move_picker_focus + total_choices - 1) % total_choices;
+                }
+                "tab" | "right" | "down" => {
+                    self.state.move_picker_focus =
+                        (self.state.move_picker_focus + 1) % total_choices;
+                }
+                "left" | "up" => {
+                    self.state.move_picker_focus =
+                        (self.state.move_picker_focus + total_choices - 1) % total_choices;
+                }
+                "enter" if !event.is_held => {
+                    let focus = self.state.move_picker_focus;
+                    self.state.move_picker = None;
+                    self.state.move_picker_focus = 0;
+                    if focus > 0
+                        && let Some((target, _, _)) = allowed.get(focus - 1)
+                    {
+                        let _ = self.send_command(BridgeCommand::PreviewTransition {
+                            issue_id,
+                            base_revision,
+                            from_status,
+                            to_status: target.clone(),
+                        });
+                    }
+                }
+                _ => {}
             }
             cx.notify();
             return;
@@ -825,17 +913,62 @@ impl SomaDesktopApp {
                     }
                     cx.notify();
                 }
+                "c" if !chat_visible && !event.is_held => {
+                    self.state.show_create_issue = true;
+                    self.state.create_issue_title.clear();
+                    cx.notify();
+                }
                 "m" if !chat_visible && !event.is_held => {
-                    let visible_issue_id = self.state.inspector_issue_id.or(
-                        if matches!(
-                            self.state.destination,
-                            Destination::Project(_) | Destination::Views | Destination::Inbox
-                        ) {
-                            self.state.selected_issue_id
-                        } else {
-                            None
-                        },
-                    );
+                    let visible_issue_id =
+                        self.state
+                            .inspector_issue_id
+                            .or(match self.state.destination {
+                                Destination::Inbox => {
+                                    let now_utc = now_rfc3339_utc();
+                                    let ids: Vec<IssueId> = self
+                                        .state
+                                        .inbox_items
+                                        .values()
+                                        .filter(|i| match self.state.inbox_tab {
+                                            InboxTab::Inbox => {
+                                                !i.archived && !is_snooze_active(i, &now_utc)
+                                            }
+                                            InboxTab::Snoozed => {
+                                                !i.archived && is_snooze_active(i, &now_utc)
+                                            }
+                                            InboxTab::Archived => i.archived,
+                                        })
+                                        .map(|i| i.issue_id)
+                                        .collect();
+                                    self.state
+                                        .inbox_selected_issue
+                                        .filter(|id| ids.contains(id))
+                                }
+                                Destination::Project(pid) => {
+                                    self.state.selected_issue_id.filter(|id| {
+                                        self.state.issues.get(id).is_some_and(|iss| {
+                                            iss.project_id == pid
+                                                && self
+                                                    .state
+                                                    .project_filter_priority
+                                                    .is_none_or(|pr| iss.priority == pr)
+                                        })
+                                    })
+                                }
+                                Destination::Views => self.state.selected_issue_id.filter(|id| {
+                                    self.state.issues.get(id).is_some_and(|iss| {
+                                        match self.state.builtin_view {
+                                            BuiltinView::Working => iss.status == "in_progress",
+                                            BuiltinView::MyIssues => iss
+                                                .properties
+                                                .get("assignee")
+                                                .is_some_and(|a| a == &self.state.account_id),
+                                            BuiltinView::AllIssues => true,
+                                        }
+                                    })
+                                }),
+                                _ => None,
+                            });
                     if let Some(issue_id) = visible_issue_id
                         && let Some(issue) = self.state.issues.get(&issue_id)
                     {
@@ -851,6 +984,7 @@ impl SomaDesktopApp {
                         } else {
                             self.state.move_picker =
                                 Some((issue_id, issue.revision, issue.status.clone()));
+                            self.state.move_picker_focus = 0;
                         }
                         cx.notify();
                     }
@@ -1261,41 +1395,123 @@ impl SomaDesktopApp {
             );
         }
 
+        if self.state.show_create_issue {
+            let title_text = if self.state.create_issue_title.is_empty() {
+                "Type issue title…".to_owned()
+            } else {
+                self.state.create_issue_title.clone()
+            };
+            container = container.child(
+                div()
+                    .p(px(SPACE_12))
+                    .rounded(px(CONTROL_RADIUS_PT))
+                    .bg(color(p.panel))
+                    .border_1()
+                    .border_color(color(p.focus_ring))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
+                            .text_color(color(p.text))
+                            .child(format!("New issue: {title_text}")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(SPACE_8))
+                            .child(
+                                toolbar_button("create-cancel", "Cancel (Esc)", p, scale).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.state.show_create_issue = false;
+                                        this.state.create_issue_title.clear();
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                toolbar_button("create-submit", "Create (Return)", p, scale)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let title = this.state.create_issue_title.trim().to_owned();
+                                        let project_id = match this.state.destination {
+                                            Destination::Project(pid) => Some(pid),
+                                            _ => this.state.projects.first().map(|p| p.project_id),
+                                        };
+                                        if this.state.synced
+                                            && let Some(pid) = project_id
+                                            && !title.is_empty()
+                                        {
+                                            let _ = this.send_command(BridgeCommand::CreateIssue {
+                                                command_id: soma_client::new_command_id(),
+                                                project_id: pid,
+                                                title,
+                                                description: String::new(),
+                                                priority: synapse::somad::IssuePriority::Medium,
+                                            });
+                                            this.state.show_create_issue = false;
+                                            this.state.create_issue_title.clear();
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
+        }
+
         if let Some((issue_id, base_revision, from_status)) = self.state.move_picker.clone() {
             let allowed = self.state.allowed_transitions(issue_id);
+            let focus = self.state.move_picker_focus;
             let title = self
                 .state
                 .issues
                 .get(&issue_id)
                 .map_or_else(|| "issue".to_owned(), |i| i.key.as_str().to_owned());
             let mut choices = div().flex().flex_wrap().gap(px(SPACE_8)).child(
-                toolbar_button("move-picker-cancel", "Cancel (Esc)", p, scale).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.state.move_picker = None;
-                        cx.notify();
-                    }),
-                ),
+                div()
+                    .rounded(px(CONTROL_RADIUS_PT))
+                    .border_1()
+                    .border_color(color(if focus == 0 { p.focus_ring } else { p.panel }))
+                    .child(
+                        toolbar_button("move-picker-cancel", "Cancel (Esc)", p, scale).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.state.move_picker = None;
+                                this.state.move_picker_focus = 0;
+                                cx.notify();
+                            }),
+                        ),
+                    ),
             );
-            for (target, _label, _starts_run) in allowed {
+            for (idx, (target, _label, _starts_run)) in allowed.into_iter().enumerate() {
                 let t_key = target.clone();
                 let from_key = from_status.clone();
+                let is_focused = focus == idx + 1;
                 choices = choices.child(
-                    toolbar_button(
-                        SharedString::from(format!("mp-{target}")),
-                        format!("→ {target}"),
-                        p,
-                        scale,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.move_picker = None;
-                        let _ = this.send_command(BridgeCommand::PreviewTransition {
-                            issue_id,
-                            base_revision,
-                            from_status: from_key.clone(),
-                            to_status: t_key.clone(),
-                        });
-                        cx.notify();
-                    })),
+                    div()
+                        .rounded(px(CONTROL_RADIUS_PT))
+                        .border_1()
+                        .border_color(color(if is_focused { p.focus_ring } else { p.panel }))
+                        .child(
+                            toolbar_button(
+                                SharedString::from(format!("mp-{target}")),
+                                format!("→ {target}"),
+                                p,
+                                scale,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.state.move_picker = None;
+                                    this.state.move_picker_focus = 0;
+                                    let _ = this.send_command(BridgeCommand::PreviewTransition {
+                                        issue_id,
+                                        base_revision,
+                                        from_status: from_key.clone(),
+                                        to_status: t_key.clone(),
+                                    });
+                                    cx.notify();
+                                },
+                            )),
+                        ),
                 );
             }
             container = container.child(
@@ -2447,7 +2663,9 @@ impl SomaDesktopApp {
             }
             let mut board = div().flex().flex_row().gap(px(SPACE_12));
             for col in cols {
+                let lane_status = col.clone();
                 let mut lane = div()
+                    .id(SharedString::from(format!("vlane-{col}")))
                     .w(px(280.0))
                     .p(px(SPACE_8))
                     .rounded(px(CONTROL_RADIUS_PT))
@@ -2455,9 +2673,33 @@ impl SomaDesktopApp {
                     .flex()
                     .flex_col()
                     .gap(px(SPACE_8))
+                    .on_drop(cx.listener(move |this, drag: &DragIssue, _, cx| {
+                        if drag.from_status != lane_status {
+                            if this.state.synced {
+                                let _ = this.send_command(BridgeCommand::PreviewTransition {
+                                    issue_id: drag.issue_id,
+                                    base_revision: drag.base_revision,
+                                    from_status: drag.from_status.clone(),
+                                    to_status: lane_status.clone(),
+                                });
+                            } else {
+                                this.state.status_banner = Some(
+                                    "Reconnect sync in progress — wait before moving issues."
+                                        .to_owned(),
+                                );
+                            }
+                            cx.notify();
+                        }
+                    }))
                     .child(section_label(&col, p, scale));
                 for issue in issues.iter().filter(|i| i.status == col) {
                     let issue_id = issue.issue_id;
+                    let drag_payload = DragIssue {
+                        issue_id,
+                        base_revision: issue.revision,
+                        from_status: issue.status.clone(),
+                        label: format!("{} {}", issue.key.as_str(), issue.title),
+                    };
                     lane = lane.child(
                         div()
                             .id(SharedString::from(format!("b-{}", issue.key.as_str())))
@@ -2467,6 +2709,7 @@ impl SomaDesktopApp {
                             .border_1()
                             .border_color(color(p.border))
                             .cursor_pointer()
+                            .on_drag(drag_payload, |drag, _, _, cx| cx.new(|_| drag.clone()))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.open_issue_and_subscribe(issue_id, false);
                                 cx.notify();
