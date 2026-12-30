@@ -131,6 +131,20 @@ impl SomaDesktopApp {
             self.state.status_banner = Some("Select a project before creating.".to_owned());
             return;
         };
+        if let Some(active_ws) = self.state.active_workspace_id
+            && self
+                .state
+                .projects
+                .iter()
+                .find(|p| p.project_id == project_id)
+                .is_some_and(|p| p.workspace_id != active_ws)
+        {
+            self.state.status_banner = Some(
+                "Create draft belongs to another workspace — switch back or select a project here."
+                    .to_owned(),
+            );
+            return;
+        }
         if title.is_empty() {
             return;
         }
@@ -1033,6 +1047,32 @@ impl SomaDesktopApp {
             && !self.state.show_quit_sheet
             && self.state.show_create_issue
         {
+            if key == "tab" || key == "right" || key == "down" || key == "left" || key == "up" {
+                let active_ws = self.state.active_workspace_id;
+                let matching: Vec<_> = self
+                    .state
+                    .projects
+                    .iter()
+                    .filter(|p| active_ws.is_none() || Some(p.workspace_id) == active_ws)
+                    .map(|p| p.project_id)
+                    .collect();
+                if !matching.is_empty() {
+                    let forward = (key == "tab" && !mods.shift) || key == "right" || key == "down";
+                    let cur = self
+                        .state
+                        .create_issue_project_id
+                        .and_then(|pid| matching.iter().position(|id| *id == pid));
+                    let next_idx = match (cur, forward) {
+                        (None, true) => 0,
+                        (None, false) => matching.len() - 1,
+                        (Some(i), true) => (i + 1) % matching.len(),
+                        (Some(i), false) => (i + matching.len() - 1) % matching.len(),
+                    };
+                    self.state.create_issue_project_id = Some(matching[next_idx]);
+                }
+                cx.notify();
+                return;
+            }
             if key == "backspace" {
                 self.state.create_issue_title.pop();
                 cx.notify();
@@ -1703,7 +1743,16 @@ impl SomaDesktopApp {
                                 ),
                         ),
                 );
-            if ws_projects.len() > 1 || self.state.create_issue_project_id.is_none() {
+            let cross_workspace = active_ws.is_some_and(|ws| {
+                self.state
+                    .create_issue_project_id
+                    .and_then(|pid| self.state.projects.iter().find(|pr| pr.project_id == pid))
+                    .is_some_and(|pr| pr.workspace_id != ws)
+            });
+            if ws_projects.len() > 1
+                || self.state.create_issue_project_id.is_none()
+                || cross_workspace
+            {
                 let mut chips = div().flex().gap(px(SPACE_4)).items_center();
                 for (pid, label) in ws_projects {
                     let selected = self.state.create_issue_project_id == Some(pid);

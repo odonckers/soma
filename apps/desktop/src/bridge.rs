@@ -394,10 +394,13 @@ async fn fetch_and_send_snapshot(
             let mut docs = Vec::new();
             let mut seen_docs = std::collections::HashSet::new();
             if workspaces.is_empty() {
-                docs = conn
-                    .gateway_list_docs(None, None, None, None)
-                    .await
-                    .unwrap_or_default();
+                if let Ok(list) = conn.gateway_list_docs(None, None, None, None).await {
+                    for doc in list {
+                        if seen_docs.insert(doc.doc_id) {
+                            docs.push(doc);
+                        }
+                    }
+                }
             } else {
                 for ws in &workspaces {
                     if let Ok(list) = conn
@@ -408,6 +411,18 @@ async fn fetch_and_send_snapshot(
                             if seen_docs.insert(doc.doc_id) {
                                 docs.push(doc);
                             }
+                        }
+                    }
+                }
+            }
+            for mount_id in &m {
+                if let Ok(list) = conn
+                    .gateway_list_docs(None, Some(*mount_id), None, None)
+                    .await
+                {
+                    for doc in list {
+                        if seen_docs.insert(doc.doc_id) {
+                            docs.push(doc);
                         }
                     }
                 }
@@ -868,10 +883,15 @@ async fn sync_and_stream(
                                     let mut docs = Vec::new();
                                     let mut seen_docs = std::collections::HashSet::new();
                                     if workspaces.is_empty() {
-                                        docs = conn
-                                            .gateway_list_docs(None, None, None, None)
-                                            .await
-                                            .unwrap_or_default();
+                                        if let Ok(list) =
+                                            conn.gateway_list_docs(None, None, None, None).await
+                                        {
+                                            for doc in list {
+                                                if seen_docs.insert(doc.doc_id) {
+                                                    docs.push(doc);
+                                                }
+                                            }
+                                        }
                                     } else {
                                         for ws in &workspaces {
                                             if let Ok(list) = conn
@@ -887,6 +907,18 @@ async fn sync_and_stream(
                                                     if seen_docs.insert(doc.doc_id) {
                                                         docs.push(doc);
                                                     }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    for mount_id in &m {
+                                        if let Ok(list) = conn
+                                            .gateway_list_docs(None, Some(*mount_id), None, None)
+                                            .await
+                                        {
+                                            for doc in list {
+                                                if seen_docs.insert(doc.doc_id) {
+                                                    docs.push(doc);
                                                 }
                                             }
                                         }
