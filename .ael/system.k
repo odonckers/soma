@@ -170,6 +170,8 @@ somad = ael.Component("somad") {
         ref.invariant("internal_bot_isolation"),
         ref.invariant("bilateral_peer_attenuation"),
         ref.invariant("atomic_revocation_fail_closed"),
+        ref.invariant("early_turn_priming_degradation"),
+        ref.invariant("worktree_and_harness_isolation"),
     ]
 }
 
@@ -350,6 +352,7 @@ external_harness = ael.Interface("external_harness") {
     statement = "Uniform trait/protocol seam connecting external agent harnesses (and deferred heme) into somad without exposing daemon internals."
     mechanism = "plugin"
     compatibility = "unstable (pre-1.0)"
+    preserves = [ref.invariant("worktree_and_harness_isolation")]
 }
 
 # ==============================================================================
@@ -464,6 +467,20 @@ per_audience_consolidation = ael.Invariant("per_audience_consolidation") {
     statement = "Dreaming partitions strictly by (vault_id, audience_hash) and propagates joined taint labels and derived_from references."
     category = "consistency"
     scope = [ref.component("engram")]
+}
+
+early_turn_priming_degradation = ael.Invariant("early_turn_priming_degradation") {
+    title = "Early-turn priming degradation without stale fallback"
+    statement = "Offline or timed-out engram priming degrades within a single monotonic deadline, logs a warning, never substitutes stale memories, and fails closed on security or protocol errors."
+    category = "safety"
+    scope = [ref.component("somad")]
+}
+
+worktree_and_harness_isolation = ael.Invariant("worktree_and_harness_isolation") {
+    title = "Worktree and harness execution isolation"
+    statement = "Parallel worktree runs never share a working tree, daemon state_dir paths are rejected as project repo locators, child environments are scrubbed, and process groups are terminated without unsafe code."
+    category = "security"
+    scope = [ref.component("somad"), ref.interface("external_harness")]
 }
 
 # ==============================================================================
@@ -704,4 +721,24 @@ impl.Bind(ref.component("ci_tooling")) {
     owns = [impl.glob("scripts/**", purpose = "CI boundary enforcement scripts")]
     code = [impl.symbol("check_metadata", file = "scripts/check_boundaries.py", purpose = "Cargo workspace dependency allowlist enforcement")]
     verified_by = [impl.file("scripts/test_check_boundaries.py", purpose = "Regression tests for allowed SDK edges, forbidden/aliased deps, build deps, and fail-closed unknown crates")]
+}
+
+impl.Bind(ref.interface("external_harness")) {
+    code = [impl.symbol("HarnessAdapter", file = "crates/somad/src/harness/mod.rs", purpose = "Uniform external harness trait implemented by TOML-selectable adapters")]
+    verified_by = [impl.file("crates/somad/tests/harness_worktree_priming.rs", purpose = "End-to-end tests for all 5 adapters, worktree isolation, and live engram priming")]
+}
+
+impl.Bind(ref.invariant("early_turn_priming_degradation")) {
+    verified_by = [
+        impl.symbol("prime_turn_context", file = "crates/somad/src/engram_bridge.rs"),
+        impl.file("crates/somad/tests/harness_worktree_priming.rs"),
+    ]
+}
+
+impl.Bind(ref.invariant("worktree_and_harness_isolation")) {
+    verified_by = [
+        impl.symbol("acquire_execution_workspace", file = "crates/somad/src/worktree.rs"),
+        impl.symbol("dispatch_harness_turn", file = "crates/somad/src/harness/mod.rs"),
+        impl.file("crates/somad/tests/harness_worktree_priming.rs"),
+    ]
 }

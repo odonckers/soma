@@ -89,6 +89,11 @@ pub enum StoredEvent {
         approval_id: ApprovalId,
         meta: ApprovalMeta,
     },
+    /// Records the durable `external_session_id` + audience binding for a `(scope, bot)` pair.
+    HarnessSessionBound {
+        key: String,
+        binding: crate::harness::HarnessSessionBinding,
+    },
     IssueHopRecorded {
         issue_id: IssueId,
         hops: u8,
@@ -171,6 +176,8 @@ pub struct StoreState {
     pub issue_ancestors: BTreeMap<String, Vec<Uuid>>,
     #[serde(default)]
     pub handoff_deliveries: BTreeMap<ItemId, Uuid>,
+    #[serde(default)]
+    pub harness_sessions: BTreeMap<String, crate::harness::HarnessSessionBinding>,
 }
 
 /// Formats a JSON-serializable map key for `(principal, command_id)`.
@@ -236,6 +243,7 @@ impl StoreState {
             issue_hops: BTreeMap::new(),
             issue_ancestors: BTreeMap::new(),
             handoff_deliveries: BTreeMap::new(),
+            harness_sessions: BTreeMap::new(),
         }
     }
 
@@ -282,6 +290,9 @@ impl StoreState {
                     .entry(comment.issue_id)
                     .or_default()
                     .push(comment);
+            }
+            StoredEvent::HarnessSessionBound { key, binding } => {
+                self.harness_sessions.insert(key, binding);
             }
             StoredEvent::RunUpdated(run) => {
                 self.runs.insert(run.run_id, run);
@@ -1832,6 +1843,21 @@ impl EventStore {
             .get(&run_id)
             .ok_or(ErrorCode::NotFound)?
             .clone();
+        // Enforce terminal RunState monotonicity so completion vs CancelRun races never overwrite.
+        if matches!(
+            run.state,
+            RunState::Succeeded | RunState::Failed | RunState::Cancelled
+        ) {
+            if let Some((principal, command_id, request_digest)) = command {
+                let _ = self.record_command(
+                    principal,
+                    command_id,
+                    request_digest,
+                    SomadResponse::Run { run: run.clone() },
+                );
+            }
+            return Ok(run);
+        }
         run.state = state;
         if matches!(
             state,
@@ -1879,6 +1905,29 @@ impl EventStore {
         state: RunState,
     ) -> Result<TaskRunRecord, ErrorCode> {
         self.finish_run_with_command(run_id, state, None)
+    }
+
+    /// Returns the persisted harness session binding for `(scope_id, bot_id)`.
+    pub fn get_harness_session(
+        &self,
+        scope_id: &str,
+        bot_id: BotId,
+    ) -> Option<crate::harness::HarnessSessionBinding> {
+        let key = format!("{scope_id}:{bot_id}");
+        self.state.harness_sessions.get(&key).cloned()
+    }
+
+    /// Persists a harness session binding durably.
+    pub fn bind_harness_session(
+        &mut self,
+        scope_id: &str,
+        bot_id: BotId,
+        binding: crate::harness::HarnessSessionBinding,
+    ) -> Result<(), ErrorCode> {
+        let key = format!("{scope_id}:{bot_id}");
+        self.append(StoredEvent::HarnessSessionBound { key, binding })
+            .map_err(|_| ErrorCode::Internal)?;
+        Ok(())
     }
 
     /// Commits a chat turn atomically with an optional `CommandRecorded` receipt.

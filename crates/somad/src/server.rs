@@ -19,7 +19,7 @@ use synapse::handshake::{
 };
 use synapse::ids::{
     AgentSlug, BotId, DaemonName, HostId, ItemId, QualifiedAddress, RequestId, Sequence,
-    SubscriptionId, ThreadId, TurnId,
+    SubscriptionId, ThreadId, TurnId, WorkspaceId,
 };
 use synapse::replay::{CreditWindow, ResyncReason, ServerResumePlan, evaluate_server_resume};
 use synapse::somad::{
@@ -41,14 +41,23 @@ use crate::authz::{
     PolicyEpochStore, decide_approval, evaluate_effective_scope,
 };
 use crate::config::{DefaultDeviceRole, OwnerRecord, SomadConfig, load_or_create_owner};
-use crate::engram_bridge::{DisabledEngramConnector, EngramConnector, WireEngramConnector};
+use crate::engram_bridge::{
+    DisabledEngramConnector, EngramConnector, PostTurnWritebackInput, PrimeTurnInput,
+    TurnPrimeOutcome, build_wire_engram_connector, prime_turn_context,
+};
 use crate::executor::{DeterministicRunner, RunExecutor};
 use crate::fs_util::{ensure_private_dir, resolve_path, sha256_hex};
+use crate::harness::{
+    CancellationToken, HarnessEvent, HarnessPermissionMediator, HarnessSessionBinding,
+    HarnessTurnRequest, PermissionDecision, PermissionRequest, adapter_for_profile,
+    dispatch_harness_turn, effective_permission_mode,
+};
 use crate::store::{BroadcastEvent, EventStore};
 use crate::transport::paired_tls::{HostTlsIdentity, PairingRegistry};
 use crate::transport::peer_tls::PeerRegistry;
 use crate::transport::unix::LocalUnixListener;
 use crate::transport::{HANDSHAKE_DEADLINE, pre_auth_decoder, read_hello_frame, write_async_frame};
+use crate::worktree::WorktreeManager;
 
 /// Authenticated session context bound to a single wire connection.
 #[derive(Debug, Clone)]
@@ -88,39 +97,24 @@ pub fn somad_offered_capabilities() -> BTreeSet<Capability> {
 pub fn build_engram_connector(
     config: &SomadConfig,
     config_base_dir: &Path,
-    tls_identity: &HostTlsIdentity,
+    state_dir: &Path,
+    signing_key: &HostSigningKey,
     engram_override: Option<Arc<dyn EngramConnector>>,
 ) -> Result<Arc<dyn EngramConnector>, Box<dyn std::error::Error + Send + Sync>> {
     if let Some(custom) = engram_override {
-        Ok(custom)
-    } else if let Some(sock) = &config.engram.socket {
-        Ok(Arc::new(WireEngramConnector::new(resolve_path(
-            config_base_dir,
-            sock,
-        ))))
-    } else if let Some(tcp_addr) = &config.engram.tcp_addr {
-        let pinned = config
-            .engram
-            .tls_spki_sha256
-            .clone()
-            .unwrap_or_else(|| tls_identity.spki_sha256_hex());
-        let server_name = config
-            .engram
-            .server_name
-            .clone()
-            .unwrap_or_else(|| config.host.name.clone());
-        let tls_cfg = crate::transport::peer_tls::build_peer_client_config(tls_identity, pinned)?;
-        Ok(Arc::new(WireEngramConnector::new_tcp_mtls(
-            tcp_addr.clone(),
-            tls_cfg,
-            server_name,
-        )))
+        return Ok(custom);
+    }
+    if let Some(wire) =
+        build_wire_engram_connector(config, config_base_dir, state_dir, signing_key.clone())?
+    {
+        Ok(wire)
     } else {
         Ok(Arc::new(DisabledEngramConnector))
     }
 }
 
 type ActivePeerConnMap = BTreeMap<Uuid, Vec<(u64, tokio::sync::oneshot::Sender<()>)>>;
+type TurnDeltaBroadcast = (ThreadId, TurnId, ItemId, u32, String);
 
 /// Shared runtime state for a running `soma` (Soma Node) instance.
 pub struct SomadNode {
@@ -141,9 +135,19 @@ pub struct SomadNode {
     pub peers: PeerRegistry,
     pub engram: Arc<dyn EngramConnector>,
     pub executor: Arc<dyn RunExecutor>,
+    pub worktrees: Arc<WorktreeManager>,
     pub audit: Mutex<Option<AuditLedger>>,
     pub events_tx: broadcast::Sender<BroadcastEvent>,
+    pub turn_deltas_tx: broadcast::Sender<TurnDeltaBroadcast>,
     pub resync_tx: broadcast::Sender<(Uuid, ResyncReason)>,
+    pub active_runs: Mutex<BTreeMap<synapse::ids::RunId, CancellationToken>>,
+    pub approval_waiters: Mutex<
+        BTreeMap<
+            synapse::ids::ApprovalId,
+            tokio::sync::oneshot::Sender<synapse::somad::ApprovalState>,
+        >,
+    >,
+    pub thread_turn_locks: Mutex<BTreeMap<ThreadId, Arc<Mutex<()>>>>,
     pub in_flight_handoffs: Mutex<BTreeSet<ItemId>>,
     pub active_peer_conns: Mutex<ActivePeerConnMap>,
 }
@@ -198,8 +202,14 @@ impl SomadNode {
         let pairing = PairingRegistry::open(&state_dir, default_role, pairing_failure_delay)?;
         let peers = PeerRegistry::open(&state_dir)?;
 
-        let engram =
-            build_engram_connector(&config, config_base_dir, &tls_identity, engram_override)?;
+        let engram = build_engram_connector(
+            &config,
+            config_base_dir,
+            &state_dir,
+            &signing_key,
+            engram_override,
+        )?;
+        let worktrees = Arc::new(WorktreeManager::new(state_dir.clone(), &config.worktrees));
 
         let audit = if config.audit.enabled {
             let path = config.audit.path.as_deref().map_or_else(
@@ -217,6 +227,7 @@ impl SomadNode {
         };
 
         let (events_tx, _) = broadcast::channel(512);
+        let (turn_deltas_tx, _) = broadcast::channel(512);
         let (resync_tx, _) = broadcast::channel(64);
 
         let live_config = RwLock::new(config.clone());
@@ -236,9 +247,14 @@ impl SomadNode {
             peers,
             engram,
             executor: Arc::new(DeterministicRunner),
+            worktrees,
             audit: Mutex::new(audit),
             events_tx,
+            turn_deltas_tx,
             resync_tx,
+            active_runs: Mutex::new(BTreeMap::new()),
+            approval_waiters: Mutex::new(BTreeMap::new()),
+            thread_turn_locks: Mutex::new(BTreeMap::new()),
             in_flight_handoffs: Mutex::new(BTreeSet::new()),
             active_peer_conns: Mutex::new(BTreeMap::new()),
         }))
@@ -575,6 +591,7 @@ impl SomadNode {
         let mut subs: BTreeMap<SubscriptionId, ActiveSub> = BTreeMap::new();
         let mut next_sub_id = 1u64;
         let mut events_rx = self.events_tx.subscribe();
+        let mut deltas_rx = self.turn_deltas_tx.subscribe();
         let mut resync_rx = self.resync_tx.subscribe();
         let mut buf = [0u8; 8192];
 
@@ -706,6 +723,31 @@ impl SomadNode {
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+                delta_res = deltas_rx.recv() => {
+                    let Ok((thread_id, turn_id, item_id, chunk_index, text_delta)) = delta_res else {
+                        continue;
+                    };
+                    let mut out_deltas = Vec::new();
+                    for (&sid, sub) in &mut subs {
+                        if sub.target == (SomadSubscriptionTarget::Thread { thread_id })
+                            && sub.credits.try_consume_delta()
+                        {
+                            out_deltas.push(SomadServerFrame::TurnDelta(TurnDeltaFrame {
+                                subscription_id: sid,
+                                thread_id,
+                                turn_id,
+                                item_id,
+                                chunk_index,
+                                text_delta: text_delta.clone(),
+                            }));
+                        }
+                    }
+                    for frame in out_deltas {
+                        if write_async_frame(&mut stream, &frame, MAX_FRAME_BYTES).await.is_err() {
+                            return;
                         }
                     }
                 }
@@ -911,7 +953,7 @@ impl SomadNode {
     /// Dispatches a single authenticated `SomadRequest` under an explicit `ConnectionContext`
     /// (used to exercise delegated `actor ∩ delegator` request paths directly).
     pub async fn request_with_context(
-        &self,
+        self: &Arc<Self>,
         ctx: &ConnectionContext,
         id: RequestId,
         req: SomadRequest,
@@ -923,7 +965,7 @@ impl SomadNode {
 
     #[allow(clippy::too_many_lines)]
     async fn handle_request(
-        &self,
+        self: &Arc<Self>,
         ctx: &ConnectionContext,
         id: RequestId,
         req: SomadRequest,
@@ -1152,9 +1194,15 @@ impl SomadNode {
                 let resp = SomadResponse::Issue { issue };
                 drop(store);
                 if let Some(run) = auto_run {
-                    let _ = self
-                        .execute_and_finish_run(run.run_id, issue_id, run.bot_id)
-                        .await;
+                    let node = Arc::clone(self);
+                    let run_id = run.run_id;
+                    let bot_id = run.bot_id;
+                    let caller_uuid = ctx.principal_uuid;
+                    tokio::spawn(async move {
+                        let _ = node
+                            .spawn_and_execute_run(run_id, issue_id, bot_id, caller_uuid, None)
+                            .await;
+                    });
                 }
                 Ok((resp, Vec::new()))
             }
@@ -1346,19 +1394,29 @@ impl SomadNode {
                 }
                 drop(store);
 
-                let run = self
-                    .execute_and_finish_run_with_command(
-                        run_id,
-                        issue_id,
-                        bot_id,
-                        Some((ctx.principal_uuid, command_id, full_digest)),
-                    )
-                    .await
-                    .map_err(|c| map_err(c, "finish run failed"))?;
                 let resp = SomadResponse::Run { run };
+                let cancel = CancellationToken::new();
+                self.active_runs.lock().await.insert(run_id, cancel.clone());
+                let node = Arc::clone(self);
+                let caller_uuid = ctx.principal_uuid;
+                tokio::spawn(async move {
+                    let _ = node
+                        .execute_and_finish_run_inner(
+                            run_id,
+                            issue_id,
+                            bot_id,
+                            caller_uuid,
+                            Some((caller_uuid, command_id, full_digest)),
+                            cancel,
+                        )
+                        .await;
+                });
                 Ok((resp, Vec::new()))
             }
             SomadRequest::CancelRun { command_id, run_id } => {
+                if let Some(cancel) = self.active_runs.lock().await.remove(&run_id) {
+                    cancel.cancel();
+                }
                 let mut store = self.store.write().await;
                 if let Some(cached) = store
                     .check_command(ctx.principal_uuid, command_id, &full_digest)
@@ -1775,17 +1833,26 @@ impl SomadNode {
                 for evt in store.drain_broadcasts() {
                     let _ = self.events_tx.send(evt);
                 }
+                let final_approval_state = approval.state;
                 let resp = SomadResponse::Approval { approval };
                 drop(store);
+                // Wake any live harness permission waiter blocked on this ApprovalId.
+                if let Some(tx) = self.approval_waiters.lock().await.remove(&approval_id) {
+                    let _ = tx.send(final_approval_state);
+                }
                 if let Some((run, held)) = release_run {
-                    let _ = self
-                        .execute_and_finish_run_with_command(
-                            run.run_id,
-                            held.issue_id,
-                            held.bot_id,
-                            Some((held.principal, held.command_id, held.request_digest)),
-                        )
-                        .await;
+                    let node = Arc::clone(self);
+                    tokio::spawn(async move {
+                        let _ = node
+                            .spawn_and_execute_run(
+                                run.run_id,
+                                held.issue_id,
+                                held.bot_id,
+                                held.principal,
+                                Some((held.principal, held.command_id, held.request_digest)),
+                            )
+                            .await;
+                    });
                 }
                 Ok((resp, Vec::new()))
             }
@@ -1822,15 +1889,52 @@ impl SomadNode {
                 for evt in store.drain_broadcasts() {
                     let _ = self.events_tx.send(evt);
                 }
+                let session_kind = store
+                    .state()
+                    .sessions
+                    .get(&thread_id)
+                    .map(|s| s.kind.clone());
+                let workspace_id =
+                    store
+                        .state()
+                        .sessions
+                        .get(&thread_id)
+                        .and_then(|s| match &s.kind {
+                            SessionKind::ProjectChat { workspace_id, .. } => Some(*workspace_id),
+                            SessionKind::Standing { .. } => None,
+                        });
+                let peer_tainted = store
+                    .state()
+                    .sessions
+                    .get(&thread_id)
+                    .is_some_and(|s| s.peer_tainted);
                 let resp = SomadResponse::ChatAccepted {
                     turn_id: turn.turn_id,
                     sequence: seq,
                 };
-                let delta_chunks = vec![text];
-                Ok((
-                    resp,
-                    vec![(thread_id, turn.turn_id, turn.item_id, delta_chunks)],
-                ))
+                drop(store);
+                let bound_bot_id = match session_kind {
+                    Some(SessionKind::Standing { bot_id }) => bot_id,
+                    Some(SessionKind::ProjectChat { lead_bot_id, .. }) => Some(lead_bot_id),
+                    None => None,
+                };
+                if let Some(bot_id) = bound_bot_id {
+                    let node = Arc::clone(self);
+                    let caller_uuid = ctx.principal_uuid;
+                    let prompt_text = text.clone();
+                    tokio::spawn(async move {
+                        node.execute_chat_bot_turn(
+                            thread_id,
+                            bot_id,
+                            caller_uuid,
+                            workspace_id,
+                            prompt_text,
+                            peer_tainted,
+                        )
+                        .await;
+                    });
+                }
+                Ok((resp, Vec::new()))
             }
             SomadRequest::ListSessions { limit, .. } => {
                 let store = self.store.read().await;
@@ -2013,7 +2117,7 @@ impl SomadNode {
     /// Executes a queued run through the `RunExecutor` seam, appends dense log lines,
     /// finishes the run, and broadcasts all resulting durable events in sequence order.
     pub async fn execute_and_finish_run(
-        &self,
+        self: &Arc<Self>,
         run_id: synapse::ids::RunId,
         issue_id: synapse::ids::IssueId,
         bot_id: BotId,
@@ -2024,25 +2128,439 @@ impl SomadNode {
 
     /// Same as [`Self::execute_and_finish_run`], optionally updating `CommandRecorded` atomically.
     pub async fn execute_and_finish_run_with_command(
-        &self,
+        self: &Arc<Self>,
         run_id: synapse::ids::RunId,
         issue_id: synapse::ids::IssueId,
         bot_id: BotId,
         command: Option<(Uuid, synapse::ids::CommandId, String)>,
     ) -> Result<synapse::somad::TaskRunRecord, ErrorCode> {
-        let output = self
-            .executor
-            .execute_run(run_id, issue_id, bot_id, format!("issue:{issue_id}"))
-            .await;
-        let mut store = self.store.write().await;
-        for (stream, text) in output.log_lines {
-            let _ = store.append_run_log(run_id, &stream, text);
-        }
-        let final_state = if output.succeeded {
-            synapse::somad::RunState::Succeeded
-        } else {
-            synapse::somad::RunState::Failed
+        let caller = self.owner.as_ref().map_or(Uuid::nil(), |o| o.owner_id);
+        self.spawn_and_execute_run(run_id, issue_id, bot_id, caller, command)
+            .await
+    }
+
+    async fn spawn_and_execute_run(
+        self: &Arc<Self>,
+        run_id: synapse::ids::RunId,
+        issue_id: synapse::ids::IssueId,
+        bot_id: BotId,
+        caller_uuid: Uuid,
+        command: Option<(Uuid, synapse::ids::CommandId, String)>,
+    ) -> Result<synapse::somad::TaskRunRecord, ErrorCode> {
+        let cancel = CancellationToken::new();
+        self.active_runs.lock().await.insert(run_id, cancel.clone());
+        self.execute_and_finish_run_inner(run_id, issue_id, bot_id, caller_uuid, command, cancel)
+            .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn execute_and_finish_run_inner(
+        self: &Arc<Self>,
+        run_id: synapse::ids::RunId,
+        issue_id: synapse::ids::IssueId,
+        bot_id: BotId,
+        caller_uuid: Uuid,
+        command: Option<(Uuid, synapse::ids::CommandId, String)>,
+        cancel: CancellationToken,
+    ) -> Result<synapse::somad::TaskRunRecord, ErrorCode> {
+        let (policy, live_cfg) = {
+            let p = self.policy.read().await.clone();
+            let c = self.live_config.read().await.clone();
+            (p, c)
         };
+        let bot = policy.bot_by_id(bot_id).cloned();
+        let bot_slug = bot
+            .as_ref()
+            .map_or_else(|| "unknown".to_owned(), |b| b.slug.clone());
+        let profile = crate::config::resolve_bot_harness_profile(&live_cfg, &bot_slug);
+
+        // If no external harness is configured, preserve the existing `RunExecutor` seam so
+        // deterministic runs behave identically and fast.
+        if profile.kind == crate::config::HarnessKindConfig::Deterministic
+            && live_cfg.engram.mode != Some(crate::config::EngramMode::Remote)
+        {
+            if cancel.is_cancelled() {
+                self.active_runs.lock().await.remove(&run_id);
+                let mut store = self.store.write().await;
+                let run = store.finish_run_with_command(
+                    run_id,
+                    synapse::somad::RunState::Cancelled,
+                    command,
+                )?;
+                for evt in store.drain_broadcasts() {
+                    let _ = self.events_tx.send(evt);
+                }
+                return Ok(run);
+            }
+            let output = self
+                .executor
+                .execute_run(run_id, issue_id, bot_id, format!("issue:{issue_id}"))
+                .await;
+            self.active_runs.lock().await.remove(&run_id);
+            let mut store = self.store.write().await;
+            for (stream, text) in output.log_lines {
+                let _ = store.append_run_log(run_id, &stream, text);
+            }
+            let final_state = if output.succeeded {
+                synapse::somad::RunState::Succeeded
+            } else {
+                synapse::somad::RunState::Failed
+            };
+            let run = store.finish_run_with_command(run_id, final_state, command)?;
+            for evt in store.drain_broadcasts() {
+                let _ = self.events_tx.send(evt);
+            }
+            return Ok(run);
+        }
+
+        // Gather issue/project context for worktree acquisition and priming.
+        let (project_id, workspace_id, exec_mode, resources, base_prompt, existing_binding) = {
+            let store = self.store.read().await;
+            let Some(issue) = store.state().issues.get(&issue_id) else {
+                self.active_runs.lock().await.remove(&run_id);
+                return Err(ErrorCode::NotFound);
+            };
+            let project = store.state().projects.get(&issue.project_id);
+            let ws_id = project.map(|p| p.workspace_id);
+            let mode = project.map_or(synapse::somad::ExecutionMode::InPlace, |p| p.execution_mode);
+            let res = project.map_or_else(Vec::new, |p| p.resources.clone());
+            let prompt = format!("{}\n\n{}", issue.title, issue.description);
+            let binding = store.get_harness_session(&issue_id.to_string(), bot_id);
+            (issue.project_id, ws_id, mode, res, prompt, binding)
+        };
+
+        // 1. Acquire isolated worktree / sandbox / in-place lease.
+        let ws = match self
+            .worktrees
+            .acquire_execution_workspace(
+                project_id,
+                &issue_id.to_string(),
+                bot_id,
+                &bot_slug,
+                run_id,
+                exec_mode,
+                &resources,
+            )
+            .await
+        {
+            Ok(w) => w,
+            Err(err) => {
+                self.active_runs.lock().await.remove(&run_id);
+                let mut store = self.store.write().await;
+                let _ = store.append_run_log(run_id, "stderr", format!("workspace error: {err}"));
+                let run = store.finish_run_with_command(
+                    run_id,
+                    synapse::somad::RunState::Failed,
+                    command,
+                )?;
+                for evt in store.drain_broadcasts() {
+                    let _ = self.events_tx.send(evt);
+                }
+                return Ok(run);
+            }
+        };
+
+        // 2. Effective scope & early-turn priming via `engram-client`.
+        let caller = AuthPrincipal::local_human(policy.host_id, caller_uuid);
+        let viewers: BTreeSet<AuthPrincipal> = [caller].into_iter().collect();
+        let viewer_strs: BTreeSet<String> =
+            viewers.iter().map(|p| format!("person:{}", p.id)).collect();
+        let auth_ctx = AuthContext {
+            actor: AuthPrincipal::local_bot(policy.host_id, bot_id.as_uuid()),
+            delegators: vec![caller],
+            channel_viewers: viewers.clone(),
+            workspace_id,
+            peer_ceiling: None,
+            hops: 0,
+            worker_depth: 0,
+            workers_spawned: 0,
+            active_handoff_ancestors: vec![bot_id.as_uuid()],
+            policy_generation: policy.policy_generation,
+        };
+        let eff_scope = evaluate_effective_scope(&policy, &auth_ctx, &bot_slug, &[], None);
+        let prime_input = PrimeTurnInput {
+            bot_id,
+            bot_slug: bot_slug.clone(),
+            turn_id: TurnId::new_v4(),
+            channel_id: Some(issue_id.to_string()),
+            event_kind: synapse::engram::priming::PrimeEventKind::Message,
+            event_text: base_prompt.clone(),
+            subject_ids: Vec::new(),
+            channel_viewers: viewers.clone(),
+            delegators: vec![caller],
+            workspace_id,
+            vault_grants: eff_scope.vault_perms.clone(),
+            max_classification: Classification::Internal,
+            policy_generation: policy.policy_generation,
+            peer_tainted: false,
+            timeout_override: None,
+        };
+        let primed = match prime_turn_context(self.engram.as_ref(), prime_input).await {
+            Ok(outcome) => outcome,
+            Err(sec_err) => {
+                // Hard security/protocol error: fail closed without dispatching the harness.
+                let _ = self.worktrees.release_workspace(ws, true).await;
+                self.active_runs.lock().await.remove(&run_id);
+                let mut store = self.store.write().await;
+                let _ = store.append_run_log(
+                    run_id,
+                    "stderr",
+                    format!("engram priming security error (fail-closed): {sec_err}"),
+                );
+                let run = store.finish_run_with_command(
+                    run_id,
+                    synapse::somad::RunState::Failed,
+                    command,
+                )?;
+                for evt in store.drain_broadcasts() {
+                    let _ = self.events_tx.send(evt);
+                }
+                return Ok(run);
+            }
+        };
+
+        let (prompt_for_harness, decision_id, allowed_refs, taint) = match primed {
+            TurnPrimeOutcome::Primed(p) => {
+                let mut store = self.store.write().await;
+                let _ = store.append_run_log(
+                    run_id,
+                    "stdout",
+                    format!(
+                        "engram primed decision={} hash={} items={}/{}/{} left_out={}/{}/{} unchanged={}",
+                        p.decision_id,
+                        p.context_hash,
+                        p.item_counts.0,
+                        p.item_counts.1,
+                        p.item_counts.2,
+                        p.left_out.standing,
+                        p.left_out.cued,
+                        p.left_out.recent,
+                        p.standing_unchanged
+                    ),
+                );
+                for evt in store.drain_broadcasts() {
+                    let _ = self.events_tx.send(evt);
+                }
+                (
+                    p.assembled_prompt,
+                    Some(p.decision_id),
+                    p.allowed_refs,
+                    p.taint,
+                )
+            }
+            TurnPrimeOutcome::Degraded {
+                reason,
+                elapsed,
+                assembled_prompt,
+            } => {
+                let mut store = self.store.write().await;
+                let msg = format!(
+                    "engram priming degraded after {}ms: {reason}",
+                    elapsed.as_millis()
+                );
+                let _ = store.append_run_log(run_id, "warn", msg.clone());
+                let origin =
+                    EventStore::local_bot_origin(&policy.daemon_name, &bot_slug, bot_id.as_uuid());
+                let _ = store.append_activity(origin, "engram.prime.degraded", msg);
+                for evt in store.drain_broadcasts() {
+                    let _ = self.events_tx.send(evt);
+                }
+                (
+                    assembled_prompt,
+                    None,
+                    BTreeMap::new(),
+                    synapse::engram::TaintLabel::default(),
+                )
+            }
+        };
+
+        // 3. Dispatch uniform harness adapter.
+        let adapter = adapter_for_profile(&profile);
+        let resume_session_id = existing_binding
+            .as_ref()
+            .filter(|b| {
+                b.can_resume(
+                    adapter.kind(),
+                    &ws.cwd,
+                    &viewer_strs,
+                    policy.policy_generation,
+                )
+            })
+            .map(|b| b.external_session_id.clone());
+
+        let req = HarnessTurnRequest {
+            run_id,
+            issue_id: Some(issue_id),
+            thread_id: None,
+            bot_id,
+            bot_slug: bot_slug.clone(),
+            prompt: prompt_for_harness,
+            cwd: ws.cwd.clone(),
+            profile: profile.clone(),
+            effective_tier: eff_scope.tier,
+            resume_session_id,
+            audience_principals: viewer_strs.clone(),
+            policy_generation: policy.policy_generation,
+            ask_before: bot
+                .as_ref()
+                .map_or_else(Vec::new, |b| b.ask_before.iter().cloned().collect()),
+        };
+
+        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::channel::<HarnessEvent>(128);
+        let node_for_events = Arc::clone(self);
+        let daemon_name_for_log = policy.daemon_name.clone();
+        let bot_slug_for_log = bot_slug.clone();
+        let log_task = tokio::spawn(async move {
+            while let Some(ev) = ev_rx.recv().await {
+                let mut store = node_for_events.store.write().await;
+                match ev {
+                    HarnessEvent::LogLine { stream, text } => {
+                        let _ = store.append_run_log(run_id, &stream, text);
+                    }
+                    HarnessEvent::ToolActivity {
+                        call_id,
+                        name,
+                        kind,
+                        status,
+                    } => {
+                        let _ = store.append_run_log(
+                            run_id,
+                            "tool",
+                            format!("{call_id} {kind} {name} [{status}]"),
+                        );
+                    }
+                    HarnessEvent::Usage(usage) => {
+                        if let Ok(json) = serde_json::to_string(&usage) {
+                            let _ = store.append_run_log(run_id, "usage", json.clone());
+                            let origin = EventStore::local_bot_origin(
+                                &daemon_name_for_log,
+                                &bot_slug_for_log,
+                                bot_id.as_uuid(),
+                            );
+                            let _ = store.append_activity(origin, "harness.usage", json);
+                        }
+                    }
+                    HarnessEvent::SessionEstablished { .. } | HarnessEvent::TextDelta { .. } => {}
+                }
+                for evt in store.drain_broadcasts() {
+                    let _ = node_for_events.events_tx.send(evt);
+                }
+            }
+        });
+
+        let mediator: Arc<dyn HarnessPermissionMediator> = Arc::new(NodeApprovalMediator {
+            node: Arc::clone(self),
+            bot_slug: bot_slug.clone(),
+            scope_label: format!("issue:{issue_id}"),
+            effective_tier: eff_scope.tier,
+            permission_mode: effective_permission_mode(profile.permission_mode, eff_scope.tier),
+            ask_before: bot
+                .as_ref()
+                .map_or_else(Vec::new, |b| b.ask_before.iter().cloned().collect()),
+        });
+
+        let result =
+            dispatch_harness_turn(adapter.as_ref(), req, ev_tx, mediator, cancel.clone()).await;
+        let _ = log_task.await;
+        self.active_runs.lock().await.remove(&run_id);
+
+        let (final_state, was_cancelled, reply_text, new_session_id, diag) = match result {
+            Ok(outcome) => {
+                let st = if outcome.cancelled {
+                    synapse::somad::RunState::Cancelled
+                } else if outcome.succeeded {
+                    synapse::somad::RunState::Succeeded
+                } else {
+                    synapse::somad::RunState::Failed
+                };
+                (
+                    st,
+                    outcome.cancelled,
+                    outcome.reply_text,
+                    outcome.external_session_id,
+                    Some(outcome.exit_reason),
+                )
+            }
+            Err(crate::harness::HarnessError::Cancelled) => (
+                synapse::somad::RunState::Cancelled,
+                true,
+                String::new(),
+                None,
+                None,
+            ),
+            Err(err) => (
+                synapse::somad::RunState::Failed,
+                false,
+                String::new(),
+                None,
+                Some(err.to_string()),
+            ),
+        };
+
+        // 4. Release worktree per policy and persist session binding + post-turn write-back.
+        let report = self.worktrees.release_workspace(ws, was_cancelled).await;
+        {
+            let mut store = self.store.write().await;
+            if let Some(d) = diag
+                && final_state == synapse::somad::RunState::Failed
+            {
+                let _ = store.append_run_log(run_id, "stderr", d);
+            }
+            if report.path.exists() || report.removed {
+                let _ = store.append_run_log(
+                    run_id,
+                    "stdout",
+                    format!(
+                        "workspace {} branch={:?} head={:?} removed={}",
+                        report.path.display(),
+                        report.branch,
+                        report.head_sha,
+                        report.removed
+                    ),
+                );
+            }
+            if let Some(sid) = new_session_id
+                && !was_cancelled
+            {
+                let _ = store.bind_harness_session(
+                    &issue_id.to_string(),
+                    bot_id,
+                    HarnessSessionBinding {
+                        adapter_kind: adapter.kind(),
+                        external_session_id: sid,
+                        cwd: report.path,
+                        audience_principals: viewer_strs,
+                        policy_generation: policy.policy_generation,
+                    },
+                );
+            }
+            for evt in store.drain_broadcasts() {
+                let _ = self.events_tx.send(evt);
+            }
+        }
+
+        if !reply_text.is_empty() && !was_cancelled {
+            let _ = self
+                .engram
+                .writeback_turn(PostTurnWritebackInput {
+                    bot_id,
+                    bot_slug,
+                    turn_id: TurnId::new_v4(),
+                    channel_id: Some(issue_id.to_string()),
+                    workspace_id,
+                    channel_viewers: viewers,
+                    delegators: vec![caller],
+                    policy_generation: policy.policy_generation,
+                    max_classification: Classification::Internal,
+                    taint,
+                    decision_id,
+                    allowed_refs,
+                    reply_text,
+                })
+                .await;
+        }
+
+        let mut store = self.store.write().await;
         let run = store.finish_run_with_command(run_id, final_state, command)?;
         for evt in store.drain_broadcasts() {
             let _ = self.events_tx.send(evt);
@@ -2050,11 +2568,233 @@ impl SomadNode {
         Ok(run)
     }
 
-    /// Reconciles any `Queued` or `Running` runs stranded by a crash after reservation.
-    pub async fn reconcile_unfinished_runs(&self) {
-        let pending: Vec<(synapse::ids::RunId, synapse::ids::IssueId, BotId)> = {
+    /// Executes a serialized bot chat turn for `SendChatMessage`, streaming live credit-gated
+    /// `TurnDeltaFrame`s across all subscribed connections and writing back the episode.
+    #[allow(clippy::too_many_lines)]
+    async fn execute_chat_bot_turn(
+        self: &Arc<Self>,
+        thread_id: ThreadId,
+        bot_id: BotId,
+        caller_uuid: Uuid,
+        workspace_id: Option<WorkspaceId>,
+        prompt_text: String,
+        peer_tainted: bool,
+    ) {
+        let lock = {
+            let mut map = self.thread_turn_locks.lock().await;
+            map.entry(thread_id)
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        let _turn_guard = lock.lock().await;
+
+        let (policy, live_cfg) = {
+            let p = self.policy.read().await.clone();
+            let c = self.live_config.read().await.clone();
+            (p, c)
+        };
+        let Some(bot) = policy.bot_by_id(bot_id).cloned() else {
+            return;
+        };
+        let profile = crate::config::resolve_bot_harness_profile(&live_cfg, &bot.slug);
+        let caller = AuthPrincipal::local_human(policy.host_id, caller_uuid);
+        let viewers: BTreeSet<AuthPrincipal> = [caller].into_iter().collect();
+        let viewer_strs: BTreeSet<String> =
+            viewers.iter().map(|p| format!("person:{}", p.id)).collect();
+        let auth_ctx = AuthContext {
+            actor: AuthPrincipal::local_bot(policy.host_id, bot_id.as_uuid()),
+            delegators: vec![caller],
+            channel_viewers: viewers.clone(),
+            workspace_id,
+            peer_ceiling: None,
+            hops: 0,
+            worker_depth: 0,
+            workers_spawned: 0,
+            active_handoff_ancestors: vec![bot_id.as_uuid()],
+            policy_generation: policy.policy_generation,
+        };
+        let eff_scope = evaluate_effective_scope(&policy, &auth_ctx, &bot.slug, &[], None);
+
+        let prime_input = PrimeTurnInput {
+            bot_id,
+            bot_slug: bot.slug.clone(),
+            turn_id: TurnId::new_v4(),
+            channel_id: Some(thread_id.to_string()),
+            event_kind: synapse::engram::priming::PrimeEventKind::Message,
+            event_text: prompt_text.clone(),
+            subject_ids: Vec::new(),
+            channel_viewers: viewers.clone(),
+            delegators: vec![caller],
+            workspace_id,
+            vault_grants: eff_scope.vault_perms.clone(),
+            max_classification: Classification::Internal,
+            policy_generation: policy.policy_generation,
+            peer_tainted,
+            timeout_override: None,
+        };
+
+        let Ok(primed) = prime_turn_context(self.engram.as_ref(), prime_input).await else {
+            return;
+        };
+        let (assembled_prompt, decision_id, allowed_refs, taint) = match primed {
+            TurnPrimeOutcome::Primed(p) => (
+                p.assembled_prompt,
+                Some(p.decision_id),
+                p.allowed_refs,
+                p.taint,
+            ),
+            TurnPrimeOutcome::Degraded {
+                reason,
+                elapsed,
+                assembled_prompt,
+            } => {
+                let mut store = self.store.write().await;
+                let origin =
+                    EventStore::local_bot_origin(&policy.daemon_name, &bot.slug, bot_id.as_uuid());
+                let _ = store.append_activity(
+                    origin,
+                    "engram.prime.degraded",
+                    format!(
+                        "engram priming degraded after {}ms: {reason}",
+                        elapsed.as_millis()
+                    ),
+                );
+                for evt in store.drain_broadcasts() {
+                    let _ = self.events_tx.send(evt);
+                }
+                (
+                    assembled_prompt,
+                    None,
+                    BTreeMap::new(),
+                    synapse::engram::TaintLabel::default(),
+                )
+            }
+        };
+
+        let adapter = adapter_for_profile(&profile);
+        let existing_binding = self
+            .store
+            .read()
+            .await
+            .get_harness_session(&thread_id.to_string(), bot_id);
+        let cwd = self
+            .worktrees
+            .sandboxes_root()
+            .join(format!("thread-{}", thread_id.as_uuid().simple()));
+        let _ = ensure_private_dir(self.worktrees.sandboxes_root());
+        let _ = ensure_private_dir(&cwd);
+        let resume_session_id = existing_binding
+            .as_ref()
+            .filter(|b| b.can_resume(adapter.kind(), &cwd, &viewer_strs, policy.policy_generation))
+            .map(|b| b.external_session_id.clone());
+
+        let turn_id = TurnId::new_v4();
+        let item_id = ItemId::new_v4();
+        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::channel::<HarnessEvent>(128);
+        let tx_deltas = self.turn_deltas_tx.clone();
+        let delta_task = tokio::spawn(async move {
+            let mut idx = 0u32;
+            while let Some(ev) = ev_rx.recv().await {
+                if let HarnessEvent::TextDelta { text } = ev {
+                    let _ = tx_deltas.send((thread_id, turn_id, item_id, idx, text));
+                    idx = idx.saturating_add(1);
+                }
+            }
+        });
+
+        let mediator: Arc<dyn HarnessPermissionMediator> = Arc::new(NodeApprovalMediator {
+            node: Arc::clone(self),
+            bot_slug: bot.slug.clone(),
+            scope_label: format!("thread:{thread_id}"),
+            effective_tier: eff_scope.tier,
+            permission_mode: effective_permission_mode(profile.permission_mode, eff_scope.tier),
+            ask_before: bot.ask_before.iter().cloned().collect(),
+        });
+        let req = HarnessTurnRequest {
+            run_id: synapse::ids::RunId::new_v4(),
+            issue_id: None,
+            thread_id: Some(thread_id),
+            bot_id,
+            bot_slug: bot.slug.clone(),
+            prompt: assembled_prompt,
+            cwd: cwd.clone(),
+            profile,
+            effective_tier: eff_scope.tier,
+            resume_session_id,
+            audience_principals: viewer_strs.clone(),
+            policy_generation: policy.policy_generation,
+            ask_before: bot.ask_before.iter().cloned().collect(),
+        };
+
+        let result = dispatch_harness_turn(
+            adapter.as_ref(),
+            req,
+            ev_tx,
+            mediator,
+            CancellationToken::new(),
+        )
+        .await;
+        let _ = delta_task.await;
+
+        let Ok(outcome) = result else {
+            return;
+        };
+        if !outcome.reply_text.is_empty() {
+            let origin =
+                EventStore::local_bot_origin(&policy.daemon_name, &bot.slug, bot_id.as_uuid());
+            let mut store = self.store.write().await;
+            let _ = store.commit_turn_with_command(
+                thread_id,
+                origin,
+                outcome.reply_text.clone(),
+                peer_tainted,
+                None,
+            );
+            if let Some(sid) = outcome.external_session_id {
+                let _ = store.bind_harness_session(
+                    &thread_id.to_string(),
+                    bot_id,
+                    HarnessSessionBinding {
+                        adapter_kind: adapter.kind(),
+                        external_session_id: sid,
+                        cwd,
+                        audience_principals: viewer_strs,
+                        policy_generation: policy.policy_generation,
+                    },
+                );
+            }
+            for evt in store.drain_broadcasts() {
+                let _ = self.events_tx.send(evt);
+            }
+            drop(store);
+
+            let _ = self
+                .engram
+                .writeback_turn(PostTurnWritebackInput {
+                    bot_id,
+                    bot_slug: bot.slug,
+                    turn_id,
+                    channel_id: Some(thread_id.to_string()),
+                    workspace_id,
+                    channel_viewers: viewers,
+                    delegators: vec![caller],
+                    policy_generation: policy.policy_generation,
+                    max_classification: Classification::Internal,
+                    taint,
+                    decision_id,
+                    allowed_refs,
+                    reply_text: outcome.reply_text,
+                })
+                .await;
+        }
+    }
+
+    /// Reconciles any `Queued` or `Running` runs stranded by a crash after reservation
+    /// and prunes stale Git worktrees across known project repositories.
+    pub async fn reconcile_unfinished_runs(self: &Arc<Self>) {
+        let (pending, repos) = {
             let store = self.store.read().await;
-            store
+            let pending: Vec<_> = store
                 .state()
                 .runs
                 .values()
@@ -2064,11 +2804,32 @@ impl SomadNode {
                         synapse::somad::RunState::Queued | synapse::somad::RunState::Running
                     )
                 })
-                .map(|r| (r.run_id, r.issue_id, r.bot_id))
-                .collect()
+                .map(|r| (r.run_id, r.issue_id, r.bot_id, r.state))
+                .collect();
+            let repos: Vec<PathBuf> = store
+                .state()
+                .projects
+                .values()
+                .filter_map(|p| WorktreeManager::resolve_project_repo_root(&p.resources))
+                .collect();
+            (pending, repos)
         };
-        for (run_id, issue_id, bot_id) in pending {
-            let _ = self.execute_and_finish_run(run_id, issue_id, bot_id).await;
+        self.worktrees.prune_stale_worktrees(&repos).await;
+        for (run_id, issue_id, bot_id, state) in pending {
+            if state == synapse::somad::RunState::Running {
+                let mut store = self.store.write().await;
+                let _ = store.append_run_log(
+                    run_id,
+                    "warn",
+                    "reconciled stranded Running run after daemon restart".to_owned(),
+                );
+                let _ = store.finish_run(run_id, synapse::somad::RunState::Failed);
+                for evt in store.drain_broadcasts() {
+                    let _ = self.events_tx.send(evt);
+                }
+            } else {
+                let _ = self.execute_and_finish_run(run_id, issue_id, bot_id).await;
+            }
         }
     }
 
@@ -2822,5 +3583,124 @@ impl SomadNode {
             t.abort();
         }
         Ok(())
+    }
+}
+
+/// Interactive human-in-the-loop permission mediator backed by durable `ApprovalRecord`s.
+struct NodeApprovalMediator {
+    node: Arc<SomadNode>,
+    bot_slug: String,
+    scope_label: String,
+    effective_tier: crate::config::BotCapTier,
+    permission_mode: crate::config::HarnessPermissionMode,
+    ask_before: Vec<String>,
+}
+
+impl HarnessPermissionMediator for NodeApprovalMediator {
+    fn request_permission<'a>(
+        &'a self,
+        req: PermissionRequest,
+        cancel: CancellationToken,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = PermissionDecision> + Send + 'a>> {
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return PermissionDecision::Cancelled;
+            }
+            // Enforce BotCapTier::Chat / Observe / ReadOnly attenuation immediately.
+            if req.is_mutating
+                && (self.effective_tier < crate::config::BotCapTier::Act
+                    || self.permission_mode == crate::config::HarnessPermissionMode::ReadOnly)
+            {
+                return PermissionDecision::Deny {
+                    reason: "effective capability tier is read-only".to_owned(),
+                };
+            }
+            let ask_match = self.ask_before.iter().any(|gate| {
+                gate == "*"
+                    || gate.eq_ignore_ascii_case(&req.tool_name)
+                    || gate.eq_ignore_ascii_case(&req.action)
+            });
+            let needs_human = req.is_mutating
+                && (self.permission_mode == crate::config::HarnessPermissionMode::Mediate
+                    || ask_match);
+            if !needs_human {
+                let allow_opt = req
+                    .options
+                    .iter()
+                    .find(|o| o.kind.starts_with("allow"))
+                    .map(|o| o.option_id.clone());
+                return PermissionDecision::Allow {
+                    option_id: allow_opt,
+                };
+            }
+
+            let policy = self.node.policy.read().await.clone();
+            let approval_id = synapse::ids::ApprovalId::new_v4();
+            let payload_digest = sha256_hex(
+                format!("{}:{}:{}", self.scope_label, req.action, req.tool_name).as_bytes(),
+            );
+            let requester =
+                QualifiedAddress::parse(&format!("{}@{}", self.bot_slug, policy.daemon_name))
+                    .unwrap_or_else(|_| QualifiedAddress::parse("bot@soma").expect("valid"));
+            let record = synapse::somad::ApprovalRecord {
+                approval_id,
+                requester,
+                host_id: HostId::from_uuid(policy.host_id),
+                requested_action: req.action.clone(),
+                scope: self.scope_label.clone(),
+                consequences: req.summary.clone(),
+                state: synapse::somad::ApprovalState::Pending,
+                revision: 1,
+                expires_at: crate::fs_util::format_unix_secs(crate::fs_util::now_unix_secs() + 300),
+            };
+            let meta = crate::store::ApprovalMeta {
+                target_bot_slug: self.bot_slug.clone(),
+                payload_sha256: payload_digest,
+                policy_generation: policy.policy_generation,
+                required_approver_circles: Vec::new(),
+                held_run: None,
+            };
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.node
+                .approval_waiters
+                .lock()
+                .await
+                .insert(approval_id, tx);
+            {
+                let mut store = self.node.store.write().await;
+                let _ = store.create_approval(record, meta);
+                for evt in store.drain_broadcasts() {
+                    let _ = self.node.events_tx.send(evt);
+                }
+            }
+
+            let decision = tokio::select! {
+                () = cancel.cancelled() => {
+                    self.node.approval_waiters.lock().await.remove(&approval_id);
+                    PermissionDecision::Cancelled
+                }
+                res = rx => {
+                    match res {
+                        Ok(synapse::somad::ApprovalState::Approved) => {
+                            let allow_opt = req
+                                .options
+                                .iter()
+                                .find(|o| o.kind.starts_with("allow"))
+                                .map(|o| o.option_id.clone());
+                            PermissionDecision::Allow { option_id: allow_opt }
+                        }
+                        Ok(synapse::somad::ApprovalState::Denied | synapse::somad::ApprovalState::Expired) => {
+                            PermissionDecision::Deny {
+                                reason: "approval denied by human".to_owned(),
+                            }
+                        }
+                        Ok(synapse::somad::ApprovalState::Pending) | Err(_) => {
+                            PermissionDecision::Cancelled
+                        }
+                    }
+                }
+            };
+            decision
+        })
     }
 }

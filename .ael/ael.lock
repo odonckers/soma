@@ -36,6 +36,20 @@
         }
       }
     },
+    "invariant.early_turn_priming_degradation": {
+      "verifier_files": {
+        "crates/somad/tests/harness_worktree_priming.rs": {
+          "content_hash": "456d4cc23948784b9ec4aeff28c0dc7928ba09a82408254bd964ce0cc3042b8b"
+        }
+      },
+      "verifier_symbols": {
+        "crates::somad::src::engram_bridge::prime_turn_context": {
+          "file": "crates/somad/src/engram_bridge.rs",
+          "signature_hash": "31bacc0a80d1b5482be89ddca26be71dba2f42d05174f50ef96283209429ea34",
+          "body_hash": "0178891f3c6f2720deb7d1c7e797149e4ad009af51a0f12a7ce6a72d16ccfc8c"
+        }
+      }
+    },
     "invariant.engram_pre_retrieval_filter": {
       "verifier_files": {
         "crates/engram/tests/security_and_authz.rs": {
@@ -168,6 +182,25 @@
           "file": "crates/engram/src/store/docs.rs",
           "signature_hash": "10da06f01e6a95eec030b9018a9262de438f416c84d3611504e06366850ed13c",
           "body_hash": "56524f8f96e0264d771656a3ad3acdf9e77df2d6d8ada50999aabc0a29fafa9c"
+        }
+      }
+    },
+    "invariant.worktree_and_harness_isolation": {
+      "verifier_files": {
+        "crates/somad/tests/harness_worktree_priming.rs": {
+          "content_hash": "456d4cc23948784b9ec4aeff28c0dc7928ba09a82408254bd964ce0cc3042b8b"
+        }
+      },
+      "verifier_symbols": {
+        "crates::somad::src::harness::dispatch_harness_turn": {
+          "file": "crates/somad/src/harness/mod.rs",
+          "signature_hash": "0822ca74c44194de4c0a1a2227aa44b6469ff548402197b48cebab0f9a485c2a",
+          "body_hash": "b2d89a5bdeca19e1a3e66255693e0d003073cffaa0315276a28fef3a5b49fe07"
+        },
+        "crates::somad::src::worktree::acquire_execution_workspace": {
+          "file": "crates/somad/src/worktree.rs",
+          "signature_hash": "acfe7faee508195a7647088072028e9a4886092631d14e2f0eec95af7bbf8b77",
+          "body_hash": "24c8c42191af9f284fc91a9c0d65ff96470279983cbddce1cfad8fa110e26a92"
         }
       }
     },
@@ -326,6 +359,19 @@
           "file": "crates/synapse/src/lib.rs",
           "signature_hash": "facd60f03aa7bc3dfbd054a5d4835d4344141b569a60d545841bac3f41e98267",
           "body_hash": "7f6662b7ed921119ad3f45716234a25ad642ccb3df26a8b09bd0107b94d26b4f"
+        }
+      }
+    },
+    "interface.external_harness": {
+      "signatures": {
+        "crates::somad::src::harness::HarnessAdapter": {
+          "file": "crates/somad/src/harness/mod.rs",
+          "signature_hash": "4c506fed859ed88fff92ed48544eb4b8e2d7f89e375a07ccb31a35090b479f50"
+        }
+      },
+      "verifier_files": {
+        "crates/somad/tests/harness_worktree_priming.rs": {
+          "content_hash": "456d4cc23948784b9ec4aeff28c0dc7928ba09a82408254bd964ce0cc3042b8b"
         }
       }
     }
