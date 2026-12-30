@@ -245,7 +245,9 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: M
             .await;
             return;
         };
-        let cert_sha = state.cert_sha256.expect("tls cert sha required for pairing");
+        let cert_sha = state
+            .cert_sha256
+            .expect("tls cert sha required for pairing");
         let expected_client = client_pairing_proof(code, &cert_sha).expect("valid pairing code");
         if !verify_pairing_proof(&expected_client, proof) {
             let _ = write_one_frame(
@@ -314,7 +316,13 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: M
         paired,
     };
 
-    if !write_one_frame(&mut writer, &SomadServerFrame::Hello(hello), MAX_HELLO_BYTES).await {
+    if !write_one_frame(
+        &mut writer,
+        &SomadServerFrame::Hello(hello),
+        MAX_HELLO_BYTES,
+    )
+    .await
+    {
         return;
     }
 
@@ -845,21 +853,19 @@ fn handle_rpc(id: RequestId, req: SomadRequest, state: &MockState) -> SomadServe
             EngramDocGatewayRequest::ListDocs { .. }
             | EngramDocGatewayRequest::SearchDocs { .. }
             | EngramDocGatewayRequest::GetDoc { .. },
-        ) => {
-            SomadResponse::GatewayDocs {
-                docs: vec![GatewayDocSummary {
-                    doc_id: synapse::ids::DocId::new_v4(),
-                    scope: DocumentScope::Workspace {
-                        workspace_id: state.workspace_id,
-                        folder_id: None,
-                        visibility: WorkspaceDocVisibility::Workspace,
-                    },
-                    title: "Spec".to_owned(),
-                    revision: 1,
-                    updated_at: ts(),
-                }],
-            }
-        }
+        ) => SomadResponse::GatewayDocs {
+            docs: vec![GatewayDocSummary {
+                doc_id: synapse::ids::DocId::new_v4(),
+                scope: DocumentScope::Workspace {
+                    workspace_id: state.workspace_id,
+                    folder_id: None,
+                    visibility: WorkspaceDocVisibility::Workspace,
+                },
+                title: "Spec".to_owned(),
+                revision: 1,
+                updated_at: ts(),
+            }],
+        },
     };
     SomadServerFrame::Response(ResponseEnvelope { id, body })
 }
@@ -876,16 +882,13 @@ fn spawn_unix_server(state: MockState) -> PathBuf {
     path
 }
 
-async fn spawn_tls_server(
-    mut state: MockState,
-) -> (std::net::SocketAddr, [u8; 32], Vec<u8>) {
+async fn spawn_tls_server(mut state: MockState) -> (std::net::SocketAddr, [u8; 32], Vec<u8>) {
     let certified =
         generate_simple_self_signed(vec!["localhost".to_owned()]).expect("generate self-signed");
     let cert_der: CertificateDer<'static> = certified.cert.der().clone();
     let cert_pem = certified.cert.pem().into_bytes();
-    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-        certified.key_pair.serialize_der(),
-    ));
+    let key_der =
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()));
     let cert_sha = sha256_bytes(cert_der.as_ref());
     state.cert_sha256 = Some(cert_sha);
 
@@ -938,8 +941,14 @@ async fn unix_full_rpc_surface_and_error_isolation() {
     assert_eq!(conn.list_bots().await.unwrap()[0].display_name, "Kit");
     assert_eq!(conn.resolve_bot("kit").await.unwrap().bot_id, state.bot_id);
     assert_eq!(conn.list_workspaces().await.unwrap().len(), 1);
-    assert_eq!(conn.list_projects(state.workspace_id).await.unwrap().len(), 1);
-    assert_eq!(conn.get_workflow(state.project_id).await.unwrap().name, "ostack");
+    assert_eq!(
+        conn.list_projects(state.workspace_id).await.unwrap().len(),
+        1
+    );
+    assert_eq!(
+        conn.get_workflow(state.project_id).await.unwrap().name,
+        "ostack"
+    );
     assert!(
         conn.preview_transition(state.issue_id, "in_progress")
             .await
@@ -1064,7 +1073,10 @@ async fn unix_full_rpc_surface_and_error_isolation() {
     );
     assert_eq!(conn.list_squads(state.workspace_id).await.unwrap().len(), 1);
     assert_eq!(
-        conn.list_autopilots(state.workspace_id).await.unwrap().len(),
+        conn.list_autopilots(state.workspace_id)
+            .await
+            .unwrap()
+            .len(),
         1
     );
     assert_eq!(
@@ -1160,7 +1172,9 @@ async fn tls_pinning_ca_and_mutual_hmac_pairing() {
             tls: Some(TlsClientConfig::with_ca_pem("localhost", cert_pem)),
         },
     );
-    let ca_conn = HostConnection::connect(ca_ep).await.expect("CA TLS connect");
+    let ca_conn = HostConnection::connect(ca_ep)
+        .await
+        .expect("CA TLS connect");
     assert_eq!(ca_conn.host_id(), Some(state.host_id));
     ca_conn.close();
 
@@ -1307,7 +1321,10 @@ async fn reconnect_cursor_resume_and_log_rotation_reset() {
     );
     match sub.state() {
         ProjectionState::Directory(proj) => {
-            assert_eq!(proj.bots.get(&state.bot_id).unwrap().presence, Presence::Busy);
+            assert_eq!(
+                proj.bots.get(&state.bot_id).unwrap().presence,
+                Presence::Busy
+            );
         }
         other => panic!("expected Directory projection, got {other:?}"),
     }
@@ -1317,13 +1334,18 @@ async fn reconnect_cursor_resume_and_log_rotation_reset() {
     // 2. Rotated log_id -> emits StateReset and resubscribes with after: None.
     let rot_state = MockState::new("soma-rotate");
     let rot_sock = spawn_unix_server(rot_state.clone());
-    let rot_ep = HostEndpoint::new("rot", TransportConfig::Unix { path: rot_sock.clone() })
-        .with_reconnect(ReconnectPolicy {
-            initial_backoff: Duration::from_millis(30),
-            max_backoff: Duration::from_millis(100),
-            max_attempts: Some(5),
-            heartbeat_timeout_factor: 3,
-        });
+    let rot_ep = HostEndpoint::new(
+        "rot",
+        TransportConfig::Unix {
+            path: rot_sock.clone(),
+        },
+    )
+    .with_reconnect(ReconnectPolicy {
+        initial_backoff: Duration::from_millis(30),
+        max_backoff: Duration::from_millis(100),
+        max_attempts: Some(5),
+        heartbeat_timeout_factor: 3,
+    });
     let rot_conn = HostConnection::connect(rot_ep).await.unwrap();
     let mut events = rot_conn.subscribe_events();
     let _sub = rot_conn
@@ -1335,7 +1357,9 @@ async fn reconnect_cursor_resume_and_log_rotation_reset() {
     // Simulate log rotation before next reconnect.
     *rot_state.log_id.lock().await = LogId::new_v4();
     // Force disconnect by sending a reconnect trigger through a second subscribe after dropping.
-    rot_state.drop_first_connection.store(true, Ordering::SeqCst);
+    rot_state
+        .drop_first_connection
+        .store(true, Ordering::SeqCst);
     let _ = rot_conn
         .subscribe(SomadSubscriptionTarget::Directory, None, 0)
         .await;
@@ -1486,4 +1510,3 @@ async fn reconnect_drains_resubscriptions_beyond_outbox_capacity() {
     conn.close();
     let _ = std::fs::remove_file(sock);
 }
-

@@ -4,7 +4,9 @@ use std::sync::{Arc, Mutex};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore, SignatureScheme};
+use rustls::{
+    ClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore, SignatureScheme,
+};
 use sha2::{Digest, Sha256};
 use synapse::ids::CertFingerprint;
 use tokio_rustls::TlsConnector;
@@ -19,7 +21,10 @@ pub struct CapturedCertDigest(Arc<Mutex<Option<[u8; 32]>>>);
 impl CapturedCertDigest {
     /// Returns the captured raw SHA-256 digest, if a TLS handshake completed.
     pub fn get(&self) -> Option<[u8; 32]> {
-        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Returns the captured digest formatted as a Synapse [`CertFingerprint`].
@@ -29,7 +34,10 @@ impl CapturedCertDigest {
     }
 
     fn set(&self, digest: [u8; 32]) {
-        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(digest);
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(digest);
     }
 }
 
@@ -109,8 +117,8 @@ fn load_root_store(pem: &[u8]) -> Result<RootCertStore, ClientError> {
     let mut cursor = pem;
     let mut count = 0usize;
     for item in rustls_pki_types::pem::PemObject::pem_slice_iter(cursor) {
-        let cert: CertificateDer<'static> = item
-            .map_err(|err| ClientError::Tls(format!("invalid CA PEM certificate: {err}")))?;
+        let cert: CertificateDer<'static> =
+            item.map_err(|err| ClientError::Tls(format!("invalid CA PEM certificate: {err}")))?;
         store
             .add(cert)
             .map_err(|err| ClientError::Tls(format!("failed to add CA cert: {err}")))?;
@@ -118,7 +126,9 @@ fn load_root_store(pem: &[u8]) -> Result<RootCertStore, ClientError> {
     }
     let _ = &mut cursor;
     if count == 0 {
-        return Err(ClientError::Tls("CA PEM bundle contained no certificates".to_owned()));
+        return Err(ClientError::Tls(
+            "CA PEM bundle contained no certificates".to_owned(),
+        ));
     }
     Ok(store)
 }
@@ -201,9 +211,13 @@ impl ServerCertVerifier for CapturingWebPkiVerifier {
         ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, TlsError> {
-        let verified = self
-            .inner
-            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)?;
+        let verified = self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        )?;
         self.capture.set(sha256_bytes(end_entity.as_ref()));
         Ok(verified)
     }

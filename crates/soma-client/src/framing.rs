@@ -87,7 +87,9 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
             match self.decoder.try_next::<T>() {
                 Ok(Some(frame)) => return Ok(Some(frame)),
                 Ok(None) => {}
-                Err(FrameError::Json(err)) => return Err(ClientError::Frame(FrameError::Json(err))),
+                Err(FrameError::Json(err)) => {
+                    return Err(ClientError::Frame(FrameError::Json(err)));
+                }
                 Err(other) => return Err(ClientError::Frame(other)),
             }
 

@@ -42,9 +42,19 @@ impl fmt::Display for ClientError {
         match self {
             Self::Transport(err) => write!(f, "transport error: {err}"),
             Self::Frame(err) => write!(f, "frame error: {err}"),
-            Self::Handshake(err) => write!(f, "handshake error ({}): {}", err.code.as_str(), err.message),
+            Self::Handshake(err) => write!(
+                f,
+                "handshake error ({}): {}",
+                err.code.as_str(),
+                err.message
+            ),
             Self::Server(frame) => {
-                write!(f, "server error ({}): {}", frame.code.as_str(), frame.message)
+                write!(
+                    f,
+                    "server error ({}): {}",
+                    frame.code.as_str(),
+                    frame.message
+                )
             }
             Self::Protocol(msg) => write!(f, "protocol error: {msg}"),
             Self::Tls(msg) => write!(f, "tls error: {msg}"),

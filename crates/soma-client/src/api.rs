@@ -39,7 +39,10 @@ impl HostConnection {
         }
     }
 
-    pub async fn resolve_bot(&self, query: impl Into<String>) -> Result<BotDescriptor, ClientError> {
+    pub async fn resolve_bot(
+        &self,
+        query: impl Into<String>,
+    ) -> Result<BotDescriptor, ClientError> {
         match self
             .request(SomadRequest::ResolveBot {
                 query: query.into(),

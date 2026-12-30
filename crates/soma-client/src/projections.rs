@@ -218,7 +218,8 @@ impl ApprovalsProjection {
 
     pub fn apply_event(&mut self, event: &SomadEvent) {
         if let SomadEvent::ApprovalUpdated { approval } = event {
-            self.approvals.insert(approval.approval_id, approval.clone());
+            self.approvals
+                .insert(approval.approval_id, approval.clone());
         }
     }
 }
@@ -250,7 +251,11 @@ impl ThreadProjection {
         } = event
         {
             self.streaming_buffers.remove(&(*turn_id, *item_id));
-            if !self.turns.iter().any(|t| t.turn_id == *turn_id && t.item_id == *item_id) {
+            if !self
+                .turns
+                .iter()
+                .any(|t| t.turn_id == *turn_id && t.item_id == *item_id)
+            {
                 self.turns.push(TurnRecord {
                     turn_id: *turn_id,
                     thread_id: *thread_id,
@@ -287,11 +292,7 @@ pub struct AutomationProjection {
 }
 
 impl AutomationProjection {
-    pub fn apply_snapshot(
-        &mut self,
-        squads: Vec<SquadRecord>,
-        autopilots: Vec<AutopilotRecord>,
-    ) {
+    pub fn apply_snapshot(&mut self, squads: Vec<SquadRecord>, autopilots: Vec<AutopilotRecord>) {
         self.squads = squads.into_iter().map(|s| (s.squad_id, s)).collect();
         self.autopilots = autopilots
             .into_iter()

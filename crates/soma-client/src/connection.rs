@@ -15,8 +15,8 @@ use synapse::handshake::{
 use synapse::ids::{CertFingerprint, HostId, RequestId, Sequence, SubscriptionId};
 use synapse::replay::{ClientResumeDecision, CursorBinding, ResyncReason, validate_client_resume};
 use synapse::somad::{
-    SomadClientFrame, SomadEvent, SomadRequest, SomadResponse, SomadServerFrame,
-    SomadSnapshot, SomadSubscribeRequest, SomadSubscriptionTarget, TurnDeltaFrame,
+    SomadClientFrame, SomadEvent, SomadRequest, SomadResponse, SomadServerFrame, SomadSnapshot,
+    SomadSubscribeRequest, SomadSubscriptionTarget, TurnDeltaFrame,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixStream};
@@ -201,10 +201,11 @@ impl Drop for SubscribeGuard {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&id);
-            self.inner.send_internal_frame(SomadClientFrame::Unsubscribe {
-                id: self.inner.next_request_id(),
-                subscription_id: id,
-            });
+            self.inner
+                .send_internal_frame(SomadClientFrame::Unsubscribe {
+                    id: self.inner.next_request_id(),
+                    subscription_id: id,
+                });
         }
     }
 }
@@ -247,7 +248,8 @@ pub(crate) struct ConnectionInner {
     internal_notify: Notify,
     pending_rpcs: Mutex<HashMap<RequestId, oneshot::Sender<Result<SomadResponse, ClientError>>>>,
     pending_subscribes: Mutex<HashMap<RequestId, PendingSubscribe>>,
-    pending_unsubscribes: Mutex<HashMap<RequestId, oneshot::Sender<Result<UnsubscribedAck, ClientError>>>>,
+    pending_unsubscribes:
+        Mutex<HashMap<RequestId, oneshot::Sender<Result<UnsubscribedAck, ClientError>>>>,
     active_subs: Mutex<HashMap<SubscriptionId, ActiveSubscription>>,
     early_frames: Mutex<HashMap<SubscriptionId, Vec<EarlySubFrame>>>,
     saved_subs: Mutex<HashMap<u64, SavedSubscription>>,
@@ -283,7 +285,9 @@ impl ConnectionInner {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
             .ok_or(ClientError::Disconnected)?;
-        sender.try_send(frame).map_err(|_| ClientError::Disconnected)
+        sender
+            .try_send(frame)
+            .map_err(|_| ClientError::Disconnected)
     }
 
     fn send_internal_frame(&self, frame: SomadClientFrame) {
@@ -298,7 +302,12 @@ impl ConnectionInner {
     }
 
     fn fail_pending(&self, err_kind: fn() -> ClientError) {
-        let rpcs = std::mem::take(&mut *self.pending_rpcs.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let rpcs = std::mem::take(
+            &mut *self
+                .pending_rpcs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         for (_, tx) in rpcs {
             let _ = tx.send(Err(err_kind()));
         }
@@ -776,7 +785,11 @@ impl ConnectionInner {
         });
     }
 
-    fn start_gap_resync(&self, key: u64, sub: &mut SavedSubscription) -> Option<SomadSubscribeRequest> {
+    fn start_gap_resync(
+        &self,
+        key: u64,
+        sub: &mut SavedSubscription,
+    ) -> Option<SomadSubscribeRequest> {
         if sub.resync_in_flight {
             return None;
         }
@@ -860,12 +873,10 @@ impl ConnectionInner {
                         }
                     }
                     ProjectionStep::Duplicate => return,
-                    ProjectionStep::GapResyncNeeded => {
-                        match self.start_gap_resync(key, sub) {
-                            Some(req) => need_resync = Some(req),
-                            None => return,
-                        }
-                    }
+                    ProjectionStep::GapResyncNeeded => match self.start_gap_resync(key, sub) {
+                        Some(req) => need_resync = Some(req),
+                        None => return,
+                    },
                 }
             }
         } else if !self
@@ -1303,7 +1314,10 @@ async fn run_connection_loop(
     loop {
         if inner.closed.load(Ordering::Acquire) {
             inner.fail_pending(|| ClientError::Closed);
-            *inner.outbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            *inner
+                .outbox
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             inner.state_tx.send_replace(ConnectionState::Closed);
             let _ = inner.events_tx.send(ConnectionEvent::Closed);
             return;
@@ -1324,7 +1338,10 @@ async fn run_connection_loop(
             };
             if inner.closed.load(Ordering::Acquire) {
                 inner.fail_pending(|| ClientError::Closed);
-                *inner.outbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                *inner
+                    .outbox
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                 inner.state_tx.send_replace(ConnectionState::Closed);
                 let _ = inner.events_tx.send(ConnectionEvent::Closed);
                 return;
@@ -1385,7 +1402,10 @@ async fn run_connection_loop(
 }
 
 async fn handle_disconnect(inner: &ConnectionInner, err: ClientError, attempt: &mut usize) {
-    *inner.outbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    *inner
+        .outbox
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     inner.fail_pending(|| ClientError::Disconnected);
     if inner.closed.load(Ordering::Acquire) {
         return;
@@ -1592,7 +1612,9 @@ async fn connect_and_handshake(endpoint: &HostEndpoint) -> Result<HandshakeOutco
         auth,
     };
 
-    let peer_tls_fingerprint = peer_digest.as_ref().and_then(CapturedCertDigest::fingerprint);
+    let peer_tls_fingerprint = peer_digest
+        .as_ref()
+        .and_then(CapturedCertDigest::fingerprint);
 
     let (read_half, write_half) = tokio::io::split(stream);
     let mut reader = FrameReader::new_pre_auth(read_half);

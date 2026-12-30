@@ -25,7 +25,9 @@ impl std::fmt::Debug for SomaClient {
             .keys()
             .cloned()
             .collect();
-        f.debug_struct("SomaClient").field("endpoints", &keys).finish()
+        f.debug_struct("SomaClient")
+            .field("endpoints", &keys)
+            .finish()
     }
 }
 
@@ -38,7 +40,10 @@ impl SomaClient {
     /// Connects to `endpoint` and registers it under `endpoint.key`.
     ///
     /// If an existing connection is registered under the same key, it is closed and replaced.
-    pub async fn connect_host(&self, endpoint: HostEndpoint) -> Result<HostConnection, ClientError> {
+    pub async fn connect_host(
+        &self,
+        endpoint: HostEndpoint,
+    ) -> Result<HostConnection, ClientError> {
         let key = endpoint.key.clone();
         let conn = HostConnection::connect(endpoint).await?;
         let previous = self
