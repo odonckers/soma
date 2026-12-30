@@ -230,6 +230,7 @@ pub fn default_somad_capabilities() -> BTreeSet<Capability> {
         Capability::PeerHandoffs,
         Capability::DevicePairing,
         Capability::ActivityQuery,
+        Capability::BotHarnessOverrides,
         Capability::EngramDocGateway,
     ]
     .into_iter()

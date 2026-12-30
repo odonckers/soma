@@ -141,6 +141,34 @@
       "type": "string",
       "format": "uuid"
     },
+    "BotProviderOverride": {
+      "description": "Write-only per-bot provider command/args/env override sent over Synapse.\n\nCustom `Debug` masks all `env` values as `\"[REDACTED]\"`.",
+      "type": "object",
+      "properties": {
+        "args": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "command": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        }
+      }
+    },
     "Capability": {
       "anyOf": [
         {
@@ -159,6 +187,7 @@
             "peer_handoffs",
             "device_pairing",
             "activity_query",
+            "bot_harness_overrides",
             "engram_doc_gateway",
             "engram_mounted_docs",
             "engram_workspace_docs",
@@ -1362,6 +1391,80 @@
             "method",
             "command_id",
             "through_sequence"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "bot_id": {
+              "$ref": "#/$defs/BotId"
+            },
+            "method": {
+              "type": "string",
+              "const": "get_bot_harness_config"
+            }
+          },
+          "required": [
+            "method",
+            "bot_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "bot_id": {
+              "$ref": "#/$defs/BotId"
+            },
+            "clear_harness": {
+              "type": "boolean",
+              "default": false
+            },
+            "clear_profile": {
+              "type": "boolean",
+              "default": false
+            },
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "expected_policy_generation": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "harness": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "method": {
+              "type": "string",
+              "const": "set_bot_harness_config"
+            },
+            "profile": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "provider": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BotProviderOverride"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "bot_id"
           ]
         },
         {

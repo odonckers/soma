@@ -347,6 +347,58 @@
         "capabilities"
       ]
     },
+    "BotHarnessConfigView": {
+      "description": "Redacted view of a bot's harness selection and effective 3-layer provider override.",
+      "type": "object",
+      "properties": {
+        "bot_id": {
+          "$ref": "#/$defs/BotId"
+        },
+        "bot_override": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProviderOverrideSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "effective_kind": {
+          "$ref": "#/$defs/HarnessKindWire"
+        },
+        "effective_provider": {
+          "$ref": "#/$defs/ProviderOverrideSummary"
+        },
+        "harness": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "policy_generation": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "profile": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "slug": {
+          "$ref": "#/$defs/AgentSlug"
+        }
+      },
+      "required": [
+        "bot_id",
+        "slug",
+        "policy_generation",
+        "effective_kind",
+        "effective_provider"
+      ]
+    },
     "BotId": {
       "description": "Identifies a bot/agent principal.",
       "type": "string",
@@ -370,6 +422,7 @@
             "peer_handoffs",
             "device_pairing",
             "activity_query",
+            "bot_harness_overrides",
             "engram_doc_gateway",
             "engram_mounted_docs",
             "engram_workspace_docs",
@@ -684,6 +737,18 @@
         "rejected",
         "completed",
         "revoked"
+      ]
+    },
+    "HarnessKindWire": {
+      "description": "Wire representation of a bot's effective harness adapter kind.",
+      "type": "string",
+      "enum": [
+        "deterministic",
+        "antigravity",
+        "codex",
+        "claude_code",
+        "opencode",
+        "mistral_vibe"
       ]
     },
     "HostDescriptor": {
@@ -1398,6 +1463,35 @@
         "label",
         "locator"
       ]
+    },
+    "ProviderOverrideSummary": {
+      "description": "Redacted provider override summary returned over Synapse and stored in WAL responses.\n\nExposes sorted `env_keys` only — never raw environment variable values.",
+      "type": "object",
+      "properties": {
+        "args": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "command": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "env_keys": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        }
+      }
     },
     "QualifiedAddress": {
       "description": "Fully qualified federated address in `name@daemon` form.",
@@ -2531,6 +2625,22 @@
           "required": [
             "result",
             "through_sequence"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "config": {
+              "$ref": "#/$defs/BotHarnessConfigView"
+            },
+            "result": {
+              "type": "string",
+              "const": "bot_harness_config"
+            }
+          },
+          "required": [
+            "result",
+            "config"
           ]
         },
         {

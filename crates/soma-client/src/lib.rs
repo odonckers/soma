@@ -18,7 +18,7 @@ pub mod tls;
 /// Canonical client identifier for `soma-client`.
 pub const CLIENT_NAME: &str = "soma-client";
 
-pub use api::new_command_id;
+pub use api::{SetBotHarnessConfigParams, new_command_id};
 pub use config::{
     ClientAuthConfig, DEFAULT_EVENT_BUFFER, DEFAULT_OUTBOX_CAPACITY, DEFAULT_REQUEST_TIMEOUT,
     HostEndpoint, ReconnectPolicy, TlsClientConfig, TransportConfig, default_somad_capabilities,
@@ -31,6 +31,9 @@ pub use projections::{
     IssueProjection, PeerHandoffsProjection, ProjectProjection, ProjectionState, ProjectionStep,
     RunLogProjection, ScopedDraftKey, ScopedDraftStore, SubscriptionProjection, ThreadProjection,
     WorkspaceProjection,
+};
+pub use synapse::somad::{
+    BotHarnessConfigView, BotProviderOverride, HarnessKindWire, ProviderOverrideSummary,
 };
 pub use tls::sha256_bytes;
 

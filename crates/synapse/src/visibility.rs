@@ -299,6 +299,8 @@ pub enum PrivilegedOperatorAction {
     ActivityFullOrPrune,
     /// Approve, deny, or revoke a federated peer relationship.
     PeerReviewOrRevoke,
+    /// Read or mutate per-bot harness and provider override configuration.
+    BotHarnessConfig,
 }
 
 /// Checks whether a connection may perform a privileged operator action.
