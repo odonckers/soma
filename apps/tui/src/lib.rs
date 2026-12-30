@@ -62,6 +62,9 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
         BackendMsg::Snapshot(snap) => {
             app.apply_snapshot(snap);
         }
+        BackendMsg::SessionsListed(sessions) => {
+            app.upsert_sessions(sessions);
+        }
         BackendMsg::Event { sequence, event } => {
             app.apply_event(sequence, event);
         }
@@ -100,15 +103,31 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
         BackendMsg::CreateIssueDone(Err(err)) => {
             app.set_banner(format!("Create failed: {err}"), true);
         }
-        BackendMsg::CommentDone(Ok(comment)) => {
+        BackendMsg::CommentDone {
+            command_id,
+            result: Ok(comment),
+        } => {
+            if let Some((iid, parent_id, sent_text)) = app.pending_comments.remove(&command_id)
+                && app
+                    .comment_drafts
+                    .get(&(iid, parent_id))
+                    .is_some_and(|d| d == &sent_text)
+            {
+                app.comment_drafts.remove(&(iid, parent_id));
+            }
             let list = app.comments_by_issue.entry(comment.issue_id).or_default();
             if !list.iter().any(|c| c.comment_id == comment.comment_id) {
                 list.push(comment);
             }
             app.set_banner("Comment posted", false);
         }
-        BackendMsg::CommentDone(Err(err)) => {
-            app.set_banner(format!("Comment failed: {err}"), true);
+        BackendMsg::CommentDone {
+            command_id,
+            result: Err(err),
+        } => {
+            // Preserve the comment draft in `comment_drafts` so reopening with `e` restores it (#7).
+            let _ = app.pending_comments.remove(&command_id);
+            app.set_banner(format!("Comment failed (draft preserved): {err}"), true);
         }
         BackendMsg::HandoffDone(Ok(handoff)) => {
             app.handoffs.insert(handoff.handoff_id, handoff);
@@ -148,11 +167,20 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
                 app.set_banner(format!("Send rejected (draft preserved): {message}"), true);
             }
             ChatSendOutcome::Unknown(message) => {
+                let sent_after_seq = match app.deliveries.get(&key) {
+                    Some(DeliveryState::Sending { sent_after_seq, .. }) => *sent_after_seq,
+                    _ => app
+                        .sessions
+                        .iter()
+                        .find(|s| s.thread_id == key.thread_id)
+                        .map_or(synapse::ids::Sequence(0), |s| s.latest_sequence),
+                };
                 app.deliveries.insert(
                     key,
                     DeliveryState::Unknown {
                         command_id,
                         text,
+                        sent_after_seq,
                         message: message.clone(),
                     },
                 );

@@ -241,6 +241,7 @@ pub enum DeliveryState {
     Sending {
         command_id: CommandId,
         text: String,
+        sent_after_seq: Sequence,
     },
     Delivered {
         turn_id: TurnId,
@@ -252,6 +253,7 @@ pub enum DeliveryState {
     Unknown {
         command_id: CommandId,
         text: String,
+        sent_after_seq: Sequence,
         message: String,
     },
 }
@@ -704,6 +706,9 @@ pub struct App {
     // Drafts isolated by (account, host, workspace, session, thread)
     pub drafts: BTreeMap<DraftKey, String>,
     pub deliveries: BTreeMap<DraftKey, DeliveryState>,
+    /// Issue comment reply drafts preserved across cancel/rejection (§5.3).
+    pub comment_drafts: BTreeMap<(IssueId, Option<ItemId>), String>,
+    pub pending_comments: BTreeMap<CommandId, (IssueId, Option<ItemId>, String)>,
 
     // Gap / reconnect notice
     pub stream_gap_notice: Option<String>,
@@ -789,6 +794,8 @@ impl App {
             recency_by_id: BTreeMap::new(),
             drafts: BTreeMap::new(),
             deliveries: BTreeMap::new(),
+            comment_drafts: BTreeMap::new(),
+            pending_comments: BTreeMap::new(),
             stream_gap_notice: None,
             last_search_latency_ms: None,
             search_latencies_ms: Vec::new(),
@@ -1365,19 +1372,14 @@ impl App {
             }
             SomadSnapshot::Thread { session, turns } => {
                 let tid = session.thread_id;
-                let title_lower = session.title.to_ascii_lowercase();
                 if let Some(existing) = self.sessions.iter_mut().find(|s| s.thread_id == tid) {
                     *existing = session;
                 } else {
                     self.sessions.push(session);
                 }
                 self.active_thread_id.get_or_insert(tid);
-                // Auto-bind only when a project's name explicitly matches the session title.
-                for p in &self.projects {
-                    if title_lower.contains(&p.name.to_ascii_lowercase()) {
-                        self.project_threads.entry(p.project_id).or_insert(tid);
-                    }
-                }
+                // Do NOT auto-bind projects to sessions by title substring (#1).
+                // Only explicit bindings via `bind_project_thread` authorize ProjectChat sends.
                 self.turns_by_thread.insert(tid, turns);
                 self.streaming_by_thread.remove(&tid);
                 self.reconcile_unknown_deliveries(tid);
@@ -1549,6 +1551,8 @@ impl App {
         self.streaming_by_thread.clear();
         self.drafts.clear();
         self.deliveries.clear();
+        self.comment_drafts.clear();
+        self.pending_comments.clear();
         self.approvals.clear();
         self.approval_locks.clear();
         self.approval_review = None;
@@ -1577,8 +1581,21 @@ impl App {
         }
     }
 
-    /// Reconciles any `DeliveryState::Unknown` entry on `thread_id` once authoritative
-    /// history/commits confirm the message landed.
+    /// Merges session metadata without clearing cached thread history (#5).
+    pub fn upsert_sessions(&mut self, sessions: Vec<SessionRecord>) {
+        for session in sessions {
+            let tid = session.thread_id;
+            if let Some(existing) = self.sessions.iter_mut().find(|s| s.thread_id == tid) {
+                *existing = session;
+            } else {
+                self.sessions.push(session);
+            }
+            self.active_thread_id.get_or_insert(tid);
+        }
+    }
+
+    /// Reconciles any `DeliveryState::Unknown` entry on `thread_id` ONLY against
+    /// a post-send, non-bot turn (`sequence > sent_after_seq`) (#2).
     pub fn reconcile_unknown_deliveries(&mut self, thread_id: ThreadId) {
         let Some(turns) = self.turns_by_thread.get(&thread_id) else {
             return;
@@ -1592,8 +1609,19 @@ impl App {
             })
             .collect();
         for key in keys {
-            if let Some(DeliveryState::Unknown { text, .. }) = self.deliveries.get(&key).cloned()
-                && let Some(matched) = turns.iter().rev().find(|t| t.text == text)
+            if let Some(DeliveryState::Unknown {
+                text,
+                sent_after_seq,
+                ..
+            }) = self.deliveries.get(&key).cloned()
+                && let Some(matched) = turns.iter().rev().find(|t| {
+                    t.sequence > sent_after_seq
+                        && !matches!(
+                            t.origin.principal.subject,
+                            synapse::visibility::PrincipalSubject::Bot { .. }
+                        )
+                        && t.text == text
+                })
             {
                 let turn_id = matched.turn_id;
                 let sequence = matched.sequence;

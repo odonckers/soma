@@ -717,7 +717,18 @@ fn render_board(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme, focu
         if lane_issues.is_empty() {
             lines.push(Line::from(theme.fit_exact("  (empty lane)", lw)));
         } else {
-            for issue in lane_issues {
+            // Window each lane around the focused card so focus never scrolls offscreen (#6).
+            let max_cards = usize::from(lane_h.saturating_sub(1)).max(1);
+            let focus_idx = app
+                .selected_issue_id
+                .and_then(|id| lane_issues.iter().position(|i| i.issue_id == id))
+                .unwrap_or(0);
+            let start = focus_idx
+                .saturating_add(1)
+                .saturating_sub(max_cards)
+                .min(lane_issues.len().saturating_sub(max_cards));
+            let end = (start + max_cards).min(lane_issues.len());
+            for issue in &lane_issues[start..end] {
                 let is_selected = app.selected_issue_id == Some(issue.issue_id);
                 let is_cursor = focused_pane && is_selected;
                 let prefix = theme.focus_select_prefix(is_cursor, is_selected);
@@ -919,6 +930,7 @@ fn render_run_log(
     frame.render_widget(Paragraph::new(lines), area);
 }
 
+#[allow(clippy::too_many_lines)]
 fn render_approval_review(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -933,23 +945,12 @@ fn render_approval_review(
     };
     let expired = App::is_approval_expired(a);
     let lock = app.approval_locks.get(&approval_id);
-    let mut lines = vec![
-        Line::from(Span::styled(
-            theme.fit_exact(" APPROVAL REVIEW (human-only)", w),
-            theme.warning(),
-        )),
-        Line::from(theme.fit_exact(&format!(" Action: {}", a.requested_action), w)),
-        Line::from(theme.fit_exact(&format!(" Requester: {}", a.requester.as_str()), w)),
-        Line::from(theme.fit_exact(&format!(" Host: {}", &a.host_id.to_string()[..8]), w)),
-        Line::from(theme.fit_exact(&format!(" Scope: {}", a.scope), w)),
-        Line::from(theme.fit_exact(&format!(" Rev: {}  State: {:?}", a.revision, a.state), w)),
-        Line::from(theme.fit_exact(&format!(" Expires: {}", a.expires_at.as_str()), w)),
-    ];
-    for l in wrap_lines(&format!("Impact: {}", a.consequences), w.saturating_sub(2)) {
-        lines.push(Line::from(format!(" {l}")));
-    }
+    let h = usize::from(area.height);
+
+    // Reserve footer rows so controls/confirmation are ALWAYS visible even at 60x16 (#3).
+    let mut footer: Vec<Line<'static>> = Vec::new();
     if expired {
-        lines.push(Line::from(Span::styled(
+        footer.push(Line::from(Span::styled(
             theme.fit_exact(" [EXPIRED] read-only", w),
             theme.danger(),
         )));
@@ -957,10 +958,10 @@ fn render_approval_review(
     if let Some(lock) = lock
         && (lock.in_flight || lock.unknown_outcome)
     {
-        lines.push(Line::from(Span::styled(
+        footer.push(Line::from(Span::styled(
             theme.fit_exact(
                 &format!(
-                    " [LOCKED] {:?}",
+                    " [LOCKED] {}",
                     lock.message.as_deref().unwrap_or("reconciling")
                 ),
                 w,
@@ -970,12 +971,12 @@ fn render_approval_review(
     }
     if let Some(review) = &app.approval_review {
         if let Some(stale) = &review.stale_reason {
-            lines.push(Line::from(Span::styled(
+            footer.push(Line::from(Span::styled(
                 theme.fit_exact(&format!(" [STALE] {stale}"), w),
                 theme.danger(),
             )));
         }
-        lines.push(Line::from(Span::styled(
+        footer.push(Line::from(Span::styled(
             theme.divider_row(w, &[]),
             theme.divider(false),
         )));
@@ -990,11 +991,11 @@ fn render_approval_review(
             } else {
                 format!(" [Confirm {decision:?}]")
             };
-            lines.push(Line::from(Span::styled(
+            footer.push(Line::from(Span::styled(
                 theme.fit_exact(&format!(" Confirm {decision:?}?"), w),
                 theme.warning(),
             )));
-            lines.push(Line::from(Span::styled(
+            footer.push(Line::from(Span::styled(
                 theme.fit_exact(&format!(" {back}   {ok}"), w),
                 theme.accent(),
             )));
@@ -1014,11 +1015,40 @@ fn render_approval_review(
             } else {
                 " [Deny]"
             };
-            lines.push(Line::from(
+            footer.push(Line::from(
                 theme.fit_exact(&format!(" {defer}  {appr}  {deny}"), w),
             ));
         }
     }
+
+    let header_lines = vec![
+        Line::from(Span::styled(
+            theme.fit_exact(" APPROVAL REVIEW (human-only)", w),
+            theme.warning(),
+        )),
+        Line::from(theme.fit_exact(&format!(" Action: {}", a.requested_action), w)),
+        Line::from(theme.fit_exact(&format!(" Requester: {}", a.requester.as_str()), w)),
+        Line::from(theme.fit_exact(&format!(" Host: {}", &a.host_id.to_string()[..8]), w)),
+        Line::from(theme.fit_exact(&format!(" Scope: {}", a.scope), w)),
+        Line::from(theme.fit_exact(&format!(" Rev: {}  State: {:?}", a.revision, a.state), w)),
+        Line::from(theme.fit_exact(&format!(" Expires: {}", a.expires_at.as_str()), w)),
+    ];
+    let body_budget = h.saturating_sub(footer.len());
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(h);
+    for hl in header_lines {
+        if lines.len() >= body_budget {
+            break;
+        }
+        lines.push(hl);
+    }
+    if lines.len() < body_budget {
+        let impact_rows = body_budget.saturating_sub(lines.len());
+        let wrapped = wrap_lines(&format!("Impact: {}", a.consequences), w.saturating_sub(2));
+        for l in wrapped.into_iter().take(impact_rows) {
+            lines.push(Line::from(format!(" {l}")));
+        }
+    }
+    lines.extend(footer);
     frame.render_widget(Paragraph::new(lines), area);
 }
 

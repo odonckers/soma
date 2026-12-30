@@ -126,6 +126,8 @@ pub enum BackendMsg {
         reason: String,
     },
     Snapshot(SomadSnapshot),
+    /// Session list metadata update (does NOT wipe cached thread history, #5).
+    SessionsListed(Vec<synapse::somad::SessionRecord>),
     Event {
         sequence: Sequence,
         event: SomadEvent,
@@ -138,7 +140,10 @@ pub enum BackendMsg {
     TransitionPreview(TransitionPreview),
     TransitionDone(Result<IssueRecord, String>),
     CreateIssueDone(Result<IssueRecord, String>),
-    CommentDone(Result<IssueComment, String>),
+    CommentDone {
+        command_id: CommandId,
+        result: Result<IssueComment, String>,
+    },
     HandoffDone(Result<PeerHandoffRecord, String>),
     InboxMutationDone(Result<InboxItem, String>),
     ChatResult {
@@ -407,15 +412,11 @@ async fn bootstrap_initial(
         }
 
         if let Ok(sessions) = conn.list_sessions(Some(ws_id), 50).await {
-            // Send all listed sessions so `n` can cycle and projects don't silently
-            // bind to an unrelated thread (#1).
-            for session in &sessions {
-                let _ = tx.send(BackendMsg::Snapshot(SomadSnapshot::Thread {
-                    session: session.clone(),
-                    turns: Vec::new(),
-                }));
-            }
-            if let Some(first) = sessions.first() {
+            // Send metadata only so refresh never erases loaded history (#5).
+            let _ = tx.send(BackendMsg::SessionsListed(sessions.clone()));
+            if let Some(first) = sessions.first()
+                && subs.thread.is_none()
+            {
                 let _ = replace_sub(
                     conn,
                     &mut subs.thread,
@@ -564,7 +565,10 @@ async fn handle_cmd(
                 .add_comment(command_id, issue_id, parent_comment_id, body, Vec::new())
                 .await
                 .map_err(|e| e.to_string());
-            let _ = tx.send(BackendMsg::CommentDone(res));
+            let _ = tx.send(BackendMsg::CommentDone {
+                command_id,
+                result: res,
+            });
         }
         BackendCmd::CreatePeerHandoff {
             command_id,

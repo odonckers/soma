@@ -941,3 +941,196 @@ async fn tls_authenticated_endpoint_accepts_valid_pin_and_rejects_wrong_pin() {
 
     let _ = server.await;
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn vex_second_pass_regressions_all_fixed() {
+    use synapse::ids::BotId;
+
+    // 1. No substring auto-binding: a bot session containing "soma" must NOT bind to project "soma".
+    let (mut app, ..) = seeded_app();
+    let bot_session = SessionRecord {
+        session_id: SessionId::new_v4(),
+        thread_id: ThreadId::new_v4(),
+        title: "Soma Auditor".to_owned(),
+        peer_tainted: false,
+        latest_sequence: Sequence(0),
+    };
+    let proj_id = app.projects[0].project_id;
+    app.apply_snapshot(SomadSnapshot::Thread {
+        session: bot_session,
+        turns: vec![],
+    });
+    assert!(!app.project_threads.contains_key(&proj_id));
+    app.main_view = MainView::ProjectChat;
+    app.active_project_id = Some(proj_id);
+    assert!(app.current_audience_label().starts_with("Unknown"));
+    assert!(handle_key(&mut app, ctrl('g')).is_empty());
+
+    // 2. Old bot turn "ok" must NOT falsely acknowledge a new timed-out "ok" send.
+    let (mut app, _, _, _, _, _, tid, _) = seeded_app();
+    let old = TurnId::new_v4();
+    let bot_origin = Origin::new(
+        "chief",
+        Principal {
+            subject: PrincipalSubject::Bot {
+                id: BotId::new_v4(),
+            },
+            display_name: None,
+        },
+        DaemonName::parse("local").unwrap(),
+        vec![],
+    );
+    app.apply_event(
+        Sequence(2),
+        SomadEvent::TurnCommitted {
+            thread_id: tid,
+            turn_id: old,
+            item_id: ItemId::new_v4(),
+            origin: bot_origin,
+            text: "ok".to_owned(),
+        },
+    );
+    let history = SomadSnapshot::Thread {
+        session: app.sessions[0].clone(),
+        turns: app.turns_by_thread[&tid].clone(),
+    };
+    app.main_view = MainView::Chat;
+    app.compose_active = true;
+    handle_paste(&mut app, "ok");
+    let dk = app.current_draft_key().unwrap();
+    let sent = handle_key(&mut app, ctrl('g'));
+    let cmd_id = match &sent[0] {
+        BackendCmd::SendChat { command_id, .. } => *command_id,
+        _ => unreachable!(),
+    };
+    apply_backend_msg(
+        &mut app,
+        BackendMsg::ChatResult {
+            key: dk,
+            command_id: cmd_id,
+            text: "ok".to_owned(),
+            result: ChatSendOutcome::Unknown("timeout".to_owned()),
+        },
+    );
+    app.apply_snapshot(history);
+    assert!(matches!(
+        app.current_delivery(),
+        DeliveryState::Unknown { .. }
+    ));
+    assert_eq!(app.current_draft(), "ok");
+
+    // 3. Compact 60x16 approval review pins confirmation controls visibly.
+    let (mut app, host_id, ..) = seeded_app();
+    let aid = ApprovalId::new_v4();
+    let approval = ApprovalRecord {
+        approval_id: aid,
+        requester: QualifiedAddress::parse("chief@local").unwrap(),
+        host_id,
+        requested_action: "Promote doc".to_owned(),
+        scope: "circle:family".to_owned(),
+        consequences: "Review these effects. ".repeat(16),
+        state: ApprovalState::Pending,
+        revision: 1,
+        expires_at: ts("2099-01-01T00:00:00Z"),
+    };
+    app.apply_event(
+        Sequence(1),
+        SomadEvent::ApprovalUpdated {
+            approval: approval.clone(),
+        },
+    );
+    let _ = render_to_string(&mut app, 60, 16, Theme::color_unicode());
+    app.open_approval_review(aid);
+    handle_key(&mut app, key(KeyCode::Right));
+    handle_key(&mut app, key(KeyCode::Enter));
+    handle_key(&mut app, key(KeyCode::Right));
+    let view = render_to_string(&mut app, 60, 16, Theme::color_unicode());
+    assert!(view.contains("Confirm Approve"));
+
+    // 4. Held Enter / Repeat NEVER confirms a run-starting move.
+    let (mut app, _, _, _, parent, _, _, _) = seeded_app();
+    app.main_view = MainView::FocusedIssues;
+    app.focus = FocusPane::Main;
+    handle_key(&mut app, key(KeyCode::Char('m')));
+    handle_key(&mut app, key(KeyCode::Down));
+    apply_backend_msg(
+        &mut app,
+        BackendMsg::TransitionPreview(TransitionPreview {
+            issue_id: parent,
+            from_status: "todo".to_owned(),
+            to_status: "in_progress".to_owned(),
+            starts_run: true,
+            handoff_bot: None,
+        }),
+    );
+    assert!(handle_key(&mut app, key(KeyCode::Enter)).is_empty());
+    let held = KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat);
+    assert!(handle_key(&mut app, held).is_empty());
+
+    // 5. SessionsListed metadata update preserves loaded thread history.
+    let (mut app, _, _, _, _, _, tid, _) = seeded_app();
+    app.apply_event(
+        Sequence(5),
+        SomadEvent::TurnCommitted {
+            thread_id: tid,
+            turn_id: TurnId::new_v4(),
+            item_id: ItemId::new_v4(),
+            origin: Origin::new(
+                "owner",
+                Principal {
+                    subject: PrincipalSubject::Person {
+                        id: synapse::ids::PersonId::new_v4(),
+                    },
+                    display_name: None,
+                },
+                DaemonName::parse("local").unwrap(),
+                vec![],
+            ),
+            text: "kept history".to_owned(),
+        },
+    );
+    let sessions = app.sessions.clone();
+    apply_backend_msg(&mut app, BackendMsg::SessionsListed(sessions));
+    assert_eq!(app.turns_by_thread[&tid].len(), 1);
+
+    // 6. Board lane windowing at 60x16 keeps focused card OOS-25 visible.
+    let (mut app, _, _, _, parent, _, _, _) = seeded_app();
+    for n in 13..=25u32 {
+        let mut item = app.issues[&parent].clone();
+        item.issue_id = IssueId::new_v4();
+        item.key = IssueKey::parse(&format!("OOS-{n}")).unwrap();
+        app.issues.insert(item.issue_id, item);
+    }
+    app.main_view = MainView::FocusedIssues;
+    app.issues_layout = IssuesLayout::Board;
+    app.focus = FocusPane::Main;
+    for _ in 0..13 {
+        handle_key(&mut app, key(KeyCode::Down));
+    }
+    let target = app.focused_issue().unwrap().key.as_str().to_owned();
+    assert!(render_to_string(&mut app, 60, 16, Theme::color_unicode()).contains(&target));
+
+    // 7. Rejected issue comment reply retains its draft when reopened with `e`.
+    let (mut app, ..) = seeded_app();
+    handle_key(&mut app, key(KeyCode::Enter));
+    handle_key(&mut app, key(KeyCode::Char('e')));
+    handle_paste(&mut app, "reply to issue");
+    let cmds = handle_key(&mut app, ctrl('g'));
+    let cmd_id = match &cmds[0] {
+        BackendCmd::AddComment { command_id, .. } => *command_id,
+        _ => unreachable!(),
+    };
+    apply_backend_msg(
+        &mut app,
+        BackendMsg::CommentDone {
+            command_id: cmd_id,
+            result: Err("rejected".to_owned()),
+        },
+    );
+    handle_key(&mut app, key(KeyCode::Char('e')));
+    assert!(matches!(
+        &app.modal,
+        Some(ModalOverlay::CommentCompose { text, .. }) if text == "reply to issue"
+    ));
+}

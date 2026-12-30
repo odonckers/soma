@@ -154,8 +154,15 @@ pub fn handle_paste(app: &mut App, text: &str) {
                 query.push_str(&cleaned.replace('\n', " "));
                 *cursor = 0;
             }
-            ModalOverlay::CommentCompose { text: buf, .. } => {
+            ModalOverlay::CommentCompose {
+                issue_id,
+                parent_comment_id,
+                text: buf,
+                ..
+            } => {
                 buf.push_str(&cleaned);
+                app.comment_drafts
+                    .insert((*issue_id, *parent_comment_id), buf.clone());
             }
             ModalOverlay::CreateIssue(m) => {
                 if m.active_field == 0 {
@@ -671,11 +678,17 @@ fn submit_current_chat_draft(app: &mut App) -> Vec<BackendCmd> {
         return Vec::new();
     }
     let cmd_id = fresh_cmd_id();
+    let sent_after_seq = app
+        .sessions
+        .iter()
+        .find(|s| s.thread_id == key.thread_id)
+        .map_or(synapse::ids::Sequence(0), |s| s.latest_sequence);
     app.deliveries.insert(
         key.clone(),
         DeliveryState::Sending {
             command_id: cmd_id,
             text: text.clone(),
+            sent_after_seq,
         },
     );
     app.compose_active = false;
@@ -855,10 +868,15 @@ fn handle_issue_detail_key(
 ) -> Vec<BackendCmd> {
     match key.code {
         KeyCode::Char('e') => {
+            let existing = app
+                .comment_drafts
+                .get(&(issue_id, None))
+                .cloned()
+                .unwrap_or_default();
             app.modal = Some(ModalOverlay::CommentCompose {
                 issue_id,
                 parent_comment_id: None,
-                text: String::new(),
+                text: existing,
                 error: None,
             });
         }
@@ -1154,6 +1172,10 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
                 }]
             }
             KeyCode::Enter => {
+                // Held Enter / key repeat NEVER confirms a move or starts a run (#4).
+                if key.kind == KeyEventKind::Repeat {
+                    return Vec::new();
+                }
                 let target = m.targets[m.cursor].clone();
                 // Require an authoritative matching preview for the selected target (#6).
                 let has_matching_preview = !m.loading_preview
@@ -1253,6 +1275,8 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
             mut error,
         } => {
             if key.code == KeyCode::Esc {
+                app.comment_drafts
+                    .insert((issue_id, parent_comment_id), text);
                 app.modal = None;
                 return Vec::new();
             }
@@ -1269,9 +1293,14 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
                     });
                     return Vec::new();
                 }
+                let cmd_id = fresh_cmd_id();
+                app.comment_drafts
+                    .insert((issue_id, parent_comment_id), text.clone());
+                app.pending_comments
+                    .insert(cmd_id, (issue_id, parent_comment_id, text.clone()));
                 app.modal = None;
                 return vec![BackendCmd::AddComment {
-                    command_id: fresh_cmd_id(),
+                    command_id: cmd_id,
                     issue_id,
                     parent_comment_id,
                     body: text,
@@ -1287,6 +1316,8 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
                 }
                 _ => {}
             }
+            app.comment_drafts
+                .insert((issue_id, parent_comment_id), text.clone());
             app.modal = Some(ModalOverlay::CommentCompose {
                 issue_id,
                 parent_comment_id,
