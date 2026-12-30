@@ -640,6 +640,33 @@ async fn sync_and_stream(
                                 }));
                             }
                         }
+                        let (mounts, docs, engram_available, engram_note) =
+                            match conn.gateway_list_mounts().await {
+                                Ok(m) => {
+                                    let ws_id = workspaces.first().map(|w| w.workspace_id);
+                                    let docs = conn
+                                        .gateway_list_docs(ws_id, None, None, None)
+                                        .await
+                                        .unwrap_or_default();
+                                    (
+                                        m.into_iter().map(|id| id.to_string()).collect(),
+                                        docs,
+                                        true,
+                                        None,
+                                    )
+                                }
+                                Err(ClientError::Server(ref f))
+                                    if f.code == ErrorCode::EngramUnavailable =>
+                                {
+                                    (
+                                        Vec::new(),
+                                        Vec::new(),
+                                        false,
+                                        Some("engram unavailable".to_owned()),
+                                    )
+                                }
+                                Err(err) => (Vec::new(), Vec::new(), false, Some(err.to_string())),
+                            };
                         let _ = tx.send(BridgeEvent::SyncSnapshot {
                             hosts,
                             bots,
@@ -652,10 +679,10 @@ async fn sync_and_stream(
                             squads,
                             autopilots,
                             sessions,
-                            mounts: Vec::new(),
-                            docs: Vec::new(),
-                            engram_available: false,
-                            engram_note: None,
+                            mounts,
+                            docs,
+                            engram_available,
+                            engram_note,
                         });
                         synced_flag.store(true, Ordering::Release);
                     }

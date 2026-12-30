@@ -575,7 +575,12 @@ impl SomaDesktopApp {
             return;
         }
 
-        if key == "tab" && self.state.approval_review.open_approval_id.is_some() {
+        if key == "tab"
+            && !self.state.show_command_palette
+            && !self.state.show_help_overlay
+            && !self.state.show_quit_sheet
+            && self.state.approval_review.open_approval_id.is_some()
+        {
             self.state.approval_review.focus = if self.state.approval_review.confirming.is_some() {
                 match self.state.approval_review.focus {
                     crate::state::ApprovalFocus::ConfirmBack => {
@@ -599,6 +604,10 @@ impl SomaDesktopApp {
         }
 
         if key == "enter"
+            && !event.is_held
+            && !self.state.show_command_palette
+            && !self.state.show_help_overlay
+            && !self.state.show_quit_sheet
             && let Some(open_id) = self.state.approval_review.open_approval_id
             && let Some(approval) = self.state.approvals.get(&open_id).cloned()
         {

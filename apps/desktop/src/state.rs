@@ -375,21 +375,28 @@ impl RunLogBuffer {
     }
 
     /// Replaces the buffer with an authoritative server snapshot, reconciling
-    /// `evicted_through`, cached rows, and gap ranges without double-counting
-    /// or inflating `unseen_while_paused`.
+    /// `evicted_through`, cached rows, and gap ranges without double-counting.
+    /// Counts only genuinely newly-seen rows above the paused anchor.
     pub fn replace_snapshot(&mut self, lines: Vec<RunLogLine>, evicted_through: u64) {
+        let prev_seen = std::mem::take(&mut self.seen_seqs);
         let prev_unseen = self.unseen_while_paused;
+        let anchor = self.scroll_anchor_seq;
+        let mut newly_unseen = 0u64;
         self.lines.clear();
-        self.seen_seqs.clear();
         self.missing_ranges.clear();
         self.highest_seq = evicted_through;
         self.evicted_count = evicted_through;
         for line in lines {
-            if line.run_seq > evicted_through {
+            let seq = line.run_seq;
+            if seq > evicted_through {
+                if !self.follow_tail && !prev_seen.contains(&seq) && anchor.is_none_or(|a| seq > a)
+                {
+                    newly_unseen += 1;
+                }
                 self.push(line);
             }
         }
-        self.unseen_while_paused = prev_unseen;
+        self.unseen_while_paused = prev_unseen + newly_unseen;
     }
 
     pub fn pause_at(&mut self, anchor_seq: u64) {
