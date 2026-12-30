@@ -697,6 +697,7 @@ impl EventStore {
                     execution_mode: ExecutionMode::InPlace,
                     resources: Vec::new(),
                     saved_views: Vec::new(),
+                    lead_thread_id: None,
                     revision: 1,
                 }))?;
                 self.append(StoredEvent::WorkflowUpserted(default_workflow(proj_id)))?;
@@ -734,7 +735,20 @@ impl EventStore {
                 proj.id
                     .unwrap_or_else(|| Uuid::new_v5(&host_id, format!("proj:{slug}").as_bytes())),
             );
-            if !self.state.projects.contains_key(&proj_id) {
+            let desired_lead_thread_id = proj.lead_bot.as_deref().map(|bot_slug| {
+                ThreadId::from_uuid(Uuid::new_v5(
+                    &host_id,
+                    format!("thread:{bot_slug}").as_bytes(),
+                ))
+            });
+            if let Some(existing) = self.state.projects.get(&proj_id).cloned() {
+                if existing.lead_thread_id != desired_lead_thread_id {
+                    let mut updated = existing;
+                    updated.lead_thread_id = desired_lead_thread_id;
+                    updated.revision = updated.revision.saturating_add(1);
+                    self.append(StoredEvent::ProjectUpserted(updated))?;
+                }
+            } else {
                 self.append(StoredEvent::ProjectUpserted(ProjectRecord {
                     project_id: proj_id,
                     workspace_id: ws_id,
@@ -759,6 +773,7 @@ impl EventStore {
                             filter_expr: v.filter_expr.clone(),
                         })
                         .collect(),
+                    lead_thread_id: desired_lead_thread_id,
                     revision: 1,
                 }))?;
                 let wf = if proj.workflow.is_empty() {
