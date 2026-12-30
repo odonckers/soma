@@ -1,23 +1,26 @@
 //! Native GPUI shell for Soma Desktop (`docs/design/soma-clients.md` §§3, 5–8).
 
+use std::time::Duration;
+
 use gpui::{
     App, AppContext, Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render,
     SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
-use synapse::somad::{ApprovalState, RunState, SomadEvent};
+use synapse::ids::HostId;
+use synapse::somad::{ApprovalDecision, ApprovalState, RunState, SomadEvent, SomadSnapshot};
+use synapse::visibility::DocumentScope;
 
-use crate::bridge::{BridgeEvent, SomaBridge};
+use crate::bridge::{BridgeCommand, BridgeEvent, SomaBridge};
 use crate::node::NodeLifecycleState;
 use crate::state::{
-    AutopilotTab, BuiltinView, DesktopState, Destination, DocsRoot, InboxTab, InfraPage,
-    IssueViewMode, PendingDecisionChoice, ProjectCompanionView, QuitFocus, RosterTab,
-    SettingsSection, priority_label, project_progress_percent,
+    AutopilotTab, BuiltinView, ChatDeliveryState, DesktopState, Destination, DocsRoot, DraftKey,
+    InboxTab, InfraPage, IssueViewMode, PendingDecisionChoice, ProjectCompanionView, QuitFocus,
+    RosterTab, SettingsSection, is_approval_expired, priority_label, project_progress_percent,
 };
 use crate::tokens::{
-    CONTROL_RADIUS_PT, DIVIDER_WIDTH_PT, INSPECTOR_WIDTH_PT, MIN_HIT_AREA_PT, PaneLayout,
-    ROW_HEIGHT_PT, SHEET_RADIUS_PT, SIDEBAR_WIDTH_PT, SPACE_4, SPACE_8, SPACE_12, SPACE_16,
-    TOOLBAR_HEIGHT_PT, TYPE_BODY_PT, TYPE_HEADING_PT, TYPE_META_PT, TYPE_MONO_PT, ThemePalette,
-    color, scaled_pt,
+    CONTROL_RADIUS_PT, INSPECTOR_WIDTH_PT, MIN_HIT_AREA_PT, PaneLayout, ROW_HEIGHT_PT,
+    SHEET_RADIUS_PT, SIDEBAR_WIDTH_PT, SPACE_4, SPACE_8, SPACE_12, SPACE_16, TOOLBAR_HEIGHT_PT,
+    TYPE_BODY_PT, TYPE_HEADING_PT, TYPE_META_PT, TYPE_MONO_PT, ThemePalette, color, scaled_pt,
 };
 
 /// Root GPUI view for Soma Desktop.
@@ -32,19 +35,40 @@ impl SomaDesktopApp {
     }
 
     /// Drains any pending events from the background `soma-client` bridge without blocking.
-    pub fn drain_bridge_events(&mut self) {
+    /// Returns `true` if at least one event was applied (so callers can trigger a redraw).
+    pub fn drain_bridge_events(&mut self) -> bool {
         let Some(bridge) = self.bridge.as_ref() else {
-            return;
+            return false;
         };
         let mut drained = Vec::new();
         while let Ok(evt) = bridge.rx.try_recv() {
             drained.push(evt);
         }
+        let changed = !drained.is_empty();
         for evt in drained {
             self.apply_bridge_event(evt);
         }
+        changed
     }
 
+    fn send_command(&self, cmd: BridgeCommand) -> Result<(), String> {
+        self.bridge
+            .as_ref()
+            .ok_or_else(|| "Not connected to local Soma Node".to_owned())?
+            .send(cmd)
+    }
+
+    fn recompute_active_runs(&mut self) {
+        self.state.active_run_count = Some(
+            self.state
+                .runs
+                .values()
+                .filter(|r| matches!(r.state, RunState::Running | RunState::Queued))
+                .count(),
+        );
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn apply_bridge_event(&mut self, evt: BridgeEvent) {
         match evt {
             BridgeEvent::Lifecycle(node) => {
@@ -57,6 +81,8 @@ impl SomaDesktopApp {
                 projects,
                 workflows,
                 issues,
+                inbox_items,
+                approvals,
                 squads,
                 autopilots,
                 sessions,
@@ -75,6 +101,8 @@ impl SomaDesktopApp {
                 self.state.projects = projects;
                 self.state.workflows = workflows.into_iter().map(|w| (w.project_id, w)).collect();
                 self.state.issues = issues.into_iter().map(|i| (i.issue_id, i)).collect();
+                self.state.inbox_items = inbox_items.into_iter().map(|i| (i.issue_id, i)).collect();
+                self.state.approvals = approvals.into_iter().map(|a| (a.approval_id, a)).collect();
                 self.state.squads = squads;
                 self.state.autopilots = autopilots;
                 if self.state.active_session_id.is_none() {
@@ -86,6 +114,16 @@ impl SomaDesktopApp {
                 self.state.engram_available = engram_available;
                 self.state.engram_status_note = engram_note;
                 self.state.last_synced_label = "Synced just now".to_owned();
+            }
+            BridgeEvent::LiveSnapshot(snapshot) => self.apply_live_snapshot(snapshot),
+            BridgeEvent::RunLogSnapshot { run, lines } => {
+                let run_id = run.run_id;
+                self.state.runs.insert(run_id, run);
+                self.recompute_active_runs();
+                let buf = self.state.run_logs.entry(run_id).or_default();
+                for line in lines {
+                    buf.push(line);
+                }
             }
             BridgeEvent::LiveEvent(ev) => match ev {
                 SomadEvent::IssueUpdated { issue } => {
@@ -100,12 +138,7 @@ impl SomaDesktopApp {
                 }
                 SomadEvent::RunUpdated { run } => {
                     self.state.runs.insert(run.run_id, run);
-                    self.state.active_run_count = self
-                        .state
-                        .runs
-                        .values()
-                        .filter(|r| matches!(r.state, RunState::Running | RunState::Queued))
-                        .count();
+                    self.recompute_active_runs();
                 }
                 SomadEvent::RunLogAppended { line } => {
                     self.state
@@ -144,6 +177,53 @@ impl SomaDesktopApp {
                 }
                 _ => {}
             },
+            BridgeEvent::ApprovalDecided { approval } => {
+                self.state.approval_review.reconcile(approval.approval_id);
+                self.state.approvals.insert(approval.approval_id, approval);
+                self.state.status_banner = None;
+            }
+            BridgeEvent::ApprovalDecisionFailed { approval_id, error } => {
+                self.state.approval_review.reconcile(approval_id);
+                self.state.approval_review.last_error = Some(error);
+            }
+            BridgeEvent::ChatAccepted { command_id, .. } => {
+                let matched = self.state.chat_delivery.iter().find_map(|(k, v)| match v {
+                    ChatDeliveryState::Sending { command_id: c } if *c == command_id => {
+                        Some(k.clone())
+                    }
+                    _ => None,
+                });
+                if let Some(key) = matched {
+                    self.state.record_chat_delivered(&key, command_id);
+                }
+            }
+            BridgeEvent::ChatFailed {
+                command_id,
+                error,
+                unknown_outcome,
+                ..
+            } => {
+                let matched = self.state.chat_delivery.iter().find_map(|(k, v)| match v {
+                    ChatDeliveryState::Sending { command_id: c } if *c == command_id => {
+                        Some(k.clone())
+                    }
+                    _ => None,
+                });
+                if let Some(key) = matched {
+                    if unknown_outcome {
+                        self.state
+                            .record_chat_unknown_receipt(&key, command_id, error);
+                    } else {
+                        self.state.chat_delivery.insert(
+                            key,
+                            ChatDeliveryState::Failed {
+                                command_id,
+                                reason: error,
+                            },
+                        );
+                    }
+                }
+            }
             BridgeEvent::Reconnecting { attempt, reason } => {
                 if let Some(ownership) = self.state.node.ownership() {
                     self.state.node = NodeLifecycleState::Disconnected {
@@ -153,14 +233,44 @@ impl SomaDesktopApp {
                     };
                 }
             }
-            BridgeEvent::Reconnected => {
+            BridgeEvent::Reconnected(hello) => {
+                let (ownership, socket_path, pid) = match &self.state.node {
+                    NodeLifecycleState::Connected {
+                        ownership,
+                        socket_path,
+                        pid,
+                        ..
+                    } => (*ownership, socket_path.clone(), *pid),
+                    NodeLifecycleState::Disconnected { ownership, .. } => {
+                        (*ownership, std::path::PathBuf::new(), None)
+                    }
+                    _ => (
+                        crate::node::NodeOwnership::ExternalService,
+                        std::path::PathBuf::new(),
+                        None,
+                    ),
+                };
+                self.state.node = NodeLifecycleState::Connected {
+                    ownership,
+                    node_name: hello.server.server_name.to_string(),
+                    protocol_version: hello.protocol_version,
+                    socket_path,
+                    pid,
+                };
                 self.state.last_synced_label = "Reconnected".to_owned();
                 self.state.status_banner = None;
             }
             BridgeEvent::StateReset => {
-                self.state.purge_all_docs_for_policy_change(self.state.policy_generation + 1);
-                self.state.status_banner =
-                    Some("Host identity or policy changed — local caches reset.".to_owned());
+                self.state.reset_for_identity_change(
+                    "Host identity or policy changed — all cached state cleared and resyncing.",
+                );
+                self.state.status_banner = Some(
+                    "Host identity changed — cleared previous host data; resyncing.".to_owned(),
+                );
+            }
+            BridgeEvent::VisibilityRevoked => {
+                self.state
+                    .purge_all_docs_for_policy_change(self.state.policy_generation + 1);
             }
             BridgeEvent::Error(err) => {
                 self.state.status_banner = Some(err);
@@ -168,7 +278,81 @@ impl SomaDesktopApp {
         }
     }
 
-    fn handle_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn apply_live_snapshot(&mut self, snapshot: SomadSnapshot) {
+        match snapshot {
+            SomadSnapshot::Directory { hosts, bots } => {
+                self.state.peer_count = hosts.len().saturating_sub(1);
+                self.state.hosts = hosts;
+                self.state.bots = bots;
+            }
+            SomadSnapshot::Project {
+                project,
+                workflow,
+                issues,
+            } => {
+                if let Some(slot) = self
+                    .state
+                    .projects
+                    .iter_mut()
+                    .find(|p| p.project_id == project.project_id)
+                {
+                    *slot = project;
+                } else {
+                    self.state.projects.push(project);
+                }
+                self.state.workflows.insert(workflow.project_id, workflow);
+                for issue in issues {
+                    self.state.issues.insert(issue.issue_id, issue);
+                }
+            }
+            SomadSnapshot::Issue {
+                issue,
+                comments,
+                runs,
+            } => {
+                let issue_id = issue.issue_id;
+                self.state.issues.insert(issue_id, issue);
+                self.state.comments.insert(issue_id, comments);
+                for run in runs {
+                    self.state.runs.insert(run.run_id, run);
+                }
+                self.recompute_active_runs();
+            }
+            SomadSnapshot::RunLog { run, lines, .. } => {
+                let run_id = run.run_id;
+                self.state.runs.insert(run_id, run);
+                self.recompute_active_runs();
+                let buf = self.state.run_logs.entry(run_id).or_default();
+                for line in lines {
+                    buf.push(line);
+                }
+            }
+            SomadSnapshot::Inbox { items } => {
+                self.state.inbox_items = items.into_iter().map(|i| (i.issue_id, i)).collect();
+            }
+            SomadSnapshot::Approvals { approvals } => {
+                self.state.approvals = approvals.into_iter().map(|a| (a.approval_id, a)).collect();
+            }
+            SomadSnapshot::Thread { session, .. } => {
+                if !self
+                    .state
+                    .sessions
+                    .iter()
+                    .any(|s| s.session_id == session.session_id)
+                {
+                    self.state.sessions.push(session);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let key = event.keystroke.key.as_str();
         let mods = &event.keystroke.modifiers;
 
@@ -197,13 +381,7 @@ impl SomaDesktopApp {
                     return;
                 }
                 "q" => {
-                    if self
-                        .state
-                        .node
-                        .ownership()
-                        .is_some_and(crate::node::NodeOwnership::can_stop_on_quit)
-                        && self.state.active_run_count > 0
-                    {
+                    if self.state.should_prompt_on_quit() {
                         self.state.show_quit_sheet = true;
                         self.state.quit_focus = QuitFocus::Cancel;
                         cx.notify();
@@ -234,16 +412,25 @@ impl SomaDesktopApp {
             return;
         }
 
-        // Single-key browse shortcuts (suppressed when overlays are open).
         if !mods.platform
             && !mods.control
             && !self.state.show_command_palette
             && !self.state.show_help_overlay
             && !self.state.show_quit_sheet
-            && key == "v"
         {
-            self.state.toggle_issue_view_mode();
-            cx.notify();
+            match key {
+                "v" => {
+                    self.state.toggle_issue_view_mode();
+                    cx.notify();
+                }
+                "f" => {
+                    for buf in self.state.run_logs.values_mut() {
+                        buf.resume_tail();
+                    }
+                    cx.notify();
+                }
+                _ => {}
+            }
         }
     }
 
@@ -268,7 +455,10 @@ impl SomaDesktopApp {
                 .projects
                 .iter()
                 .find(|p| p.project_id == pid)
-                .map_or_else(|| "Project".to_owned(), |p| format!("Projects / {}", p.name)),
+                .map_or_else(
+                    || "Project".to_owned(),
+                    |p| format!("Projects / {}", p.name),
+                ),
             Destination::AgentsSquads => "Agents & Squads".to_owned(),
             Destination::Autopilot => "Autopilot".to_owned(),
             Destination::Settings => "Settings".to_owned(),
@@ -276,22 +466,20 @@ impl SomaDesktopApp {
         format!("{ws}  /  {dest}")
     }
 
-    fn render_toolbar(&self, p: ThemePalette, layout: PaneLayout, cx: &mut Context<Self>) -> impl IntoElement {
-        let pill_bg = match &self.state.node {
-            NodeLifecycleState::Connected { .. } => p.success_bg,
-            NodeLifecycleState::VersionMismatch { .. } => p.warning_bg,
-            NodeLifecycleState::Disconnected { .. } | NodeLifecycleState::RecoveryRequired { .. } => {
-                p.danger_bg
+    fn render_toolbar(
+        &self,
+        p: ThemePalette,
+        layout: PaneLayout,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (pill_bg, pill_fg) = match &self.state.node {
+            NodeLifecycleState::Connected { .. } => (p.success_bg, p.success),
+            NodeLifecycleState::VersionMismatch { .. } => (p.warning_bg, p.warning),
+            NodeLifecycleState::Disconnected { .. }
+            | NodeLifecycleState::RecoveryRequired { .. } => (p.danger_bg, p.danger),
+            NodeLifecycleState::Probing | NodeLifecycleState::Spawning { .. } => {
+                (p.info_bg, p.info)
             }
-            NodeLifecycleState::Probing | NodeLifecycleState::Spawning { .. } => p.info_bg,
-        };
-        let pill_fg = match &self.state.node {
-            NodeLifecycleState::Connected { .. } => p.success,
-            NodeLifecycleState::VersionMismatch { .. } => p.warning,
-            NodeLifecycleState::Disconnected { .. } | NodeLifecycleState::RecoveryRequired { .. } => {
-                p.danger
-            }
-            NodeLifecycleState::Probing | NodeLifecycleState::Spawning { .. } => p.info,
         };
         let scale = self.state.text_scale;
         let peer_suffix = if self.state.peer_count > 0 {
@@ -310,7 +498,7 @@ impl SomaDesktopApp {
             .bg(color(p.panel))
             .border_b_1()
             .border_color(color(p.border))
-            .pl(px(76.0)) // Clear native macOS traffic lights
+            .pl(px(76.0))
             .pr(px(SPACE_12))
             .child(
                 div()
@@ -318,12 +506,12 @@ impl SomaDesktopApp {
                     .items_center()
                     .gap(px(SPACE_8))
                     .child(
-                        toolbar_button("toggle-sidebar", "Sidebar", p, scale).on_click(cx.listener(
-                            |this, _, _, cx| {
+                        toolbar_button("toggle-sidebar", "Sidebar", p, scale).on_click(
+                            cx.listener(|this, _, _, cx| {
                                 this.state.sidebar_collapsed = !this.state.sidebar_collapsed;
                                 cx.notify();
-                            },
-                        )),
+                            }),
+                        ),
                     )
                     .child(
                         div()
@@ -397,32 +585,30 @@ impl SomaDesktopApp {
             .p(px(SPACE_8))
             .gap(px(SPACE_4));
 
-        nav = nav.child(
-            div()
-                .px(px(SPACE_8))
-                .py(px(SPACE_4))
-                .text_size(px(scaled_pt(TYPE_META_PT, scale)))
-                .text_color(color(p.secondary))
-                .child("WORKSPACE"),
-        );
+        nav = nav.child(section_label("WORKSPACE", p, scale));
 
-        let rows: Vec<(String, String, Option<usize>, Destination)> = vec![
-            ("nav-inbox".into(), "Inbox".into(), Some(unread).filter(|&n| n > 0), Destination::Inbox),
+        let rows: Vec<(&str, &str, Option<usize>, Destination)> = vec![
             (
-                "nav-approvals".into(),
-                "Approvals".into(),
+                "nav-inbox",
+                "Inbox",
+                Some(unread).filter(|&n| n > 0),
+                Destination::Inbox,
+            ),
+            (
+                "nav-approvals",
+                "Approvals",
                 Some(pending_approvals).filter(|&n| n > 0),
                 Destination::Approvals,
             ),
-            ("nav-chat".into(), "Chat".into(), None, Destination::Chat),
-            ("nav-docs".into(), "Docs / Vaults".into(), None, Destination::DocsVaults),
-            ("nav-views".into(), "Views".into(), None, Destination::Views),
+            ("nav-chat", "Chat", None, Destination::Chat),
+            ("nav-docs", "Docs / Vaults", None, Destination::DocsVaults),
+            ("nav-views", "Views", None, Destination::Views),
         ];
 
         for (id, label, badge, dest) in rows {
             let active = self.state.destination == dest;
             nav = nav.child(
-                sidebar_row(&id, &label, badge, active, p, scale).on_click(cx.listener(
+                sidebar_row(id, label, badge, active, p, scale).on_click(cx.listener(
                     move |this, _, _, cx| {
                         this.state.destination = dest;
                         cx.notify();
@@ -431,14 +617,9 @@ impl SomaDesktopApp {
             );
         }
 
-        nav = nav.child(div().h(px(SPACE_8))).child(
-            div()
-                .px(px(SPACE_8))
-                .py(px(SPACE_4))
-                .text_size(px(scaled_pt(TYPE_META_PT, scale)))
-                .text_color(color(p.secondary))
-                .child("PROJECTS"),
-        );
+        nav = nav
+            .child(div().h(px(SPACE_8)))
+            .child(section_label("PROJECTS", p, scale));
 
         if self.state.projects.is_empty() {
             nav = nav.child(
@@ -452,30 +633,22 @@ impl SomaDesktopApp {
         } else {
             for proj in &self.state.projects {
                 let pid = proj.project_id;
-                let dest = Destination::Project(pid);
-                let active = self.state.destination == dest;
+                let active = self.state.destination == Destination::Project(pid);
                 let id = format!("nav-proj-{}", proj.key_prefix);
                 let label = format!("# {}", proj.name);
-                nav = nav.child(
-                    sidebar_row(&id, &label, None, active, p, scale).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.state.destination = Destination::Project(pid);
-                            this.state.focused_board_list = false;
-                            cx.notify();
-                        },
-                    )),
-                );
+                nav = nav.child(sidebar_row(&id, &label, None, active, p, scale).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.state.destination = Destination::Project(pid);
+                        this.state.focused_board_list = false;
+                        cx.notify();
+                    }),
+                ));
             }
         }
 
-        nav = nav.child(div().h(px(SPACE_8))).child(
-            div()
-                .px(px(SPACE_8))
-                .py(px(SPACE_4))
-                .text_size(px(scaled_pt(TYPE_META_PT, scale)))
-                .text_color(color(p.secondary))
-                .child("SYSTEM"),
-        );
+        nav = nav
+            .child(div().h(px(SPACE_8)))
+            .child(section_label("SYSTEM", p, scale));
 
         for (id, label, dest) in [
             ("nav-agents", "Agents & Squads", Destination::AgentsSquads),
@@ -496,7 +669,12 @@ impl SomaDesktopApp {
         nav
     }
 
-    fn render_main(&self, p: ThemePalette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_main(
+        &self,
+        p: ThemePalette,
+        layout: PaneLayout,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let scale = self.state.text_scale;
         let mut container = div()
             .id("main-pane")
@@ -509,7 +687,6 @@ impl SomaDesktopApp {
             .p(px(SPACE_16))
             .gap(px(SPACE_12));
 
-        // Node recovery / mismatch / reconnect banner (never spawns duplicates).
         if let Some(banner) = self.render_node_banner(p, scale) {
             container = container.child(banner);
         }
@@ -526,7 +703,8 @@ impl SomaDesktopApp {
             );
         }
 
-        if let Some((_, _, warning)) = &self.state.pending_move_warning {
+        if let Some((issue_id, to_status, warning)) = self.state.pending_move_warning.clone() {
+            let rev = self.state.issues.get(&issue_id).map_or(0, |i| i.revision);
             container = container.child(
                 div()
                     .p(px(SPACE_12))
@@ -539,23 +717,46 @@ impl SomaDesktopApp {
                         div()
                             .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
                             .text_color(color(p.warning))
-                            .child(warning.clone()),
+                            .child(warning),
                     )
                     .child(
-                        toolbar_button("cancel-move", "Cancel (Esc)", p, scale).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.state.pending_move_warning = None;
-                                cx.notify();
-                            }),
-                        ),
+                        div()
+                            .flex()
+                            .gap(px(SPACE_8))
+                            .child(
+                                toolbar_button("cancel-move", "Cancel (Esc)", p, scale).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.state.pending_move_warning = None;
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                toolbar_button("confirm-move", "Move & start run", p, scale)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let _ = this.send_command(BridgeCommand::TransitionIssue {
+                                            command_id: soma_client::new_command_id(),
+                                            issue_id,
+                                            base_revision: rev,
+                                            to_status: to_status.clone(),
+                                        });
+                                        this.state.pending_move_warning = None;
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             );
+        }
+
+        // At 2-pane (653–1013 pt) and 1-pane (<653 pt), open Issue Detail in place in Main.
+        if layout != PaneLayout::ThreePane && self.state.inspector_issue_id.is_some() {
+            return container.child(self.render_issue_detail_content(p, scale, cx));
         }
 
         let body = match self.state.destination {
             Destination::Inbox => self.render_inbox(p, scale, cx).into_any_element(),
             Destination::Approvals => self.render_approvals(p, scale, cx).into_any_element(),
-            Destination::Chat => self.render_chat(p, scale).into_any_element(),
+            Destination::Chat => self.render_chat(p, scale, cx).into_any_element(),
             Destination::DocsVaults => self.render_docs(p, scale, cx).into_any_element(),
             Destination::Views => self.render_views(p, scale, cx).into_any_element(),
             Destination::Project(pid) => self.render_project(pid, p, scale, cx).into_any_element(),
@@ -613,7 +814,12 @@ impl SomaDesktopApp {
         }
     }
 
-    fn render_inbox(&self, p: ThemePalette, scale: f32, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_inbox(
+        &self,
+        p: ThemePalette,
+        scale: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let mut root = div().flex().flex_col().gap(px(SPACE_12));
         root = root.child(
             div()
@@ -625,18 +831,45 @@ impl SomaDesktopApp {
                     div()
                         .flex()
                         .gap(px(SPACE_4))
-                        .child(tab_chip("tab-inbox", "Inbox", self.state.inbox_tab == InboxTab::Inbox, p, scale).on_click(cx.listener(|this, _, _, cx| {
-                            this.state.inbox_tab = InboxTab::Inbox;
-                            cx.notify();
-                        })))
-                        .child(tab_chip("tab-snoozed", "Snoozed", self.state.inbox_tab == InboxTab::Snoozed, p, scale).on_click(cx.listener(|this, _, _, cx| {
-                            this.state.inbox_tab = InboxTab::Snoozed;
-                            cx.notify();
-                        })))
-                        .child(tab_chip("tab-archived", "Archived", self.state.inbox_tab == InboxTab::Archived, p, scale).on_click(cx.listener(|this, _, _, cx| {
-                            this.state.inbox_tab = InboxTab::Archived;
-                            cx.notify();
-                        }))),
+                        .child(
+                            tab_chip(
+                                "tab-inbox",
+                                "Inbox",
+                                self.state.inbox_tab == InboxTab::Inbox,
+                                p,
+                                scale,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.inbox_tab = InboxTab::Inbox;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            tab_chip(
+                                "tab-snoozed",
+                                "Snoozed",
+                                self.state.inbox_tab == InboxTab::Snoozed,
+                                p,
+                                scale,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.inbox_tab = InboxTab::Snoozed;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            tab_chip(
+                                "tab-archived",
+                                "Archived",
+                                self.state.inbox_tab == InboxTab::Archived,
+                                p,
+                                scale,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.inbox_tab = InboxTab::Archived;
+                                cx.notify();
+                            })),
+                        ),
                 ),
         );
 
@@ -652,7 +885,12 @@ impl SomaDesktopApp {
             .collect();
 
         if items.is_empty() {
-            root = root.child(empty_state("All caught up", "Grouped issue updates appear here without auto-marking read on cursor focus.", p, scale));
+            root = root.child(empty_state(
+                "All caught up",
+                "Grouped issue updates appear here without auto-marking read on cursor focus.",
+                p,
+                scale,
+            ));
         } else {
             for item in items {
                 let issue_id = item.issue_id;
@@ -660,7 +898,10 @@ impl SomaDesktopApp {
                 let marker = if item.unread { "● " } else { "" };
                 root = root.child(
                     div()
-                        .id(SharedString::from(format!("inbox-{}", item.issue_key.as_str())))
+                        .id(SharedString::from(format!(
+                            "inbox-{}",
+                            item.issue_key.as_str()
+                        )))
                         .h(px(ROW_HEIGHT_PT * scale))
                         .px(px(SPACE_12))
                         .rounded(px(CONTROL_RADIUS_PT))
@@ -681,7 +922,11 @@ impl SomaDesktopApp {
                             div()
                                 .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
                                 .text_color(color(p.text))
-                                .child(format!("{marker}{}  {}", item.issue_key.as_str(), item.title)),
+                                .child(format!(
+                                    "{marker}{}  {}",
+                                    item.issue_key.as_str(),
+                                    item.title
+                                )),
                         )
                         .child(
                             div()
@@ -695,7 +940,13 @@ impl SomaDesktopApp {
         root
     }
 
-    fn render_approvals(&self, p: ThemePalette, scale: f32, cx: &mut Context<Self>) -> impl IntoElement {
+    #[allow(clippy::too_many_lines)]
+    fn render_approvals(
+        &self,
+        p: ThemePalette,
+        scale: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let mut root = div().flex().flex_col().gap(px(SPACE_12));
         root = root.child(heading("Approvals", p, scale));
         root = root.child(
@@ -704,6 +955,18 @@ impl SomaDesktopApp {
                 .text_color(color(p.secondary))
                 .child("Human-only gate · arrivals never steal focus · two-step confirmation with Back focused first."),
         );
+
+        if let Some(err) = &self.state.approval_review.last_error {
+            root = root.child(
+                div()
+                    .p(px(SPACE_8))
+                    .rounded(px(CONTROL_RADIUS_PT))
+                    .bg(color(p.danger_bg))
+                    .text_size(px(scaled_pt(TYPE_META_PT, scale)))
+                    .text_color(color(p.danger))
+                    .child(err.clone()),
+            );
+        }
 
         if self.state.approvals.is_empty() {
             return root.child(empty_state(
@@ -717,7 +980,7 @@ impl SomaDesktopApp {
         for approval in self.state.approvals.values() {
             let id = approval.approval_id;
             let locked = self.state.approval_review.is_locked(id);
-            let expired = approval.state == ApprovalState::Expired;
+            let expired = is_approval_expired(approval);
             let badge = if locked {
                 "PENDING LOCK"
             } else if expired {
@@ -762,24 +1025,26 @@ impl SomaDesktopApp {
                         div()
                             .text_size(px(scaled_pt(TYPE_META_PT, scale)))
                             .text_color(color(p.secondary))
-                            .child(format!("Scope: {} · {}", approval.scope, approval.consequences)),
+                            .child(format!(
+                                "Scope: {} · {}",
+                                approval.scope, approval.consequences
+                            )),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .gap(px(SPACE_8))
-                            .child(
-                                toolbar_button(
-                                    SharedString::from(format!("review-{id}")),
-                                    "Review",
-                                    p,
-                                    scale,
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                        div().flex().gap(px(SPACE_8)).child(
+                            toolbar_button(
+                                SharedString::from(format!("review-{id}")),
+                                "Review",
+                                p,
+                                scale,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
                                     this.state.approval_review.open(id);
                                     cx.notify();
-                                })),
-                            ),
+                                },
+                            )),
+                        ),
                     ),
             );
         }
@@ -788,9 +1053,87 @@ impl SomaDesktopApp {
             && let Some(approval) = self.state.approvals.get(&open_id)
         {
             let locked = self.state.approval_review.is_locked(open_id);
+            let expired = is_approval_expired(approval);
             let confirming = self.state.approval_review.confirming;
-            let app_clone = approval.clone();
-            let app_clone2 = approval.clone();
+            let app_a = approval.clone();
+            let app_d = approval.clone();
+            let app_c = approval.clone();
+
+            let mut buttons = div().flex().gap(px(SPACE_8));
+            if let Some((choice, _rev)) = confirming {
+                let label = match choice {
+                    PendingDecisionChoice::Approve => "Confirm Approve",
+                    PendingDecisionChoice::Deny => "Confirm Deny",
+                };
+                buttons = buttons
+                    .child(
+                        toolbar_button("approval-back", "Back", p, scale).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.state.approval_review.confirming = None;
+                                this.state.approval_review.focus =
+                                    crate::state::ApprovalFocus::NeutralDefer;
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        toolbar_button("approval-confirm", label, p, scale).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                if let Some((command_id, decision_choice)) =
+                                    this.state.approval_review.submit(&app_c, true)
+                                {
+                                    let decision = match decision_choice {
+                                        PendingDecisionChoice::Approve => ApprovalDecision::Approve,
+                                        PendingDecisionChoice::Deny => ApprovalDecision::Deny,
+                                    };
+                                    if let Err(err) =
+                                        this.send_command(BridgeCommand::DecideApproval {
+                                            command_id,
+                                            approval_id: app_c.approval_id,
+                                            base_revision: app_c.revision,
+                                            decision,
+                                        })
+                                    {
+                                        this.state.approval_review.reconcile(app_c.approval_id);
+                                        this.state.approval_review.last_error = Some(err);
+                                    }
+                                }
+                                cx.notify();
+                            },
+                        )),
+                    );
+            } else {
+                buttons = buttons.child(
+                    toolbar_button("approval-defer", "Defer / Esc", p, scale).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.state.approval_review.dismiss();
+                            cx.notify();
+                        }),
+                    ),
+                );
+                if !locked && !expired && approval.state == ApprovalState::Pending {
+                    buttons = buttons
+                        .child(
+                            toolbar_button("approval-approve", "Approve…", p, scale).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.state
+                                        .approval_review
+                                        .begin_confirm(&app_a, PendingDecisionChoice::Approve);
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .child(toolbar_button("approval-deny", "Deny…", p, scale).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.state
+                                    .approval_review
+                                    .begin_confirm(&app_d, PendingDecisionChoice::Deny);
+                                cx.notify();
+                            }),
+                        ));
+                }
+            }
+
             root = root.child(
                 div()
                     .p(px(SPACE_16))
@@ -801,59 +1144,48 @@ impl SomaDesktopApp {
                     .flex()
                     .flex_col()
                     .gap(px(SPACE_8))
-                    .child(heading("Approval Review (Neutral Focus)", p, scale))
+                    .child(heading(
+                        if confirming.is_some() {
+                            "Confirm Approval Decision (Back focused)"
+                        } else {
+                            "Approval Review (Neutral Focus)"
+                        },
+                        p,
+                        scale,
+                    ))
                     .child(
                         div()
                             .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
                             .text_color(color(p.text))
                             .child(format!(
-                                "{} · rev {}",
-                                approval.requested_action, approval.revision
+                                "{} · rev {} · expires {}",
+                                approval.requested_action,
+                                approval.revision,
+                                approval.expires_at.as_str()
                             )),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(SPACE_8))
-                            .child(toolbar_button("approval-defer", "Defer / Esc", p, scale).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.state.approval_review.dismiss();
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(toolbar_button(
-                                "approval-step",
-                                if locked {
-                                    "Locked (reconciling)"
-                                } else if confirming.is_some() {
-                                    "Confirm"
-                                } else {
-                                    "Begin Approve"
-                                },
-                                p,
-                                scale,
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if this.state.approval_review.confirming.is_some() {
-                                    let _ = this.state.approval_review.submit(&app_clone, true);
-                                } else {
-                                    let _ = this
-                                        .state
-                                        .approval_review
-                                        .begin_confirm(&app_clone2, PendingDecisionChoice::Approve);
-                                }
-                                cx.notify();
-                            }))),
-                    ),
+                    .child(buttons),
             );
         }
 
         root
     }
 
-    fn render_chat(&self, p: ThemePalette, scale: f32) -> impl IntoElement {
+    fn render_chat(&self, p: ThemePalette, scale: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let mut root = div().flex().flex_col().gap(px(SPACE_12));
         root = root.child(heading("Chat & Sessions", p, scale));
+
+        let active = self
+            .state
+            .active_session_id
+            .and_then(|sid| self.state.sessions.iter().find(|s| s.session_id == sid))
+            .or_else(|| self.state.sessions.first());
+
+        let audience = match active {
+            Some(s) if s.peer_tainted => "Audience: Peer-tainted · Restricted cross-host scope",
+            Some(_) => "Audience: Private 1:1 · Only you & agent",
+            None => "Audience: No active session",
+        };
         root = root.child(
             div()
                 .px(px(SPACE_12))
@@ -862,29 +1194,119 @@ impl SomaDesktopApp {
                 .bg(color(p.info_bg))
                 .text_size(px(scaled_pt(TYPE_META_PT, scale)))
                 .text_color(color(p.info))
-                .child("Audience: Private 1:1 · Drafts isolated by (account, host, workspace, session, thread)"),
+                .child(audience),
         );
+
         if self.state.sessions.is_empty() {
-            root = root.child(empty_state(
+            return root.child(empty_state(
                 "No sessions yet",
                 "Private 1:1 sessions and Project Lead Agent chats appear here. Return inserts newline; ⌘Return sends.",
                 p,
                 scale,
             ));
-        } else {
-            for s in &self.state.sessions {
-                let taint = if s.peer_tainted { " · Peer-tainted" } else { "" };
-                root = root.child(
-                    div()
-                        .p(px(SPACE_12))
-                        .rounded(px(CONTROL_RADIUS_PT))
-                        .bg(color(p.panel))
-                        .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
-                        .text_color(color(p.text))
-                        .child(format!("{}{taint}", s.title)),
-                );
-            }
         }
+
+        for s in &self.state.sessions {
+            let sid = s.session_id;
+            let selected = active.is_some_and(|a| a.session_id == sid);
+            let taint = if s.peer_tainted {
+                " · Peer-tainted"
+            } else {
+                ""
+            };
+            root = root.child(
+                div()
+                    .id(SharedString::from(format!("sess-{sid}")))
+                    .p(px(SPACE_12))
+                    .rounded(px(CONTROL_RADIUS_PT))
+                    .bg(color(if selected { p.selection } else { p.panel }))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.active_session_id = Some(sid);
+                        cx.notify();
+                    }))
+                    .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
+                    .text_color(color(p.text))
+                    .child(format!("{}{taint}", s.title)),
+            );
+        }
+
+        if let Some(session) = active {
+            let host_id = self
+                .state
+                .hosts
+                .first()
+                .map_or_else(HostId::new_v4, |h| h.host_id);
+            let key = DraftKey {
+                account_id: self.state.account_id.clone(),
+                host_id,
+                workspace_id: self.state.active_workspace_id,
+                session_id: session.session_id,
+                thread_id: session.thread_id,
+            };
+            let draft_text = self.state.draft_for(&key).to_owned();
+            let delivery_label = match self.state.chat_delivery.get(&key) {
+                Some(ChatDeliveryState::Sending { .. }) => "Sending…",
+                Some(ChatDeliveryState::Delivered { .. }) => "Delivered",
+                Some(ChatDeliveryState::Failed { .. }) => "Failed — safe to retry",
+                Some(ChatDeliveryState::UnknownReceipt { .. }) => {
+                    "Unknown receipt — retry reuses CommandId"
+                }
+                _ => "Draft ready",
+            };
+            let thread_id = session.thread_id;
+            let send_key = key.clone();
+            let send_text = draft_text.clone();
+            root = root.child(
+                div()
+                    .p(px(SPACE_12))
+                    .rounded(px(CONTROL_RADIUS_PT))
+                    .bg(color(p.panel))
+                    .border_1()
+                    .border_color(color(p.border_strong))
+                    .flex()
+                    .flex_col()
+                    .gap(px(SPACE_8))
+                    .child(
+                        div()
+                            .text_size(px(scaled_pt(TYPE_META_PT, scale)))
+                            .text_color(color(p.secondary))
+                            .child(format!("Composer · {delivery_label}")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
+                            .text_color(color(p.text))
+                            .child(if draft_text.is_empty() {
+                                "(no draft text)".to_owned()
+                            } else {
+                                draft_text
+                            }),
+                    )
+                    .child(
+                        toolbar_button("chat-send", "Send (⌘Return)", p, scale).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                if !send_text.is_empty() {
+                                    let command_id = this.state.begin_chat_send(send_key.clone());
+                                    if let Err(err) =
+                                        this.send_command(BridgeCommand::SendChatMessage {
+                                            command_id,
+                                            thread_id,
+                                            text: send_text.clone(),
+                                        })
+                                    {
+                                        this.state.record_chat_unknown_receipt(
+                                            &send_key, command_id, err,
+                                        );
+                                    }
+                                    cx.notify();
+                                }
+                            }),
+                        ),
+                    ),
+            );
+        }
+
         root
     }
 
@@ -900,18 +1322,45 @@ impl SomaDesktopApp {
                     div()
                         .flex()
                         .gap(px(SPACE_4))
-                        .child(tab_chip("docs-mounts", "Always-accessible Mounts", self.state.docs_root == DocsRoot::MountedDirs, p, scale).on_click(cx.listener(|this, _, _, cx| {
-                            this.state.docs_root = DocsRoot::MountedDirs;
-                            cx.notify();
-                        })))
-                        .child(tab_chip("docs-ws", "Workspace Docs", self.state.docs_root == DocsRoot::WorkspaceDocs, p, scale).on_click(cx.listener(|this, _, _, cx| {
-                            this.state.docs_root = DocsRoot::WorkspaceDocs;
-                            cx.notify();
-                        })))
-                        .child(tab_chip("docs-me", "Only me", self.state.docs_root == DocsRoot::OnlyMe, p, scale).on_click(cx.listener(|this, _, _, cx| {
-                            this.state.docs_root = DocsRoot::OnlyMe;
-                            cx.notify();
-                        }))),
+                        .child(
+                            tab_chip(
+                                "docs-mounts",
+                                "Always-accessible Mounts",
+                                self.state.docs_root == DocsRoot::MountedDirs,
+                                p,
+                                scale,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.docs_root = DocsRoot::MountedDirs;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            tab_chip(
+                                "docs-ws",
+                                "Workspace Docs",
+                                self.state.docs_root == DocsRoot::WorkspaceDocs,
+                                p,
+                                scale,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.docs_root = DocsRoot::WorkspaceDocs;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            tab_chip(
+                                "docs-me",
+                                "Only me",
+                                self.state.docs_root == DocsRoot::OnlyMe,
+                                p,
+                                scale,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.docs_root = DocsRoot::OnlyMe;
+                                cx.notify();
+                            })),
+                        ),
                 ),
         );
 
@@ -941,16 +1390,27 @@ impl SomaDesktopApp {
             ));
         }
 
-        if self.state.docs.is_empty() && self.state.mounts.is_empty() {
-            return root.child(empty_state(
-                "No documents in this Vault",
-                "Effective access is enforced server-side by Engram via Soma Node.",
-                p,
-                scale,
-            ));
+        let filtered: Vec<_> = self
+            .state
+            .docs
+            .iter()
+            .filter(|d| match (self.state.docs_root, &d.scope) {
+                (DocsRoot::MountedDirs, DocumentScope::Mounted { .. })
+                | (DocsRoot::WorkspaceDocs, DocumentScope::Workspace { .. }) => true,
+                _ => false,
+            })
+            .collect();
+
+        if filtered.is_empty() {
+            let detail = if self.state.docs_root == DocsRoot::OnlyMe {
+                "Private Only-me scope endpoint unavailable (§7 fallback)."
+            } else {
+                "No documents in this Vault root."
+            };
+            return root.child(empty_state("No documents", detail, p, scale));
         }
 
-        for doc in &self.state.docs {
+        for doc in filtered {
             root = root.child(
                 div()
                     .p(px(SPACE_12))
@@ -964,7 +1424,12 @@ impl SomaDesktopApp {
         root
     }
 
-    fn render_views(&self, p: ThemePalette, scale: f32, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_views(
+        &self,
+        p: ThemePalette,
+        scale: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let mut root = div().flex().flex_col().gap(px(SPACE_12));
         root = root.child(
             div()
@@ -976,29 +1441,82 @@ impl SomaDesktopApp {
                     div()
                         .flex()
                         .gap(px(SPACE_4))
-                        .child(tab_chip("view-my", "My Issues", self.state.builtin_view == BuiltinView::MyIssues, p, scale).on_click(cx.listener(|this, _, _, cx| {
-                            this.state.builtin_view = BuiltinView::MyIssues;
-                            cx.notify();
-                        })))
-                        .child(tab_chip("view-working", "Working", self.state.builtin_view == BuiltinView::Working, p, scale).on_click(cx.listener(|this, _, _, cx| {
-                            this.state.builtin_view = BuiltinView::Working;
-                            cx.notify();
-                        })))
-                        .child(tab_chip("view-all", "All Issues", self.state.builtin_view == BuiltinView::AllIssues, p, scale).on_click(cx.listener(|this, _, _, cx| {
-                            this.state.builtin_view = BuiltinView::AllIssues;
-                            cx.notify();
-                        })))
-                        .child(toolbar_button("toggle-list-board", match self.state.focused_issue_mode {
-                            IssueViewMode::List => "Board (v)",
-                            IssueViewMode::Board => "List (v)",
-                        }, p, scale).on_click(cx.listener(|this, _, _, cx| {
-                            this.state.focused_issue_mode = this.state.focused_issue_mode.toggle();
-                            cx.notify();
-                        }))),
+                        .child(
+                            tab_chip(
+                                "view-my",
+                                "My Issues",
+                                self.state.builtin_view == BuiltinView::MyIssues,
+                                p,
+                                scale,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.builtin_view = BuiltinView::MyIssues;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            tab_chip(
+                                "view-working",
+                                "Working",
+                                self.state.builtin_view == BuiltinView::Working,
+                                p,
+                                scale,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.builtin_view = BuiltinView::Working;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            tab_chip(
+                                "view-all",
+                                "All Issues",
+                                self.state.builtin_view == BuiltinView::AllIssues,
+                                p,
+                                scale,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.builtin_view = BuiltinView::AllIssues;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            toolbar_button(
+                                "toggle-list-board",
+                                match self.state.focused_issue_mode {
+                                    IssueViewMode::List => "Board (v)",
+                                    IssueViewMode::Board => "List (v)",
+                                },
+                                p,
+                                scale,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.focused_issue_mode =
+                                    this.state.focused_issue_mode.toggle();
+                                cx.notify();
+                            })),
+                        ),
                 ),
         );
 
-        let issues: Vec<_> = self.state.issues.values().collect();
+        let filter = self.state.issue_filter.to_ascii_lowercase();
+        let issues: Vec<_> = self
+            .state
+            .issues
+            .values()
+            .filter(|i| {
+                if self.state.builtin_view == BuiltinView::Working {
+                    return i.status == "in_progress";
+                }
+                true
+            })
+            .filter(|i| {
+                filter.is_empty()
+                    || i.title.to_ascii_lowercase().contains(&filter)
+                    || i.key.as_str().to_ascii_lowercase().contains(&filter)
+            })
+            .collect();
+
         if issues.is_empty() {
             return root.child(empty_state(
                 "No issues",
@@ -1006,6 +1524,49 @@ impl SomaDesktopApp {
                 p,
                 scale,
             ));
+        }
+
+        if self.state.focused_issue_mode == IssueViewMode::Board {
+            let mut cols: Vec<String> = Vec::new();
+            for issue in &issues {
+                if !cols.contains(&issue.status) {
+                    cols.push(issue.status.clone());
+                }
+            }
+            let mut board = div().flex().flex_row().gap(px(SPACE_12));
+            for col in cols {
+                let mut lane = div()
+                    .w(px(280.0))
+                    .p(px(SPACE_8))
+                    .rounded(px(CONTROL_RADIUS_PT))
+                    .bg(color(p.panel))
+                    .flex()
+                    .flex_col()
+                    .gap(px(SPACE_8))
+                    .child(section_label(&col, p, scale));
+                for issue in issues.iter().filter(|i| i.status == col) {
+                    let issue_id = issue.issue_id;
+                    lane = lane.child(
+                        div()
+                            .id(SharedString::from(format!("b-{}", issue.key.as_str())))
+                            .p(px(SPACE_8))
+                            .rounded(px(CONTROL_RADIUS_PT))
+                            .bg(color(p.canvas))
+                            .border_1()
+                            .border_color(color(p.border))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.state.open_issue_detail(issue_id, false);
+                                cx.notify();
+                            }))
+                            .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
+                            .text_color(color(p.text))
+                            .child(format!("{} {}", issue.key.as_str(), issue.title)),
+                    );
+                }
+                board = board.child(lane);
+            }
+            return root.child(board);
         }
 
         for issue in issues {
@@ -1038,7 +1599,11 @@ impl SomaDesktopApp {
                         div()
                             .text_size(px(scaled_pt(TYPE_META_PT, scale)))
                             .text_color(color(p.secondary))
-                            .child(format!("{} · {}", issue.status, priority_label(issue.priority))),
+                            .child(format!(
+                                "{} · {}",
+                                issue.status,
+                                priority_label(issue.priority)
+                            )),
                     ),
             );
         }
@@ -1052,20 +1617,16 @@ impl SomaDesktopApp {
         scale: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let project_name = self
-            .state
-            .projects
-            .iter()
-            .find(|pr| pr.project_id == pid)
-            .map_or("Project", |pr| pr.name.as_str());
+        let project = self.state.projects.iter().find(|pr| pr.project_id == pid);
+        let project_name = project.map_or("Project", |pr| pr.name.as_str());
         let proj_issues: Vec<_> = self
             .state
             .issues
             .values()
             .filter(|i| i.project_id == pid)
             .collect();
-        let closed: std::collections::BTreeSet<&str> = ["cancelled"].into_iter().collect();
-        let progress_label = project_progress_percent(&proj_issues, &closed)
+        let wf = self.state.workflows.get(&pid);
+        let progress_label = project_progress_percent(&proj_issues, wf)
             .map_or_else(|| "—".to_owned(), |pct| format!("{pct}%"));
 
         let mut root = div().flex().flex_col().gap(px(SPACE_12));
@@ -1078,6 +1639,7 @@ impl SomaDesktopApp {
                 .child(
                     div()
                         .flex()
+                        .items_center()
                         .gap(px(SPACE_4))
                         .child(
                             div()
@@ -1085,91 +1647,173 @@ impl SomaDesktopApp {
                                 .text_color(color(p.secondary))
                                 .child(format!("Progress: {progress_label}")),
                         )
-                        .child(tab_chip("proj-issues", "Issues", self.state.project_companion == ProjectCompanionView::Issues, p, scale).on_click(cx.listener(|this, _, _, cx| {
-                            this.state.project_companion = ProjectCompanionView::Issues;
-                            cx.notify();
-                        })))
-                        .child(tab_chip("proj-overview", "Overview", self.state.project_companion == ProjectCompanionView::Overview, p, scale).on_click(cx.listener(|this, _, _, cx| {
-                            this.state.project_companion = ProjectCompanionView::Overview;
-                            cx.notify();
-                        }))),
+                        .child(
+                            tab_chip(
+                                "proj-issues",
+                                "Issues",
+                                self.state.project_companion == ProjectCompanionView::Issues,
+                                p,
+                                scale,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.project_companion = ProjectCompanionView::Issues;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            tab_chip(
+                                "proj-overview",
+                                "Overview",
+                                self.state.project_companion == ProjectCompanionView::Overview,
+                                p,
+                                scale,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.project_companion = ProjectCompanionView::Overview;
+                                cx.notify();
+                            })),
+                        ),
                 ),
         );
 
-        root = root.child(
-            div()
-                .p(px(SPACE_12))
-                .rounded(px(CONTROL_RADIUS_PT))
-                .bg(color(p.panel))
-                .text_size(px(scaled_pt(TYPE_META_PT, scale)))
-                .text_color(color(p.secondary))
-                .child("Project Chat-first default · Private Lead Agent Chat in Main, shared Issues/Overview in Companion (never a 4th pane)."),
-        );
+        if self.state.project_companion == ProjectCompanionView::Overview {
+            let res_count = project.map_or(0, |pr| pr.resources.len());
+            return root
+                .child(info_card(
+                    "Project Overview",
+                    &format!(
+                        "{} issue(s) · Progress: {progress_label} · {res_count} resource(s)",
+                        proj_issues.len()
+                    ),
+                    p,
+                    scale,
+                ))
+                .child(info_card(
+                    "Lead Agent Chat",
+                    "Private Lead Agent Chat stays separate from shared Issues and Overview.",
+                    p,
+                    scale,
+                ));
+        }
 
         let lanes = self.state.ordered_workflow_lanes(pid);
-        if !lanes.is_empty() {
-            let lane_names: Vec<_> = lanes
-                .iter()
-                .map(|(_, label, starts)| {
-                    if *starts {
-                        format!("{label} [starts run]")
-                    } else {
-                        label.clone()
-                    }
-                })
-                .collect();
-            root = root.child(
-                div()
-                    .text_size(px(scaled_pt(TYPE_META_PT, scale)))
-                    .text_color(color(p.secondary))
-                    .child(format!("Workflow order: {}", lane_names.join(" → "))),
-            );
+        if self.state.companion_issue_mode == IssueViewMode::Board && !lanes.is_empty() {
+            let mut board = div().flex().flex_row().gap(px(SPACE_12));
+            for (key, label, starts_run) in &lanes {
+                let mut lane = div()
+                    .w(px(280.0))
+                    .p(px(SPACE_8))
+                    .rounded(px(CONTROL_RADIUS_PT))
+                    .bg(color(p.panel))
+                    .flex()
+                    .flex_col()
+                    .gap(px(SPACE_8))
+                    .child(section_label(
+                        &if *starts_run {
+                            format!("{label} [starts run]")
+                        } else {
+                            label.clone()
+                        },
+                        p,
+                        scale,
+                    ));
+                for issue in proj_issues.iter().filter(|i| &i.status == key) {
+                    let issue_id = issue.issue_id;
+                    lane = lane.child(
+                        div()
+                            .id(SharedString::from(format!("pb-{}", issue.key.as_str())))
+                            .p(px(SPACE_8))
+                            .rounded(px(CONTROL_RADIUS_PT))
+                            .bg(color(p.canvas))
+                            .border_1()
+                            .border_color(color(p.border))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.state.open_issue_detail(issue_id, true);
+                                cx.notify();
+                            }))
+                            .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
+                            .text_color(color(p.text))
+                            .child(format!("{} {}", issue.key.as_str(), issue.title)),
+                    );
+                }
+                board = board.child(lane);
+            }
+            return root.child(board);
         }
 
         if proj_issues.is_empty() {
-            root = root.child(empty_state(
+            return root.child(empty_state(
                 "No issues in this project",
-                "Workflow lanes preserve server-defined order.",
+                "Workflow lanes preserve server-defined order. Press v to toggle List/Board.",
                 p,
                 scale,
             ));
-        } else {
-            for issue in proj_issues {
-                let issue_id = issue.issue_id;
-                root = root.child(
+        }
+
+        for issue in proj_issues {
+            let issue_id = issue.issue_id;
+            let next_lane = lanes
+                .iter()
+                .find(|(k, _, _)| k != &issue.status)
+                .map(|(k, _, _)| k.clone());
+            let mut row = div()
+                .id(SharedString::from(format!(
+                    "p-issue-{}",
+                    issue.key.as_str()
+                )))
+                .h(px(ROW_HEIGHT_PT * scale))
+                .px(px(SPACE_12))
+                .rounded(px(CONTROL_RADIUS_PT))
+                .bg(color(p.panel))
+                .flex()
+                .items_center()
+                .justify_between()
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.state.open_issue_detail(issue_id, true);
+                    cx.notify();
+                }))
+                .child(
                     div()
-                        .id(SharedString::from(format!("p-issue-{}", issue.key.as_str())))
-                        .h(px(ROW_HEIGHT_PT * scale))
-                        .px(px(SPACE_12))
-                        .rounded(px(CONTROL_RADIUS_PT))
-                        .bg(color(p.panel))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.state.open_issue_detail(issue_id, true);
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
-                                .text_color(color(p.text))
-                                .child(format!("{}  {}", issue.key.as_str(), issue.title)),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(scaled_pt(TYPE_META_PT, scale)))
-                                .text_color(color(p.secondary))
-                                .child(issue.status.clone()),
-                        ),
+                        .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
+                        .text_color(color(p.text))
+                        .child(format!("{}  {}", issue.key.as_str(), issue.title)),
+                );
+            if let Some(target) = next_lane {
+                let rev = issue.revision;
+                let t_label = format!("Move → {target}");
+                row = row.child(
+                    toolbar_button(
+                        SharedString::from(format!("mv-{}", issue.key.as_str())),
+                        t_label,
+                        p,
+                        scale,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.state.request_move_issue(issue_id, &target) {
+                            let _ = this.send_command(BridgeCommand::TransitionIssue {
+                                command_id: soma_client::new_command_id(),
+                                issue_id,
+                                base_revision: rev,
+                                to_status: target.clone(),
+                            });
+                        }
+                        cx.notify();
+                    })),
                 );
             }
+            root = root.child(row);
         }
         root
     }
 
-    fn render_roster(&self, p: ThemePalette, scale: f32, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_roster(
+        &self,
+        p: ThemePalette,
+        scale: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let mut root = div().flex().flex_col().gap(px(SPACE_12));
         root = root.child(
             div()
@@ -1181,25 +1825,57 @@ impl SomaDesktopApp {
                     div()
                         .flex()
                         .gap(px(SPACE_4))
-                        .child(tab_chip("roster-agents", "Agents", self.state.roster_tab == RosterTab::Agents, p, scale).on_click(cx.listener(|this, _, _, cx| {
-                            this.state.roster_tab = RosterTab::Agents;
-                            cx.notify();
-                        })))
-                        .child(tab_chip("roster-squads", "Squads", self.state.roster_tab == RosterTab::Squads, p, scale).on_click(cx.listener(|this, _, _, cx| {
-                            this.state.roster_tab = RosterTab::Squads;
-                            cx.notify();
-                        })))
-                        .child(tab_chip("roster-skills", "Skills", self.state.roster_tab == RosterTab::Skills, p, scale).on_click(cx.listener(|this, _, _, cx| {
-                            this.state.roster_tab = RosterTab::Skills;
-                            cx.notify();
-                        }))),
+                        .child(
+                            tab_chip(
+                                "roster-agents",
+                                "Agents",
+                                self.state.roster_tab == RosterTab::Agents,
+                                p,
+                                scale,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.roster_tab = RosterTab::Agents;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            tab_chip(
+                                "roster-squads",
+                                "Squads",
+                                self.state.roster_tab == RosterTab::Squads,
+                                p,
+                                scale,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.roster_tab = RosterTab::Squads;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            tab_chip(
+                                "roster-skills",
+                                "Skills",
+                                self.state.roster_tab == RosterTab::Skills,
+                                p,
+                                scale,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.roster_tab = RosterTab::Skills;
+                                cx.notify();
+                            })),
+                        ),
                 ),
         );
 
         match self.state.roster_tab {
             RosterTab::Agents => {
                 if self.state.bots.is_empty() {
-                    root = root.child(empty_state("No agents registered", "Inspecting roster never dispatches work.", p, scale));
+                    root = root.child(empty_state(
+                        "No agents registered",
+                        "Inspecting roster never dispatches work.",
+                        p,
+                        scale,
+                    ));
                 } else {
                     for bot in &self.state.bots {
                         root = root.child(
@@ -1210,7 +1886,7 @@ impl SomaDesktopApp {
                                 .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
                                 .text_color(color(p.text))
                                 .child(format!(
-                                    "{} ({}) · Availability: {:?} · Workload: idle",
+                                    "{} ({}) · Availability: {:?} · Workload: Unknown (unavailable)",
                                     bot.display_name,
                                     bot.address.as_str(),
                                     bot.presence
@@ -1221,7 +1897,12 @@ impl SomaDesktopApp {
             }
             RosterTab::Squads => {
                 if self.state.squads.is_empty() {
-                    root = root.child(empty_state("No squads configured", "Squads define leader-assigns or direct-handoff modes.", p, scale));
+                    root = root.child(empty_state(
+                        "No squads configured",
+                        "Squads define leader-assigns or direct-handoff modes.",
+                        p,
+                        scale,
+                    ));
                 } else {
                     for sq in &self.state.squads {
                         root = root.child(
@@ -1231,7 +1912,12 @@ impl SomaDesktopApp {
                                 .bg(color(p.panel))
                                 .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
                                 .text_color(color(p.text))
-                                .child(format!("{} · mode: {:?} · {} members", sq.name, sq.mode, sq.member_bot_ids.len())),
+                                .child(format!(
+                                    "{} · mode: {:?} · {} members",
+                                    sq.name,
+                                    sq.mode,
+                                    sq.member_bot_ids.len()
+                                )),
                         );
                     }
                 }
@@ -1248,7 +1934,12 @@ impl SomaDesktopApp {
         root
     }
 
-    fn render_autopilot(&self, p: ThemePalette, scale: f32, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_autopilot(
+        &self,
+        p: ThemePalette,
+        scale: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let mut root = div().flex().flex_col().gap(px(SPACE_12));
         root = root.child(
             div()
@@ -1260,46 +1951,78 @@ impl SomaDesktopApp {
                     div()
                         .flex()
                         .gap(px(SPACE_4))
-                        .child(tab_chip("auto-sched", "Schedules & Webhooks", self.state.autopilot_tab == AutopilotTab::SchedulesWebhooks, p, scale).on_click(cx.listener(|this, _, _, cx| {
-                            this.state.autopilot_tab = AutopilotTab::SchedulesWebhooks;
-                            cx.notify();
-                        })))
-                        .child(tab_chip("auto-wake", "Issue Wakeups", self.state.autopilot_tab == AutopilotTab::IssueWakeups, p, scale).on_click(cx.listener(|this, _, _, cx| {
-                            this.state.autopilot_tab = AutopilotTab::IssueWakeups;
-                            cx.notify();
-                        }))),
+                        .child(
+                            tab_chip(
+                                "auto-sched",
+                                "Schedules & Webhooks",
+                                self.state.autopilot_tab == AutopilotTab::SchedulesWebhooks,
+                                p,
+                                scale,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.autopilot_tab = AutopilotTab::SchedulesWebhooks;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            tab_chip(
+                                "auto-wake",
+                                "Issue Wakeups",
+                                self.state.autopilot_tab == AutopilotTab::IssueWakeups,
+                                p,
+                                scale,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.autopilot_tab = AutopilotTab::IssueWakeups;
+                                cx.notify();
+                            })),
+                        ),
                 ),
         );
 
+        if self.state.autopilot_tab == AutopilotTab::IssueWakeups {
+            return root.child(empty_state(
+                "Issue wakeups endpoint unavailable",
+                "Fallback per §7: wakeup introspection is not yet exposed by this node.",
+                p,
+                scale,
+            ));
+        }
+
         if self.state.autopilots.is_empty() {
-            root = root.child(empty_state(
+            return root.child(empty_state(
                 "No autopilots configured",
                 "History unavailable when replay endpoints are absent (§7 fallback).",
                 p,
                 scale,
             ));
-        } else {
-            for ap in &self.state.autopilots {
-                root = root.child(
-                    div()
-                        .p(px(SPACE_12))
-                        .rounded(px(CONTROL_RADIUS_PT))
-                        .bg(color(p.panel))
-                        .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
-                        .text_color(color(p.text))
-                        .child(format!(
-                            "{} · {} · {}",
-                            ap.name,
-                            ap.trigger,
-                            if ap.enabled { "Enabled" } else { "Paused" }
-                        )),
-                );
-            }
+        }
+
+        for ap in &self.state.autopilots {
+            root = root.child(
+                div()
+                    .p(px(SPACE_12))
+                    .rounded(px(CONTROL_RADIUS_PT))
+                    .bg(color(p.panel))
+                    .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
+                    .text_color(color(p.text))
+                    .child(format!(
+                        "{} · {} · {}",
+                        ap.name,
+                        ap.trigger,
+                        if ap.enabled { "Enabled" } else { "Paused" }
+                    )),
+            );
         }
         root
     }
 
-    fn render_settings(&self, p: ThemePalette, scale: f32, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_settings(
+        &self,
+        p: ThemePalette,
+        scale: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let mut root = div().flex().flex_col().gap(px(SPACE_12));
         root = root.child(
             div()
@@ -1311,45 +2034,114 @@ impl SomaDesktopApp {
                     div()
                         .flex()
                         .gap(px(SPACE_4))
-                        .child(tab_chip("set-account", "Account", self.state.settings_section == SettingsSection::Account, p, scale).on_click(cx.listener(|this, _, _, cx| {
-                            this.state.settings_section = SettingsSection::Account;
-                            cx.notify();
-                        })))
-                        .child(tab_chip("set-ws", "Workspace", self.state.settings_section == SettingsSection::Workspace, p, scale).on_click(cx.listener(|this, _, _, cx| {
-                            this.state.settings_section = SettingsSection::Workspace;
-                            cx.notify();
-                        })))
-                        .child(tab_chip("set-infra", "Infrastructure", self.state.settings_section == SettingsSection::Infrastructure, p, scale).on_click(cx.listener(|this, _, _, cx| {
-                            this.state.settings_section = SettingsSection::Infrastructure;
-                            cx.notify();
-                        }))),
+                        .child(
+                            tab_chip(
+                                "set-account",
+                                "Account",
+                                self.state.settings_section == SettingsSection::Account,
+                                p,
+                                scale,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.settings_section = SettingsSection::Account;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            tab_chip(
+                                "set-ws",
+                                "Workspace",
+                                self.state.settings_section == SettingsSection::Workspace,
+                                p,
+                                scale,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.settings_section = SettingsSection::Workspace;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            tab_chip(
+                                "set-infra",
+                                "Infrastructure",
+                                self.state.settings_section == SettingsSection::Infrastructure,
+                                p,
+                                scale,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.settings_section = SettingsSection::Infrastructure;
+                                cx.notify();
+                            })),
+                        ),
                 ),
         );
 
         match self.state.settings_section {
             SettingsSection::Account => {
                 root = root
-                    .child(info_card("Appearance", &format!("Theme: {} · Text scale: {:.0}%", self.state.theme.label(), self.state.text_scale * 100.0), p, scale))
+                    .child(info_card(
+                        "Appearance",
+                        &format!(
+                            "Theme: {} · Text scale: {:.0}%",
+                            self.state.theme.label(),
+                            self.state.text_scale * 100.0
+                        ),
+                        p,
+                        scale,
+                    ))
                     .child(
                         div()
                             .flex()
                             .gap(px(SPACE_8))
-                            .child(toolbar_button("scale-100", "100%", p, scale).on_click(cx.listener(|this, _, _, cx| {
-                                this.state.text_scale = 1.0;
-                                cx.notify();
-                            })))
-                            .child(toolbar_button("scale-200", "200%", p, scale).on_click(cx.listener(|this, _, _, cx| {
-                                this.state.text_scale = 2.0;
-                                cx.notify();
-                            })))
-                            .child(toolbar_button("toggle-transparency", if self.state.reduce_transparency { "Transparency: Reduced" } else { "Transparency: Default" }, p, scale).on_click(cx.listener(|this, _, _, cx| {
-                                this.state.reduce_transparency = !this.state.reduce_transparency;
-                                cx.notify();
-                            })))
-                            .child(toolbar_button("toggle-motion", if self.state.reduce_motion { "Motion: Reduced" } else { "Motion: Default" }, p, scale).on_click(cx.listener(|this, _, _, cx| {
-                                this.state.reduce_motion = !this.state.reduce_motion;
-                                cx.notify();
-                            }))),
+                            .child(toolbar_button("scale-100", "100%", p, scale).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.state.text_scale = 1.0;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(toolbar_button("scale-200", "200%", p, scale).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.state.text_scale = 2.0;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(
+                                toolbar_button(
+                                    "toggle-transparency",
+                                    if self.state.reduce_transparency {
+                                        "Transparency: Reduced"
+                                    } else {
+                                        "Transparency: Default"
+                                    },
+                                    p,
+                                    scale,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.state.reduce_transparency =
+                                            !this.state.reduce_transparency;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                toolbar_button(
+                                    "toggle-motion",
+                                    if self.state.reduce_motion {
+                                        "Motion: Reduced"
+                                    } else {
+                                        "Motion: Default"
+                                    },
+                                    p,
+                                    scale,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.state.reduce_motion = !this.state.reduce_motion;
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
                     );
             }
             SettingsSection::Workspace => {
@@ -1370,31 +2162,80 @@ impl SomaDesktopApp {
                     div()
                         .flex()
                         .gap(px(SPACE_4))
-                        .child(tab_chip("infra-nodes", "Soma Nodes", self.state.infra_page == InfraPage::SomaNodes, p, scale).on_click(cx.listener(|this, _, _, cx| {
-                            this.state.infra_page = InfraPage::SomaNodes;
-                            cx.notify();
-                        })))
-                        .child(tab_chip("infra-circles", "Circles", self.state.infra_page == InfraPage::Circles, p, scale).on_click(cx.listener(|this, _, _, cx| {
-                            this.state.infra_page = InfraPage::Circles;
-                            cx.notify();
-                        })))
-                        .child(tab_chip("infra-vaults", "Vaults", self.state.infra_page == InfraPage::Vaults, p, scale).on_click(cx.listener(|this, _, _, cx| {
-                            this.state.infra_page = InfraPage::Vaults;
-                            cx.notify();
-                        })))
-                        .child(tab_chip("infra-peers", "Peer Grants", self.state.infra_page == InfraPage::PeerGrants, p, scale).on_click(cx.listener(|this, _, _, cx| {
-                            this.state.infra_page = InfraPage::PeerGrants;
-                            cx.notify();
-                        })))
-                        .child(tab_chip("infra-ts", "Tailscale", self.state.infra_page == InfraPage::TailscaleStatus, p, scale).on_click(cx.listener(|this, _, _, cx| {
-                            this.state.infra_page = InfraPage::TailscaleStatus;
-                            cx.notify();
-                        }))),
+                        .child(
+                            tab_chip(
+                                "infra-nodes",
+                                "Soma Nodes",
+                                self.state.infra_page == InfraPage::SomaNodes,
+                                p,
+                                scale,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.infra_page = InfraPage::SomaNodes;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            tab_chip(
+                                "infra-circles",
+                                "Circles",
+                                self.state.infra_page == InfraPage::Circles,
+                                p,
+                                scale,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.infra_page = InfraPage::Circles;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            tab_chip(
+                                "infra-vaults",
+                                "Vaults",
+                                self.state.infra_page == InfraPage::Vaults,
+                                p,
+                                scale,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.infra_page = InfraPage::Vaults;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            tab_chip(
+                                "infra-peers",
+                                "Peer Grants",
+                                self.state.infra_page == InfraPage::PeerGrants,
+                                p,
+                                scale,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.infra_page = InfraPage::PeerGrants;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            tab_chip(
+                                "infra-ts",
+                                "Tailscale",
+                                self.state.infra_page == InfraPage::TailscaleStatus,
+                                p,
+                                scale,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.infra_page = InfraPage::TailscaleStatus;
+                                cx.notify();
+                            })),
+                        ),
                 );
                 let (title, detail) = match self.state.infra_page {
                     InfraPage::SomaNodes => (
                         "Local Soma Node",
-                        format!("{} · {} known host(s) · Unix socket transport only", self.state.node.pill_label(), self.state.hosts.len()),
+                        format!(
+                            "{} · {} known host(s) · Unix socket transport only",
+                            self.state.node.pill_label(),
+                            self.state.hosts.len()
+                        ),
                     ),
                     InfraPage::Circles => (
                         "Circles",
@@ -1402,15 +2243,22 @@ impl SomaDesktopApp {
                     ),
                     InfraPage::Vaults => (
                         "Vaults",
-                        format!("Engram available: {} · {} mount(s)", self.state.engram_available, self.state.mounts.len()),
+                        format!(
+                            "Engram available: {} · {} mount(s)",
+                            self.state.engram_available,
+                            self.state.mounts.len()
+                        ),
                     ),
                     InfraPage::PeerGrants => (
                         "Peer Grants",
-                        "Peer loss leaves all local work completely usable. Direct remote connections forbidden.".to_owned(),
+                        format!(
+                            "{} peer host(s) known · Grant detail introspection unavailable (§7 fallback).",
+                            self.state.peer_count
+                        ),
                     ),
                     InfraPage::TailscaleStatus => (
                         "Tailscale Status",
-                        "Peer federation runs node-to-node over Tailscale (zero hosted relay infrastructure).".to_owned(),
+                        "Introspection endpoint unavailable (§7 fallback): Tailscale runs node-to-node.".to_owned(),
                     ),
                 };
                 root = root.child(info_card(title, &detail, p, scale));
@@ -1419,37 +2267,31 @@ impl SomaDesktopApp {
         root
     }
 
-    fn render_inspector(&self, p: ThemePalette, cx: &mut Context<Self>) -> impl IntoElement {
-        let scale = self.state.text_scale;
-        let mut insp = div()
-            .id("inspector-pane")
-            .w(px(INSPECTOR_WIDTH_PT))
-            .h_full()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .bg(color(p.panel))
-            .border_l_1()
-            .border_color(color(p.border))
-            .p(px(SPACE_16))
-            .gap(px(SPACE_12));
-
+    fn render_issue_detail_content(
+        &self,
+        p: ThemePalette,
+        scale: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut col = div().flex().flex_col().gap(px(SPACE_12));
         if let Some(issue_id) = self.state.inspector_issue_id
             && let Some(issue) = self.state.issues.get(&issue_id)
         {
-            insp = insp
+            col = col
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
                         .child(heading(issue.key.as_str(), p, scale))
-                        .child(toolbar_button("close-insp", "Back (Esc)", p, scale).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.state.close_issue_detail();
-                                cx.notify();
-                            }),
-                        )),
+                        .child(
+                            toolbar_button("close-insp", "Back (Esc)", p, scale).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.state.close_issue_detail();
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
                 )
                 .child(
                     div()
@@ -1467,16 +2309,96 @@ impl SomaDesktopApp {
                             priority_label(issue.priority),
                             issue.revision
                         )),
-                )
-                .child(
-                    div()
-                        .p(px(SPACE_8))
-                        .rounded(px(CONTROL_RADIUS_PT))
-                        .bg(color(p.canvas))
-                        .text_size(px(scaled_pt(TYPE_MONO_PT, scale)))
-                        .text_color(color(p.text))
-                        .child("Live Run Log [FOLLOW] · 0 ms line updates"),
                 );
+
+            let run_opt = self.state.runs.values().find(|r| r.issue_id == issue_id);
+            if let Some(run) = run_opt {
+                let run_id = run.run_id;
+                let buf = self.state.run_logs.get(&run_id);
+                let status_label = match buf {
+                    Some(b) if !b.follow_tail => {
+                        format!("[PAUSED +{}] Press f to resume", b.unseen_while_paused)
+                    }
+                    Some(_) => "[FOLLOW]".to_owned(),
+                    None => "No log stream subscribed".to_owned(),
+                };
+                let mut log_box = div()
+                    .p(px(SPACE_8))
+                    .rounded(px(CONTROL_RADIUS_PT))
+                    .bg(color(p.canvas))
+                    .flex()
+                    .flex_col()
+                    .gap(px(SPACE_4))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(scaled_pt(TYPE_META_PT, scale)))
+                                    .text_color(color(p.secondary))
+                                    .child(format!("Run {:?} · {status_label}", run.state)),
+                            )
+                            .child(
+                                toolbar_button("sub-run-log", "Load log", p, scale).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        let _ = this.send_command(BridgeCommand::SubscribeRunLog {
+                                            run_id,
+                                        });
+                                        cx.notify();
+                                    }),
+                                ),
+                            ),
+                    );
+                if let Some(b) = buf {
+                    if b.unavailable_count() > 0 {
+                        log_box = log_box.child(
+                            div()
+                                .text_size(px(scaled_pt(TYPE_MONO_PT, scale)))
+                                .text_color(color(p.warning))
+                                .child(format!("— {} events unavailable —", b.unavailable_count())),
+                        );
+                    }
+                    for line in b.lines.iter().rev().take(20).rev() {
+                        log_box = log_box.child(
+                            div()
+                                .text_size(px(scaled_pt(TYPE_MONO_PT, scale)))
+                                .text_color(color(p.text))
+                                .child(line.text.clone()),
+                        );
+                    }
+                }
+                col = col.child(log_box);
+            } else {
+                col = col.child(empty_state(
+                    "No runs attached",
+                    "Start a run to stream live logs here inside the inspector.",
+                    p,
+                    scale,
+                ));
+            }
+        }
+        col
+    }
+
+    fn render_inspector(&self, p: ThemePalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let scale = self.state.text_scale;
+        let mut insp = div()
+            .id("inspector-pane")
+            .w(px(INSPECTOR_WIDTH_PT))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .bg(color(p.panel))
+            .border_l_1()
+            .border_color(color(p.border))
+            .p(px(SPACE_16))
+            .gap(px(SPACE_12));
+
+        if self.state.inspector_issue_id.is_some() {
+            insp = insp.child(self.render_issue_detail_content(p, scale, cx));
         } else {
             insp = insp
                 .child(heading("Inspector", p, scale))
@@ -1486,12 +2408,7 @@ impl SomaDesktopApp {
                         .text_color(color(p.secondary))
                         .child("Select an issue to inspect metadata, comments, wakeups, and live run logs here (⌥⌘B to toggle)."),
                 )
-                .child(info_card(
-                    "Local Node",
-                    &self.state.node.pill_label(),
-                    p,
-                    scale,
-                ));
+                .child(info_card("Local Node", &self.state.node.pill_label(), p, scale));
         }
 
         insp
@@ -1500,6 +2417,10 @@ impl SomaDesktopApp {
     fn render_overlay(&self, p: ThemePalette, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let scale = self.state.text_scale;
         if self.state.show_quit_sheet {
+            let run_label = match self.state.active_run_count {
+                Some(n) => format!("{n} active run(s). Cancel is focused by default."),
+                None => "Active run count is unknown. Cancel is focused by default.".to_owned(),
+            };
             return Some(
                 div()
                     .absolute()
@@ -1524,29 +2445,36 @@ impl SomaDesktopApp {
                                 div()
                                     .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
                                     .text_color(color(p.text))
-                                    .child(format!(
-                                        "{} active run(s). Cancel is focused by default.",
-                                        self.state.active_run_count
-                                    )),
+                                    .child(run_label),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .gap(px(SPACE_8))
-                                    .child(toolbar_button("quit-cancel", "Cancel", p, scale).on_click(
-                                        cx.listener(|this, _, _, cx| {
-                                            this.state.show_quit_sheet = false;
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(toolbar_button("quit-detach", "Quit & keep running", p, scale).on_click(
-                                        cx.listener(|this, _, _, cx| {
-                                            if let Some(b) = this.bridge.as_mut() {
-                                                b.detach_managed();
-                                            }
-                                            cx.quit();
-                                        }),
-                                    )),
+                                    .child(
+                                        toolbar_button("quit-cancel", "Cancel", p, scale).on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.state.show_quit_sheet = false;
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        toolbar_button(
+                                            "quit-detach",
+                                            "Quit & keep running",
+                                            p,
+                                            scale,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                if let Some(b) = this.bridge.as_mut() {
+                                                    b.detach_managed();
+                                                }
+                                                cx.quit();
+                                            }),
+                                        ),
+                                    ),
                             ),
                     ),
             );
@@ -1626,13 +2554,16 @@ impl SomaDesktopApp {
                             .child(info_card("⌘B", "Toggle Sidebar", p, scale))
                             .child(info_card("⌥⌘B", "Toggle Right Inspector", p, scale))
                             .child(info_card("v", "Toggle List / Board", p, scale))
+                            .child(info_card("f", "Resume run log tail", p, scale))
                             .child(info_card("Esc", "Dismiss layer / Back", p, scale))
-                            .child(toolbar_button("close-help", "Close (Esc)", p, scale).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.state.show_help_overlay = false;
-                                    cx.notify();
-                                }),
-                            )),
+                            .child(
+                                toolbar_button("close-help", "Close (Esc)", p, scale).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.state.show_help_overlay = false;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ),
                     ),
             );
         }
@@ -1649,14 +2580,14 @@ impl Render for SomaDesktopApp {
 
         let layout = self.state.layout();
         let p = self.palette();
-        let show_sidebar = layout != PaneLayout::OnePane && !self.state.sidebar_collapsed;
+        let show_sidebar = !self.state.sidebar_collapsed;
         let show_inspector = layout == PaneLayout::ThreePane && self.state.inspector_open;
 
         let mut content = div().flex_1().w_full().min_h_0().flex().flex_row();
-        if show_sidebar {
+        if show_sidebar && layout != PaneLayout::OnePane {
             content = content.child(self.render_sidebar(p, cx));
         }
-        content = content.child(self.render_main(p, cx));
+        content = content.child(self.render_main(p, layout, cx));
         if show_inspector {
             content = content.child(self.render_inspector(p, cx));
         }
@@ -1673,12 +2604,21 @@ impl Render for SomaDesktopApp {
             .child(self.render_toolbar(p, layout, cx))
             .child(content);
 
+        // At 1-pane (<653 pt), show Sidebar as an overlay drawer when opened.
+        if show_sidebar && layout == PaneLayout::OnePane {
+            root = root.child(
+                div()
+                    .absolute()
+                    .top(px(TOOLBAR_HEIGHT_PT))
+                    .left_0()
+                    .bottom_0()
+                    .child(self.render_sidebar(p, cx)),
+            );
+        }
+
         if let Some(overlay) = self.render_overlay(p, cx) {
             root = root.child(overlay);
         }
-
-        // Keep explicit reference to divider width token to verify spec linkage.
-        let _ = DIVIDER_WIDTH_PT;
 
         root
     }
@@ -1688,6 +2628,15 @@ fn heading(text: &str, p: ThemePalette, scale: f32) -> impl IntoElement {
     div()
         .text_size(px(scaled_pt(TYPE_HEADING_PT, scale)))
         .text_color(color(p.text))
+        .child(text.to_owned())
+}
+
+fn section_label(text: &str, p: ThemePalette, scale: f32) -> impl IntoElement {
+    div()
+        .px(px(SPACE_8))
+        .py(px(SPACE_4))
+        .text_size(px(scaled_pt(TYPE_META_PT, scale)))
+        .text_color(color(p.secondary))
         .child(text.to_owned())
 }
 
@@ -1823,14 +2772,10 @@ fn info_card(title: &str, detail: &str, p: ThemePalette, scale: f32) -> impl Int
         )
 }
 
-/// Launches the GPUI window and blocks until the user quits.
+/// Launches the GPUI window with periodic bridge event polling so incoming events trigger redraws.
 pub fn run_window(state: DesktopState, bridge: Option<SomaBridge>) {
     gpui::Application::new().run(move |cx: &mut App| {
-        let bounds = gpui::Bounds::centered(
-            None,
-            gpui::size(px(1440.0), px(900.0)),
-            cx,
-        );
+        let bounds = gpui::Bounds::centered(None, gpui::size(px(1440.0), px(900.0)), cx);
         let titlebar = gpui::TitlebarOptions {
             title: Some(SharedString::from("Soma")),
             appears_transparent: true,
@@ -1841,7 +2786,30 @@ pub fn run_window(state: DesktopState, bridge: Option<SomaBridge>) {
             titlebar: Some(titlebar),
             ..Default::default()
         };
-        let _ = cx.open_window(options, |_, cx| cx.new(|_| SomaDesktopApp::new(state, bridge)));
+        let _ = cx.open_window(options, |_, cx| {
+            let entity = cx.new(|_| SomaDesktopApp::new(state, bridge));
+            let weak = entity.downgrade();
+            cx.spawn(async move |cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(100))
+                        .await;
+                    let Ok(keep_going) = weak.update(cx, |app, cx| {
+                        if app.drain_bridge_events() {
+                            cx.notify();
+                        }
+                        true
+                    }) else {
+                        break;
+                    };
+                    if !keep_going {
+                        break;
+                    }
+                }
+            })
+            .detach();
+            entity
+        });
         cx.activate(true);
     });
 }

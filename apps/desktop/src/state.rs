@@ -9,8 +9,8 @@ use synapse::ids::{
 };
 use synapse::somad::{
     ApprovalRecord, ApprovalState, AutopilotRecord, BotDescriptor, GatewayDocSummary,
-    HostDescriptor, InboxItem, IssueComment, IssuePriority, IssueRecord, ProjectRecord,
-    RunLogLine, SessionRecord, SquadRecord, TaskRunRecord, WorkflowDefinition, WorkspaceRecord,
+    HostDescriptor, InboxItem, IssueComment, IssuePriority, IssueRecord, ProjectRecord, RunLogLine,
+    SessionRecord, SquadRecord, TaskRunRecord, WorkflowDefinition, WorkspaceRecord,
 };
 
 use crate::node::NodeLifecycleState;
@@ -143,10 +143,20 @@ pub struct DraftKey {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatDeliveryState {
     Idle,
-    Sending { command_id: CommandId },
-    Delivered { command_id: CommandId },
-    Failed { command_id: CommandId, reason: String },
-    UnknownReceipt { command_id: CommandId, reason: String },
+    Sending {
+        command_id: CommandId,
+    },
+    Delivered {
+        command_id: CommandId,
+    },
+    Failed {
+        command_id: CommandId,
+        reason: String,
+    },
+    UnknownReceipt {
+        command_id: CommandId,
+        reason: String,
+    },
 }
 
 /// Inbox undo record (10 s window, zero agent dispatch).
@@ -158,20 +168,83 @@ pub struct InboxUndoEntry {
     pub expires_at: Instant,
 }
 
-/// Exact project progress formula from `docs/design/soma-clients.md` §6.3:
-/// `done / (total - closed)` rounded down. Returns `None` when `total - closed == 0`.
+/// Computes current UTC time in RFC-3339 format (`YYYY-MM-DDTHH:MM:SSZ`) without extra deps.
 #[must_use]
-pub fn project_progress_percent(issues: &[&IssueRecord], closed_statuses: &BTreeSet<&str>) -> Option<u8> {
+pub fn now_rfc3339_utc() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let days = secs / 86_400;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+
+    // Howard Hinnant civil_from_days algorithm (unsigned days since 1970-01-01).
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+/// Returns `true` if `approval` is marked expired or its `expires_at` timestamp is in the past.
+#[must_use]
+pub fn is_approval_expired(approval: &ApprovalRecord) -> bool {
+    if approval.state == ApprovalState::Expired {
+        return true;
+    }
+    let now = now_rfc3339_utc();
+    approval.expires_at.as_str() <= now.as_str()
+}
+
+/// Exact project progress formula from `docs/design/soma-clients.md` §6.3:
+/// `done / (total - closed)` rounded down, honoring `WorkflowColumn.category` when available.
+/// Returns `None` when `total - closed == 0`.
+#[must_use]
+pub fn project_progress_percent(
+    issues: &[&IssueRecord],
+    workflow: Option<&WorkflowDefinition>,
+) -> Option<u8> {
+    let mut done_keys: BTreeSet<&str> = BTreeSet::new();
+    let mut closed_keys: BTreeSet<&str> = BTreeSet::new();
+    if let Some(wf) = workflow {
+        for col in &wf.columns {
+            match col.category.as_str() {
+                "done" => {
+                    done_keys.insert(col.key.as_str());
+                }
+                "cancelled" | "closed" => {
+                    closed_keys.insert(col.key.as_str());
+                }
+                _ => {}
+            }
+        }
+    } else {
+        done_keys.insert("done");
+        closed_keys.insert("cancelled");
+        closed_keys.insert("closed");
+    }
+
     let total = issues.len();
     let closed = issues
         .iter()
-        .filter(|i| closed_statuses.contains(i.status.as_str()))
+        .filter(|i| closed_keys.contains(i.status.as_str()))
         .count();
     let in_scope = total.saturating_sub(closed);
     if in_scope == 0 {
         return None;
     }
-    let done = issues.iter().filter(|i| i.status == "done").count();
+    let done = issues
+        .iter()
+        .filter(|i| done_keys.contains(i.status.as_str()))
+        .count();
     #[allow(clippy::cast_possible_truncation)]
     let pct = ((done * 100) / in_scope).min(100) as u8;
     Some(pct)
@@ -375,17 +448,29 @@ impl ApprovalReviewState {
     }
 
     /// Starts step 2 confirmation, always landing focus on `Back`.
-    pub fn begin_confirm(&mut self, approval: &ApprovalRecord, choice: PendingDecisionChoice) -> bool {
-        if approval.state != ApprovalState::Pending || self.in_flight.contains_key(&approval.approval_id) {
+    /// Rejects non-pending, already locked, or timestamp-expired approvals.
+    pub fn begin_confirm(
+        &mut self,
+        approval: &ApprovalRecord,
+        choice: PendingDecisionChoice,
+    ) -> bool {
+        if approval.state != ApprovalState::Pending
+            || is_approval_expired(approval)
+            || self.in_flight.contains_key(&approval.approval_id)
+        {
+            if is_approval_expired(approval) {
+                self.last_error = Some("Approval has expired and cannot be decided.".to_owned());
+            }
             return false;
         }
         self.confirming = Some((choice, approval.revision));
         self.focus = ApprovalFocus::ConfirmBack;
+        self.last_error = None;
         true
     }
 
-    /// Commits a decision only when on step 2 with matching revision and no in-flight lock.
-    /// Returns a fresh `CommandId` when submission is permitted.
+    /// Commits a decision only when on step 2 with matching revision, unexpired timestamp,
+    /// and no in-flight lock. Returns a fresh `CommandId` when submission is permitted.
     pub fn submit(
         &mut self,
         approval: &ApprovalRecord,
@@ -394,14 +479,24 @@ impl ApprovalReviewState {
         if !explicit_confirm {
             return None;
         }
-        if approval.state != ApprovalState::Pending || self.in_flight.contains_key(&approval.approval_id) {
+        if approval.state != ApprovalState::Pending
+            || is_approval_expired(approval)
+            || self.in_flight.contains_key(&approval.approval_id)
+        {
+            if is_approval_expired(approval) {
+                self.confirming = None;
+                self.focus = ApprovalFocus::NeutralDefer;
+                self.last_error = Some("Approval expired before submission.".to_owned());
+            }
             return None;
         }
         let (choice, expected_rev) = self.confirming?;
         if approval.revision != expected_rev {
             self.confirming = None;
             self.focus = ApprovalFocus::NeutralDefer;
-            self.last_error = Some("Approval revision changed; review refreshed state before deciding.".to_owned());
+            self.last_error = Some(
+                "Approval revision changed; review refreshed state before deciding.".to_owned(),
+            );
             return None;
         }
         let cmd_id = CommandId::new_v7();
@@ -516,7 +611,8 @@ pub struct DesktopState {
     pub approval_review: ApprovalReviewState,
 
     pub status_banner: Option<String>,
-    pub active_run_count: usize,
+    /// `None` means the active run count is unknown (treated as requiring quit prompt on managed nodes).
+    pub active_run_count: Option<usize>,
     pub last_synced_label: String,
 }
 
@@ -599,7 +695,7 @@ impl Default for DesktopState {
             approval_review: ApprovalReviewState::default(),
 
             status_banner: None,
-            active_run_count: 0,
+            active_run_count: None,
             last_synced_label: "Not synced yet".to_owned(),
         }
     }
@@ -621,6 +717,56 @@ impl DesktopState {
         self.drafts.insert(key, text.into());
     }
 
+    /// Clears all identity-bound cached state on `StateReset` (server identity, TLS pin,
+    /// log incarnation, role, or principal changed across reconnect).
+    pub fn reset_for_identity_change(&mut self, notice: impl Into<String>) {
+        self.workspaces.clear();
+        self.active_workspace_id = None;
+        self.projects.clear();
+        self.workflows.clear();
+        self.issues.clear();
+        self.comments.clear();
+        self.runs.clear();
+        self.run_logs.clear();
+        self.hosts.clear();
+        self.bots.clear();
+        self.squads.clear();
+        self.autopilots.clear();
+        self.inbox_items.clear();
+        self.approvals.clear();
+        self.sessions.clear();
+        self.active_session_id = None;
+        self.docs.clear();
+        self.mounts.clear();
+        self.doc_cache.clear();
+        self.doc_drafts.clear();
+        self.drafts.clear();
+        self.chat_delivery.clear();
+        self.view_anchors.clear();
+        self.selected_issue_id = None;
+        self.inspector_issue_id = None;
+        self.inbox_selected_issue = None;
+        self.inbox_return_anchor = None;
+        self.inbox_undo = None;
+        self.pending_move_warning = None;
+        self.approval_review = ApprovalReviewState::default();
+        self.active_run_count = None;
+        self.peer_count = 0;
+        self.engram_available = false;
+        self.engram_status_note = None;
+        self.last_synced_label = "Resyncing after identity change".to_owned();
+        self.revoked_notice = Some(notice.into());
+    }
+
+    /// Returns `true` when `⌘Q` must show the Cancel-focused quit prompt on a managed node.
+    #[must_use]
+    pub fn should_prompt_on_quit(&self) -> bool {
+        self.node
+            .ownership()
+            .is_some_and(crate::node::NodeOwnership::can_stop_on_quit)
+            && !matches!(self.active_run_count, Some(0))
+    }
+
     /// Immediately purges cached document bodies, headings, search hits, and drafts
     /// referencing revoked records (`docs/design/soma-clients.md` §6.9).
     pub fn purge_revoked_doc(&mut self, doc_id: DocId) {
@@ -630,7 +776,8 @@ impl DesktopState {
         if self.selected_doc_id == Some(doc_id) {
             self.selected_doc_id = None;
         }
-        self.revoked_notice = Some("Access revoked — cached content purged immediately.".to_owned());
+        self.revoked_notice =
+            Some("Access revoked — cached content purged immediately.".to_owned());
     }
 
     /// Immediately purges all cached docs on a policy generation invalidation.
@@ -703,7 +850,10 @@ impl DesktopState {
             self.pending_move_warning = Some((
                 issue_id,
                 to_status.to_owned(),
-                format!("Moving {} to `{to_status}` will start an agent run.", issue.key.as_str()),
+                format!(
+                    "Moving {} to `{to_status}` will start an agent run.",
+                    issue.key.as_str()
+                ),
             ));
             return true;
         }
@@ -784,11 +934,23 @@ impl DesktopState {
             ("Inbox", "Grouped triage", Destination::Inbox),
             ("Approvals", "Human review queue", Destination::Approvals),
             ("Chat", "Private 1:1 sessions", Destination::Chat),
-            ("Docs / Vaults", "Mounts & workspace docs", Destination::DocsVaults),
+            (
+                "Docs / Vaults",
+                "Mounts & workspace docs",
+                Destination::DocsVaults,
+            ),
             ("Views", "My Issues & All Issues", Destination::Views),
-            ("Agents & Squads", "Roster & capabilities", Destination::AgentsSquads),
+            (
+                "Agents & Squads",
+                "Roster & capabilities",
+                Destination::AgentsSquads,
+            ),
             ("Autopilot", "Schedules & wakeups", Destination::Autopilot),
-            ("Settings", "Account, Workspace, Infrastructure", Destination::Settings),
+            (
+                "Settings",
+                "Account, Workspace, Infrastructure",
+                Destination::Settings,
+            ),
         ];
 
         for (title, sub, dest) in nav_items {
@@ -1021,10 +1183,8 @@ mod tests {
     }
 
     #[test]
-    fn project_progress_omits_zero_denominator() {
-        let mut closed = BTreeSet::new();
-        closed.insert("cancelled");
-        assert_eq!(project_progress_percent(&[], &closed), None);
+    fn project_progress_honors_workflow_categories_and_omits_zero_denominator() {
+        assert_eq!(project_progress_percent(&[], None), None);
 
         let cancelled = IssueRecord {
             issue_id: IssueId::new_v4(),
@@ -1041,16 +1201,118 @@ mod tests {
             updated_at: Timestamp::parse("2026-12-30T00:00:00Z").expect("ts"),
             properties: BTreeMap::new(),
         };
-        assert_eq!(project_progress_percent(&[&cancelled], &closed), None);
+        assert_eq!(project_progress_percent(&[&cancelled], None), None);
 
         let mut done = cancelled.clone();
         done.status = "done".to_owned();
         let mut open = cancelled.clone();
         open.status = "in_progress".to_owned();
         assert_eq!(
-            project_progress_percent(&[&done, &open, &cancelled], &closed),
+            project_progress_percent(&[&done, &open, &cancelled], None),
             Some(50)
         );
+
+        // Custom workflow category: `shipped` with category "done" counts as 100%.
+        let mut shipped = cancelled.clone();
+        shipped.status = "shipped".to_owned();
+        let wf = WorkflowDefinition {
+            project_id: shipped.project_id,
+            name: "Custom".to_owned(),
+            revision: 1,
+            columns: vec![
+                synapse::somad::WorkflowColumn {
+                    key: "shipped".to_owned(),
+                    label: "Shipped".to_owned(),
+                    category: "done".to_owned(),
+                    position: 0,
+                    handoff_bot: None,
+                    starts_run_on_enter: false,
+                    allowed_next: Vec::new(),
+                },
+                synapse::somad::WorkflowColumn {
+                    key: "wontfix".to_owned(),
+                    label: "Won't Fix".to_owned(),
+                    category: "closed".to_owned(),
+                    position: 1,
+                    handoff_bot: None,
+                    starts_run_on_enter: false,
+                    allowed_next: Vec::new(),
+                },
+            ],
+        };
+        let mut wontfix = cancelled;
+        wontfix.status = "wontfix".to_owned();
+        assert_eq!(
+            project_progress_percent(&[&shipped, &wontfix], Some(&wf)),
+            Some(100)
+        );
+    }
+
+    #[test]
+    fn expired_timestamp_blocks_approval_begin_and_submit() {
+        let mut review = ApprovalReviewState::default();
+        let mut old = make_approval(ApprovalState::Pending, 1);
+        old.expires_at = Timestamp::parse("2020-01-01T00:00:00Z").expect("ts");
+        assert!(!review.begin_confirm(&old, PendingDecisionChoice::Approve));
+        assert!(review.submit(&old, true).is_none());
+        assert!(!review.is_locked(old.approval_id));
+    }
+
+    #[test]
+    fn quit_prompt_triggers_for_unknown_or_active_runs_on_managed_node() {
+        let mut state = DesktopState::default();
+        state.node = NodeLifecycleState::Connected {
+            ownership: crate::node::NodeOwnership::DesktopManaged,
+            node_name: "local".to_owned(),
+            protocol_version: "0.1.0".to_owned(),
+            socket_path: std::path::PathBuf::from("/tmp/s.sock"),
+            pid: Some(123),
+        };
+        state.active_run_count = None;
+        assert!(state.should_prompt_on_quit());
+        state.active_run_count = Some(2);
+        assert!(state.should_prompt_on_quit());
+        state.active_run_count = Some(0);
+        assert!(!state.should_prompt_on_quit());
+
+        state.node = NodeLifecycleState::Connected {
+            ownership: crate::node::NodeOwnership::ExternalService,
+            node_name: "local".to_owned(),
+            protocol_version: "0.1.0".to_owned(),
+            socket_path: std::path::PathBuf::from("/tmp/s.sock"),
+            pid: None,
+        };
+        state.active_run_count = None;
+        assert!(!state.should_prompt_on_quit());
+    }
+
+    #[test]
+    fn state_reset_clears_all_identity_bound_caches() {
+        let mut state = DesktopState::default();
+        let doc_id = DocId::new_v4();
+        let issue = IssueRecord {
+            issue_id: IssueId::new_v4(),
+            project_id: ProjectId::new_v4(),
+            key: IssueKey::parse("OOS-9").expect("key"),
+            title: "Before restart".to_owned(),
+            description: String::new(),
+            status: "todo".to_owned(),
+            priority: IssuePriority::Medium,
+            parent_id: None,
+            stage: None,
+            blocked_by: Vec::new(),
+            revision: 1,
+            updated_at: Timestamp::parse("2026-12-30T00:00:00Z").expect("ts"),
+            properties: BTreeMap::new(),
+        };
+        state.issues.insert(issue.issue_id, issue);
+        state.doc_cache.insert(doc_id, "secret".to_owned());
+        state.active_run_count = Some(3);
+        state.reset_for_identity_change("identity changed");
+        assert!(state.issues.is_empty());
+        assert!(state.doc_cache.is_empty());
+        assert!(state.active_run_count.is_none());
+        assert!(state.revoked_notice.is_some());
     }
 
     #[test]

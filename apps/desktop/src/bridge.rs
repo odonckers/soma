@@ -1,4 +1,4 @@
-//! Async `soma-client` bridge feeding live snapshots and events into Soma Desktop.
+//! Async `soma-client` bridge feeding live snapshots, events, and commands for Soma Desktop.
 //!
 //! Strictly consumes `soma-client` and `synapse` — zero direct `somad` or `engram` imports.
 
@@ -8,13 +8,44 @@ use std::time::Duration;
 
 use soma_client::{ClientError, ConnectionEvent, HostConnection, ProjectionState};
 use synapse::error::ErrorCode;
+use synapse::handshake::ServerHello;
+use synapse::ids::{ApprovalId, CommandId, IssueId, RunId, ThreadId};
+use synapse::replay::ResyncReason;
 use synapse::somad::{
-    AutopilotRecord, BotDescriptor, GatewayDocSummary, HostDescriptor, IssueRecord, ProjectRecord,
-    SessionRecord, SomadEvent, SomadSubscriptionTarget, SquadRecord, WorkflowDefinition,
+    ApprovalDecision, ApprovalRecord, AutopilotRecord, BotDescriptor, GatewayDocSummary,
+    HostDescriptor, InboxItem, IssueRecord, ProjectRecord, RunLogLine, SessionRecord, SomadEvent,
+    SomadSnapshot, SomadSubscriptionTarget, SquadRecord, TaskRunRecord, WorkflowDefinition,
     WorkspaceRecord,
 };
+use tokio::sync::mpsc as tokio_mpsc;
 
 use crate::node::{ManagedSomaProcess, NodeLifecycleState, attach_or_spawn};
+
+/// Outbound commands sent from the GPUI UI thread to the background `soma-client` runtime.
+#[derive(Debug)]
+pub enum BridgeCommand {
+    DecideApproval {
+        command_id: CommandId,
+        approval_id: ApprovalId,
+        base_revision: u64,
+        decision: ApprovalDecision,
+    },
+    SendChatMessage {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        text: String,
+    },
+    TransitionIssue {
+        command_id: CommandId,
+        issue_id: IssueId,
+        base_revision: u64,
+        to_status: String,
+    },
+    SubscribeRunLog {
+        run_id: RunId,
+    },
+    Resync,
+}
 
 /// Messages sent from the background Tokio runtime to the GPUI UI thread.
 #[derive(Debug)]
@@ -27,6 +58,8 @@ pub enum BridgeEvent {
         projects: Vec<ProjectRecord>,
         workflows: Vec<WorkflowDefinition>,
         issues: Vec<IssueRecord>,
+        inbox_items: Vec<InboxItem>,
+        approvals: Vec<ApprovalRecord>,
         squads: Vec<SquadRecord>,
         autopilots: Vec<AutopilotRecord>,
         sessions: Vec<SessionRecord>,
@@ -35,19 +68,43 @@ pub enum BridgeEvent {
         engram_available: bool,
         engram_note: Option<String>,
     },
+    LiveSnapshot(SomadSnapshot),
     LiveEvent(SomadEvent),
+    RunLogSnapshot {
+        run: TaskRunRecord,
+        lines: Vec<RunLogLine>,
+    },
+    ApprovalDecided {
+        approval: ApprovalRecord,
+    },
+    ApprovalDecisionFailed {
+        approval_id: ApprovalId,
+        error: String,
+    },
+    ChatAccepted {
+        command_id: CommandId,
+        thread_id: ThreadId,
+    },
+    ChatFailed {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        error: String,
+        unknown_outcome: bool,
+    },
     Reconnecting {
         attempt: usize,
         reason: String,
     },
-    Reconnected,
+    Reconnected(Box<ServerHello>),
     StateReset,
+    VisibilityRevoked,
     Error(String),
 }
 
 /// Handle to the background node runtime and connection.
 pub struct SomaBridge {
     pub rx: mpsc::Receiver<BridgeEvent>,
+    cmd_tx: tokio_mpsc::UnboundedSender<BridgeCommand>,
     managed_proc: Option<ManagedSomaProcess>,
     _runtime: tokio::runtime::Runtime,
 }
@@ -55,7 +112,11 @@ pub struct SomaBridge {
 impl SomaBridge {
     /// Starts the background runtime, attaches to or spawns the local Soma Node,
     /// loads the initial snapshot via `soma-client`, and subscribes to live events.
-    pub fn start(state_dir: PathBuf, socket_path: PathBuf, no_engram: bool) -> Result<Self, String> {
+    pub fn start(
+        state_dir: PathBuf,
+        socket_path: PathBuf,
+        no_engram: bool,
+    ) -> Result<Self, String> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -64,6 +125,7 @@ impl SomaBridge {
             .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
 
         let (tx, rx) = mpsc::channel();
+        let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel();
         let (proc_tx, proc_rx) = mpsc::channel();
 
         let _ = tx.send(BridgeEvent::Lifecycle(NodeLifecycleState::Probing));
@@ -78,7 +140,7 @@ impl SomaBridge {
                 return;
             };
 
-            if let Err(err) = sync_and_stream(conn, &tx).await {
+            if let Err(err) = sync_and_stream(conn, &tx, &mut cmd_rx).await {
                 let _ = tx.send(BridgeEvent::Error(err.to_string()));
             }
         });
@@ -87,9 +149,17 @@ impl SomaBridge {
 
         Ok(Self {
             rx,
+            cmd_tx,
             managed_proc,
             _runtime: runtime,
         })
+    }
+
+    /// Sends an outbound RPC/subscription command to the background runtime.
+    pub fn send(&self, cmd: BridgeCommand) -> Result<(), String> {
+        self.cmd_tx
+            .send(cmd)
+            .map_err(|e| format!("bridge command channel closed: {e}"))
     }
 
     /// Stops the managed `soma` process (never stops an `ExternalService`).
@@ -105,21 +175,17 @@ impl SomaBridge {
             proc.detach();
         }
     }
-
-    #[must_use]
-    pub const fn has_managed_process(&self) -> bool {
-        self.managed_proc.is_some()
-    }
 }
 
-async fn sync_and_stream(
-    conn: HostConnection,
+async fn fetch_and_send_snapshot(
+    conn: &HostConnection,
     tx: &mpsc::Sender<BridgeEvent>,
-) -> Result<(), ClientError> {
+) -> Vec<soma_client::SubscriptionHandle> {
     let hosts = conn.list_hosts().await.unwrap_or_default();
     let bots = conn.list_bots().await.unwrap_or_default();
     let workspaces = conn.list_workspaces().await.unwrap_or_default();
 
+    let mut subs = Vec::new();
     let mut projects = Vec::new();
     let mut workflows = Vec::new();
     let mut issues = Vec::new();
@@ -143,10 +209,11 @@ async fn sync_and_stream(
                     )
                     .await
                 {
-                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                     if let ProjectionState::Project(proj_state) = sub.state() {
                         issues.extend(proj_state.issues.values().cloned());
                     }
+                    subs.push(sub);
                 }
             }
             projects.extend(ws_projects);
@@ -160,6 +227,37 @@ async fn sync_and_stream(
         if let Ok(ws_sessions) = conn.list_sessions(Some(ws.workspace_id), 50).await {
             sessions.extend(ws_sessions);
         }
+    }
+
+    let mut inbox_items = Vec::new();
+    if let Ok(sub) = conn
+        .subscribe(SomadSubscriptionTarget::Inbox, None, 0)
+        .await
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let ProjectionState::Inbox(inbox) = sub.state() {
+            inbox_items.extend(inbox.items.values().cloned());
+        }
+        subs.push(sub);
+    }
+
+    let mut approvals = Vec::new();
+    if let Ok(sub) = conn
+        .subscribe(SomadSubscriptionTarget::Approvals, None, 0)
+        .await
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let ProjectionState::Approvals(app) = sub.state() {
+            approvals.extend(app.approvals.values().cloned());
+        }
+        subs.push(sub);
+    }
+
+    if let Ok(sub) = conn
+        .subscribe(SomadSubscriptionTarget::Directory, None, 0)
+        .await
+    {
+        subs.push(sub);
     }
 
     let (mounts, docs, engram_available, engram_note) = match conn.gateway_list_mounts().await {
@@ -192,6 +290,8 @@ async fn sync_and_stream(
         projects,
         workflows,
         issues,
+        inbox_items,
+        approvals,
         squads,
         autopilots,
         sessions,
@@ -201,41 +301,108 @@ async fn sync_and_stream(
         engram_note,
     });
 
-    let _dir_sub = conn
-        .subscribe(SomadSubscriptionTarget::Directory, None, 0)
-        .await;
-    let _inbox_sub = conn
-        .subscribe(SomadSubscriptionTarget::Inbox, None, 0)
-        .await;
-    let _approvals_sub = conn
-        .subscribe(SomadSubscriptionTarget::Approvals, None, 0)
-        .await;
+    subs
+}
 
+async fn sync_and_stream(
+    conn: HostConnection,
+    tx: &mpsc::Sender<BridgeEvent>,
+    cmd_rx: &mut tokio_mpsc::UnboundedReceiver<BridgeCommand>,
+) -> Result<(), ClientError> {
     let mut events = conn.subscribe_events();
+    let mut _subs = fetch_and_send_snapshot(&conn, tx).await;
+
     loop {
-        match events.recv().await {
-            Ok(ConnectionEvent::Event { event, .. }) => {
-                let _ = tx.send(BridgeEvent::LiveEvent(event));
+        tokio::select! {
+            cmd = cmd_rx.recv() => {
+                let Some(cmd) = cmd else {
+                    break;
+                };
+                match cmd {
+                    BridgeCommand::DecideApproval { command_id, approval_id, base_revision, decision } => {
+                        match conn.decide_approval(command_id, approval_id, base_revision, decision).await {
+                            Ok(approval) => {
+                                let _ = tx.send(BridgeEvent::ApprovalDecided { approval });
+                            }
+                            Err(err) => {
+                                let _ = tx.send(BridgeEvent::ApprovalDecisionFailed {
+                                    approval_id,
+                                    error: err.to_string(),
+                                });
+                            }
+                        }
+                    }
+                    BridgeCommand::SendChatMessage { command_id, thread_id, text } => {
+                        match conn.send_chat_message(command_id, thread_id, text).await {
+                            Ok(_) => {
+                                let _ = tx.send(BridgeEvent::ChatAccepted { command_id, thread_id });
+                            }
+                            Err(err) => {
+                                let unknown_outcome = matches!(err, ClientError::Timeout | ClientError::Disconnected);
+                                let _ = tx.send(BridgeEvent::ChatFailed {
+                                    command_id,
+                                    thread_id,
+                                    error: err.to_string(),
+                                    unknown_outcome,
+                                });
+                            }
+                        }
+                    }
+                    BridgeCommand::TransitionIssue { command_id, issue_id, base_revision, to_status } => {
+                        if let Err(err) = conn.transition_issue(command_id, issue_id, base_revision, to_status).await {
+                            let _ = tx.send(BridgeEvent::Error(format!("Issue move failed: {err}")));
+                        }
+                    }
+                    BridgeCommand::SubscribeRunLog { run_id } => {
+                        if let Ok(sub) = conn.subscribe(SomadSubscriptionTarget::RunLog { run_id }, None, 0).await {
+                            tokio::time::sleep(Duration::from_millis(40)).await;
+                            if let ProjectionState::RunLog(rl) = sub.state()
+                                && let Some(run) = rl.run
+                            {
+                                let _ = tx.send(BridgeEvent::RunLogSnapshot {
+                                    run,
+                                    lines: rl.lines.into_values().collect(),
+                                });
+                            }
+                            _subs.push(sub);
+                        }
+                    }
+                    BridgeCommand::Resync => {
+                        _subs = fetch_and_send_snapshot(&conn, tx).await;
+                    }
+                }
             }
-            Ok(ConnectionEvent::Reconnecting {
-                attempt,
-                last_error,
-            }) => {
-                let _ = tx.send(BridgeEvent::Reconnecting {
-                    attempt,
-                    reason: last_error,
-                });
+            ev = events.recv() => {
+                match ev {
+                    Ok(ConnectionEvent::Snapshot { snapshot, .. }) => {
+                        let _ = tx.send(BridgeEvent::LiveSnapshot(snapshot));
+                    }
+                    Ok(ConnectionEvent::Event { event, .. }) => {
+                        let _ = tx.send(BridgeEvent::LiveEvent(event));
+                    }
+                    Ok(ConnectionEvent::Reconnecting { attempt, last_error }) => {
+                        let _ = tx.send(BridgeEvent::Reconnecting {
+                            attempt,
+                            reason: last_error,
+                        });
+                    }
+                    Ok(ConnectionEvent::Connected(hello)) => {
+                        let _ = tx.send(BridgeEvent::Reconnected(Box::new(hello)));
+                        _subs = fetch_and_send_snapshot(&conn, tx).await;
+                    }
+                    Ok(ConnectionEvent::StateReset { .. }) => {
+                        let _ = tx.send(BridgeEvent::StateReset);
+                        _subs = fetch_and_send_snapshot(&conn, tx).await;
+                    }
+                    Ok(ConnectionEvent::Resync { reason: ResyncReason::VisibilityRevoked, .. }) => {
+                        let _ = tx.send(BridgeEvent::VisibilityRevoked);
+                    }
+                    Ok(ConnectionEvent::Closed) | Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        break;
+                    }
+                    _ => {}
+                }
             }
-            Ok(ConnectionEvent::Connected(_)) => {
-                let _ = tx.send(BridgeEvent::Reconnected);
-            }
-            Ok(ConnectionEvent::StateReset { .. }) => {
-                let _ = tx.send(BridgeEvent::StateReset);
-            }
-            Ok(ConnectionEvent::Closed) | Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                break;
-            }
-            _ => {}
         }
     }
 

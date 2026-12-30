@@ -127,7 +127,9 @@ impl NodeLifecycleState {
     pub const fn is_read_only(&self) -> bool {
         matches!(
             self,
-            Self::Disconnected { .. } | Self::VersionMismatch { .. } | Self::RecoveryRequired { .. }
+            Self::Disconnected { .. }
+                | Self::VersionMismatch { .. }
+                | Self::RecoveryRequired { .. }
         )
     }
 
@@ -277,7 +279,10 @@ impl SpawnLock {
                     ));
                 }
                 Err(err) => {
-                    return Err(format!("cannot acquire spawn lock {}: {err}", path.display()));
+                    return Err(format!(
+                        "cannot acquire spawn lock {}: {err}",
+                        path.display()
+                    ));
                 }
             }
         }
@@ -330,7 +335,10 @@ pub fn classify_probe_error(err: &ClientError, socket_path: &Path) -> ProbeOutco
         },
         ClientError::Protocol(msg) => {
             let lowered = msg.to_ascii_lowercase();
-            if lowered.contains("major") || lowered.contains("version") || lowered.contains("mismatch") {
+            if lowered.contains("major")
+                || lowered.contains("version")
+                || lowered.contains("mismatch")
+            {
                 ProbeOutcome::VersionMismatch {
                     client_major: WIRE_MAJOR,
                     node_major: 0,
@@ -488,7 +496,11 @@ pub async fn attach_or_spawn(
     socket_path: &Path,
     no_engram: bool,
     timeout: Duration,
-) -> (NodeLifecycleState, Option<HostConnection>, Option<ManagedSomaProcess>) {
+) -> (
+    NodeLifecycleState,
+    Option<HostConnection>,
+    Option<ManagedSomaProcess>,
+) {
     let (probe, conn) = probe_local_socket(socket_path, timeout).await;
     match probe {
         ProbeOutcome::Healthy {
@@ -572,7 +584,9 @@ pub async fn attach_or_spawn(
                 return (
                     NodeLifecycleState::RecoveryRequired {
                         title: "Concurrent node launch in progress".to_owned(),
-                        detail: "Another Soma Desktop instance holds the spawn lock. Retry in a moment.".to_owned(),
+                        detail:
+                            "Another Soma Desktop instance holds the spawn lock. Retry in a moment."
+                                .to_owned(),
                         socket_path: socket_path.to_path_buf(),
                     },
                     None,
@@ -580,11 +594,86 @@ pub async fn attach_or_spawn(
                 );
             };
 
+            // Re-probe AFTER acquiring the exclusive lock: only fresh confirmed absence
+            // under the lock permits spawning a bundled node (prevents A/B double-spawn race).
+            let (locked_probe, locked_conn) = probe_local_socket(socket_path, timeout).await;
+            match locked_probe {
+                ProbeOutcome::Healthy {
+                    protocol_version,
+                    host_name,
+                    ..
+                } => {
+                    return (
+                        NodeLifecycleState::Connected {
+                            ownership: NodeOwnership::ExternalService,
+                            node_name: host_name,
+                            protocol_version,
+                            socket_path: socket_path.to_path_buf(),
+                            pid: None,
+                        },
+                        locked_conn,
+                        None,
+                    );
+                }
+                ProbeOutcome::VersionMismatch {
+                    client_major,
+                    node_major,
+                    node_version,
+                } => {
+                    return (
+                        NodeLifecycleState::VersionMismatch {
+                            client_major,
+                            node_major,
+                            node_version,
+                            socket_path: socket_path.to_path_buf(),
+                        },
+                        None,
+                        None,
+                    );
+                }
+                ProbeOutcome::PermissionDenied { reason } => {
+                    return (
+                        NodeLifecycleState::RecoveryRequired {
+                            title: "Socket permission denied".to_owned(),
+                            detail: reason,
+                            socket_path: socket_path.to_path_buf(),
+                        },
+                        None,
+                        None,
+                    );
+                }
+                ProbeOutcome::TimedOut { reason } => {
+                    return (
+                        NodeLifecycleState::RecoveryRequired {
+                            title: "Local Soma Node timed out".to_owned(),
+                            detail: reason,
+                            socket_path: socket_path.to_path_buf(),
+                        },
+                        None,
+                        None,
+                    );
+                }
+                ProbeOutcome::Error { reason } => {
+                    return (
+                        NodeLifecycleState::RecoveryRequired {
+                            title: "Could not attach to local Soma Node".to_owned(),
+                            detail: reason,
+                            socket_path: socket_path.to_path_buf(),
+                        },
+                        None,
+                        None,
+                    );
+                }
+                ProbeOutcome::Absent { .. } => {}
+            }
+
             let Some(bins) = BundledBinaries::resolve() else {
                 return (
                     NodeLifecycleState::RecoveryRequired {
                         title: "Bundled soma binary not found".to_owned(),
-                        detail: "Package Soma.app with bundled `soma` (and `engram`) or set SOMA_BIN.".to_owned(),
+                        detail:
+                            "Package Soma.app with bundled `soma` (and `engram`) or set SOMA_BIN."
+                                .to_owned(),
                         socket_path: socket_path.to_path_buf(),
                     },
                     None,
@@ -666,11 +755,24 @@ mod tests {
 
     #[test]
     fn only_absent_permits_managed_spawn() {
-        assert!(ProbeOutcome::Absent { reason: "gone".into() }.permits_managed_spawn());
         assert!(
-            !ProbeOutcome::PermissionDenied { reason: "eperm".into() }.permits_managed_spawn()
+            ProbeOutcome::Absent {
+                reason: "gone".into()
+            }
+            .permits_managed_spawn()
         );
-        assert!(!ProbeOutcome::TimedOut { reason: "slow".into() }.permits_managed_spawn());
+        assert!(
+            !ProbeOutcome::PermissionDenied {
+                reason: "eperm".into()
+            }
+            .permits_managed_spawn()
+        );
+        assert!(
+            !ProbeOutcome::TimedOut {
+                reason: "slow".into()
+            }
+            .permits_managed_spawn()
+        );
         assert!(
             !ProbeOutcome::VersionMismatch {
                 client_major: 1,
@@ -680,7 +782,10 @@ mod tests {
             .permits_managed_spawn()
         );
         assert!(
-            !ProbeOutcome::Error { reason: "bad".into() }.permits_managed_spawn()
+            !ProbeOutcome::Error {
+                reason: "bad".into()
+            }
+            .permits_managed_spawn()
         );
     }
 
@@ -713,10 +818,15 @@ mod tests {
     fn child_path_env_prepends_bundled_dir() {
         let bins = BundledBinaries {
             soma: PathBuf::from("/Applications/Soma.app/Contents/MacOS/soma"),
-            engram: Some(PathBuf::from("/Applications/Soma.app/Contents/MacOS/engram")),
+            engram: Some(PathBuf::from(
+                "/Applications/Soma.app/Contents/MacOS/engram",
+            )),
         };
         let existing = OsString::from("/usr/bin:/bin");
-        let merged = bins.child_path_env(Some(&existing)).to_string_lossy().into_owned();
+        let merged = bins
+            .child_path_env(Some(&existing))
+            .to_string_lossy()
+            .into_owned();
         assert!(merged.starts_with("/Applications/Soma.app/Contents/MacOS:"));
         assert!(merged.ends_with("/usr/bin:/bin"));
     }
@@ -724,13 +834,15 @@ mod tests {
     #[test]
     fn classify_probe_error_handles_permission_timeout_and_absent() {
         let sock = Path::new("/tmp/test.sock");
-        let perm = ClientError::Transport(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        let perm =
+            ClientError::Transport(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
         assert!(matches!(
             classify_probe_error(&perm, sock),
             ProbeOutcome::PermissionDenied { .. }
         ));
 
-        let refused = ClientError::Transport(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+        let refused =
+            ClientError::Transport(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
         assert!(matches!(
             classify_probe_error(&refused, sock),
             ProbeOutcome::Absent { .. }
