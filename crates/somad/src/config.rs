@@ -386,6 +386,8 @@ pub struct PeerConfig {
     pub ed25519_pubkey_sha256: String,
     pub enrollment_id: Uuid,
     pub grant_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spt_secret: Option<String>,
     #[serde(default)]
     pub inbound_grants: Vec<InboundPeerGrantConfig>,
     #[serde(default)]

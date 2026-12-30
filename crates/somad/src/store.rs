@@ -90,6 +90,10 @@ pub enum StoredEvent {
         hops: u8,
         ancestors: Vec<Uuid>,
     },
+    HandoffDeliveryReserved {
+        handoff_id: ItemId,
+        send_command_id: Uuid,
+    },
     PeerReceiptRecorded {
         dedup_id: Uuid,
         enrollment_id: Uuid,
@@ -159,6 +163,8 @@ pub struct StoreState {
     pub issue_hops: BTreeMap<String, u8>,
     #[serde(default)]
     pub issue_ancestors: BTreeMap<String, Vec<Uuid>>,
+    #[serde(default)]
+    pub handoff_deliveries: BTreeMap<ItemId, Uuid>,
 }
 
 /// Formats a JSON-serializable map key for `(principal, command_id)`.
@@ -222,6 +228,7 @@ impl StoreState {
             peer_receipts: BTreeMap::new(),
             issue_hops: BTreeMap::new(),
             issue_ancestors: BTreeMap::new(),
+            handoff_deliveries: BTreeMap::new(),
         }
     }
 
@@ -328,6 +335,14 @@ impl StoreState {
                 let key = issue_id.to_string();
                 self.issue_hops.insert(key.clone(), hops);
                 self.issue_ancestors.insert(key, ancestors);
+            }
+            StoredEvent::HandoffDeliveryReserved {
+                handoff_id,
+                send_command_id,
+            } => {
+                self.handoff_deliveries
+                    .entry(handoff_id)
+                    .or_insert(send_command_id);
             }
             StoredEvent::PeerReceiptRecorded {
                 dedup_id,
@@ -2145,6 +2160,51 @@ impl EventStore {
             inbox_principal: None,
         });
         Ok(handoff)
+    }
+
+    /// Reserves (or returns the existing) durable outbound `send_command_id` for a cross-server handoff.
+    pub fn reserve_handoff_delivery(&mut self, handoff_id: ItemId) -> std::io::Result<Uuid> {
+        if let Some(&existing) = self.state.handoff_deliveries.get(&handoff_id) {
+            return Ok(existing);
+        }
+        let send_command_id = Uuid::new_v4();
+        self.append(StoredEvent::HandoffDeliveryReserved {
+            handoff_id,
+            send_command_id,
+        })?;
+        Ok(send_command_id)
+    }
+
+    /// Cancels any pending cross-server handoffs targeting a revoked peer daemon.
+    pub fn cancel_pending_handoffs_for_peer(&mut self, daemon_name: &str) -> Vec<ItemId> {
+        let targets: Vec<PeerHandoffRecord> = self
+            .state
+            .peer_handoffs
+            .values()
+            .filter(|h| {
+                h.direction == HandoffDirection::CrossServer
+                    && h.status == HandoffStatus::PendingReview
+                    && h.to.daemon() == daemon_name
+            })
+            .cloned()
+            .collect();
+        let mut cancelled = Vec::new();
+        for mut h in targets {
+            h.review_challenge_id = None;
+            h.status = HandoffStatus::Revoked;
+            h.updated_at = now_timestamp();
+            if let Ok(seq) = self.append(StoredEvent::PeerHandoffUpdated(h.clone())) {
+                self.record_broadcast(BroadcastEvent {
+                    sequence: seq,
+                    target_hint: EventTargetHint::PeerHandoffs,
+                    event: SomadEvent::PeerHandoffUpdated { handoff: h.clone() },
+                    peer_tainted: false,
+                    inbox_principal: None,
+                });
+                cancelled.push(h.handoff_id);
+            }
+        }
+        cancelled
     }
 
     /// Reviews a peer handoff atomically with `CommandRecorded` and optional delivery `receipt_hash`.

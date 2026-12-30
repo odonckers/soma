@@ -457,3 +457,264 @@ async fn unix_socket_and_paired_tls_enforce_pairing_and_operator_isolation() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn two_live_nodes_peer_handoff_allowed_and_denied_and_live_revoke() {
+    use somad::engram_bridge::EngramConnector;
+    use std::future::Future;
+    use std::pin::Pin;
+    use synapse::ids::{DaemonName, IssueId, QualifiedAddress};
+    use synapse::replay::ResyncReason;
+    use synapse::somad::{HandoffDirection, HandoffStatus};
+
+    struct RecordingEngram {
+        invalidated: Arc<Mutex<Vec<(HostId, u64)>>>,
+    }
+
+    impl EngramConnector for RecordingEngram {
+        fn gateway<'a>(
+            &'a self,
+            _req: EngramDocGatewayRequest,
+            _scope: somad::authz::ScopeAssertion,
+        ) -> Pin<Box<dyn Future<Output = Result<SomadResponse, ErrorCode>> + Send + 'a>> {
+            Box::pin(async { Err(ErrorCode::Unavailable) })
+        }
+
+        fn invalidate_policy_generation<'a>(
+            &'a self,
+            host_id: HostId,
+            generation: u64,
+        ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+            Box::pin(async move {
+                self.invalidated.lock().await.push((host_id, generation));
+                true
+            })
+        }
+    }
+
+    let dir_a = std::path::PathBuf::from(format!("/tmp/s6a-{}", Uuid::new_v4().simple()));
+    let dir_b = std::path::PathBuf::from(format!("/tmp/s6b-{}", Uuid::new_v4().simple()));
+    ensure_private_dir(&dir_a).unwrap();
+    ensure_private_dir(&dir_b).unwrap();
+
+    let cfg_a = parse_config(&default_personal_config_toml(&dir_a, "node-a")).unwrap();
+    let mut cfg_b = parse_config(&default_personal_config_toml(&dir_b, "node-b")).unwrap();
+    let node_a_host_id = cfg_a.host.id;
+    let node_a_enr_placeholder = Uuid::now_v7();
+    cfg_b.peers.insert(
+        "node-a".to_owned(),
+        somad::config::PeerConfig {
+            host_id: node_a_host_id,
+            daemon_name: "node-a".to_owned(),
+            endpoint: "127.0.0.1:0".to_owned(),
+            tls_spki_sha256: "1".repeat(64),
+            ed25519_pubkey_sha256: "2".repeat(64),
+            enrollment_id: node_a_enr_placeholder,
+            grant_revision: 1,
+            spt_secret: None,
+            inbound_grants: vec![somad::config::InboundPeerGrantConfig {
+                id: Uuid::now_v7(),
+                allowed_callers: vec![somad::config::RemoteCallerRef {
+                    kind: somad::config::PrincipalKind::Human,
+                    id: node_a_host_id,
+                    address: "owner@node-a".to_owned(),
+                }],
+                target_bots: vec!["bot:chief".to_owned()],
+                allowed_actions: vec![somad::config::PeerAction::HandOff],
+                max_tier: somad::config::BotCapTier::Act,
+                max_hops: 3,
+                vault_ceiling: std::collections::BTreeMap::new(),
+                expires_at: None,
+            }],
+            outbound_grants: Vec::new(),
+        },
+    );
+
+    let invalidated_a = Arc::new(Mutex::new(Vec::new()));
+    let engram_a: Arc<dyn EngramConnector> = Arc::new(RecordingEngram {
+        invalidated: Arc::clone(&invalidated_a),
+    });
+    let node_a = SomadNode::open(
+        cfg_a,
+        &dir_a,
+        dir_a.clone(),
+        Some(engram_a),
+        Duration::from_millis(5),
+    )
+    .unwrap();
+    let node_b =
+        SomadNode::open(cfg_b, &dir_b, dir_b.clone(), None, Duration::from_millis(5)).unwrap();
+
+    // Enroll node A on node B and obtain the minted spt_ secret.
+    let (rec_a_on_b, spt_a) = node_b
+        .peers
+        .enroll(
+            "node-a".to_owned(),
+            node_a.config.host.id,
+            "node-a".to_owned(),
+            "127.0.0.1:0".to_owned(),
+            node_a.tls_identity.spki_sha256_hex(),
+            somad::fs_util::hex_encode(node_a.signing_key.verifying_key().as_bytes()),
+        )
+        .await
+        .unwrap();
+
+    // Start node B's PeerTls listener on a loopback port.
+    let tcp_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_b = tcp_b.local_addr().unwrap();
+    let srv_cfg_b =
+        build_peer_server_config(&node_b.tls_identity, node_b.peers.pinned_spkis().await).unwrap();
+    let acceptor_b = TlsAcceptor::from(srv_cfg_b);
+    let node_b_srv = Arc::clone(&node_b);
+    let srv_task = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (sock, _) = tcp_b.accept().await.unwrap();
+            let mut tls = acceptor_b.accept(sock).await.unwrap();
+            let (_, conn) = tls.get_ref();
+            let cb = export_channel_binding(conn).unwrap();
+            let mut dec = somad::transport::pre_auth_decoder();
+            let mut buf = [0u8; 4096];
+            let req = loop {
+                if let Ok(Some(r)) =
+                    dec.try_next::<somad::transport::peer_tls::PeerHandoffRequest>()
+                {
+                    break r;
+                }
+                let n = tokio::io::AsyncReadExt::read(&mut tls, &mut buf)
+                    .await
+                    .unwrap();
+                dec.push(&buf[..n]).unwrap();
+            };
+            let dedup_id =
+                peer_dedup_command_id(HostId::from_uuid(req.auth.host_id), req.sender_command_id);
+            let resp = node_b_srv
+                .handle_inbound_peer_handoff(&req, &cb, dedup_id)
+                .await;
+            somad::transport::write_async_frame(&mut tls, &resp, MAX_FRAME_BYTES)
+                .await
+                .unwrap();
+        }
+    });
+
+    // Also enroll node B on node A so node_a.revoke_peer("node-b") can revoke it.
+    let _ = node_a
+        .peers
+        .enroll(
+            "node-b".to_owned(),
+            node_b.config.host.id,
+            "node-b".to_owned(),
+            addr_b.to_string(),
+            node_b.tls_identity.spki_sha256_hex(),
+            somad::fs_util::hex_encode(node_b.signing_key.verifying_key().as_bytes()),
+        )
+        .await
+        .unwrap();
+
+    let to_addr = QualifiedAddress::parse("chief@node-b").unwrap();
+    let from_addr = QualifiedAddress::parse("chief@node-a").unwrap();
+    let issue_id = IssueId::new_v4();
+    let origin = synapse::visibility::Origin::new(
+        "human:owner",
+        synapse::visibility::Principal {
+            subject: synapse::visibility::PrincipalSubject::Person {
+                id: synapse::ids::PersonId::from_uuid(node_a.config.host.id),
+            },
+            display_name: None,
+        },
+        DaemonName::parse("node-a").unwrap(),
+        vec!["human:owner".to_owned()],
+    );
+    let handoff = {
+        let mut store = node_a.store.write().await;
+        store
+            .create_peer_handoff(
+                HandoffDirection::CrossServer,
+                from_addr,
+                to_addr,
+                issue_id,
+                origin,
+            )
+            .unwrap()
+    };
+
+    // 1) Wrong spt_secret is denied with Unauthenticated.
+    let bad_peer = somad::authz::CompiledPeer {
+        alias: "node-b".to_owned(),
+        host_id: node_b.config.host.id,
+        daemon_name: DaemonName::parse("node-b").unwrap().to_string(),
+        endpoint: addr_b.to_string(),
+        tls_spki_sha256: node_b.tls_identity.spki_sha256_hex(),
+        ed25519_pubkey_sha256: somad::fs_util::sha256_hex(
+            node_b.signing_key.verifying_key().as_bytes(),
+        ),
+        enrollment_id: rec_a_on_b.enrollment_id,
+        grant_revision: 1,
+        spt_secret: Some("spt_wrong".to_owned()),
+        inbound_grants: Vec::new(),
+        outbound_grants: Vec::new(),
+    };
+    let denied = node_a
+        .send_outbound_peer_handoff(
+            &bad_peer,
+            &handoff,
+            CommandId::new_v4(),
+            1,
+            node_a.config.host.id,
+        )
+        .await
+        .unwrap();
+    assert!(!denied.ok);
+    assert_eq!(denied.code, Some(ErrorCode::Unauthenticated));
+
+    // 2) Valid spt_secret succeeds and returns a non-empty receipt_hash matching node B.
+    let mut good_peer = bad_peer;
+    good_peer.spt_secret = Some(spt_a);
+    let send_cmd = CommandId::new_v4();
+    let allowed = node_a
+        .send_outbound_peer_handoff(&good_peer, &handoff, send_cmd, 1, node_a.config.host.id)
+        .await
+        .unwrap();
+    assert!(allowed.ok);
+    assert!(allowed.receipt_hash.is_some());
+    let expected_dedup = peer_dedup_command_id(HostId::from_uuid(node_a.config.host.id), send_cmd);
+    assert_eq!(allowed.dedup_id, expected_dedup);
+    let b_receipt = node_b
+        .store
+        .read()
+        .await
+        .state()
+        .peer_receipts
+        .get(&expected_dedup)
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        allowed.receipt_hash.as_deref(),
+        Some(b_receipt.receipt_hash.as_str())
+    );
+
+    srv_task.await.unwrap();
+
+    // 3) Live revoke cancels pending handoff, emits VisibilityRevoked, and notifies local host_id.
+    let mut resync_rx = node_a.resync_tx.subscribe();
+    let outcome = node_a.revoke_peer("node-b").await.unwrap();
+    assert!(matches!(outcome, RevokeOutcome::Completed { .. }));
+    let (_, reason) = resync_rx.recv().await.unwrap();
+    assert_eq!(reason, ResyncReason::VisibilityRevoked);
+    let h_after = node_a
+        .store
+        .read()
+        .await
+        .state()
+        .peer_handoffs
+        .get(&handoff.handoff_id)
+        .cloned()
+        .unwrap();
+    assert_eq!(h_after.status, HandoffStatus::Revoked);
+    let inv = invalidated_a.lock().await;
+    assert_eq!(inv.len(), 1);
+    assert_eq!(inv[0].0, HostId::from_uuid(node_a.config.host.id));
+
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}

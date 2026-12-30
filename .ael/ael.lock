@@ -3,7 +3,7 @@
     "invariant.atomic_revocation_fail_closed": {
       "verifier_files": {
         "crates/somad/tests/wire_and_store.rs": {
-          "content_hash": "bf4f8b7ebfcf2ca4aba1c03995703e97ff0dc11b99cd074c72a232a091d3159e"
+          "content_hash": "17792a525fedc14fb2d827e1344ac4e2dcfbe0f1b9db4032ab982ce78e062dd5"
         }
       },
       "verifier_symbols": {

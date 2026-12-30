@@ -224,6 +224,7 @@ pub struct CompiledPeer {
     pub ed25519_pubkey_sha256: String,
     pub enrollment_id: Uuid,
     pub grant_revision: u64,
+    pub spt_secret: Option<String>,
     pub inbound_grants: Vec<CompiledInboundGrant>,
     pub outbound_grants: Vec<CompiledOutboundGrant>,
 }
@@ -369,6 +370,7 @@ impl CompiledPolicy {
                     ed25519_pubkey_sha256: peer.ed25519_pubkey_sha256.clone(),
                     enrollment_id: peer.enrollment_id,
                     grant_revision: peer.grant_revision,
+                    spt_secret: peer.spt_secret.clone(),
                     inbound_grants,
                     outbound_grants,
                 },

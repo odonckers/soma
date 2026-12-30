@@ -30,7 +30,7 @@ use synapse::visibility::{
     ConnectionRole, PrivilegedOperatorAction, TransportTrust, can_list_contact,
     can_perform_operator_action, can_read_peer_tainted_thread,
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, RwLock, broadcast};
 use uuid::Uuid;
@@ -99,6 +99,8 @@ pub struct SomadNode {
     pub audit: Mutex<Option<AuditLedger>>,
     pub events_tx: broadcast::Sender<BroadcastEvent>,
     pub resync_tx: broadcast::Sender<(Uuid, ResyncReason)>,
+    pub in_flight_handoffs: Mutex<BTreeSet<ItemId>>,
+    pub active_peer_conns: Mutex<BTreeMap<Uuid, Vec<tokio::task::AbortHandle>>>,
 }
 
 impl SomadNode {
@@ -217,6 +219,8 @@ impl SomadNode {
             audit: Mutex::new(audit),
             events_tx,
             resync_tx,
+            in_flight_handoffs: Mutex::new(BTreeSet::new()),
+            active_peer_conns: Mutex::new(BTreeMap::new()),
         }))
     }
 
@@ -1380,68 +1384,151 @@ impl SomadNode {
                         "ReviewPeerHandoff requires LocalUnixOwner",
                     ));
                 }
-                let target_handoff = {
-                    let store = self.store.read().await;
+                // Check command cache and reserve durable delivery state before any network I/O.
+                #[allow(clippy::items_after_statements)]
+                enum ReviewPrep {
+                    Cached(Box<SomadResponse>),
+                    CommitLocal,
+                    DeliverOutbound(
+                        Box<(
+                            synapse::somad::PeerHandoffRecord,
+                            crate::authz::CompiledPeer,
+                            Uuid,
+                            u8,
+                        )>,
+                    ),
+                }
+                let prep = {
+                    let mut store = self.store.write().await;
                     if let Some(cached) = store
                         .check_command(ctx.principal_uuid, command_id, &full_digest)
                         .map_err(|c| map_err(c, "command id check failed"))?
                     {
-                        return Ok((cached, Vec::new()));
-                    }
-                    store.state().peer_handoffs.get(&handoff_id).cloned()
-                };
-                // On accept of a cross-server handoff, attempt outbound mTLS 1.3 PeerTls delivery.
-                let mut receipt_hash: Option<String> = None;
-                if accept
-                    && let Some(ref h) = target_handoff
-                    && h.direction == synapse::somad::HandoffDirection::CrossServer
-                    && h.status == synapse::somad::HandoffStatus::PendingReview
-                    && h.review_challenge_id.as_deref() == Some(challenge_id.as_str())
-                    && let Some(peer) = policy
-                        .peers_by_alias
-                        .values()
-                        .find(|p| p.daemon_name == h.to.daemon())
-                        .cloned()
-                {
-                    let hops = {
-                        let store = self.store.read().await;
-                        store.issue_hop_state(h.issue_id).0.max(1)
-                    };
-                    if let Ok(resp) = self
-                        .send_outbound_peer_handoff(&peer, h, command_id, hops, ctx.principal_uuid)
-                        .await
-                    {
-                        if resp.ok {
-                            receipt_hash = resp.receipt_hash;
-                        } else {
+                        ReviewPrep::Cached(Box::new(cached))
+                    } else {
+                        let h = store
+                            .state()
+                            .peer_handoffs
+                            .get(&handoff_id)
+                            .cloned()
+                            .ok_or_else(|| map_err(ErrorCode::NotFound, "handoff not found"))?;
+                        if h.status != synapse::somad::HandoffStatus::PendingReview {
                             return Err(map_err(
-                                resp.code.unwrap_or(ErrorCode::Forbidden),
+                                ErrorCode::RevisionConflict,
+                                "handoff is no longer pending review",
+                            ));
+                        }
+                        if h.review_challenge_id.as_deref() != Some(challenge_id.as_str()) {
+                            return Err(map_err(
+                                ErrorCode::Forbidden,
+                                "invalid review challenge id",
+                            ));
+                        }
+                        if accept && h.direction == synapse::somad::HandoffDirection::CrossServer {
+                            let peer = policy
+                                .peers_by_alias
+                                .values()
+                                .find(|p| p.daemon_name == h.to.daemon())
+                                .cloned()
+                                .ok_or_else(|| {
+                                    map_err(ErrorCode::Forbidden, "target peer is not enrolled")
+                                })?;
+                            let send_command_id =
+                                store.reserve_handoff_delivery(handoff_id).map_err(|_| {
+                                    map_err(ErrorCode::Internal, "delivery reserve failed")
+                                })?;
+                            let hops = store.issue_hop_state(h.issue_id).0.max(1);
+                            ReviewPrep::DeliverOutbound(Box::new((h, peer, send_command_id, hops)))
+                        } else {
+                            ReviewPrep::CommitLocal
+                        }
+                    }
+                };
+                match prep {
+                    ReviewPrep::Cached(cached) => Ok((*cached, Vec::new())),
+                    ReviewPrep::CommitLocal => {
+                        let mut store = self.store.write().await;
+                        if let Some(cached) = store
+                            .check_command(ctx.principal_uuid, command_id, &full_digest)
+                            .map_err(|c| map_err(c, "command id check failed"))?
+                        {
+                            return Ok((cached, Vec::new()));
+                        }
+                        let handoff = store
+                            .review_peer_handoff_with_command(
+                                handoff_id,
+                                &challenge_id,
+                                accept,
+                                None,
+                                (ctx.principal_uuid, command_id, full_digest),
+                            )
+                            .map_err(|c| map_err(c, "review handoff failed"))?;
+                        for evt in store.drain_broadcasts() {
+                            let _ = self.events_tx.send(evt);
+                        }
+                        Ok((SomadResponse::PeerHandoff { handoff }, Vec::new()))
+                    }
+                    ReviewPrep::DeliverOutbound(boxed) => {
+                        let (handoff, peer, send_command_id, hops) = *boxed;
+                        // Serialize concurrent reviews for the same handoff BEFORE any outbound I/O.
+                        {
+                            let mut inflight = self.in_flight_handoffs.lock().await;
+                            if !inflight.insert(handoff_id) {
+                                return Err(map_err(
+                                    ErrorCode::RevisionConflict,
+                                    "handoff delivery already in flight",
+                                ));
+                            }
+                        }
+                        let send_cmd = synapse::ids::CommandId::from_client(send_command_id)
+                            .map_err(|_| map_err(ErrorCode::Internal, "invalid send command id"))?;
+                        let delivery_res = self
+                            .send_outbound_peer_handoff(
+                                &peer,
+                                &handoff,
+                                send_cmd,
+                                hops,
+                                ctx.principal_uuid,
+                            )
+                            .await;
+                        {
+                            let mut inflight = self.in_flight_handoffs.lock().await;
+                            inflight.remove(&handoff_id);
+                        }
+                        let remote_resp = delivery_res.map_err(|c| {
+                            map_err(
+                                c,
+                                "remote peer delivery failed; handoff remains pending_review for retry",
+                            )
+                        })?;
+                        if !remote_resp.ok {
+                            return Err(map_err(
+                                remote_resp.code.unwrap_or(ErrorCode::Forbidden),
                                 "remote peer rejected cross-server handoff",
                             ));
                         }
+                        let mut store = self.store.write().await;
+                        if let Some(cached) = store
+                            .check_command(ctx.principal_uuid, command_id, &full_digest)
+                            .map_err(|c| map_err(c, "command id check failed"))?
+                        {
+                            return Ok((cached, Vec::new()));
+                        }
+                        let handoff = store
+                            .review_peer_handoff_with_command(
+                                handoff_id,
+                                &challenge_id,
+                                true,
+                                remote_resp.receipt_hash,
+                                (ctx.principal_uuid, command_id, full_digest),
+                            )
+                            .map_err(|c| map_err(c, "review handoff failed"))?;
+                        for evt in store.drain_broadcasts() {
+                            let _ = self.events_tx.send(evt);
+                        }
+                        Ok((SomadResponse::PeerHandoff { handoff }, Vec::new()))
                     }
                 }
-                let mut store = self.store.write().await;
-                if let Some(cached) = store
-                    .check_command(ctx.principal_uuid, command_id, &full_digest)
-                    .map_err(|c| map_err(c, "command id check failed"))?
-                {
-                    return Ok((cached, Vec::new()));
-                }
-                let handoff = store
-                    .review_peer_handoff_with_command(
-                        handoff_id,
-                        &challenge_id,
-                        accept,
-                        receipt_hash,
-                        (ctx.principal_uuid, command_id, full_digest),
-                    )
-                    .map_err(|c| map_err(c, "review handoff failed"))?;
-                for evt in store.drain_broadcasts() {
-                    let _ = self.events_tx.send(evt);
-                }
-                let resp = SomadResponse::PeerHandoff { handoff };
-                Ok((resp, Vec::new()))
             }
             SomadRequest::ApplyInboxMutation {
                 command_id,
@@ -1853,7 +1940,7 @@ impl SomadNode {
             peer.enrollment_id,
             &self.signing_key,
             &cb,
-            "",
+            peer.spt_secret.as_deref().unwrap_or(""),
         );
         let req = crate::transport::peer_tls::PeerHandoffRequest {
             auth,
@@ -1984,6 +2071,56 @@ impl SomadNode {
         }
     }
 
+    /// Revokes a peer enrollment live inside the running node (`INV-AUTH-10`):
+    /// persists removal + epoch bump, aborts active `PeerTls` sockets, emits `VisibilityRevoked`
+    /// resync frames, cancels pending peer handoffs, and notifies the configured Engram connector
+    /// using the local host issuer.
+    pub async fn revoke_peer(
+        &self,
+        alias: &str,
+    ) -> Result<crate::transport::peer_tls::RevokeOutcome, String> {
+        let Some(peer) = self.peers.get(alias).await else {
+            return Err(format!("peer '{alias}' not found"));
+        };
+        let eid = peer.enrollment_id;
+        let daemon_name = peer.daemon_name.clone();
+        let active_handles = {
+            let mut conns = self.active_peer_conns.lock().await;
+            conns.remove(&eid).unwrap_or_default()
+        };
+        let resync_tx = self.resync_tx.clone();
+        let cancelled = {
+            let mut store = self.store.write().await;
+            let ids = store.cancel_pending_handoffs_for_peer(&daemon_name);
+            for evt in store.drain_broadcasts() {
+                let _ = self.events_tx.send(evt);
+            }
+            ids
+        };
+        let _ = cancelled;
+        let new_gen_hint = self.epoch_store.lock().await.generation().saturating_add(1);
+        let local_host_id = HostId::from_uuid(self.config.host.id);
+        let outcome = crate::transport::peer_tls::revoke_enrollment(
+            &self.peers,
+            &self.epoch_store,
+            alias,
+            eid,
+            |_| {
+                for handle in active_handles {
+                    handle.abort();
+                }
+            },
+            |id| {
+                let _ = resync_tx.send((id, ResyncReason::VisibilityRevoked));
+            },
+            |_| {},
+            self.engram
+                .invalidate_policy_generation(local_host_id, new_gen_hint),
+        )
+        .await;
+        Ok(outcome)
+    }
+
     /// Replays any durable `pending_invalidation` markers to `engramd` at startup (`INV-AUTH-10`).
     pub async fn replay_pending_invalidations(&self) {
         let (pending, generation, host_id) = {
@@ -2030,6 +2167,84 @@ impl SomadNode {
                         let node = Arc::clone(&node_unix);
                         tokio::spawn(async move {
                             Box::pin(node.serve_unix_stream(stream)).await;
+                        });
+                    }
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                }
+            }
+        });
+
+        let admin_sock_path = self.state_dir.join("run/somad-admin.sock");
+        let admin_listener = LocalUnixListener::bind(&admin_sock_path)?;
+        let node_admin = Arc::clone(&self);
+        let admin_task = tokio::spawn(async move {
+            loop {
+                match admin_listener.accept_verified().await {
+                    Ok((mut stream, _uid)) => {
+                        let node = Arc::clone(&node_admin);
+                        tokio::spawn(async move {
+                            let mut buf = Vec::new();
+                            let mut tmp = [0u8; 4096];
+                            let n =
+                                tokio::time::timeout(Duration::from_secs(5), stream.read(&mut tmp))
+                                    .await;
+                            let Ok(Ok(n)) = n else { return };
+                            if n == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            let Ok(req) = serde_json::from_slice::<serde_json::Value>(&buf) else {
+                                return;
+                            };
+                            let resp = if req.get("action").and_then(|v| v.as_str())
+                                == Some("revoke_peer")
+                            {
+                                let alias = req
+                                    .get("alias")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or_default();
+                                match node.revoke_peer(alias).await {
+                                    Ok(crate::transport::peer_tls::RevokeOutcome::Completed {
+                                        new_generation,
+                                    }) => serde_json::json!({
+                                        "ok": true,
+                                        "outcome": "completed",
+                                        "new_generation": new_generation,
+                                    }),
+                                    Ok(
+                                        crate::transport::peer_tls::RevokeOutcome::PendingEngramAck {
+                                            new_generation,
+                                        },
+                                    ) => serde_json::json!({
+                                        "ok": false,
+                                        "outcome": "pending_engram_ack",
+                                        "new_generation": new_generation,
+                                    }),
+                                    Ok(
+                                        crate::transport::peer_tls::RevokeOutcome::OfflineFailClosed,
+                                    ) => serde_json::json!({
+                                        "ok": false,
+                                        "outcome": "offline_fail_closed",
+                                    }),
+                                    Err(err) => serde_json::json!({
+                                        "ok": false,
+                                        "outcome": "error",
+                                        "error": err,
+                                    }),
+                                }
+                            } else {
+                                serde_json::json!({
+                                    "ok": false,
+                                    "outcome": "error",
+                                    "error": "unknown admin action",
+                                })
+                            };
+                            if let Ok(mut out) = serde_json::to_vec(&resp) {
+                                out.push(b'\n');
+                                let _ = stream.write_all(&out).await;
+                            }
                         });
                     }
                     Err(_) => {
@@ -2093,7 +2308,7 @@ impl SomadNode {
                     };
                     let acceptor = acceptor.clone();
                     let node = Arc::clone(&node_peer);
-                    tokio::spawn(async move {
+                    let handle = tokio::spawn(async move {
                         if let Ok(Ok(mut tls_stream)) =
                             tokio::time::timeout(HANDSHAKE_DEADLINE, acceptor.accept(raw_stream))
                                 .await
@@ -2138,12 +2353,14 @@ impl SomadNode {
                                 write_async_frame(&mut tls_stream, &resp, MAX_FRAME_BYTES).await;
                         }
                     });
+                    drop(handle);
                 }
             }));
         }
 
         let _ = tokio::signal::ctrl_c().await;
         unix_task.abort();
+        admin_task.abort();
         for t in tcp_tasks {
             t.abort();
         }

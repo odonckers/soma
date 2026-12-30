@@ -352,6 +352,7 @@ async fn request_pairing_code(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn handle_peer_action(
     action: PeerAction,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -411,13 +412,60 @@ async fn handle_peer_action(
             Ok(())
         }
         PeerAction::Revoke { state_dir, alias } => {
+            let admin_sock = state_dir.join("run/somad-admin.sock");
+            if admin_sock.exists()
+                && let Ok(mut stream) = tokio::net::UnixStream::connect(&admin_sock).await
+            {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let req = serde_json::json!({
+                    "action": "revoke_peer",
+                    "alias": alias,
+                });
+                let mut payload = serde_json::to_vec(&req)?;
+                payload.push(b'\n');
+                stream.write_all(&payload).await?;
+                let mut resp_buf = Vec::new();
+                stream.read_to_end(&mut resp_buf).await?;
+                let resp: serde_json::Value = serde_json::from_slice(&resp_buf)?;
+                let outcome = resp
+                    .get("outcome")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("error");
+                let new_gen = resp
+                    .get("new_generation")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                return match outcome {
+                    "completed" => {
+                        println!("revoked={alias} policy_generation={new_gen}");
+                        Ok(())
+                    }
+                    "pending_engram_ack" => {
+                        Err(format!("revocation pending engram ack (generation={new_gen})").into())
+                    }
+                    "offline_fail_closed" => {
+                        Err("revocation failed fsync; peer subsystem offline fail-closed".into())
+                    }
+                    _ => Err(resp
+                        .get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("live revocation failed")
+                        .into()),
+                };
+            }
             let registry = PeerRegistry::open(&state_dir)?;
             let Some(peer) = registry.get(&alias).await else {
                 return Err(format!("peer '{alias}' not found").into());
             };
             let epoch = Mutex::new(somad::authz::PolicyEpochStore::open_and_bump(&state_dir)?);
+            let cfg_path = state_dir.join("somad.toml");
+            let local_host_id = if cfg_path.exists() {
+                let cfg = somad::config::load_config(&cfg_path)?;
+                synapse::ids::HostId::from_uuid(cfg.host.id)
+            } else {
+                synapse::ids::HostId::from_uuid(peer.host_id)
+            };
             let engram_cfg_sock = state_dir.join("run/engramd.sock");
-            let engram_host_id = synapse::ids::HostId::from_uuid(peer.host_id);
             let engram_connector: Box<dyn somad::engram_bridge::EngramConnector> =
                 if engram_cfg_sock.exists() {
                     Box::new(somad::engram_bridge::WireEngramConnector::new(
@@ -435,7 +483,7 @@ async fn handle_peer_action(
                 |_| {},
                 |_| {},
                 |_| {},
-                engram_connector.invalidate_policy_generation(engram_host_id, new_gen_hint),
+                engram_connector.invalidate_policy_generation(local_host_id, new_gen_hint),
             )
             .await;
             match outcome {
