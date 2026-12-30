@@ -47,6 +47,7 @@ pub struct ExecutionWorkspace {
     pub repo_root: Option<PathBuf>,
     pub git_common_dir: Option<PathBuf>,
     pub branch: Option<String>,
+    pub base_sha: Option<String>,
     pub mode: ExecutionMode,
     pub is_worktree: bool,
     lease_key: Option<(ProjectId, String, BotId)>,
@@ -196,6 +197,7 @@ impl WorktreeManager {
                 repo_root: None,
                 git_common_dir: None,
                 branch: None,
+                base_sha: None,
                 mode,
                 is_worktree: false,
                 lease_key: None,
@@ -213,6 +215,7 @@ impl WorktreeManager {
                     repo_root: Some(repo_root),
                     git_common_dir: None,
                     branch: None,
+                    base_sha: None,
                     mode,
                     is_worktree: false,
                     lease_key: None,
@@ -236,11 +239,13 @@ impl WorktreeManager {
                     let mut active = self.active_paths.lock().await;
                     if !active.contains(&path) {
                         active.insert(path.clone());
+                        let base_sha = git_rev_parse_head(&path).await.ok();
                         return Ok(ExecutionWorkspace {
                             cwd: path,
                             repo_root: Some(repo_root),
                             git_common_dir: Some(common_dir),
                             branch: Some(branch),
+                            base_sha,
                             mode,
                             is_worktree: true,
                             lease_key: Some(lease_key),
@@ -249,16 +254,16 @@ impl WorktreeManager {
                     }
                 }
 
-                // Allocate a brand-new collision-free worktree + branch.
+                // Allocate a brand-new collision-free worktree + branch using full UUID hex.
                 let project_key = short_id(&project_id.as_uuid());
                 let scope_slug = sanitize_slug(scope_id);
-                let run_short = short_id(&run_id.as_uuid());
+                let run_hex = run_id.as_uuid().simple().to_string();
                 let bot_clean = sanitize_slug(bot_slug);
                 let wt_dir = self
                     .worktrees_root
                     .join(project_key)
-                    .join(format!("{scope_slug}-{run_short}"));
-                let branch = format!("soma/{bot_clean}/{scope_slug}/{run_short}");
+                    .join(format!("{scope_slug}-{run_hex}"));
+                let branch = format!("soma/{bot_clean}/{scope_slug}/{run_hex}");
 
                 if let Some(parent) = wt_dir.parent() {
                     ensure_private_dir(parent)?;
@@ -268,6 +273,7 @@ impl WorktreeManager {
                 let _meta_guard = meta_lock.lock().await;
 
                 run_git(&repo_root, &["worktree", "prune"]).await?;
+                let existed_before = wt_dir.exists();
                 let wt_str = wt_dir.to_string_lossy().to_string();
                 let args = [
                     "worktree",
@@ -278,11 +284,15 @@ impl WorktreeManager {
                     self.base_ref.as_str(),
                 ];
                 if let Err(err) = run_git(&repo_root, &args).await {
-                    let _ = std::fs::remove_dir_all(&wt_dir);
+                    // Only clean up destination directories created by this failed attempt.
+                    if !existed_before && wt_dir.exists() {
+                        let _ = std::fs::remove_dir_all(&wt_dir);
+                    }
                     return Err(err);
                 }
 
                 let canon_wt = std::fs::canonicalize(&wt_dir).unwrap_or(wt_dir);
+                let base_sha = git_rev_parse_head(&canon_wt).await.ok();
                 self.active_paths.lock().await.insert(canon_wt.clone());
                 self.reusable_worktrees
                     .lock()
@@ -295,6 +305,7 @@ impl WorktreeManager {
                     repo_root: Some(repo_root),
                     git_common_dir: Some(common_dir),
                     branch: Some(branch),
+                    base_sha,
                     mode,
                     is_worktree: true,
                     lease_key: Some(lease_key),
@@ -326,7 +337,9 @@ impl WorktreeManager {
         let common_dir = ws.git_common_dir;
 
         let head_sha = git_rev_parse_head(&path).await.ok();
-        let base_sha = if let Some(ref rr) = repo_root {
+        let base_sha = if ws.base_sha.is_some() {
+            ws.base_sha
+        } else if let Some(ref rr) = repo_root {
             git_rev_parse_ref(rr, &self.base_ref).await.ok()
         } else {
             None
@@ -334,9 +347,10 @@ impl WorktreeManager {
         let is_dirty = git_status_porcelain(&path)
             .await
             .map_or(true, |s| !s.trim().is_empty());
+        // Fail safe: if we cannot resolve either SHA, treat the worktree as having commits.
         let has_new_commits = match (&head_sha, &base_sha) {
             (Some(h), Some(b)) => h != b,
-            _ => false,
+            _ => true,
         };
 
         let should_remove = match self.cleanup_policy {

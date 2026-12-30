@@ -39,7 +39,7 @@
     "invariant.early_turn_priming_degradation": {
       "verifier_files": {
         "crates/somad/tests/harness_worktree_priming.rs": {
-          "content_hash": "32d5c7d8ec6619b3972887b8aa2f1cd7bb4964edd046e3072984030694c4f3cf"
+          "content_hash": "e6850e0ce7844f6f191a09666de237056b4482b0d234a90f6f12129e63281489"
         }
       },
       "verifier_symbols": {
@@ -188,7 +188,7 @@
     "invariant.worktree_and_harness_isolation": {
       "verifier_files": {
         "crates/somad/tests/harness_worktree_priming.rs": {
-          "content_hash": "32d5c7d8ec6619b3972887b8aa2f1cd7bb4964edd046e3072984030694c4f3cf"
+          "content_hash": "e6850e0ce7844f6f191a09666de237056b4482b0d234a90f6f12129e63281489"
         }
       },
       "verifier_symbols": {
@@ -371,7 +371,7 @@
       },
       "verifier_files": {
         "crates/somad/tests/harness_worktree_priming.rs": {
-          "content_hash": "32d5c7d8ec6619b3972887b8aa2f1cd7bb4964edd046e3072984030694c4f3cf"
+          "content_hash": "e6850e0ce7844f6f191a09666de237056b4482b0d234a90f6f12129e63281489"
         }
       }
     }

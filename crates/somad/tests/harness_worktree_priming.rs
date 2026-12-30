@@ -483,7 +483,7 @@ async fn timeout_terminates_grandchild_and_releases_sink() {
     write_executable(
         &shim,
         &format!(
-            "#!/bin/sh\nsleep 10 &\necho $! > \"{}\"\nwait\n",
+            "#!/bin/sh\n(trap '' TERM; exec sleep 10) &\necho $! > \"{}\"\nwait\n",
             pid_file.display()
         ),
     );
@@ -520,19 +520,204 @@ async fn timeout_terminates_grandchild_and_releases_sink() {
         match tokio::time::timeout(rem, rx.recv()).await {
             Ok(None) => break,
             Ok(Some(_)) => {}
-            Err(_) => panic!("event sink did not close promptly on timeout"),
+            Err(err) => panic!("event sink did not close promptly on timeout: {err}"),
         }
     }
 
     if let Ok(raw) = fs::read_to_string(&pid_file)
         && let Ok(gpid) = raw.trim().parse::<i32>()
     {
-        let alive = StdCommand::new("kill")
-            .args(["-0", &gpid.to_string()])
-            .status()
-            .is_ok_and(|s| s.success());
-        assert!(!alive, "grandchild {gpid} must be terminated on timeout");
+        // Give SIGKILL a moment to be reaped by the OS.
+        let kill_deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let alive = StdCommand::new("kill")
+                .args(["-0", &gpid.to_string()])
+                .status()
+                .is_ok_and(|s| s.success());
+            if !alive {
+                break;
+            }
+            assert!(
+                Instant::now() < kill_deadline,
+                "grandchild {gpid} must be terminated on timeout"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn acp_eof_fails_and_blocked_write_times_out() {
+    let dir = short_temp_dir("s9-acp");
+
+    // 1. Truncated ACP turn (EOF before session/prompt response) must report succeeded = false.
+    let eof_shim = dir.join("eof-acp.py");
+    write_executable(
+        &eof_shim,
+        r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"eof-s1"}}), flush=True)
+    elif method == "session/prompt":
+        sys.exit(0)
+"#,
+    );
+    let eof_prof = HarnessProfileConfig {
+        kind: HarnessKindConfig::Antigravity,
+        acp_bin: Some(eof_shim),
+        transport: HarnessTransportConfig::Acp,
+        ..HarnessProfileConfig::default()
+    };
+    let (tx, _) = mpsc::channel(16);
+    let out = dispatch_harness_turn(
+        adapter_for_profile(&eof_prof).as_ref(),
+        sample_turn_request(dir.clone(), eof_prof, "hi", None),
+        tx,
+        Arc::new(StaticPermissionMediator {
+            effective_tier: BotCapTier::Act,
+            permission_mode: HarnessPermissionMode::Auto,
+        }),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("eof returns outcome");
+    assert!(!out.succeeded, "truncated ACP turn must fail");
+    assert!(out.exit_reason.contains("EOF"));
+
+    // 2. Blocked 1 MiB prompt write must cancel at timeout_secs = 1 without waiting for reader.
+    let block_shim = dir.join("block-acp.py");
+    write_executable(
+        &block_shim,
+        r#"#!/usr/bin/env python3
+import json, sys, time
+for _ in range(2):
+    msg = json.loads(sys.stdin.readline())
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"blk-s1"}}), flush=True)
+time.sleep(5)
+"#,
+    );
+    let blk_prof = HarnessProfileConfig {
+        kind: HarnessKindConfig::Antigravity,
+        acp_bin: Some(block_shim),
+        transport: HarnessTransportConfig::Acp,
+        timeout_secs: Some(1),
+        ..HarnessProfileConfig::default()
+    };
+    let (tx2, _) = mpsc::channel(16);
+    let big_prompt = "x".repeat(1_048_576);
+    let t0 = Instant::now();
+    let res = dispatch_harness_turn(
+        adapter_for_profile(&blk_prof).as_ref(),
+        sample_turn_request(dir.clone(), blk_prof, &big_prompt, None),
+        tx2,
+        Arc::new(StaticPermissionMediator {
+            effective_tier: BotCapTier::Act,
+            permission_mode: HarnessPermissionMode::Auto,
+        }),
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(matches!(res, Err(somad::harness::HarnessError::Timeout(_))));
+    assert!(
+        t0.elapsed() < Duration::from_millis(2500),
+        "blocked write must time out promptly, took {:?}",
+        t0.elapsed()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn worktree_shared_prefix_and_deleted_base_ref_preserve_work() {
+    let dir = short_temp_dir("s9-wt2");
+    let state_dir = dir.join("state");
+    let repo_dir = dir.join("repo");
+    fs::create_dir_all(&state_dir).expect("state dir");
+    init_git_repo(&repo_dir);
+
+    let branch_out = StdCommand::new("git")
+        .arg("-C")
+        .arg(&repo_dir)
+        .args(["branch", "release-base"])
+        .status()
+        .expect("git branch");
+    assert!(branch_out.success());
+
+    let mgr = WorktreeManager::new(
+        state_dir,
+        &WorktreesConfig {
+            root_dir: None,
+            base_ref: Some("release-base".to_owned()),
+            cleanup: WorktreeCleanupPolicy::OnEmptyOrCancel,
+        },
+    );
+    let res = vec![ProjectResource {
+        kind: "git".to_owned(),
+        locator: repo_dir.to_string_lossy().to_string(),
+        label: "repo".to_owned(),
+    }];
+    let pid = ProjectId::new_v4();
+    let bid = BotId::new_v4();
+    let r1 = RunId::from_uuid(Uuid::parse_str("12345678-0000-4000-8000-000000000001").expect("u1"));
+    let r2 = RunId::from_uuid(Uuid::parse_str("12345678-0000-4000-8000-000000000002").expect("u2"));
+
+    let w1 = mgr
+        .acquire_execution_workspace(pid, "s", bid, "chief", r1, ExecutionMode::Worktree, &res)
+        .await
+        .expect("w1");
+    fs::write(w1.cwd.join("prior.txt"), "keep").expect("write prior");
+    let w2 = mgr
+        .acquire_execution_workspace(pid, "s", bid, "chief", r2, ExecutionMode::Worktree, &res)
+        .await
+        .expect("w2");
+    assert_ne!(w1.cwd, w2.cwd);
+    assert!(w1.cwd.join("prior.txt").exists());
+
+    // Commit in w1, then delete release-base before releasing w1.
+    for args in [
+        &["add", "prior.txt"][..],
+        &[
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@e",
+            "commit",
+            "-m",
+            "work",
+        ][..],
+    ] {
+        let st = StdCommand::new("git")
+            .arg("-C")
+            .arg(&w1.cwd)
+            .args(args)
+            .status()
+            .expect("git commit");
+        assert!(st.success());
+    }
+    let del = StdCommand::new("git")
+        .arg("-C")
+        .arg(&repo_dir)
+        .args(["branch", "-d", "release-base"])
+        .status()
+        .expect("git branch -d");
+    assert!(del.success());
+
+    let rep1 = mgr.release_workspace(w1, false).await;
+    assert!(
+        !rep1.removed,
+        "committed worktree must be retained when base_ref is deleted"
+    );
+    let _ = mgr.release_workspace(w2, false).await;
     let _ = fs::remove_dir_all(&dir);
 }
 

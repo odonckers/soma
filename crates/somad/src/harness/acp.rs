@@ -69,7 +69,7 @@ pub async fn run_acp_turn(
     // 1. initialize
     let init_id = next_id;
     next_id += 1;
-    send_json_line(
+    send_json_line_cancellable(
         &mut stdin,
         &json!({
             "jsonrpc": "2.0",
@@ -84,6 +84,7 @@ pub async fn run_acp_turn(
                 "capabilities": {}
             }
         }),
+        &cancel,
     )
     .await?;
     let _ = wait_response(&mut reader, &mut stdin, init_id, &sink, &mediator, &cancel).await?;
@@ -169,7 +170,7 @@ pub async fn run_acp_turn(
 
     // 3. session/prompt
     let prompt_id = next_id;
-    send_json_line(
+    let send_res = send_json_line_cancellable(
         &mut stdin,
         &json!({
             "jsonrpc": "2.0",
@@ -180,8 +181,17 @@ pub async fn run_acp_turn(
                 "prompt": [{ "type": "text", "text": req.prompt }],
             }
         }),
+        &cancel,
     )
-    .await?;
+    .await;
+    if let Err(err) = send_res {
+        drop(stdin);
+        terminate_process_group(&mut child).await;
+        if let Some(task) = stderr_task {
+            task.abort();
+        }
+        return Err(err);
+    }
 
     let mut reply_text = String::new();
     let mut usage = HarnessUsage {
@@ -196,11 +206,14 @@ pub async fn run_acp_turn(
     loop {
         tokio::select! {
             () = cancel.cancelled() => {
-                let _ = send_json_line(&mut stdin, &json!({
-                    "jsonrpc": "2.0",
-                    "method": "session/cancel",
-                    "params": { "sessionId": session_id }
-                })).await;
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(100),
+                    send_json_line(&mut stdin, &json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/cancel",
+                        "params": { "sessionId": session_id }
+                    })),
+                ).await;
                 cancelled = true;
                 succeeded = false;
                 "cancelled".clone_into(&mut exit_reason);
@@ -231,6 +244,8 @@ pub async fn run_acp_turn(
                         handle_server_message(&val, &mut stdin, &sink, &mediator, &cancel, &mut reply_text, &mut usage).await?;
                     }
                     Ok(None) => {
+                        succeeded = false;
+                        "EOF before session/prompt response".clone_into(&mut exit_reason);
                         break;
                     }
                     Err(e) => {
@@ -512,6 +527,17 @@ fn merge_usage(usage: &mut HarnessUsage, val: &Value) {
         {
             usage.cost_usd_micros = (usd * 1_000_000.0).round() as u64;
         }
+    }
+}
+
+async fn send_json_line_cancellable(
+    stdin: &mut tokio::process::ChildStdin,
+    val: &Value,
+    cancel: &CancellationToken,
+) -> Result<(), HarnessError> {
+    tokio::select! {
+        () = cancel.cancelled() => Err(HarnessError::Cancelled),
+        res = send_json_line(stdin, val) => res,
     }
 }
 

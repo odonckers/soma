@@ -589,6 +589,7 @@ impl SomadNode {
             credits: CreditWindow,
         }
         let mut subs: BTreeMap<SubscriptionId, ActiveSub> = BTreeMap::new();
+        let mut committed_turns: BTreeSet<TurnId> = BTreeSet::new();
         let mut next_sub_id = 1u64;
         let mut events_rx = self.events_tx.subscribe();
         let mut deltas_rx = self.turn_deltas_tx.subscribe();
@@ -730,6 +731,24 @@ impl SomadNode {
                     let Ok((thread_id, turn_id, item_id, chunk_index, text_delta)) = delta_res else {
                         continue;
                     };
+                    if committed_turns.contains(&turn_id) {
+                        continue;
+                    }
+                    let already_committed = {
+                        let store = self.store.read().await;
+                        store
+                            .state()
+                            .turns
+                            .get(&thread_id)
+                            .is_some_and(|turns| turns.iter().any(|t| t.turn_id == turn_id))
+                    };
+                    if already_committed {
+                        if committed_turns.len() > 1024 {
+                            committed_turns.clear();
+                        }
+                        committed_turns.insert(turn_id);
+                        continue;
+                    }
                     let mut out_deltas = Vec::new();
                     for (&sid, sub) in &mut subs {
                         if sub.target == (SomadSubscriptionTarget::Thread { thread_id })
@@ -753,6 +772,12 @@ impl SomadNode {
                 }
                 evt_res = events_rx.recv() => {
                     let Ok(evt) = evt_res else { continue };
+                    if let synapse::somad::SomadEvent::TurnCommitted { turn_id, .. } = evt.event {
+                        if committed_turns.len() > 1024 {
+                            committed_turns.clear();
+                        }
+                        committed_turns.insert(turn_id);
+                    }
                     let policy = self.policy.read().await.clone();
                     let actor = Self::caller_auth_principal(&policy, &ctx);
                     let mut out_frames = Vec::new();
@@ -1401,6 +1426,10 @@ impl SomadNode {
                     )
                     .map_err(|c| map_err(c, "start run failed"))?;
                 let run_id = run.run_id;
+                let run = store
+                    .mark_run_running(run_id)
+                    .map_err(|c| map_err(c, "mark run running failed"))?
+                    .unwrap_or(run);
                 for evt in store.drain_broadcasts() {
                     let _ = self.events_tx.send(evt);
                 }
@@ -2561,6 +2590,7 @@ impl SomadNode {
                 );
             }
             if let Some(sid) = new_session_id
+                && final_state == synapse::somad::RunState::Succeeded
                 && !was_cancelled
             {
                 let _ = store.bind_harness_session(
@@ -2580,7 +2610,10 @@ impl SomadNode {
             }
         }
 
-        if !reply_text.is_empty() && !was_cancelled {
+        if final_state == synapse::somad::RunState::Succeeded
+            && !reply_text.is_empty()
+            && !was_cancelled
+        {
             let _ = self
                 .engram
                 .writeback_turn(PostTurnWritebackInput {
@@ -2780,7 +2813,7 @@ impl SomadNode {
         let Ok(outcome) = result else {
             return;
         };
-        if !outcome.reply_text.is_empty() {
+        if outcome.succeeded && !outcome.cancelled && !outcome.reply_text.is_empty() {
             let origin =
                 EventStore::local_bot_origin(&policy.daemon_name, &bot.slug, bot_id.as_uuid());
             let mut store = self.store.write().await;

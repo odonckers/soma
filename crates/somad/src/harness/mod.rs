@@ -414,7 +414,9 @@ pub async fn terminate_process_group(child: &mut Child) {
         let _ = kill_process_group(pgid, Signal::TERM);
         let deadline = Instant::now() + Duration::from_millis(250);
         loop {
-            if let Ok(Some(_)) = child.try_wait() {
+            let leader_exited = matches!(child.try_wait(), Ok(Some(_)));
+            let group_alive = rustix::process::test_kill_process_group(pgid).is_ok();
+            if leader_exited && !group_alive {
                 return;
             }
             if Instant::now() >= deadline {
