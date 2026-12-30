@@ -294,6 +294,13 @@ async fn main() -> ExitCode {
                             // before touching the live state_dir.
                             let validated = EngramCore::open(cfg, stage.clone())
                                 .map_err(|e| format!("invalid backup contents: {e}"))?;
+                            for mem_id in validated.ledger.referenced_memory_ids() {
+                                if !validated.mind_store.has_memory_or_tombstone(mem_id) {
+                                    return Err(format!(
+                                        "invalid backup contents: missing markdown record for committed memory {mem_id}"
+                                    ));
+                                }
+                            }
                             drop(validated);
                             // Rotate log_id so clients holding pre-rollback cursors resync.
                             let rotated = uuid::Uuid::now_v7().to_string();

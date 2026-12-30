@@ -200,9 +200,10 @@ impl StoredMemory {
         };
         let meta: MemoryFrontMatter = toml::from_str(fm_str)
             .map_err(|e| StoreError::new(ErrorCode::Malformed, format!("invalid TOML fm: {e}")))?;
-        let content = rest
-            .trim_start_matches('\n')
-            .trim_end_matches('\n')
+        let without_leading = rest.strip_prefix('\n').unwrap_or(rest);
+        let content = without_leading
+            .strip_suffix('\n')
+            .unwrap_or(without_leading)
             .to_owned();
         Ok(Self { meta, content })
     }
@@ -287,6 +288,56 @@ impl MindStore {
                     StoreError::new(
                         ErrorCode::Malformed,
                         format!("corrupt markdown {}: {}", f_path.display(), e.message),
+                    )
+                })?;
+            }
+        }
+        let clocks_root = state_dir.join("clocks");
+        if clocks_root.exists() {
+            for entry in fs::read_dir(&clocks_root).map_err(|e| {
+                StoreError::new(ErrorCode::Internal, format!("read clocks dir: {e}"))
+            })? {
+                let path = entry
+                    .map_err(|e| StoreError::new(ErrorCode::Internal, e.to_string()))?
+                    .path();
+                if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                    continue;
+                }
+                let raw = fs::read_to_string(&path).map_err(|e| {
+                    StoreError::new(
+                        ErrorCode::Malformed,
+                        format!("unreadable clock {}: {e}", path.display()),
+                    )
+                })?;
+                serde_json::from_str::<ActiveClockState>(&raw).map_err(|e| {
+                    StoreError::new(
+                        ErrorCode::Malformed,
+                        format!("corrupt clock {}: {e}", path.display()),
+                    )
+                })?;
+            }
+        }
+        let ws_root = state_dir.join("working_self");
+        if ws_root.exists() {
+            for entry in fs::read_dir(&ws_root).map_err(|e| {
+                StoreError::new(ErrorCode::Internal, format!("read working_self dir: {e}"))
+            })? {
+                let path = entry
+                    .map_err(|e| StoreError::new(ErrorCode::Internal, e.to_string()))?
+                    .path();
+                if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                    continue;
+                }
+                let raw = fs::read_to_string(&path).map_err(|e| {
+                    StoreError::new(
+                        ErrorCode::Malformed,
+                        format!("unreadable working_self {}: {e}", path.display()),
+                    )
+                })?;
+                serde_json::from_str::<WorkingSelfState>(&raw).map_err(|e| {
+                    StoreError::new(
+                        ErrorCode::Malformed,
+                        format!("corrupt working_self {}: {e}", path.display()),
                     )
                 })?;
             }
@@ -384,6 +435,22 @@ impl MindStore {
     /// Finds a memory by `memory_id` across all vaults.
     pub fn find_by_id(&self, memory_id: MemoryId) -> Option<&StoredMemory> {
         self.memories.values().find(|m| m.meta.id == memory_id)
+    }
+
+    /// Returns true if `memory_id` exists in active storage or as a tombstone in `forgotten/`.
+    pub fn has_memory_or_tombstone(&self, memory_id: MemoryId) -> bool {
+        if self.find_by_id(memory_id).is_some() {
+            return true;
+        }
+        let minds_root = self.state_dir.join("minds");
+        let Ok(vault_dirs) = fs::read_dir(&minds_root) else {
+            return false;
+        };
+        let fname = format!("{memory_id}.md");
+        vault_dirs.flatten().any(|v| {
+            let p = v.path().join("forgotten").join(&fname);
+            p.is_file()
+        })
     }
 
     /// Iterates over all stored active/candidate/superseded memories.
@@ -526,23 +593,40 @@ impl MindStore {
     /// Imports a bundle of `+++` Markdown notes (length-prefixed or single-record, or legacy
     /// delimiter-separated) or minimal plain notes assigned deterministic `UUIDv5` IDs.
     ///
-    /// Parses and validates every record before persisting any of them, so a rejected import
-    /// leaves the store and event log untouched.
-    #[allow(clippy::needless_pass_by_value, clippy::too_many_lines)]
+    /// Parses, validates, and stages every file write before committing any record; if any step
+    /// fails, staged temp files are removed and already-renamed targets are rolled back so the
+    /// store and event log remain untouched.
+    #[allow(
+        clippy::needless_pass_by_value,
+        clippy::too_many_lines,
+        clippy::too_many_arguments
+    )]
     pub fn import_bundle(
         &mut self,
-        vault_id: VaultId,
+        default_vault_id: VaultId,
+        writable_vaults: &BTreeSet<VaultId>,
         mind: &MindScope,
         bundle: &str,
         written_by: &str,
         audience: RecordAudience,
         classification: DataClassification,
     ) -> Result<Vec<StoredMemory>, StoreError> {
+        use std::fs::{File, OpenOptions};
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        struct StagedWrite {
+            target: PathBuf,
+            tmp: PathBuf,
+            prev_backup: Option<PathBuf>,
+        }
+
         const LEN_PREFIX: &str = "<!-- engram-len:";
         const LEN_SUFFIX: &str = " -->\n";
         const LEGACY_DELIM: &str = "\n<!-- engram-record-boundary-v1 -->\n";
 
-        let chunks: Vec<&str> = if bundle.trim_start().starts_with(LEN_PREFIX) {
+        let is_length_prefixed = bundle.trim_start().starts_with(LEN_PREFIX);
+        let chunks: Vec<&str> = if is_length_prefixed {
             let mut rest = bundle;
             let mut parsed_chunks = Vec::new();
             while !rest.is_empty() {
@@ -581,70 +665,92 @@ impl MindStore {
 
         let m_hash = mind_hash(mind);
         let mut pending = Vec::with_capacity(chunks.len());
+        let mut batch_vaults: BTreeMap<MemoryId, VaultId> = BTreeMap::new();
         for chunk in chunks {
-            let trimmed = chunk.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let mut mem = if trimmed.starts_with("+++\n") {
-                StoredMemory::parse_markdown(trimmed)?
+            let mut mem = if is_length_prefixed {
+                if chunk.is_empty() {
+                    continue;
+                }
+                StoredMemory::parse_markdown(chunk)?
             } else {
-                let id_key = format!("import:{vault_id}:{m_hash}:{trimmed}");
-                let id =
-                    MemoryId::from_uuid(Uuid::new_v5(&IMPORT_NOTE_NAMESPACE, id_key.as_bytes()));
-                StoredMemory {
-                    meta: MemoryFrontMatter {
-                        id,
-                        vault_id,
-                        kind: MemoryKind::Fact,
-                        mind: mind.clone(),
-                        source_type: "import".to_owned(),
-                        source_trust: "t2_agent".to_owned(),
-                        written_by: written_by.to_owned(),
-                        pinned: false,
-                        superseded_by: None,
-                        supersedes: None,
-                        change_note: None,
-                        valid_to: None,
-                        use_count: 0,
-                        last_used_day: None,
-                        recorded_active_day: 0,
-                        last_used_active_day: 0,
-                        successes: 0,
-                        failures: 0,
-                        salience: 0.5,
-                        stability_days: default_stability(),
-                        outcome_salience_set: false,
-                        gist: None,
-                        recorded_at: now_timestamp(),
-                        revision: 1,
-                        status: Some(RecordStatus::Active),
-                        audience: Some(audience.clone()),
-                        classification,
-                        integrity_tier: IntegrityTier::T2Agent,
-                        sensitive_tags: BTreeSet::new(),
-                        channel_id: None,
-                        subject_ids: Vec::new(),
-                        cues: MemoryCues::default(),
-                        outcome_signals: Vec::new(),
-                        triggers: Vec::new(),
-                        source_refs: Vec::new(),
-                        derived_from: Vec::new(),
-                        declassified_by: None,
-                        payload: BTreeMap::new(),
-                    },
-                    content: trimmed.to_owned(),
+                let trimmed = chunk.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if trimmed.starts_with("+++\n") {
+                    StoredMemory::parse_markdown(trimmed)?
+                } else {
+                    let id_key = format!("import:{default_vault_id}:{m_hash}:{trimmed}");
+                    let id = MemoryId::from_uuid(Uuid::new_v5(
+                        &IMPORT_NOTE_NAMESPACE,
+                        id_key.as_bytes(),
+                    ));
+                    StoredMemory {
+                        meta: MemoryFrontMatter {
+                            id,
+                            vault_id: default_vault_id,
+                            kind: MemoryKind::Fact,
+                            mind: mind.clone(),
+                            source_type: "import".to_owned(),
+                            source_trust: "t2_agent".to_owned(),
+                            written_by: written_by.to_owned(),
+                            pinned: false,
+                            superseded_by: None,
+                            supersedes: None,
+                            change_note: None,
+                            valid_to: None,
+                            use_count: 0,
+                            last_used_day: None,
+                            recorded_active_day: 0,
+                            last_used_active_day: 0,
+                            successes: 0,
+                            failures: 0,
+                            salience: 0.5,
+                            stability_days: default_stability(),
+                            outcome_salience_set: false,
+                            gist: None,
+                            recorded_at: now_timestamp(),
+                            revision: 1,
+                            status: Some(RecordStatus::Active),
+                            audience: Some(audience.clone()),
+                            classification,
+                            integrity_tier: IntegrityTier::T2Agent,
+                            sensitive_tags: BTreeSet::new(),
+                            channel_id: None,
+                            subject_ids: Vec::new(),
+                            cues: MemoryCues::default(),
+                            outcome_signals: Vec::new(),
+                            triggers: Vec::new(),
+                            source_refs: Vec::new(),
+                            derived_from: Vec::new(),
+                            declassified_by: None,
+                            payload: BTreeMap::new(),
+                        },
+                        content: trimmed.to_owned(),
+                    }
                 }
             };
-            if let Some(existing) = self.find_by_id(mem.meta.id)
-                && &existing.meta.mind != mind
-            {
-                return Err(StoreError::new(
-                    ErrorCode::Forbidden,
-                    "cannot reassign existing memory record across minds",
-                ));
-            }
-            mem.meta.vault_id = vault_id;
+            let target_vault = if let Some(existing) = self.find_by_id(mem.meta.id) {
+                if &existing.meta.mind != mind {
+                    return Err(StoreError::new(
+                        ErrorCode::Forbidden,
+                        "cannot reassign existing memory record across minds",
+                    ));
+                }
+                if !writable_vaults.contains(&existing.meta.vault_id) {
+                    return Err(StoreError::new(
+                        ErrorCode::Forbidden,
+                        "cannot overwrite existing memory in unwritable vault",
+                    ));
+                }
+                existing.meta.vault_id
+            } else if let Some(prev_vault) = batch_vaults.get(&mem.meta.id) {
+                *prev_vault
+            } else {
+                default_vault_id
+            };
+            batch_vaults.insert(mem.meta.id, target_vault);
+            mem.meta.vault_id = target_vault;
             mem.meta.mind = mind.clone();
             if mem.meta.audience.is_none() {
                 mem.meta.audience = Some(audience.clone());
@@ -652,10 +758,120 @@ impl MindStore {
             pending.push(mem);
         }
 
-        let mut imported = Vec::with_capacity(pending.len());
-        for mem in pending {
-            imported.push(self.put(mem)?);
+        // Stage all serialized files before renaming any into place.
+        let mut staged: Vec<StagedWrite> = Vec::with_capacity(pending.len());
+        let stage_res: Result<(), StoreError> = (|| {
+            for mem in &pending {
+                let md = mem.to_markdown()?;
+                let target = self.memory_path(mem.meta.vault_id, mem.meta.id);
+                if target.is_dir() {
+                    return Err(StoreError::new(
+                        ErrorCode::Internal,
+                        format!("destination {} is a directory", target.display()),
+                    ));
+                }
+                let parent = target.parent().ok_or_else(|| {
+                    StoreError::new(ErrorCode::Internal, "target path has no parent")
+                })?;
+                fs::create_dir_all(parent)
+                    .map_err(|e| StoreError::new(ErrorCode::Internal, e.to_string()))?;
+                let file_name = target
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("memory");
+                let tmp = parent.join(format!(".{file_name}.{}.tmp", Uuid::now_v7()));
+                let mut f = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&tmp)
+                    .map_err(|e| {
+                        StoreError::new(ErrorCode::Internal, format!("create staged tmp: {e}"))
+                    })?;
+                if let Err(e) = f.write_all(md.as_bytes()).and_then(|()| f.sync_all()) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(StoreError::new(
+                        ErrorCode::Internal,
+                        format!("write staged tmp: {e}"),
+                    ));
+                }
+                staged.push(StagedWrite {
+                    target,
+                    tmp,
+                    prev_backup: None,
+                });
+            }
+            Ok(())
+        })();
+        if let Err(err) = stage_res {
+            for s in staged {
+                let _ = fs::remove_file(&s.tmp);
+            }
+            return Err(err);
         }
-        Ok(imported)
+
+        // Commit staged renames with full rollback on any error.
+        for i in 0..staged.len() {
+            if staged[i].target.is_file()
+                && let Some(parent) = staged[i].target.parent()
+            {
+                let bak = parent.join(format!(".rollback.{}.bak", Uuid::now_v7()));
+                if let Err(e) = fs::rename(&staged[i].target, &bak) {
+                    for prev_item in staged[..i].iter().rev() {
+                        if let Some(prev) = &prev_item.prev_backup {
+                            let _ = fs::rename(prev, &prev_item.target);
+                        } else {
+                            let _ = fs::remove_file(&prev_item.target);
+                        }
+                    }
+                    for s in &staged[i..] {
+                        let _ = fs::remove_file(&s.tmp);
+                    }
+                    return Err(StoreError::new(
+                        ErrorCode::Internal,
+                        format!("backup existing target before import rename: {e}"),
+                    ));
+                }
+                staged[i].prev_backup = Some(bak);
+            }
+            if let Err(e) = fs::rename(&staged[i].tmp, &staged[i].target) {
+                if let Some(prev) = staged[i].prev_backup.take() {
+                    let _ = fs::rename(prev, &staged[i].target);
+                }
+                for prev_item in staged[..i].iter().rev() {
+                    if let Some(prev) = &prev_item.prev_backup {
+                        let _ = fs::rename(prev, &prev_item.target);
+                    } else {
+                        let _ = fs::remove_file(&prev_item.target);
+                    }
+                }
+                for s in &staged[i..] {
+                    let _ = fs::remove_file(&s.tmp);
+                }
+                return Err(StoreError::new(
+                    ErrorCode::Internal,
+                    format!("rename tmp: {e}"),
+                ));
+            }
+        }
+
+        let mut synced_dirs = BTreeSet::new();
+        for s in staged {
+            if let Some(bak) = s.prev_backup {
+                let _ = fs::remove_file(bak);
+            }
+            if let Some(parent) = s.target.parent()
+                && synced_dirs.insert(parent.to_path_buf())
+                && let Ok(dir) = File::open(parent)
+            {
+                let _ = dir.sync_all();
+            }
+        }
+
+        for mem in &pending {
+            self.memories
+                .insert((mem.meta.vault_id, mem.meta.id), mem.clone());
+        }
+        Ok(pending)
     }
 }

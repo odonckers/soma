@@ -600,8 +600,10 @@ impl EngramCore {
                 issued_at,
                 ed25519_sig,
             } => {
-                let p_hash =
-                    CommandLedger::hash_params(&(&issuer_host_id, min_generation, &issued_at));
+                let p_hash = CommandLedger::hash_params(
+                    "InvalidatePolicyGeneration",
+                    &(&issuer_host_id, min_generation, &issued_at),
+                );
                 if let Some(cached) = self
                     .ledger
                     .lookup(command_id, &p_hash)
@@ -723,12 +725,10 @@ impl EngramCore {
                 markdown_body,
                 front_matter,
             } => {
-                let p_hash = CommandLedger::hash_params(&(
-                    &doc_scope,
-                    &title,
-                    &markdown_body,
-                    &front_matter,
-                ));
+                let p_hash = CommandLedger::hash_params(
+                    "DocCreate",
+                    &(&doc_scope, &title, &markdown_body, &front_matter),
+                );
                 if let Some(cached) = self
                     .ledger
                     .lookup(command_id, &p_hash)
@@ -787,8 +787,10 @@ impl EngramCore {
                 old_text,
                 new_text,
             } => {
-                let p_hash =
-                    CommandLedger::hash_params(&(&doc_id, base_revision, &old_text, &new_text));
+                let p_hash = CommandLedger::hash_params(
+                    "DocEdit",
+                    &(&doc_id, base_revision, &old_text, &new_text),
+                );
                 if let Some(cached) = self
                     .ledger
                     .lookup(command_id, &p_hash)
@@ -863,13 +865,16 @@ impl EngramCore {
                 markdown_body,
                 front_matter,
             } => {
-                let p_hash = CommandLedger::hash_params(&(
-                    &doc_id,
-                    base_revision,
-                    &title,
-                    &markdown_body,
-                    &front_matter,
-                ));
+                let p_hash = CommandLedger::hash_params(
+                    "DocUpdate",
+                    &(
+                        &doc_id,
+                        base_revision,
+                        &title,
+                        &markdown_body,
+                        &front_matter,
+                    ),
+                );
                 if let Some(cached) = self
                     .ledger
                     .lookup(command_id, &p_hash)
@@ -924,7 +929,8 @@ impl EngramCore {
                 base_revision,
                 target_scope,
             } => {
-                let p_hash = CommandLedger::hash_params(&(&doc_id, base_revision, &target_scope));
+                let p_hash =
+                    CommandLedger::hash_params("DocMove", &(&doc_id, base_revision, &target_scope));
                 if let Some(cached) = self
                     .ledger
                     .lookup(command_id, &p_hash)
@@ -990,7 +996,10 @@ impl EngramCore {
                 base_revision,
                 target_revision,
             } => {
-                let p_hash = CommandLedger::hash_params(&(&doc_id, base_revision, target_revision));
+                let p_hash = CommandLedger::hash_params(
+                    "DocRestore",
+                    &(&doc_id, base_revision, target_revision),
+                );
                 if let Some(cached) = self
                     .ledger
                     .lookup(command_id, &p_hash)
@@ -1052,12 +1061,10 @@ impl EngramCore {
                 name,
                 visibility,
             } => {
-                let p_hash = CommandLedger::hash_params(&(
-                    &workspace_id,
-                    &parent_folder_id,
-                    &name,
-                    &visibility,
-                ));
+                let p_hash = CommandLedger::hash_params(
+                    "FolderCreate",
+                    &(&workspace_id, &parent_folder_id, &name, &visibility),
+                );
                 if let Some(cached) = self
                     .ledger
                     .lookup(command_id, &p_hash)
@@ -1096,7 +1103,8 @@ impl EngramCore {
                 base_revision,
                 name,
             } => {
-                let p_hash = CommandLedger::hash_params(&(&folder_id, base_revision, &name));
+                let p_hash =
+                    CommandLedger::hash_params("FolderRename", &(&folder_id, base_revision, &name));
                 if let Some(cached) = self
                     .ledger
                     .lookup(command_id, &p_hash)
@@ -1128,7 +1136,8 @@ impl EngramCore {
                 folder_id,
                 base_revision,
             } => {
-                let p_hash = CommandLedger::hash_params(&(&folder_id, base_revision));
+                let p_hash =
+                    CommandLedger::hash_params("FolderDelete", &(&folder_id, base_revision));
                 if let Some(cached) = self
                     .ledger
                     .lookup(command_id, &p_hash)
@@ -1181,8 +1190,10 @@ impl EngramCore {
                 anchor,
                 body,
             } => {
-                let p_hash =
-                    CommandLedger::hash_params(&(&doc_id, &parent_comment_id, &anchor, &body));
+                let p_hash = CommandLedger::hash_params(
+                    "DocCommentAdd",
+                    &(&doc_id, &parent_comment_id, &anchor, &body),
+                );
                 if let Some(cached) = self
                     .ledger
                     .lookup(command_id, &p_hash)
@@ -1228,7 +1239,10 @@ impl EngramCore {
                 comment_id,
                 resolved,
             } => {
-                let p_hash = CommandLedger::hash_params(&(&doc_id, &comment_id, resolved));
+                let p_hash = CommandLedger::hash_params(
+                    "DocCommentResolve",
+                    &(&doc_id, &comment_id, resolved),
+                );
                 if let Some(cached) = self
                     .ledger
                     .lookup(command_id, &p_hash)
@@ -1280,23 +1294,26 @@ impl EngramCore {
                 derived_from,
                 classification,
             } => {
-                let p_hash = CommandLedger::hash_params(&(
-                    &kind,
-                    &mind,
-                    &content,
-                    &source_type,
-                    &source_trust,
-                    &valid_to,
-                    &payload,
-                    &vault_id,
-                    &channel_id,
-                    &subject_ids,
-                    &cues,
-                    &outcome_signals,
-                    &triggers,
-                    &derived_from,
-                    &classification,
-                ));
+                let p_hash = CommandLedger::hash_params(
+                    "Remember",
+                    &(
+                        &kind,
+                        &mind,
+                        &content,
+                        &source_type,
+                        &source_trust,
+                        &valid_to,
+                        &payload,
+                        &vault_id,
+                        &channel_id,
+                        &subject_ids,
+                        &cues,
+                        &outcome_signals,
+                        &triggers,
+                        &derived_from,
+                        &classification,
+                    ),
+                );
                 if let Some(cached) = self
                     .ledger
                     .lookup(command_id, &p_hash)
@@ -1550,7 +1567,8 @@ impl EngramCore {
                 base_revision,
                 content,
             } => {
-                let p_hash = CommandLedger::hash_params(&(&id, base_revision, &content));
+                let p_hash =
+                    CommandLedger::hash_params("PatchMemory", &(&id, base_revision, &content));
                 if let Some(cached) = self
                     .ledger
                     .lookup(command_id, &p_hash)
@@ -1591,7 +1609,10 @@ impl EngramCore {
                 new_content,
                 reason,
             } => {
-                let p_hash = CommandLedger::hash_params(&(&old_id, &new_content, &reason));
+                let p_hash = CommandLedger::hash_params(
+                    "SupersedeMemory",
+                    &(&old_id, &new_content, &reason),
+                );
                 if let Some(cached) = self
                     .ledger
                     .lookup(command_id, &p_hash)
@@ -1653,7 +1674,7 @@ impl EngramCore {
                 id,
                 pinned,
             } => {
-                let p_hash = CommandLedger::hash_params(&(&id, pinned));
+                let p_hash = CommandLedger::hash_params("SetMemoryPinned", &(&id, pinned));
                 if let Some(cached) = self
                     .ledger
                     .lookup(command_id, &p_hash)
@@ -1682,7 +1703,7 @@ impl EngramCore {
             }
 
             EngramRequest::ForgetMemory { command_id, id } => {
-                let p_hash = CommandLedger::hash_params(&id);
+                let p_hash = CommandLedger::hash_params("ForgetMemory", &id);
                 if let Some(cached) = self
                     .ledger
                     .lookup(command_id, &p_hash)
@@ -1712,7 +1733,7 @@ impl EngramCore {
             }
 
             EngramRequest::RecordSpacedUse { command_id, ids } => {
-                let p_hash = CommandLedger::hash_params(&ids);
+                let p_hash = CommandLedger::hash_params("RecordSpacedUse", &ids);
                 if let Some(cached) = self
                     .ledger
                     .lookup(command_id, &p_hash)
@@ -1817,7 +1838,8 @@ impl EngramCore {
                 mind,
                 toml_markdown_bundle,
             } => {
-                let p_hash = CommandLedger::hash_params(&(&mind, &toml_markdown_bundle));
+                let p_hash =
+                    CommandLedger::hash_params("ImportMarkdown", &(&mind, &toml_markdown_bundle));
                 if let Some(cached) = self
                     .ledger
                     .lookup(command_id, &p_hash)
@@ -1831,6 +1853,17 @@ impl EngramCore {
                         "no writable vault available".to_owned(),
                     )
                 })?;
+                let writable_vaults: BTreeSet<VaultId> = self
+                    .config
+                    .vaults
+                    .values()
+                    .filter(|v| {
+                        matches!(v.kind, VaultKind::AgentMind | VaultKind::SharedMind)
+                            && !v.read_only
+                            && scope.has_vault_perms(v.id, &[VaultPerm::Write])
+                    })
+                    .map(|v| v.id)
+                    .collect();
                 let audience = if scope.channel_viewers.is_empty() {
                     RecordAudience::VaultDefault
                 } else {
@@ -1842,6 +1875,7 @@ impl EngramCore {
                     .mind_store
                     .import_bundle(
                         vid,
+                        &writable_vaults,
                         &mind,
                         &toml_markdown_bundle,
                         &scope.principal_id,
@@ -1849,7 +1883,13 @@ impl EngramCore {
                         DataClassification::Internal,
                     )
                     .map_err(|e| (e.code, e.message))?;
-                self.index_mgr.invalidate(vid);
+                let mut touched_vaults = BTreeSet::new();
+                for m in &imported {
+                    touched_vaults.insert(m.meta.vault_id);
+                }
+                for touched in touched_vaults {
+                    self.index_mgr.invalidate(touched);
+                }
                 let mut memories = Vec::with_capacity(imported.len());
                 for m in imported {
                     let wire = m.to_wire();
@@ -1870,7 +1910,7 @@ impl EngramCore {
             }),
 
             EngramRequest::RunDream { command_id, mind } => {
-                let p_hash = CommandLedger::hash_params(&mind);
+                let p_hash = CommandLedger::hash_params("RunDream", &mind);
                 if let Some(cached) = self
                     .ledger
                     .lookup(command_id, &p_hash)
@@ -1898,7 +1938,7 @@ impl EngramCore {
                 mind,
                 goals,
             } => {
-                let p_hash = CommandLedger::hash_params(&(&mind, &goals));
+                let p_hash = CommandLedger::hash_params("SetWorkingSelf", &(&mind, &goals));
                 if let Some(cached) = self
                     .ledger
                     .lookup(command_id, &p_hash)
@@ -1932,7 +1972,8 @@ impl EngramCore {
                 mind,
                 calendar_day,
             } => {
-                let p_hash = CommandLedger::hash_params(&(&mind, &calendar_day));
+                let p_hash =
+                    CommandLedger::hash_params("AdvanceActiveClock", &(&mind, &calendar_day));
                 if let Some(cached) = self
                     .ledger
                     .lookup(command_id, &p_hash)

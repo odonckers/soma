@@ -129,10 +129,21 @@ impl CommandLedger {
             .map_err(|e| StoreError::new(ErrorCode::Internal, format!("parse ledger: {e}")))
     }
 
-    /// Computes a deterministic SHA-256 fingerprint of a command's parameters.
-    pub fn hash_params<T: Serialize>(params: &T) -> String {
-        let bytes = serde_json::to_vec(params).unwrap_or_default();
+    /// Computes a deterministic SHA-256 fingerprint of an RPC operation tag and its parameters.
+    pub fn hash_params<T: Serialize>(op: &str, params: &T) -> String {
+        let bytes = serde_json::to_vec(&(op, params)).unwrap_or_default();
         sha256_hex(&bytes)
+    }
+
+    /// Returns all `MemoryId`s referenced by committed `EngramResponse::Memory` ledger entries.
+    pub fn referenced_memory_ids(&self) -> std::collections::BTreeSet<synapse::ids::MemoryId> {
+        self.entries
+            .values()
+            .filter_map(|e| match &e.response {
+                EngramResponse::Memory { memory } => Some(memory.id),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Looks up a previously committed `CommandId`.
