@@ -51,6 +51,8 @@ pub struct InviteReceiptRecord {
     pub receipt_grant_revision: u64,
     pub committed_at: Timestamp,
     pub request_digest_sha256: String,
+    #[serde(default)]
+    pub pending_engram_ack: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -185,6 +187,17 @@ impl InviteStore {
         rec.enrollment_id = Some(receipt.enrollment_id);
         self.data.receipts.insert(receipt.dedup_id, receipt);
         self.persist()?;
+        Ok(())
+    }
+
+    /// Marks a committed receipt's Engram invalidation acknowledged and persists atomically.
+    pub fn mark_engram_acked(&mut self, dedup_id: Uuid) -> std::io::Result<()> {
+        if let Some(receipt) = self.data.receipts.get_mut(&dedup_id)
+            && receipt.pending_engram_ack
+        {
+            receipt.pending_engram_ack = false;
+            self.persist()?;
+        }
         Ok(())
     }
 

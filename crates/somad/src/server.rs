@@ -825,12 +825,12 @@ impl SomadNode {
                                 next_sub_id += 1;
                                 let target = req.target.clone();
                                 let initial_credits = req.initial_credits;
-                                match self.handle_subscribe(
+                                match Box::pin(self.handle_subscribe(
                                     &mut stream,
                                     &ctx,
                                     sub_id,
                                     req,
-                                ).await {
+                                )).await {
                                     Ok(cursor) => {
                                         subs.insert(
                                             sub_id,
@@ -1025,12 +1025,12 @@ impl SomadNode {
                         }
                         closed_turns.insert(turn_id);
                     }
-                    let policy = self.policy.read().await.clone();
+                    let mut policy = self.policy.read().await.clone();
                     let actor = Self::caller_auth_principal(&policy, &ctx);
                     let mut out_frames = Vec::new();
                     let mut revoked_subs = Vec::new();
                     {
-                        let store = self.store.read().await;
+                        let mut store = self.store.read().await;
                         for (&sub_id, sub) in &mut subs {
                             if !evt.target_hint.matches(&sub.target) {
                                 continue;
@@ -1059,6 +1059,67 @@ impl SomadNode {
                                             &policy, &ctx, &actor, &store, project,
                                         ),
                                     }
+                                }
+                                synapse::somad::SomadEvent::TeamMoved { .. }
+                                    if matches!(
+                                        sub.target,
+                                        SomadSubscriptionTarget::Catalog { .. }
+                                    ) =>
+                                {
+                                    if let SomadSubscriptionTarget::Catalog {
+                                        profile_id,
+                                        workspaces_by_host,
+                                    } = &sub.target
+                                    {
+                                        let pid = *profile_id;
+                                        let wbh = workspaces_by_host.clone();
+                                        drop(store);
+                                        drop(policy);
+                                        if let Ok((
+                                            SomadResponse::Catalog {
+                                                catalog_revision,
+                                                hosts,
+                                                workspaces,
+                                                spaces,
+                                                squads,
+                                                bots,
+                                                vaults,
+                                                ..
+                                            },
+                                            _,
+                                        )) = self
+                                            .handle_request(
+                                                &ctx,
+                                                RequestId(0),
+                                                SomadRequest::GetCatalog {
+                                                    profile_id: pid,
+                                                    workspaces_by_host: wbh,
+                                                    include_offline: true,
+                                                },
+                                            )
+                                            .await
+                                        {
+                                            out_frames.push(SomadServerFrame::Snapshot(
+                                                SnapshotEnvelope {
+                                                    subscription_id: sub_id,
+                                                    at_sequence: Some(evt.sequence),
+                                                    body: SomadSnapshot::Catalog {
+                                                        catalog_revision,
+                                                        hosts,
+                                                        workspaces,
+                                                        spaces,
+                                                        squads,
+                                                        bots,
+                                                        vaults,
+                                                    },
+                                                },
+                                            ));
+                                        }
+                                        policy = self.policy.read().await.clone();
+                                        store = self.store.read().await;
+                                        continue;
+                                    }
+                                    continue;
                                 }
                                 other => other.clone(),
                             };
@@ -2682,7 +2743,7 @@ impl SomadNode {
             }
 
             SomadRequest::CreateInvite {
-                command_id: _,
+                command_id,
                 alias_hint,
                 endpoint,
                 preapproved_circles,
@@ -2700,6 +2761,21 @@ impl SomadNode {
                         ErrorCode::Forbidden,
                         "invite management requires local unix owner operator",
                     ));
+                }
+                let digest = crate::fs_util::sha256_hex(
+                    format!(
+                        "create_invite:{alias_hint:?}:{endpoint}:{preapproved_circles:?}:{preapproved_grants:?}:{default_space_hint:?}:{expires_at:?}:{bound_invitee:?}"
+                    )
+                    .as_bytes(),
+                );
+                if let Some(cached) = self
+                    .store
+                    .read()
+                    .await
+                    .check_command(ctx.principal_uuid, command_id, &digest)
+                    .map_err(|c| map_err(c, "command_id conflict on CreateInvite"))?
+                {
+                    return Ok((cached, Vec::new()));
                 }
                 let (rec, spt_secret) = {
                     let mut invites = self.invites.lock().await;
@@ -2725,15 +2801,26 @@ impl SomadNode {
                     "secret": spt_secret,
                 });
                 let invite_token = crate::fs_util::hex_encode(token_payload.to_string().as_bytes());
-                Ok((
-                    SomadResponse::InviteCreated {
-                        invite_id: rec.invite_id,
-                        invite_token,
-                        expires_at,
-                        policy_generation: policy.policy_generation,
-                    },
-                    Vec::new(),
-                ))
+                let resp = SomadResponse::InviteCreated {
+                    invite_id: rec.invite_id,
+                    invite_token,
+                    expires_at: expires_at.clone(),
+                    policy_generation: policy.policy_generation,
+                };
+                // Redact plaintext spt_ secret before recording in WAL command ledger.
+                let redacted = SomadResponse::InviteCreated {
+                    invite_id: rec.invite_id,
+                    invite_token: String::new(),
+                    expires_at,
+                    policy_generation: policy.policy_generation,
+                };
+                let _ = self.store.write().await.record_command(
+                    ctx.principal_uuid,
+                    command_id,
+                    digest,
+                    redacted,
+                );
+                Ok((resp, Vec::new()))
             }
 
             SomadRequest::RevokeInvite {
@@ -2873,7 +2960,35 @@ impl SomadNode {
                                             vec![rec.preapproved_grants.clone()],
                                         )
                                     };
-                                drop(invites);
+                                if receipt.pending_engram_ack {
+                                    drop(invites);
+                                    let _reload_guard = self.policy_reload_lock.lock().await;
+                                    let cur_gen = self.policy.read().await.policy_generation;
+                                    let acked = self
+                                        .engram
+                                        .invalidate_policy_generation(
+                                            HostId::from_uuid(policy.host_id),
+                                            cur_gen,
+                                        )
+                                        .await;
+                                    if !self.engram.is_disabled() && !acked {
+                                        return Err(map_err(
+                                            ErrorCode::EngramUnavailable,
+                                            "engram failed to acknowledge policy generation bump",
+                                        ));
+                                    }
+                                    let _ = self
+                                        .invites
+                                        .lock()
+                                        .await
+                                        .mark_engram_acked(receipt.dedup_id);
+                                    let _ = self.resync_tx.send((
+                                        receipt.enrollment_id,
+                                        ResyncReason::VisibilityRevoked,
+                                    ));
+                                } else {
+                                    drop(invites);
+                                }
                                 return Ok((
                                     SomadResponse::InviteAccepted {
                                         peer_host_id: HostId::from_uuid(host_id),
@@ -2932,6 +3047,7 @@ impl SomadNode {
                                 request_digest_sha256: crate::fs_util::sha256_hex(
                                     format!("{invite_id}:{host_id}").as_bytes(),
                                 ),
+                                pending_engram_ack: !self.engram.is_disabled(),
                             };
                             match invites.commit_redemption(invite_id, receipt) {
                                 Ok(()) => Some((enrollment_id, committed_at, rec)),
@@ -2989,6 +3105,13 @@ impl SomadNode {
                                 "engram failed to acknowledge policy generation bump",
                             ));
                         }
+                        if !self.engram.is_disabled() {
+                            let dedup_id = crate::invites::InviteStore::dedup_id(
+                                HostId::from_uuid(policy.host_id),
+                                command_id,
+                            );
+                            let _ = self.invites.lock().await.mark_engram_acked(dedup_id);
+                        }
                         let _ = self
                             .resync_tx
                             .send((enrollment_id, ResyncReason::VisibilityRevoked));
@@ -3033,6 +3156,28 @@ impl SomadNode {
                     let rec = invites.get(receipt.invite_id).cloned();
                     (receipt, rec)
                 };
+                if receipt.pending_engram_ack {
+                    let _reload_guard = self.policy_reload_lock.lock().await;
+                    let cur_gen = self.policy.read().await.policy_generation;
+                    let acked = self
+                        .engram
+                        .invalidate_policy_generation(HostId::from_uuid(policy.host_id), cur_gen)
+                        .await;
+                    if !self.engram.is_disabled() && !acked {
+                        return Err(map_err(
+                            ErrorCode::EngramUnavailable,
+                            "engram failed to acknowledge policy generation bump",
+                        ));
+                    }
+                    let _ = self
+                        .invites
+                        .lock()
+                        .await
+                        .mark_engram_acked(receipt.dedup_id);
+                    let _ = self
+                        .resync_tx
+                        .send((receipt.enrollment_id, ResyncReason::VisibilityRevoked));
+                }
                 let live = self.peers.get_by_enrollment(receipt.enrollment_id).await;
                 let (status, current_grant_revision, current_authorized_grants, daemon_name) =
                     if let Some(p) = live {
@@ -3286,6 +3431,20 @@ impl SomadNode {
                             policy_generation: policy.policy_generation,
                         });
                     }
+                    for bot in &mut bots {
+                        bot.squad_ids = squads
+                            .iter()
+                            .filter(|sq| {
+                                sq.visible_member_bot_ids
+                                    .iter()
+                                    .any(|m| m.resource_id == bot.bot_id.as_uuid())
+                            })
+                            .map(|sq| synapse::somad::HostQualifiedId {
+                                host_id: sq.host_id,
+                                resource_id: sq.squad_id.as_uuid(),
+                            })
+                            .collect();
+                    }
 
                     let spaces = vec![synapse::somad::CatalogSpaceEntry {
                         profile_id: profile_id
@@ -3452,7 +3611,7 @@ impl SomadNode {
             }
 
             SomadRequest::MoveSquadMember {
-                command_id: _,
+                command_id,
                 bot_id,
                 from_squad_id,
                 to_squad_id,
@@ -3466,6 +3625,18 @@ impl SomadNode {
                         ErrorCode::Forbidden,
                         "moving squad members requires local unix owner operator",
                     ));
+                }
+                let digest = crate::fs_util::sha256_hex(
+                    format!("move_squad:{bot_id}:{from_squad_id:?}:{to_squad_id:?}").as_bytes(),
+                );
+                if let Some(cached) = self
+                    .store
+                    .read()
+                    .await
+                    .check_command(ctx.principal_uuid, command_id, &digest)
+                    .map_err(|c| map_err(c, "command_id conflict on MoveSquadMember"))?
+                {
+                    return Ok((cached, Vec::new()));
                 }
                 let host_id = HostId::from_uuid(policy.host_id);
                 let caller = AuthPrincipal::local_human(policy.host_id, ctx.principal_uuid);
@@ -3526,20 +3697,29 @@ impl SomadNode {
                         policy_generation: policy.policy_generation,
                     });
                 }
-                let _ = self.events_tx.send(BroadcastEvent {
-                    sequence: last_seq,
-                    target_hint: crate::store::EventTargetHint::Catalog,
-                    event: synapse::somad::SomadEvent::TeamMoved {
-                        host_id,
-                        policy_generation: policy.policy_generation,
-                        bot: None,
-                        updated_squads,
-                        removed_squad_ids,
-                    },
-                    peer_tainted: false,
-                    inbox_principal: None,
-                });
-                Ok((SomadResponse::Squads { squads: all_squads }, Vec::new()))
+                let resp = SomadResponse::Squads { squads: all_squads };
+                let _ = self.store.write().await.record_command(
+                    ctx.principal_uuid,
+                    command_id,
+                    digest,
+                    resp.clone(),
+                );
+                if from_squad_id != to_squad_id {
+                    let _ = self.events_tx.send(BroadcastEvent {
+                        sequence: last_seq,
+                        target_hint: crate::store::EventTargetHint::Catalog,
+                        event: synapse::somad::SomadEvent::TeamMoved {
+                            host_id,
+                            policy_generation: policy.policy_generation,
+                            bot: None,
+                            updated_squads,
+                            removed_squad_ids,
+                        },
+                        peer_tainted: false,
+                        inbox_principal: None,
+                    });
+                }
+                Ok((resp, Vec::new()))
             }
         }
     }

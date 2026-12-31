@@ -663,3 +663,97 @@ fn default_workspace_id_matches_managed_engram_ws_default() {
     );
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn create_invite_deduplicates_command_id_and_rejects_mismatch() {
+    let tmp = std::env::temp_dir().join(format!("soma-create-dedup-{}", Uuid::now_v7()));
+    fs::create_dir_all(&tmp).unwrap();
+    let node = test_node(&tmp);
+    let ctx = owner_ctx(&node);
+    let cmd = CommandId::new_v4();
+    let grants_chat = AuthorizedGrantSummary {
+        target_bots: vec!["hearth".to_owned()],
+        allowed_actions: ["message"].into_iter().map(str::to_owned).collect(),
+        max_tier: EffectiveBotTierWire::Chat,
+        max_hops: 1,
+        vault_ceiling: BTreeMap::new(),
+        expires_at: None,
+    };
+    let (r1, _) = node
+        .handle_request(
+            &ctx,
+            RequestId(1),
+            SomadRequest::CreateInvite {
+                command_id: cmd,
+                alias_hint: None,
+                endpoint: "100.64.0.40:7444".to_owned(),
+                preapproved_circles: vec![],
+                preapproved_grants: grants_chat.clone(),
+                default_space_hint: None,
+                expires_at: None,
+                bound_invitee: None,
+            },
+        )
+        .await
+        .expect("first CreateInvite");
+    let id1 = match r1 {
+        SomadResponse::InviteCreated { invite_id, .. } => invite_id,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let (r2, _) = node
+        .handle_request(
+            &ctx,
+            RequestId(2),
+            SomadRequest::CreateInvite {
+                command_id: cmd,
+                alias_hint: None,
+                endpoint: "100.64.0.40:7444".to_owned(),
+                preapproved_circles: vec![],
+                preapproved_grants: grants_chat.clone(),
+                default_space_hint: None,
+                expires_at: None,
+                bound_invitee: None,
+            },
+        )
+        .await
+        .expect("idempotent CreateInvite retry");
+    let id2 = match r2 {
+        SomadResponse::InviteCreated {
+            invite_id,
+            invite_token,
+            ..
+        } => {
+            assert!(
+                invite_token.is_empty(),
+                "cached WAL response must redact plaintext spt_ token"
+            );
+            invite_id
+        }
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert_eq!(id1, id2);
+
+    let grants_obs = AuthorizedGrantSummary {
+        max_tier: EffectiveBotTierWire::Observe,
+        ..grants_chat
+    };
+    let err = node
+        .handle_request(
+            &ctx,
+            RequestId(3),
+            SomadRequest::CreateInvite {
+                command_id: cmd,
+                alias_hint: None,
+                endpoint: "100.64.0.40:7444".to_owned(),
+                preapproved_circles: vec![],
+                preapproved_grants: grants_obs,
+                default_space_hint: None,
+                expires_at: None,
+                bound_invitee: None,
+            },
+        )
+        .await
+        .expect_err("changed params with same CommandId must fail");
+    assert_eq!(err.code, ErrorCode::CommandIdTaken);
+    let _ = fs::remove_dir_all(&tmp);
+}

@@ -500,6 +500,9 @@ impl EventStore {
         {
             return Err(ErrorCode::NotFound);
         }
+        if from_squad_id == to_squad_id {
+            return Ok((Vec::new(), Vec::new(), Sequence(self.state.high_water)));
+        }
         let mut updated_records = Vec::new();
         let mut wal_records = Vec::new();
         let mut removed_squad_ids = Vec::new();

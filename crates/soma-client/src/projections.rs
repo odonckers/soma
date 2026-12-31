@@ -409,7 +409,7 @@ impl CatalogProjection {
         self.quarantined = false;
     }
 
-    pub fn apply_event(&mut self, event: &SomadEvent) {
+    pub fn apply_event(&mut self, sequence: Sequence, event: &SomadEvent) {
         match event {
             SomadEvent::CatalogUpdated {
                 host_id,
@@ -419,6 +419,7 @@ impl CatalogProjection {
                 squad,
                 vault,
             } => {
+                self.catalog_revision = self.catalog_revision.max(sequence.0);
                 if let Some(h) = host {
                     self.hosts.insert(*host_id, (**h).clone());
                 } else if let Some(entry) = self.hosts.get_mut(host_id) {
@@ -433,6 +434,7 @@ impl CatalogProjection {
                 if let Some(v) = vault {
                     self.vaults.insert((v.host_id, v.vault_id), (**v).clone());
                 }
+                self.recompute_space_counts();
             }
             SomadEvent::CatalogEntryRemoved {
                 host_id,
@@ -461,14 +463,12 @@ impl CatalogProjection {
                 updated_squads,
                 removed_squad_ids,
             } => {
+                self.catalog_revision = self.catalog_revision.max(sequence.0);
                 if let Some(entry) = self.hosts.get_mut(host_id) {
                     entry.policy_generation = entry.policy_generation.max(*policy_generation);
                 }
                 if let Some(b) = bot {
                     self.bots.insert((b.host_id, b.bot_id), b.clone());
-                }
-                for s in updated_squads {
-                    self.squads.insert((s.host_id, s.squad_id), s.clone());
                 }
                 for qid in removed_squad_ids {
                     self.squads.remove(&(
@@ -476,8 +476,23 @@ impl CatalogProjection {
                         synapse::ids::SquadId::from_uuid(qid.resource_id),
                     ));
                 }
+                for s in updated_squads {
+                    self.squads.insert((s.host_id, s.squad_id), s.clone());
+                }
+                self.recompute_space_counts();
             }
             _ => {}
+        }
+    }
+
+    fn recompute_space_counts(&mut self) {
+        let bots = u32::try_from(self.bots.len()).unwrap_or(u32::MAX);
+        let squads = u32::try_from(self.squads.len()).unwrap_or(u32::MAX);
+        let vaults = u32::try_from(self.vaults.len()).unwrap_or(u32::MAX);
+        for space in &mut self.spaces {
+            space.visible_counts.bots = bots;
+            space.visible_counts.squads = squads;
+            space.visible_counts.vaults = vaults;
         }
     }
 
@@ -616,7 +631,7 @@ impl ProjectionState {
             }
             Self::Inbox(proj) => proj.apply_event(event),
             Self::Approvals(proj) => proj.apply_event(event),
-            Self::Catalog(proj) => proj.apply_event(event),
+            Self::Catalog(proj) => proj.apply_event(sequence, event),
             Self::Thread(proj) => proj.apply_event(sequence, event),
             Self::Automation(proj) => proj.apply_event(event),
             Self::PeerHandoffs(proj) => proj.apply_event(event),
