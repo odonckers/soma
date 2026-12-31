@@ -266,6 +266,61 @@
         "expired"
       ]
     },
+    "AuthorizedGrantSummary": {
+      "description": "Explicit bilateral grant summary carried on invites and `InviteAccepted` responses.",
+      "type": "object",
+      "properties": {
+        "allowed_actions": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "expires_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_hops": {
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0
+        },
+        "max_tier": {
+          "$ref": "#/$defs/EffectiveBotTierWire"
+        },
+        "target_bots": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "vault_ceiling": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/VaultPerm"
+            },
+            "uniqueItems": true
+          },
+          "default": {}
+        }
+      },
+      "required": [
+        "max_tier",
+        "max_hops"
+      ]
+    },
     "AutopilotId": {
       "description": "Identifies a scheduled or event-driven autopilot.",
       "type": "string",
@@ -404,6 +459,15 @@
       "type": "string",
       "format": "uuid"
     },
+    "BotWorkload": {
+      "description": "Bot workload hint in the authorized `Catalog`.",
+      "type": "string",
+      "enum": [
+        "working",
+        "queued",
+        "idle"
+      ]
+    },
     "Capability": {
       "anyOf": [
         {
@@ -436,12 +500,283 @@
             "engram_dream",
             "engram_working_self",
             "engram_active_clock",
-            "engram_cursor_replay"
+            "engram_cursor_replay",
+            "invite_onboarding",
+            "federated_catalog",
+            "vault_ownership_query",
+            "policy_epoch_fence"
           ]
         },
         {
           "type": "string"
         }
+      ]
+    },
+    "CatalogAvailability": {
+      "description": "Availability status for a host or bot in the authorized `Catalog`.",
+      "type": "string",
+      "enum": [
+        "online",
+        "recently_lost",
+        "offline",
+        "unknown"
+      ]
+    },
+    "CatalogBotEntry": {
+      "description": "Pre-filtered bot row in `Catalog`.",
+      "type": "object",
+      "properties": {
+        "address": {
+          "$ref": "#/$defs/QualifiedAddress"
+        },
+        "ask_before": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "availability": {
+          "$ref": "#/$defs/CatalogAvailability"
+        },
+        "bot_id": {
+          "$ref": "#/$defs/BotId"
+        },
+        "capabilities": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Capability"
+          },
+          "uniqueItems": true
+        },
+        "display_name": {
+          "type": "string"
+        },
+        "effective_actions": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "effective_tier": {
+          "$ref": "#/$defs/EffectiveBotTierWire"
+        },
+        "host_id": {
+          "$ref": "#/$defs/HostId"
+        },
+        "policy_generation": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "space_placements": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/SpacePlacementHint"
+          }
+        },
+        "squad_ids": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/HostQualifiedId"
+          }
+        },
+        "visibility": {
+          "$ref": "#/$defs/ContactVisibility"
+        },
+        "workload": {
+          "$ref": "#/$defs/BotWorkload"
+        }
+      },
+      "required": [
+        "host_id",
+        "bot_id",
+        "address",
+        "display_name",
+        "visibility",
+        "availability",
+        "workload",
+        "effective_tier",
+        "policy_generation"
+      ]
+    },
+    "CatalogCounts": {
+      "description": "Post-filter visible item counts for a Space.",
+      "type": "object",
+      "properties": {
+        "bots": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "squads": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "vaults": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "bots",
+        "squads",
+        "vaults"
+      ]
+    },
+    "CatalogHostEntry": {
+      "description": "Authoritative per-host row in `Catalog` (present even with zero visible resources).",
+      "type": "object",
+      "properties": {
+        "availability": {
+          "$ref": "#/$defs/CatalogAvailability"
+        },
+        "daemon_name": {
+          "$ref": "#/$defs/DaemonName"
+        },
+        "engram_status": {
+          "$ref": "#/$defs/EngramHealthStatus"
+        },
+        "host_id": {
+          "$ref": "#/$defs/HostId"
+        },
+        "policy_generation": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "host_id",
+        "daemon_name",
+        "availability",
+        "engram_status",
+        "policy_generation"
+      ]
+    },
+    "CatalogSpaceEntry": {
+      "description": "Pre-filtered Space summary row in `Catalog`.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "profile_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "source_host_ids": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/HostId"
+          }
+        },
+        "space_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "visible_counts": {
+          "$ref": "#/$defs/CatalogCounts"
+        }
+      },
+      "required": [
+        "profile_id",
+        "space_id",
+        "name",
+        "visible_counts"
+      ]
+    },
+    "CatalogSquadEntry": {
+      "description": "Pre-filtered squad/team row in `Catalog`.",
+      "type": "object",
+      "properties": {
+        "host_id": {
+          "$ref": "#/$defs/HostId"
+        },
+        "mode": {
+          "$ref": "#/$defs/SquadMode"
+        },
+        "name": {
+          "type": "string"
+        },
+        "policy_generation": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "space_placements": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/SpacePlacementHint"
+          }
+        },
+        "squad_id": {
+          "$ref": "#/$defs/SquadId"
+        },
+        "visible_lead_bot_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HostQualifiedId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "visible_member_bot_ids": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/HostQualifiedId"
+          }
+        }
+      },
+      "required": [
+        "host_id",
+        "squad_id",
+        "name",
+        "mode",
+        "policy_generation"
+      ]
+    },
+    "CatalogWorkspaceEntry": {
+      "description": "Host-owned workspace summary visible to the caller in `Catalog`.",
+      "type": "object",
+      "properties": {
+        "display_name": {
+          "type": "string"
+        },
+        "host_id": {
+          "$ref": "#/$defs/HostId"
+        },
+        "revision": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "slug": {
+          "type": "string"
+        },
+        "workspace_id": {
+          "$ref": "#/$defs/WorkspaceId"
+        }
+      },
+      "required": [
+        "host_id",
+        "workspace_id",
+        "slug",
+        "display_name",
+        "revision"
       ]
     },
     "CertFingerprint": {
@@ -488,6 +823,16 @@
     "DaemonName": {
       "description": "Validated daemon name (`1..=64` chars, `[a-z0-9-]`).",
       "type": "string"
+    },
+    "DataClassification": {
+      "description": "Ordered data classification tiers (`Public < Internal < Confidential < Restricted`).",
+      "type": "string",
+      "enum": [
+        "public",
+        "internal",
+        "confidential",
+        "restricted"
+      ]
     },
     "DocId": {
       "description": "Identifies a Markdown document in `engramd`.",
@@ -549,6 +894,25 @@
             "visibility"
           ]
         }
+      ]
+    },
+    "EffectiveBotTierWire": {
+      "description": "Wire representation of caller's effective access tier on a bot.",
+      "type": "string",
+      "enum": [
+        "observe",
+        "chat",
+        "act",
+        "approve"
+      ]
+    },
+    "EngramHealthStatus": {
+      "description": "Independent per-host Engram service health in `CatalogHostEntry`.",
+      "type": "string",
+      "enum": [
+        "online",
+        "unavailable",
+        "disabled"
       ]
     },
     "ErrorCode": {
@@ -695,6 +1059,32 @@
         "doc_id": {
           "$ref": "#/$defs/DocId"
         },
+        "effective_perms": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/VaultPerm"
+          },
+          "uniqueItems": true
+        },
+        "host_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HostId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "read_only": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "revision": {
           "type": "integer",
           "format": "uint64",
@@ -708,6 +1098,16 @@
         },
         "updated_at": {
           "$ref": "#/$defs/Timestamp"
+        },
+        "vault_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VaultId"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -794,6 +1194,23 @@
       "type": "string",
       "format": "uuid"
     },
+    "HostQualifiedId": {
+      "description": "Host-qualified resource identifier preventing cross-host slug/UUID collisions.",
+      "type": "object",
+      "properties": {
+        "host_id": {
+          "$ref": "#/$defs/HostId"
+        },
+        "resource_id": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "required": [
+        "host_id",
+        "resource_id"
+      ]
+    },
     "InboxItem": {
       "description": "Issue-grouped inbox entry.",
       "type": "object",
@@ -838,6 +1255,21 @@
         "archived",
         "subscribed",
         "latest_sequence"
+      ]
+    },
+    "InviteEnrollmentStatus": {
+      "description": "Live status of a peer enrollment associated with an invite.",
+      "type": "string",
+      "enum": [
+        "active",
+        "revoked"
+      ]
+    },
+    "InviteReceiptStatus": {
+      "description": "Historical commit status for an invite redemption receipt.",
+      "type": "string",
+      "enum": [
+        "committed"
       ]
     },
     "IssueComment": {
@@ -2210,6 +2642,166 @@
             "issue_id",
             "sequence"
           ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "bot": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CatalogBotEntry"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "event": {
+              "type": "string",
+              "const": "catalog_updated"
+            },
+            "host": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CatalogHostEntry"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "host_id": {
+              "$ref": "#/$defs/HostId"
+            },
+            "policy_generation": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "squad": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CatalogSquadEntry"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "vault": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/VaultOwnershipDescriptor"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "event",
+            "host_id",
+            "policy_generation"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "bot_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BotId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "event": {
+              "type": "string",
+              "const": "catalog_entry_removed"
+            },
+            "host_id": {
+              "$ref": "#/$defs/HostId"
+            },
+            "policy_generation": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "squad_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SquadId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "vault_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/VaultId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "event",
+            "host_id",
+            "policy_generation"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "bot": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CatalogBotEntry"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "event": {
+              "type": "string",
+              "const": "team_moved"
+            },
+            "host_id": {
+              "$ref": "#/$defs/HostId"
+            },
+            "policy_generation": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "removed_squad_ids": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/HostQualifiedId"
+              }
+            },
+            "updated_squads": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/CatalogSquadEntry"
+              }
+            }
+          },
+          "required": [
+            "event",
+            "host_id",
+            "policy_generation"
+          ]
         }
       ]
     },
@@ -2652,6 +3244,14 @@
                 "$ref": "#/$defs/GatewayDocSummary"
               }
             },
+            "evaluated_epochs": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              }
+            },
             "result": {
               "type": "string",
               "const": "gateway_docs"
@@ -2665,6 +3265,14 @@
         {
           "type": "object",
           "properties": {
+            "evaluated_epochs": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              }
+            },
             "mount_ids": {
               "type": "array",
               "items": {
@@ -2679,6 +3287,254 @@
           "required": [
             "result",
             "mount_ids"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "expires_at": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Timestamp"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "invite_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "invite_token": {
+              "type": "string"
+            },
+            "policy_generation": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "result": {
+              "type": "string",
+              "const": "invite_created"
+            }
+          },
+          "required": [
+            "result",
+            "invite_id",
+            "invite_token",
+            "policy_generation"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "invite_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "policy_generation": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "result": {
+              "type": "string",
+              "const": "invite_revoked"
+            }
+          },
+          "required": [
+            "result",
+            "invite_id",
+            "policy_generation"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "committed_at": {
+              "$ref": "#/$defs/Timestamp"
+            },
+            "current_authorized_grants": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/AuthorizedGrantSummary"
+              }
+            },
+            "current_grant_revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "current_policy_generation": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "default_space_hint": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "uuid"
+            },
+            "enrollment_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "peer_daemon_name": {
+              "$ref": "#/$defs/DaemonName"
+            },
+            "peer_host_id": {
+              "$ref": "#/$defs/HostId"
+            },
+            "receipt_grant_revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "receipt_status": {
+              "$ref": "#/$defs/InviteReceiptStatus"
+            },
+            "result": {
+              "type": "string",
+              "const": "invite_accepted"
+            },
+            "status": {
+              "$ref": "#/$defs/InviteEnrollmentStatus"
+            }
+          },
+          "required": [
+            "result",
+            "peer_host_id",
+            "peer_daemon_name",
+            "enrollment_id",
+            "receipt_status",
+            "receipt_grant_revision",
+            "committed_at",
+            "current_grant_revision",
+            "current_policy_generation",
+            "status"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "bots": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/CatalogBotEntry"
+              }
+            },
+            "catalog_revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "evaluated_epochs": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              }
+            },
+            "hosts": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/CatalogHostEntry"
+              }
+            },
+            "result": {
+              "type": "string",
+              "const": "catalog"
+            },
+            "spaces": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/CatalogSpaceEntry"
+              }
+            },
+            "squads": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/CatalogSquadEntry"
+              }
+            },
+            "vaults": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/VaultOwnershipDescriptor"
+              }
+            },
+            "workspaces": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/CatalogWorkspaceEntry"
+              }
+            }
+          },
+          "required": [
+            "result",
+            "catalog_revision"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "bot": {
+              "$ref": "#/$defs/CatalogBotEntry"
+            },
+            "evaluated_epochs": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              }
+            },
+            "result": {
+              "type": "string",
+              "const": "catalog_entry"
+            }
+          },
+          "required": [
+            "result",
+            "bot"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "evaluated_epochs": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              }
+            },
+            "result": {
+              "type": "string",
+              "const": "vaults"
+            },
+            "vaults": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/VaultOwnershipDescriptor"
+              }
+            }
+          },
+          "required": [
+            "result"
           ]
         }
       ]
@@ -2926,7 +3782,97 @@
             "kind",
             "handoffs"
           ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "bots": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/CatalogBotEntry"
+              }
+            },
+            "catalog_revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "hosts": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/CatalogHostEntry"
+              }
+            },
+            "kind": {
+              "type": "string",
+              "const": "catalog"
+            },
+            "spaces": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/CatalogSpaceEntry"
+              }
+            },
+            "squads": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/CatalogSquadEntry"
+              }
+            },
+            "vaults": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/VaultOwnershipDescriptor"
+              }
+            },
+            "workspaces": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/CatalogWorkspaceEntry"
+              }
+            }
+          },
+          "required": [
+            "kind",
+            "catalog_revision"
+          ]
         }
+      ]
+    },
+    "SpacePlacementHint": {
+      "description": "Server-owned Space placement hint for a bot or squad.",
+      "type": "object",
+      "properties": {
+        "placement": {
+          "$ref": "#/$defs/SpacePlacementKind"
+        },
+        "profile_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "space_id": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "required": [
+        "profile_id",
+        "space_id",
+        "placement"
+      ]
+    },
+    "SpacePlacementKind": {
+      "description": "Placement kind for a bot or squad within a Space.",
+      "type": "string",
+      "enum": [
+        "team_folder",
+        "standalone"
       ]
     },
     "SquadId": {
@@ -3184,6 +4130,144 @@
       },
       "required": [
         "subscription_id"
+      ]
+    },
+    "VaultId": {
+      "description": "Identifies a configured Vault on `engramd`.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "VaultKind": {
+      "description": "Vault kind configured in `engram.toml`.",
+      "oneOf": [
+        {
+          "description": "Always-accessible mounted filesystem directory.",
+          "type": "string",
+          "const": "mounted_dir"
+        },
+        {
+          "description": "Workspace-scoped Markdown documents with folders and visibility isolation.",
+          "type": "string",
+          "const": "workspace_docs"
+        },
+        {
+          "description": "Single agent's private durable memory vault.",
+          "type": "string",
+          "const": "agent_mind"
+        },
+        {
+          "description": "Shared project/household/organization memory vault.",
+          "type": "string",
+          "const": "shared_mind"
+        }
+      ]
+    },
+    "VaultOwnershipDescriptor": {
+      "description": "Authorized Vault ownership descriptor returned in `Catalog` and `ListVaults`.",
+      "type": "object",
+      "properties": {
+        "display_name": {
+          "type": "string"
+        },
+        "effective_perms": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/VaultPerm"
+          },
+          "uniqueItems": true
+        },
+        "engram_server_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "host_id": {
+          "$ref": "#/$defs/HostId"
+        },
+        "indexed": {
+          "type": "boolean"
+        },
+        "max_classification": {
+          "$ref": "#/$defs/DataClassification"
+        },
+        "mount_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MountId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "policy_generation": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "read_only": {
+          "type": "boolean"
+        },
+        "slug": {
+          "type": "string"
+        },
+        "vault_id": {
+          "$ref": "#/$defs/VaultId"
+        },
+        "vault_kind": {
+          "$ref": "#/$defs/VaultKind"
+        },
+        "workspace_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkspaceId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "write_policy": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "host_id",
+        "engram_server_id",
+        "vault_id",
+        "slug",
+        "display_name",
+        "vault_kind",
+        "read_only",
+        "indexed",
+        "max_classification",
+        "write_policy",
+        "policy_generation"
+      ]
+    },
+    "VaultPerm": {
+      "description": "Permission granted against a Vault.",
+      "oneOf": [
+        {
+          "description": "Read, list, search, get, and export records.",
+          "type": "string",
+          "const": "read"
+        },
+        {
+          "description": "Include records in early-turn priming (`prime => read`).",
+          "type": "string",
+          "const": "prime"
+        },
+        {
+          "description": "Create, edit, update, remember, patch, supersede, forget, or import records.",
+          "type": "string",
+          "const": "write"
+        },
+        {
+          "description": "Administrative vault operations.",
+          "type": "string",
+          "const": "admin"
+        }
       ]
     },
     "VisibilityGrantSummary": {

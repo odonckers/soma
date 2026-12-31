@@ -301,6 +301,8 @@ pub enum PrivilegedOperatorAction {
     PeerReviewOrRevoke,
     /// Read or mutate per-bot harness and provider override configuration.
     BotHarnessConfig,
+    /// Create or revoke single-use onboarding invites (local operator only).
+    InviteManage,
 }
 
 /// Checks whether a connection may perform a privileged operator action.

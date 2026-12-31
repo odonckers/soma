@@ -1,10 +1,13 @@
 //! Event-sourced cursor replay, subscription ordering, dense run-log gaps, and delta credits.
 
+use std::collections::BTreeMap;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::handshake::{ServerHello, ServiceKind};
-use crate::ids::{CertFingerprint, HostId, LogId, Sequence};
+use crate::ids::{CertFingerprint, HostId, LogId, Sequence, WorkspaceId};
 use crate::visibility::ConnectionRole;
 
 /// Reason a server forces a client subscription to resynchronize from a fresh snapshot.
@@ -39,6 +42,12 @@ pub struct CursorBinding {
     pub principal: String,
     /// Last durably applied sequence number.
     pub sequence: Sequence,
+    /// Active Profile ID bound to `Catalog` streams (prevents cross-Profile cursor collisions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<Uuid>,
+    /// Active workspace selection per host bound to `Catalog` streams.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub workspaces_by_host: BTreeMap<HostId, WorkspaceId>,
 }
 
 /// Client decision when comparing a saved [`CursorBinding`] against a new [`ServerHello`].
@@ -72,6 +81,20 @@ pub fn validate_client_resume(
         Some(hw) if hw >= cursor.sequence => ClientResumeDecision::Resume,
         _ => ClientResumeDecision::SnapshotOnly,
     }
+}
+
+/// Evaluates whether a client may resume a `Catalog` stream binding `(profile_id, workspaces_by_host)`.
+pub fn validate_catalog_client_resume(
+    cursor: &CursorBinding,
+    hello: &ServerHello,
+    peer_tls_fingerprint: Option<&CertFingerprint>,
+    profile_id: Option<Uuid>,
+    workspaces_by_host: &BTreeMap<HostId, WorkspaceId>,
+) -> ClientResumeDecision {
+    if cursor.profile_id != profile_id || &cursor.workspaces_by_host != workspaces_by_host {
+        return ClientResumeDecision::DiscardAllAndSnapshot;
+    }
+    validate_client_resume(cursor, hello, peer_tls_fingerprint)
 }
 
 /// Server-side plan for handling a client's `after` cursor on subscribe.

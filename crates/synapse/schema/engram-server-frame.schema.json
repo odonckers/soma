@@ -196,7 +196,11 @@
             "engram_dream",
             "engram_working_self",
             "engram_active_clock",
-            "engram_cursor_replay"
+            "engram_cursor_replay",
+            "invite_onboarding",
+            "federated_catalog",
+            "vault_ownership_query",
+            "policy_epoch_fence"
           ]
         },
         {
@@ -228,6 +232,16 @@
     "DaemonName": {
       "description": "Validated daemon name (`1..=64` chars, `[a-z0-9-]`).",
       "type": "string"
+    },
+    "DataClassification": {
+      "description": "Ordered data classification tiers (`Public < Internal < Confidential < Restricted`).",
+      "type": "string",
+      "enum": [
+        "public",
+        "internal",
+        "confidential",
+        "restricted"
+      ]
     },
     "DecisionId": {
       "description": "Identifies a priming decision record in `engramd`'s audit log.",
@@ -688,6 +702,30 @@
           "required": [
             "result",
             "mounts"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "result": {
+              "type": "string",
+              "const": "vaults"
+            },
+            "server_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "vaults": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/EngramVaultSummary"
+              }
+            }
+          },
+          "required": [
+            "result",
+            "server_id",
+            "vaults"
           ]
         },
         {
@@ -1195,6 +1233,74 @@
             "memories"
           ]
         }
+      ]
+    },
+    "EngramVaultSummary": {
+      "description": "Typed RPC requests accepted by `engramd`.\nAuthorized metadata descriptor for a configured Engram Vault (`VaultList`).\n\nNever exposes host filesystem paths.",
+      "type": "object",
+      "properties": {
+        "display_name": {
+          "type": "string"
+        },
+        "effective_perms": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/VaultPerm"
+          },
+          "uniqueItems": true
+        },
+        "indexed": {
+          "type": "boolean"
+        },
+        "max_classification": {
+          "$ref": "#/$defs/DataClassification"
+        },
+        "mount_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MountId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "read_only": {
+          "type": "boolean"
+        },
+        "slug": {
+          "type": "string"
+        },
+        "vault_id": {
+          "$ref": "#/$defs/VaultId"
+        },
+        "vault_kind": {
+          "$ref": "#/$defs/VaultKind"
+        },
+        "workspace_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkspaceId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "write_policy": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "vault_id",
+        "slug",
+        "display_name",
+        "vault_kind",
+        "read_only",
+        "indexed",
+        "effective_perms",
+        "max_classification",
+        "write_policy"
       ]
     },
     "ErrorCode": {
@@ -2292,6 +2398,61 @@
       },
       "required": [
         "subscription_id"
+      ]
+    },
+    "VaultId": {
+      "description": "Identifies a configured Vault on `engramd`.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "VaultKind": {
+      "description": "Vault kind configured in `engram.toml`.",
+      "oneOf": [
+        {
+          "description": "Always-accessible mounted filesystem directory.",
+          "type": "string",
+          "const": "mounted_dir"
+        },
+        {
+          "description": "Workspace-scoped Markdown documents with folders and visibility isolation.",
+          "type": "string",
+          "const": "workspace_docs"
+        },
+        {
+          "description": "Single agent's private durable memory vault.",
+          "type": "string",
+          "const": "agent_mind"
+        },
+        {
+          "description": "Shared project/household/organization memory vault.",
+          "type": "string",
+          "const": "shared_mind"
+        }
+      ]
+    },
+    "VaultPerm": {
+      "description": "Permission granted against a Vault.",
+      "oneOf": [
+        {
+          "description": "Read, list, search, get, and export records.",
+          "type": "string",
+          "const": "read"
+        },
+        {
+          "description": "Include records in early-turn priming (`prime => read`).",
+          "type": "string",
+          "const": "prime"
+        },
+        {
+          "description": "Create, edit, update, remember, patch, supersede, forget, or import records.",
+          "type": "string",
+          "const": "write"
+        },
+        {
+          "description": "Administrative vault operations.",
+          "type": "string",
+          "const": "admin"
+        }
       ]
     },
     "VisibilityGrantSummary": {

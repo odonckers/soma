@@ -211,7 +211,11 @@
             "engram_dream",
             "engram_working_self",
             "engram_active_clock",
-            "engram_cursor_replay"
+            "engram_cursor_replay",
+            "invite_onboarding",
+            "federated_catalog",
+            "vault_ownership_query",
+            "policy_epoch_fence"
           ]
         },
         {
@@ -515,7 +519,6 @@
       ]
     },
     "EngramRequest": {
-      "description": "Typed RPC requests accepted by `engramd`.",
       "oneOf": [
         {
           "type": "object",
@@ -523,6 +526,18 @@
             "method": {
               "type": "string",
               "const": "mount_list"
+            }
+          },
+          "required": [
+            "method"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "vault_list"
             }
           },
           "required": [

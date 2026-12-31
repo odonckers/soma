@@ -390,6 +390,8 @@ fn replay_reconnect_dense_run_logs_and_credits() {
         role: ConnectionRole::Operator,
         principal: "person:owen".to_owned(),
         sequence: Sequence(40),
+        profile_id: None,
+        workspaces_by_host: BTreeMap::new(),
     };
     assert_eq!(
         validate_client_resume(&binding, &hello, Some(&fp)),
@@ -1253,6 +1255,8 @@ fn cursor_binding_invalidation_matrix() {
         role: hello.role.clone(),
         principal: hello.visibility.principal_id.clone(),
         sequence: Sequence(42),
+        profile_id: None,
+        workspaces_by_host: BTreeMap::new(),
     };
     assert_eq!(
         validate_client_resume(&base, &hello, Some(&fp)),
