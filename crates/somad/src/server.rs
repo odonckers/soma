@@ -1359,6 +1359,79 @@ impl SomadNode {
             .map(|(resp, _)| resp)
     }
 
+    async fn finish_invite_activation(
+        &self,
+        id: RequestId,
+        host_id: Uuid,
+        sender_host_id: HostId,
+        command_id: synapse::ids::CommandId,
+        receipt: &crate::invites::InviteReceiptRecord,
+    ) -> Result<u64, ErrorFrame> {
+        let map_err = |code: ErrorCode, msg: &str| ErrorFrame::request(id, code, msg, false);
+        if !receipt.pending_epoch_bump && !receipt.pending_engram_ack {
+            return Ok(self.policy.read().await.policy_generation);
+        }
+        let _reload_guard = self.policy_reload_lock.lock().await;
+        let (pending_bump, pending_ack) = {
+            let invites = self.invites.lock().await;
+            match invites.get_receipt(sender_host_id, command_id) {
+                Some(r) => (r.pending_epoch_bump, r.pending_engram_ack),
+                None => return Err(map_err(ErrorCode::NotFound, "invite receipt not found")),
+            }
+        };
+        let effective_gen = if pending_bump {
+            let new_gen = {
+                let mut epoch = self.epoch_store.lock().await;
+                epoch
+                    .bump()
+                    .map_err(|_e| map_err(ErrorCode::Internal, "bump epoch failed"))?
+            };
+            let current_live_gen = self.policy.read().await.policy_generation;
+            let target_gen = current_live_gen.max(new_gen);
+            if target_gen > current_live_gen {
+                let live_cfg = self.live_config.read().await.clone();
+                if let Ok(recompiled) =
+                    CompiledPolicy::compile(&live_cfg, self.owner.as_ref(), target_gen)
+                {
+                    *self.policy.write().await = Arc::new(recompiled);
+                }
+            }
+            self.invites
+                .lock()
+                .await
+                .mark_epoch_bumped(receipt.dedup_id)
+                .map_err(|_e| map_err(ErrorCode::Internal, "persist invite epoch bump failed"))?;
+            target_gen
+        } else {
+            self.policy.read().await.policy_generation
+        };
+        if pending_ack {
+            if !self.engram.is_disabled() {
+                let acked = self
+                    .engram
+                    .invalidate_policy_generation(HostId::from_uuid(host_id), effective_gen)
+                    .await;
+                if !acked {
+                    return Err(map_err(
+                        ErrorCode::EngramUnavailable,
+                        "engram failed to acknowledge policy generation bump",
+                    ));
+                }
+            }
+            let _ = self
+                .invites
+                .lock()
+                .await
+                .mark_engram_acked(receipt.dedup_id);
+        }
+        if pending_bump || pending_ack {
+            let _ = self
+                .resync_tx
+                .send((receipt.enrollment_id, ResyncReason::VisibilityRevoked));
+        }
+        Ok(effective_gen)
+    }
+
     async fn lock_store_for_command(
         &self,
         id: RequestId,
@@ -3147,35 +3220,16 @@ impl SomadNode {
                                             vec![rec.preapproved_grants.clone()],
                                         )
                                     };
-                                if receipt.pending_engram_ack {
-                                    drop(invites);
-                                    let _reload_guard = self.policy_reload_lock.lock().await;
-                                    let cur_gen = self.policy.read().await.policy_generation;
-                                    let acked = self
-                                        .engram
-                                        .invalidate_policy_generation(
-                                            HostId::from_uuid(policy.host_id),
-                                            cur_gen,
-                                        )
-                                        .await;
-                                    if !self.engram.is_disabled() && !acked {
-                                        return Err(map_err(
-                                            ErrorCode::EngramUnavailable,
-                                            "engram failed to acknowledge policy generation bump",
-                                        ));
-                                    }
-                                    let _ = self
-                                        .invites
-                                        .lock()
-                                        .await
-                                        .mark_engram_acked(receipt.dedup_id);
-                                    let _ = self.resync_tx.send((
-                                        receipt.enrollment_id,
-                                        ResyncReason::VisibilityRevoked,
-                                    ));
-                                } else {
-                                    drop(invites);
-                                }
+                                drop(invites);
+                                let current_policy_generation = self
+                                    .finish_invite_activation(
+                                        id,
+                                        policy.host_id,
+                                        receipt.sender_host_id,
+                                        command_id,
+                                        &receipt,
+                                    )
+                                    .await?;
                                 return Ok((
                                     SomadResponse::InviteAccepted {
                                         peer_host_id: HostId::from_uuid(host_id),
@@ -3186,7 +3240,7 @@ impl SomadNode {
                                         receipt_grant_revision: receipt.receipt_grant_revision,
                                         committed_at: receipt.committed_at,
                                         current_grant_revision,
-                                        current_policy_generation: policy.policy_generation,
+                                        current_policy_generation,
                                         status,
                                         current_authorized_grants,
                                         default_space_hint: rec.default_space_hint,
@@ -3236,9 +3290,10 @@ impl SomadNode {
                                         .as_bytes(),
                                 ),
                                 pending_engram_ack: !self.engram.is_disabled(),
+                                pending_epoch_bump: true,
                             };
-                            match invites.commit_redemption(invite_id, receipt) {
-                                Ok(()) => Some((enrollment_id, committed_at, rec)),
+                            match invites.commit_redemption(invite_id, receipt.clone()) {
+                                Ok(()) => Some((receipt, committed_at, rec)),
                                 Err(
                                     crate::invites::CommitRedemptionError::AlreadyConsumedOrRevoked,
                                 ) => {
@@ -3264,50 +3319,21 @@ impl SomadNode {
                             None
                         }
                     };
-                    if let Some((enrollment_id, committed_at, rec)) = commit_outcome {
-                        let _reload_guard = self.policy_reload_lock.lock().await;
-                        let new_gen = {
-                            let mut epoch = self.epoch_store.lock().await;
-                            epoch
-                                .bump()
-                                .map_err(|_e| map_err(ErrorCode::Internal, "bump epoch failed"))?
-                        };
-                        {
-                            let live_cfg = self.live_config.read().await.clone();
-                            if let Ok(recompiled) =
-                                CompiledPolicy::compile(&live_cfg, self.owner.as_ref(), new_gen)
-                            {
-                                *self.policy.write().await = Arc::new(recompiled);
-                            }
-                        }
-                        let acked = self
-                            .engram
-                            .invalidate_policy_generation(
-                                HostId::from_uuid(policy.host_id),
-                                new_gen,
-                            )
-                            .await;
-                        if !self.engram.is_disabled() && !acked {
-                            return Err(map_err(
-                                ErrorCode::EngramUnavailable,
-                                "engram failed to acknowledge policy generation bump",
-                            ));
-                        }
-                        if !self.engram.is_disabled() {
-                            let dedup_id = crate::invites::InviteStore::dedup_id(
-                                HostId::from_uuid(policy.host_id),
+                    if let Some((receipt, committed_at, rec)) = commit_outcome {
+                        let new_gen = self
+                            .finish_invite_activation(
+                                id,
+                                policy.host_id,
+                                receipt.sender_host_id,
                                 command_id,
-                            );
-                            let _ = self.invites.lock().await.mark_engram_acked(dedup_id);
-                        }
-                        let _ = self
-                            .resync_tx
-                            .send((enrollment_id, ResyncReason::VisibilityRevoked));
+                                &receipt,
+                            )
+                            .await?;
                         return Ok((
                             SomadResponse::InviteAccepted {
                                 peer_host_id: HostId::from_uuid(host_id),
                                 peer_daemon_name,
-                                enrollment_id,
+                                enrollment_id: receipt.enrollment_id,
                                 receipt_status: synapse::somad::InviteReceiptStatus::Committed,
                                 receipt_grant_revision: 2,
                                 committed_at,
@@ -3350,28 +3376,15 @@ impl SomadNode {
                     let rec = invites.get(receipt.invite_id).cloned();
                     (receipt, rec)
                 };
-                if receipt.pending_engram_ack {
-                    let _reload_guard = self.policy_reload_lock.lock().await;
-                    let cur_gen = self.policy.read().await.policy_generation;
-                    let acked = self
-                        .engram
-                        .invalidate_policy_generation(HostId::from_uuid(policy.host_id), cur_gen)
-                        .await;
-                    if !self.engram.is_disabled() && !acked {
-                        return Err(map_err(
-                            ErrorCode::EngramUnavailable,
-                            "engram failed to acknowledge policy generation bump",
-                        ));
-                    }
-                    let _ = self
-                        .invites
-                        .lock()
-                        .await
-                        .mark_engram_acked(receipt.dedup_id);
-                    let _ = self
-                        .resync_tx
-                        .send((receipt.enrollment_id, ResyncReason::VisibilityRevoked));
-                }
+                let current_policy_generation = self
+                    .finish_invite_activation(
+                        id,
+                        policy.host_id,
+                        sender,
+                        original_command_id,
+                        &receipt,
+                    )
+                    .await?;
                 let live = self.peers.get_by_enrollment(receipt.enrollment_id).await;
                 let (status, current_grant_revision, current_authorized_grants, daemon_name) =
                     if let Some(p) = live {
@@ -3412,7 +3425,7 @@ impl SomadNode {
                         receipt_grant_revision: receipt.receipt_grant_revision,
                         committed_at: receipt.committed_at,
                         current_grant_revision,
-                        current_policy_generation: policy.policy_generation,
+                        current_policy_generation,
                         status,
                         current_authorized_grants,
                         default_space_hint: rec.and_then(|r| r.default_space_hint),

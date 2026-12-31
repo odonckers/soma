@@ -1356,3 +1356,209 @@ async fn accept_invite_retry_rejects_changed_target_profile() {
     }
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn commit_redemption_rolls_back_on_persist_failure() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = std::env::temp_dir().join(format!("soma-commit-rollback-{}", Uuid::now_v7()));
+    fs::create_dir_all(&tmp).unwrap();
+    let node = test_node(&tmp);
+    let mut ctx = owner_ctx(&node);
+    ctx.delegators.clear();
+    let (created, _) = node
+        .handle_request(
+            &ctx,
+            RequestId(1),
+            SomadRequest::CreateInvite {
+                command_id: CommandId::new_v4(),
+                alias_hint: None,
+                endpoint: "100.64.0.40:7444".to_owned(),
+                preapproved_circles: vec![],
+                preapproved_grants: AuthorizedGrantSummary {
+                    target_bots: vec!["hearth".to_owned()],
+                    allowed_actions: ["message"].into_iter().map(str::to_owned).collect(),
+                    max_tier: EffectiveBotTierWire::Chat,
+                    max_hops: 1,
+                    vault_ceiling: BTreeMap::new(),
+                    expires_at: None,
+                },
+                default_space_hint: None,
+                expires_at: None,
+                bound_invitee: None,
+            },
+        )
+        .await
+        .expect("CreateInvite");
+    let (invite_id, token) = match created {
+        SomadResponse::InviteCreated {
+            invite_id,
+            invite_token,
+            ..
+        } => (invite_id, invite_token),
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    let orig_mode = fs::metadata(&tmp).unwrap().permissions().mode();
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o500)).unwrap();
+
+    let cmd = CommandId::new_v4();
+    let err = node
+        .handle_request(
+            &ctx,
+            RequestId(2),
+            SomadRequest::AcceptInvite {
+                command_id: cmd,
+                invite_token: token.clone(),
+                target_profile_id: None,
+            },
+        )
+        .await;
+    // Skip assertion if running as root (chmod 0500 does not block root writes).
+    if err.is_err() {
+        let receipt_err = node
+            .handle_request(
+                &ctx,
+                RequestId(3),
+                SomadRequest::GetInviteReceipt {
+                    target_host_id: None,
+                    invite_token: Some(token),
+                    invite_id,
+                    original_command_id: cmd,
+                },
+            )
+            .await
+            .expect_err("failed write must not leave an in-memory receipt");
+        assert_eq!(receipt_err.code, ErrorCode::NotFound);
+        let invites = node.invites.lock().await;
+        assert!(
+            !invites.get(invite_id).unwrap().consumed,
+            "failed write must roll back consumed=false"
+        );
+    }
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(orig_mode)).unwrap();
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn accept_invite_completes_pending_epoch_bump_exactly_once() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = std::env::temp_dir().join(format!("soma-epoch-recover-{}", Uuid::now_v7()));
+    fs::create_dir_all(&tmp).unwrap();
+    let node = test_node(&tmp);
+    let mut ctx = owner_ctx(&node);
+    ctx.delegators.clear();
+    let gen_before = node.policy.read().await.policy_generation;
+
+    let (created, _) = node
+        .handle_request(
+            &ctx,
+            RequestId(1),
+            SomadRequest::CreateInvite {
+                command_id: CommandId::new_v4(),
+                alias_hint: None,
+                endpoint: "100.64.0.40:7444".to_owned(),
+                preapproved_circles: vec![],
+                preapproved_grants: AuthorizedGrantSummary {
+                    target_bots: vec!["hearth".to_owned()],
+                    allowed_actions: ["message"].into_iter().map(str::to_owned).collect(),
+                    max_tier: EffectiveBotTierWire::Chat,
+                    max_hops: 1,
+                    vault_ceiling: BTreeMap::new(),
+                    expires_at: None,
+                },
+                default_space_hint: None,
+                expires_at: None,
+                bound_invitee: None,
+            },
+        )
+        .await
+        .expect("CreateInvite");
+    let (invite_id, token) = match created {
+        SomadResponse::InviteCreated {
+            invite_id,
+            invite_token,
+            ..
+        } => (invite_id, invite_token),
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    let epoch_lock = tmp.join("policy_epoch.lock");
+    let orig_mode = fs::metadata(&epoch_lock).unwrap().permissions().mode();
+    fs::set_permissions(&epoch_lock, fs::Permissions::from_mode(0o400)).unwrap();
+
+    let cmd = CommandId::new_v4();
+    let res = node
+        .handle_request(
+            &ctx,
+            RequestId(2),
+            SomadRequest::AcceptInvite {
+                command_id: cmd,
+                invite_token: token.clone(),
+                target_profile_id: None,
+            },
+        )
+        .await;
+    fs::set_permissions(&epoch_lock, fs::Permissions::from_mode(orig_mode)).unwrap();
+
+    // Only assert recovery path when non-root FS permissions blocked the bump.
+    if res.is_err() {
+        assert_eq!(
+            node.policy.read().await.policy_generation,
+            gen_before,
+            "failed bump must leave policy_generation unchanged"
+        );
+        let (rec1, _) = node
+            .handle_request(
+                &ctx,
+                RequestId(3),
+                SomadRequest::GetInviteReceipt {
+                    target_host_id: None,
+                    invite_token: Some(token.clone()),
+                    invite_id,
+                    original_command_id: cmd,
+                },
+            )
+            .await
+            .expect("GetInviteReceipt recovery must complete pending bump");
+        let gen_after_1 = match rec1 {
+            SomadResponse::InviteAccepted {
+                current_policy_generation,
+                ..
+            } => current_policy_generation,
+            other => panic!("unexpected: {other:?}"),
+        };
+        assert_eq!(gen_after_1, gen_before + 1);
+        assert_eq!(node.policy.read().await.policy_generation, gen_before + 1);
+
+        let (rec2, _) = node
+            .handle_request(
+                &ctx,
+                RequestId(4),
+                SomadRequest::GetInviteReceipt {
+                    target_host_id: None,
+                    invite_token: Some(token),
+                    invite_id,
+                    original_command_id: cmd,
+                },
+            )
+            .await
+            .expect("second GetInviteReceipt must be idempotent");
+        let gen_after_2 = match rec2 {
+            SomadResponse::InviteAccepted {
+                current_policy_generation,
+                ..
+            } => current_policy_generation,
+            other => panic!("unexpected: {other:?}"),
+        };
+        assert_eq!(
+            gen_after_2, gen_after_1,
+            "recovery must bump policy_generation exactly once"
+        );
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}

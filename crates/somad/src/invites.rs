@@ -53,6 +53,8 @@ pub struct InviteReceiptRecord {
     pub request_digest_sha256: String,
     #[serde(default)]
     pub pending_engram_ack: bool,
+    #[serde(default)]
+    pub pending_epoch_bump: bool,
 }
 
 /// Durable idempotency record for `CreateInvite` stored atomically inside `invites.json`.
@@ -322,7 +324,10 @@ impl InviteStore {
             enrollment_id: None,
         };
         self.data.invites.insert(record.invite_id, record.clone());
-        self.persist()?;
+        if let Err(err) = self.persist() {
+            self.data.invites.remove(&record.invite_id);
+            return Err(err);
+        }
         Ok((record, spt_secret))
     }
 
@@ -331,8 +336,14 @@ impl InviteStore {
         let Some(rec) = self.data.invites.get_mut(&invite_id) else {
             return Ok(false);
         };
+        let prev = rec.revoked;
         rec.revoked = true;
-        self.persist()?;
+        if let Err(err) = self.persist() {
+            if let Some(rec) = self.data.invites.get_mut(&invite_id) {
+                rec.revoked = prev;
+            }
+            return Err(err);
+        }
         Ok(true)
     }
 
@@ -369,10 +380,36 @@ impl InviteStore {
         if rec.revoked || rec.consumed {
             return Err(CommitRedemptionError::AlreadyConsumedOrRevoked);
         }
+        let prev_consumed = rec.consumed;
+        let prev_enrollment = rec.enrollment_id;
+        let dedup_id = receipt.dedup_id;
         rec.consumed = true;
         rec.enrollment_id = Some(receipt.enrollment_id);
-        self.data.receipts.insert(receipt.dedup_id, receipt);
-        self.persist()?;
+        self.data.receipts.insert(dedup_id, receipt);
+        if let Err(err) = self.persist() {
+            if let Some(rec) = self.data.invites.get_mut(&invite_id) {
+                rec.consumed = prev_consumed;
+                rec.enrollment_id = prev_enrollment;
+            }
+            self.data.receipts.remove(&dedup_id);
+            return Err(CommitRedemptionError::Io(err));
+        }
+        Ok(())
+    }
+
+    /// Marks a committed receipt's epoch bump completed and persists atomically.
+    pub fn mark_epoch_bumped(&mut self, dedup_id: Uuid) -> std::io::Result<()> {
+        if let Some(receipt) = self.data.receipts.get_mut(&dedup_id)
+            && receipt.pending_epoch_bump
+        {
+            receipt.pending_epoch_bump = false;
+            if let Err(err) = self.persist() {
+                if let Some(receipt) = self.data.receipts.get_mut(&dedup_id) {
+                    receipt.pending_epoch_bump = true;
+                }
+                return Err(err);
+            }
+        }
         Ok(())
     }
 
@@ -382,23 +419,35 @@ impl InviteStore {
             && receipt.pending_engram_ack
         {
             receipt.pending_engram_ack = false;
-            self.persist()?;
+            if let Err(err) = self.persist() {
+                if let Some(receipt) = self.data.receipts.get_mut(&dedup_id) {
+                    receipt.pending_engram_ack = true;
+                }
+                return Err(err);
+            }
         }
         Ok(())
     }
 
     /// Marks the enrollment bound to `invite_id` as revoked (persisted atomically).
     pub fn revoke_by_enrollment(&mut self, enrollment_id: Uuid) -> std::io::Result<bool> {
-        let mut changed = false;
-        for rec in self.data.invites.values_mut() {
-            if rec.enrollment_id == Some(enrollment_id) {
+        let mut changed = Vec::new();
+        for (id, rec) in &mut self.data.invites {
+            if rec.enrollment_id == Some(enrollment_id) && !rec.revoked {
                 rec.revoked = true;
-                changed = true;
+                changed.push(*id);
             }
         }
-        if changed {
-            self.persist()?;
+        if !changed.is_empty()
+            && let Err(err) = self.persist()
+        {
+            for id in changed {
+                if let Some(rec) = self.data.invites.get_mut(&id) {
+                    rec.revoked = false;
+                }
+            }
+            return Err(err);
         }
-        Ok(changed)
+        Ok(!changed.is_empty())
     }
 }
