@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/synapse",
+    "crates/soma-trackers",
     "crates/somad",
     "crates/engram",
     "crates/soma-client",

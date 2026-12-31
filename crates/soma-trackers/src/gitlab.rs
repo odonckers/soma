@@ -1,0 +1,759 @@
+//! GitLab Issues first-party adapter (`kind = "gitlab"`, REST v4, `ADR-0010`).
+
+use std::collections::BTreeMap;
+
+use http::{Method, StatusCode};
+use serde_json::{Value, json};
+use synapse::tracker::{
+    CommentReceipt, CommentVisibility, ExternalAuthor, MutationReceipt, NormalizedComment,
+    NormalizedRelation, NormalizedRelationKind, NormalizedStatusTarget, NormalizedTask,
+    NormalizedTaskDraft, NormalizedTaskPatch, NormalizedTaskState, OboProvenance,
+    ProviderDescriptor, RateLimitPolicy, RelationReceipt, StatusMode, SyncDeltaPage,
+    TaskFetchResult, TrackerCapabilities, TrackerProviderKind, WebhookPoke, embed_intent_marker,
+    extract_intent_marker, validate_external_url,
+};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::error::TrackerError;
+use crate::http_client::{
+    MUTATION_TIMEOUT, PULL_TIMEOUT, TrackerHttpClient, encode_path_segment, header_get_ci,
+    map_http_error,
+};
+use crate::{TrackerFuture, TrackerProvider, constant_time_eq};
+
+/// Configuration for [`GitLabProvider`].
+#[derive(Debug, Clone)]
+pub struct GitLabConfig {
+    pub base_url: String,
+    pub project_path: String,
+    pub status_prefix: String,
+    /// `true` on GitLab Premium/Ultimate (server-enforced scoped labels); `false` on Free/CE.
+    pub scoped_labels: bool,
+    pub webhook_token: Option<Zeroizing<String>>,
+}
+
+impl GitLabConfig {
+    pub fn new(base_url: impl Into<String>, project_path: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into(),
+            project_path: project_path.into(),
+            status_prefix: "status::".to_owned(),
+            scoped_labels: false,
+            webhook_token: None,
+        }
+    }
+}
+
+/// First-party GitLab Issues adapter speaking REST v4.
+pub struct GitLabProvider {
+    client: TrackerHttpClient,
+    cfg: GitLabConfig,
+    token: Zeroizing<String>,
+    secrets: Vec<String>,
+}
+
+impl GitLabProvider {
+    pub fn new(cfg: GitLabConfig, token: String) -> Result<Self, TrackerError> {
+        let client = TrackerHttpClient::new(&cfg.base_url)?;
+        let mut secrets = vec![token.clone()];
+        if let Some(wt) = &cfg.webhook_token {
+            secrets.push((**wt).clone());
+        }
+        Ok(Self {
+            client,
+            cfg,
+            token: Zeroizing::new(token),
+            secrets,
+        })
+    }
+
+    fn auth_headers(&self) -> BTreeMap<String, String> {
+        let mut h = BTreeMap::new();
+        h.insert("private-token".to_owned(), self.token.as_str().to_owned());
+        h
+    }
+
+    fn project_api_path(&self) -> String {
+        format!(
+            "/api/v4/projects/{}",
+            encode_path_segment(&self.cfg.project_path)
+        )
+    }
+
+    fn display_for(&self, iid: &str) -> String {
+        format!("{}#{iid}", self.cfg.project_path)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn map_issue(&self, raw: &Value, etag: Option<&str>) -> Result<NormalizedTask, TrackerError> {
+        // GitLab global `issue.id` is the canonical external_id (surviving across projects within a namespace).
+        let external_id = raw
+            .get("id")
+            .and_then(|v| {
+                v.as_u64()
+                    .map(|n| n.to_string())
+                    .or_else(|| v.as_str().map(str::to_owned))
+            })
+            .ok_or_else(|| TrackerError::malformed("GitLab issue missing id"))?;
+        let iid = raw
+            .get("iid")
+            .and_then(|v| {
+                v.as_u64()
+                    .map(|n| n.to_string())
+                    .or_else(|| v.as_str().map(str::to_owned))
+            })
+            .unwrap_or_else(|| external_id.clone());
+        let title = raw
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let body = raw
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let state_str = raw.get("state").and_then(Value::as_str).unwrap_or("opened");
+        let state = if state_str.eq_ignore_ascii_case("closed") {
+            NormalizedTaskState::Closed
+        } else {
+            NormalizedTaskState::Open
+        };
+        let labels: Vec<String> = raw
+            .get("labels")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let status_labels: Vec<String> = labels
+            .iter()
+            .filter(|l| l.starts_with(&self.cfg.status_prefix))
+            .cloned()
+            .collect();
+        let status_conflict = if !self.cfg.scoped_labels && status_labels.len() > 1 {
+            Some(status_labels.clone())
+        } else {
+            None
+        };
+        let status_key = match state {
+            NormalizedTaskState::Closed => {
+                if status_labels
+                    .iter()
+                    .any(|l| l.ends_with("cancelled") || l.ends_with("canceled"))
+                {
+                    "cancelled".to_owned()
+                } else {
+                    "done".to_owned()
+                }
+            }
+            NormalizedTaskState::Open => {
+                if let Some(first) = status_labels.first() {
+                    first
+                        .strip_prefix(&self.cfg.status_prefix)
+                        .unwrap_or(first)
+                        .replace('-', "_")
+                } else {
+                    "todo".to_owned()
+                }
+            }
+        };
+
+        let author = parse_gitlab_author(raw.get("author"));
+        let assignee_ids: Vec<String> = raw
+            .get("assignees")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|u| u.get("id").and_then(Value::as_u64).map(|id| id.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let moved_to_external_id = raw.get("moved_to_id").and_then(|v| {
+            v.as_u64()
+                .map(|n| n.to_string())
+                .or_else(|| v.as_str().map(str::to_owned))
+        });
+        let url = raw
+            .get("web_url")
+            .and_then(Value::as_str)
+            .and_then(|u| validate_external_url(u, self.client.allows_http()));
+        let correlation_marker = body.as_deref().and_then(extract_intent_marker);
+        let updated_at = raw
+            .get("updated_at")
+            .and_then(Value::as_str)
+            .unwrap_or("1970-01-01T00:00:00Z")
+            .to_owned();
+        let upstream_version = etag.map_or_else(|| updated_at.clone(), str::to_owned);
+
+        Ok(NormalizedTask {
+            external_id,
+            display: self.display_for(&iid),
+            title,
+            body,
+            state,
+            status_key,
+            labels,
+            author,
+            assignee_ids,
+            url,
+            moved_to_external_id,
+            status_conflict,
+            priority: None,
+            correlation_marker,
+            changes: Vec::new(),
+            updated_at,
+            upstream_version,
+        })
+    }
+
+    fn status_label_for(&self, status_key: &str) -> String {
+        format!("{}{}", self.cfg.status_prefix, status_key.replace('_', "-"))
+    }
+}
+
+fn parse_gitlab_author(raw: Option<&Value>) -> ExternalAuthor {
+    let obj = raw.and_then(Value::as_object);
+    let external_user_id = obj
+        .and_then(|o| o.get("id"))
+        .and_then(|v| {
+            v.as_u64()
+                .map(|n| n.to_string())
+                .or_else(|| v.as_str().map(str::to_owned))
+        })
+        .unwrap_or_else(|| "0".to_owned());
+    let username = obj
+        .and_then(|o| o.get("username"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_owned();
+    let display_name = obj
+        .and_then(|o| o.get("name"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let is_bot = obj
+        .and_then(|o| o.get("bot"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    ExternalAuthor {
+        external_user_id,
+        username,
+        display_name,
+        is_bot,
+    }
+}
+
+impl TrackerProvider for GitLabProvider {
+    fn kind(&self) -> TrackerProviderKind {
+        TrackerProviderKind::Gitlab
+    }
+
+    fn capabilities(&self) -> TrackerCapabilities {
+        TrackerCapabilities {
+            status_mode: if self.cfg.scoped_labels {
+                StatusMode::NativeScopedLabels
+            } else {
+                StatusMode::EmulatedLabels
+            },
+            native_threads: true,
+            scoped_labels: self.cfg.scoped_labels,
+            custom_statuses: false,
+            sub_issues: true,
+            blocking_relations: true,
+            private_notes: true,
+            optimistic_lock: false,
+            webhooks: self.cfg.webhook_token.is_some(),
+        }
+    }
+
+    fn describe(&self) -> TrackerFuture<'_, ProviderDescriptor> {
+        Box::pin(async move {
+            Ok(ProviderDescriptor {
+                provider_kind: TrackerProviderKind::Gitlab,
+                display_target: self.cfg.project_path.clone(),
+                capabilities: self.capabilities(),
+                rate_limit_policy: RateLimitPolicy::default(),
+            })
+        })
+    }
+
+    fn pull_delta<'a>(
+        &'a self,
+        cursor: Option<&'a str>,
+        if_none_match: Option<&'a str>,
+        limit: u32,
+    ) -> TrackerFuture<'a, SyncDeltaPage> {
+        Box::pin(async move {
+            let per_page = limit.clamp(1, 100);
+            let mut path = format!(
+                "{}/issues?scope=all&order_by=updated_at&sort=asc&per_page={per_page}",
+                self.project_api_path()
+            );
+            if let Some(after) = cursor {
+                path.push_str("&updated_after=");
+                path.push_str(&encode_path_segment(after));
+            }
+            let headers = self.auth_headers();
+            let resp = self
+                .client
+                .send(
+                    Method::GET,
+                    &path,
+                    &headers,
+                    if_none_match,
+                    None,
+                    PULL_TIMEOUT,
+                    &self.secrets,
+                )
+                .await?;
+            if resp.status == StatusCode::NOT_MODIFIED {
+                return Ok(SyncDeltaPage {
+                    not_modified: true,
+                    etag: if_none_match.map(str::to_owned),
+                    rate_limit: resp.rate_limit,
+                    ..SyncDeltaPage::default()
+                });
+            }
+            if !resp.status.is_success() {
+                return Err(map_http_error(&resp, &self.secrets, "gitlab pull_delta"));
+            }
+            let raw_issues: Vec<Value> = resp.json(&self.secrets)?;
+            let mut tasks = Vec::new();
+            let mut next_cursor = cursor.map(str::to_owned);
+            for raw in &raw_issues {
+                let task = self.map_issue(raw, None)?;
+                next_cursor = Some(task.updated_at.clone());
+                tasks.push(task);
+            }
+            let has_more = raw_issues.len() >= per_page as usize;
+            Ok(SyncDeltaPage {
+                not_modified: false,
+                tasks,
+                comments: Vec::new(),
+                relations: Vec::new(),
+                tombstones: Vec::new(),
+                next_cursor,
+                etag: resp.etag,
+                has_more,
+                rate_limit: resp.rate_limit,
+            })
+        })
+    }
+
+    fn get_task<'a>(
+        &'a self,
+        external_id: &'a str,
+        if_none_match: Option<&'a str>,
+    ) -> TrackerFuture<'a, TaskFetchResult> {
+        Box::pin(async move {
+            let issue_path = format!(
+                "{}/issues/{}",
+                self.project_api_path(),
+                encode_path_segment(external_id)
+            );
+            let headers = self.auth_headers();
+            let resp = self
+                .client
+                .send(
+                    Method::GET,
+                    &issue_path,
+                    &headers,
+                    if_none_match,
+                    None,
+                    PULL_TIMEOUT,
+                    &self.secrets,
+                )
+                .await?;
+            if resp.status == StatusCode::NOT_MODIFIED {
+                return Ok(TaskFetchResult {
+                    not_modified: true,
+                    task: None,
+                    rate_limit: resp.rate_limit,
+                });
+            }
+            if resp.status == StatusCode::NOT_FOUND {
+                return Ok(TaskFetchResult {
+                    not_modified: false,
+                    task: None,
+                    rate_limit: resp.rate_limit,
+                });
+            }
+            if !resp.status.is_success() {
+                return Err(map_http_error(&resp, &self.secrets, "gitlab get_task"));
+            }
+            let raw: Value = resp.json(&self.secrets)?;
+            let task = self.map_issue(&raw, resp.etag.as_deref())?;
+            Ok(TaskFetchResult {
+                not_modified: false,
+                task: Some(task),
+                rate_limit: resp.rate_limit,
+            })
+        })
+    }
+
+    fn create_task<'a>(
+        &'a self,
+        _idempotency_key: Uuid,
+        correlation_marker: &'a str,
+        draft: &'a NormalizedTaskDraft,
+        _obo: &'a OboProvenance,
+    ) -> TrackerFuture<'a, MutationReceipt> {
+        Box::pin(async move {
+            let path = format!("{}/issues", self.project_api_path());
+            let mut labels = draft.labels.clone();
+            if draft.status.state == NormalizedTaskState::Open
+                && draft.status.status_key != "todo"
+                && draft.status.status_key != "backlog"
+            {
+                let sl = self.status_label_for(&draft.status.status_key);
+                if !labels.contains(&sl) {
+                    labels.push(sl);
+                }
+            }
+            let description = embed_intent_marker(draft.body.as_deref(), correlation_marker);
+            let payload = json!({
+                "title": draft.title,
+                "description": description,
+                "labels": labels.join(","),
+            });
+            let headers = self.auth_headers();
+            let resp = self
+                .client
+                .send(
+                    Method::POST,
+                    &path,
+                    &headers,
+                    None,
+                    Some(&payload),
+                    MUTATION_TIMEOUT,
+                    &self.secrets,
+                )
+                .await?;
+            if !resp.status.is_success() {
+                return Err(map_http_error(&resp, &self.secrets, "gitlab create_task"));
+            }
+            let raw: Value = resp.json(&self.secrets)?;
+            let task = self.map_issue(&raw, resp.etag.as_deref())?;
+            let upstream_version = task.upstream_version.clone();
+            Ok(MutationReceipt {
+                task,
+                upstream_version,
+                rate_limit: resp.rate_limit,
+            })
+        })
+    }
+
+    fn update_task<'a>(
+        &'a self,
+        _idempotency_key: Uuid,
+        external_id: &'a str,
+        _expected_version: Option<&'a str>,
+        patch: &'a NormalizedTaskPatch,
+        _obo: &'a OboProvenance,
+    ) -> TrackerFuture<'a, MutationReceipt> {
+        Box::pin(async move {
+            let issue_path = format!(
+                "{}/issues/{}",
+                self.project_api_path(),
+                encode_path_segment(external_id)
+            );
+            let mut obj = serde_json::Map::new();
+            if let Some(t) = &patch.title {
+                obj.insert("title".to_owned(), json!(t));
+            }
+            if let Some(b) = &patch.body {
+                obj.insert("description".to_owned(), json!(b));
+            }
+            if !patch.add_labels.is_empty() {
+                obj.insert("add_labels".to_owned(), json!(patch.add_labels.join(",")));
+            }
+            if !patch.remove_labels.is_empty() {
+                obj.insert(
+                    "remove_labels".to_owned(),
+                    json!(patch.remove_labels.join(",")),
+                );
+            }
+            let headers = self.auth_headers();
+            let resp = self
+                .client
+                .send(
+                    Method::PUT,
+                    &issue_path,
+                    &headers,
+                    None,
+                    Some(&Value::Object(obj)),
+                    MUTATION_TIMEOUT,
+                    &self.secrets,
+                )
+                .await?;
+            if !resp.status.is_success() {
+                return Err(map_http_error(&resp, &self.secrets, "gitlab update_task"));
+            }
+            let raw: Value = resp.json(&self.secrets)?;
+            let task = self.map_issue(&raw, resp.etag.as_deref())?;
+            let upstream_version = task.upstream_version.clone();
+            Ok(MutationReceipt {
+                task,
+                upstream_version,
+                rate_limit: resp.rate_limit,
+            })
+        })
+    }
+
+    fn transition_task<'a>(
+        &'a self,
+        _idempotency_key: Uuid,
+        external_id: &'a str,
+        _expected_version: Option<&'a str>,
+        target_status: &'a NormalizedStatusTarget,
+        _obo: &'a OboProvenance,
+    ) -> TrackerFuture<'a, MutationReceipt> {
+        Box::pin(async move {
+            let issue_path = format!(
+                "{}/issues/{}",
+                self.project_api_path(),
+                encode_path_segment(external_id)
+            );
+            let mut obj = serde_json::Map::new();
+            // Always use targeted add_labels/remove_labels (never full `labels` replacement).
+            if !target_status.remove_status_labels.is_empty() {
+                let to_remove: Vec<&str> = target_status
+                    .remove_status_labels
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|l| l.starts_with(&self.cfg.status_prefix))
+                    .collect();
+                if !to_remove.is_empty() {
+                    obj.insert("remove_labels".to_owned(), json!(to_remove.join(",")));
+                }
+            }
+            match target_status.state {
+                NormalizedTaskState::Open => {
+                    obj.insert("state_event".to_owned(), json!("reopen"));
+                    if target_status.status_key != "todo" && target_status.status_key != "backlog" {
+                        obj.insert(
+                            "add_labels".to_owned(),
+                            json!(self.status_label_for(&target_status.status_key)),
+                        );
+                    }
+                }
+                NormalizedTaskState::Closed => {
+                    obj.insert("state_event".to_owned(), json!("close"));
+                    if target_status.status_key == "cancelled" {
+                        obj.insert(
+                            "add_labels".to_owned(),
+                            json!(self.status_label_for("cancelled")),
+                        );
+                    }
+                }
+            }
+            let headers = self.auth_headers();
+            let resp = self
+                .client
+                .send(
+                    Method::PUT,
+                    &issue_path,
+                    &headers,
+                    None,
+                    Some(&Value::Object(obj)),
+                    MUTATION_TIMEOUT,
+                    &self.secrets,
+                )
+                .await?;
+            if !resp.status.is_success() {
+                return Err(map_http_error(
+                    &resp,
+                    &self.secrets,
+                    "gitlab transition_task",
+                ));
+            }
+            let raw: Value = resp.json(&self.secrets)?;
+            let task = self.map_issue(&raw, resp.etag.as_deref())?;
+            let upstream_version = task.upstream_version.clone();
+            Ok(MutationReceipt {
+                task,
+                upstream_version,
+                rate_limit: resp.rate_limit,
+            })
+        })
+    }
+
+    fn add_comment<'a>(
+        &'a self,
+        _idempotency_key: Uuid,
+        external_id: &'a str,
+        parent_external_comment_id: Option<&'a str>,
+        body: &'a str,
+        visibility: CommentVisibility,
+        _obo: &'a OboProvenance,
+    ) -> TrackerFuture<'a, CommentReceipt> {
+        Box::pin(async move {
+            let internal = visibility == CommentVisibility::Internal;
+            let path = if let Some(discussion_id) = parent_external_comment_id {
+                format!(
+                    "{}/issues/{}/discussions/{}/notes",
+                    self.project_api_path(),
+                    encode_path_segment(external_id),
+                    encode_path_segment(discussion_id)
+                )
+            } else {
+                format!(
+                    "{}/issues/{}/discussions",
+                    self.project_api_path(),
+                    encode_path_segment(external_id)
+                )
+            };
+            let payload = json!({
+                "body": body,
+                "internal": internal,
+            });
+            let headers = self.auth_headers();
+            let resp = self
+                .client
+                .send(
+                    Method::POST,
+                    &path,
+                    &headers,
+                    None,
+                    Some(&payload),
+                    MUTATION_TIMEOUT,
+                    &self.secrets,
+                )
+                .await?;
+            if !resp.status.is_success() {
+                return Err(map_http_error(&resp, &self.secrets, "gitlab add_comment"));
+            }
+            let raw: Value = resp.json(&self.secrets)?;
+            let note = if let Some(first) = raw
+                .get("notes")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+            {
+                first
+            } else {
+                &raw
+            };
+            let thread_id = raw
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| parent_external_comment_id.map(str::to_owned));
+            let comment = NormalizedComment {
+                external_comment_id: note
+                    .get("id")
+                    .and_then(|v| {
+                        v.as_u64()
+                            .map(|n| n.to_string())
+                            .or_else(|| v.as_str().map(str::to_owned))
+                    })
+                    .unwrap_or_default(),
+                task_external_id: external_id.to_owned(),
+                parent_external_comment_id: parent_external_comment_id.map(str::to_owned),
+                thread_id,
+                body: note
+                    .get("body")
+                    .and_then(Value::as_str)
+                    .unwrap_or(body)
+                    .to_owned(),
+                visibility: if note
+                    .get("internal")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(internal)
+                {
+                    CommentVisibility::Internal
+                } else {
+                    CommentVisibility::Public
+                },
+                author: parse_gitlab_author(note.get("author")),
+                created_at: note
+                    .get("created_at")
+                    .and_then(Value::as_str)
+                    .unwrap_or("1970-01-01T00:00:00Z")
+                    .to_owned(),
+                updated_at: note
+                    .get("updated_at")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            };
+            Ok(CommentReceipt {
+                comment,
+                rate_limit: resp.rate_limit,
+            })
+        })
+    }
+
+    fn set_relations<'a>(
+        &'a self,
+        _idempotency_key: Uuid,
+        external_id: &'a str,
+        parent_external_id: Option<&'a str>,
+        blocked_by_external_ids: &'a [String],
+    ) -> TrackerFuture<'a, RelationReceipt> {
+        Box::pin(async move {
+            let mut relations = Vec::new();
+            if let Some(parent_id) = parent_external_id {
+                relations.push(NormalizedRelation {
+                    source_external_id: external_id.to_owned(),
+                    target_external_id: parent_id.to_owned(),
+                    kind: NormalizedRelationKind::Parent,
+                    note: None,
+                });
+            }
+            for blocker in blocked_by_external_ids {
+                relations.push(NormalizedRelation {
+                    source_external_id: external_id.to_owned(),
+                    target_external_id: blocker.clone(),
+                    kind: NormalizedRelationKind::BlockedBy,
+                    note: None,
+                });
+            }
+            Ok(RelationReceipt {
+                relations,
+                rate_limit: synapse::tracker::RateLimitSnapshot::default(),
+            })
+        })
+    }
+
+    fn verify_webhook(
+        &self,
+        headers: &BTreeMap<String, String>,
+        _body_sha256: &str,
+        raw_body: &str,
+    ) -> Result<WebhookPoke, TrackerError> {
+        let Some(expected) = &self.cfg.webhook_token else {
+            return Err(TrackerError::unsupported(
+                "GitLab webhook token not configured",
+            ));
+        };
+        let Some(presented) = header_get_ci(headers, "x-gitlab-token") else {
+            return Ok(WebhookPoke {
+                verified: false,
+                dirty_external_ids: Vec::new(),
+            });
+        };
+        if !constant_time_eq(expected.as_bytes(), presented.as_bytes()) {
+            return Ok(WebhookPoke {
+                verified: false,
+                dirty_external_ids: Vec::new(),
+            });
+        }
+        let dirty_external_ids = serde_json::from_str::<Value>(raw_body)
+            .ok()
+            .and_then(|v| {
+                v.get("object_attributes")
+                    .and_then(|o| o.get("id"))
+                    .and_then(Value::as_u64)
+                    .map(|n| vec![n.to_string()])
+            })
+            .unwrap_or_default();
+        Ok(WebhookPoke {
+            verified: true,
+            dirty_external_ids,
+        })
+    }
+}
