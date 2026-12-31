@@ -224,9 +224,12 @@ Keep **view state** separate from **draft storage**:
 - **View state** (`focus target`, `scroll offset`, `active filters`, `selected IDs`, `bot_selection` = `Main chat` | assigned task ID, log `follow` state): keyed by `(account_id, profile_id, local_node_id, workspace_id, object_id)`.
 - **Draft storage** (unsent compose text): keyed by `(account_id, profile_id, host_id, workspace_id, session_id, thread_id)`, where `host_id` records the origin/provenance host for peer work and `profile_id` isolates drafts across Profiles ([profiles-spaces.md](../architecture/profiles-spaces.md)).
 
-**Fresh bot open vs. resuming a view:**
-- **Opening a bot** (clicking a bot row or Favorite tile, pressing `Return` on a bot in the Sidebar/Node Panel, or jumping to a bot via `⌘K` / `:`) is a **fresh open**: it selects the bot's pinned **`Main chat`** standing orchestrator thread in the primary panel and focuses `Main chat` in the Auxiliary Panel.
-- **Resuming a view** (switching back via browser-style `< Back` / `Esc`, returning from a modal/overlay, resizing across `1014 / 653 / 652 pt` or `120×36 / 80×24 / 60×16`, or reconnecting after a transient socket drop with unchanged `profile_id`) restores the exact prior `bot_selection` (`Main chat` or active task), Auxiliary row focus, primary-panel scroll offset, run-log `follow` / `[PAUSED +N]` state, and unsent `Main chat` or task-reply draft.
+**Fresh bot open vs. resuming a view (and remembered cursor vs. keyboard focus):**
+- **Opening a bot** (clicking a bot row or Favorite tile, pressing `Return` on a bot in the Sidebar/Node Panel, or jumping to a bot via `⌘K` / `:`) is a **fresh open**: it selects the bot's pinned **`Main chat`** standing orchestrator thread in the primary **Main** pane and sets the remembered Auxiliary cursor (`aux_cursor_row = "main_chat"`).
+- **Actual keyboard focus is separate from `aux_cursor_row`:**
+  - On **fresh open**, actual keyboard focus lands in **Main** (`Main chat`) at **every** breakpoint — including docked 3-pane (`Desktop ≥ 1014 pt`, `TUI 120×36`) and stacked/hidden-Auxiliary layouts (`Desktop < 1014 pt`, `TUI 80×24`, `60×16`) — so arrow/scroll keys always target the visible `Main chat` pane.
+  - Pressing `Tab`, `⌥⌘B` (Desktop), or `i` (TUI) moves focus into the **Auxiliary Panel**, highlighting the remembered `aux_cursor_row` (initially `>* Main chat`).
+- **Resuming a view** (switching back via browser-style `< Back` / `Esc`, returning from a modal/overlay, resizing across `1014 / 653 / 652 pt` or `120×36 / 80×24 / 60×16`, or reconnecting after a transient socket drop with unchanged `profile_id`) restores the exact prior `bot_selection` (`Main chat` or active task), `aux_cursor_row`, `focus_pane` (falling back to Main if the previously focused pane is hidden at the new breakpoint), primary-panel scroll offset, run-log `follow` / `[PAUSED +N]` state, and unsent `Main chat` or task-reply draft.
 
 Switching accounts on the same local node and workspace never exposes or restores another account's private Lead Agent draft. Switching workspaces or reconnecting restores only the active account's exact anchor and conversation/reply draft rather than resetting to row 0.
 
@@ -465,14 +468,14 @@ Create opens a sheet or full editor (`c`) with project, optional parent and stag
 Opening any bot enters **Bot View**, governed by Synapse capability `"profiles_spaces"` ([profiles-spaces.md](../architecture/profiles-spaces.md) §5):
 
 1. **Fresh open = pinned `Main chat` (standing orchestrator thread):**
-   - Opening a bot from the Sidebar, Favorites grid, Node Panel, or `⌘K` / `:` loads its standing **orchestrator thread** in the primary **Main** pane and pins **`Main chat`** at the **top of the Auxiliary Panel** (`360 pt` Desktop / `42`-col TUI).
-   - **Distinguish fresh open from resuming a view:** A fresh bot open always selects **`Main chat`**. Resuming a view (`< Back` / `Esc`, modal close, resize across `1014 / 653 / 652 pt` or `120×36 / 80×24 / 60×16`, or transient reconnect within the same `profile_id`) restores the exact prior `bot_selection`, Auxiliary row focus, primary-panel scroll offset, run-log `follow` / `[PAUSED +N]` state, and unsent `Main chat` or task-reply draft.
+   - Opening a bot from the Sidebar, Favorites grid, Node Panel, or `⌘K` / `:` loads its standing **orchestrator thread** in the primary **Main** pane (discovered via bot-only `get_bot_inspector_snapshot` lookup with no `thread_id` required), pins **`Main chat`** at the **top of the Auxiliary Panel** (`360 pt` Desktop / `42`-col TUI), sets `aux_cursor_row = "main_chat"`, and places **keyboard focus in Main** across all breakpoints (toggling/entering Auxiliary via `Tab` / `⌥⌘B` / `i` lands on `aux_cursor_row`).
+   - **Distinguish fresh open from resuming a view:** A fresh bot open always selects **`Main chat`**. Resuming a view (`< Back` / `Esc`, modal close, resize across `1014 / 653 / 652 pt` or `120×36 / 80×24 / 60×16`, or transient reconnect within the same `profile_id`) restores the exact prior `bot_selection`, `aux_cursor_row`, `focus_pane` (falling back to Main if Auxiliary is hidden), primary-panel scroll offset, run-log `follow` / `[PAUSED +N]` state, and unsent `Main chat` or task-reply draft.
 2. **Task selection takes over the primary panel (never starts work):**
    - Below **`Main chat`**, the Auxiliary Panel lists **`Assigned tasks`** in three ordered sections:
      1. **`Waiting`** — tasks awaiting input, dependencies, or human **Approvals** (count matches the bot row's `△` waiting chip).
      2. **`In progress`** — actively running tasks (count matches the bot row's `[n]` in-progress chip).
      3. **`Up next`** — queued tasks waiting for an available concurrency slot.
-   - Selecting any assigned task **switches the primary Main pane** to that task's live **activity log / run stream**, including **queued `Up next` / `Waiting` tasks with no run yet** (rendered with an explicit `No active run yet — queued / waiting` header and task activity history).
+   - Selecting any assigned task **switches the primary Main pane** to that task's live **activity log / run stream**, including **queued `Up next` / `Waiting` tasks with no run yet** (rendered with an explicit `No active run yet — queued / waiting` header and task activity history). Each `task_id` maps directly to `issue_id`; if `somad` starts a run or retries with a new `run_id`, `BotInspector` emits `active_run_id` and the client **automatically attaches** the new live log stream keyed by `(run_id, sequence)` without reselecting, discarding buffered lines from any superseded `run_id`.
    - **Selection never starts work.** Selecting `Main chat` (click, `Return`, or `⌥⌘M` / `g o`) switches the primary pane back to the standing orchestrator thread, preserving the previously selected task's scroll and `follow` state.
    - **Ordinary Issue Detail navigation stays separate:** Opening an issue from Board, List, Inbox, or `⌘K` / `:` continues to use standard Issue Detail navigation (§6.5 above); inside Bot View's task takeover view, an explicit `Open full issue` action links to Issue Detail without conflating the two views.
 3. **Context-aware Auxiliary Panel Inspector (scoped to the active thread or task):**
@@ -487,10 +490,11 @@ Opening any bot enters **Bot View**, governed by Synapse capability `"profiles_s
    - **Revocation behavior:** On `ResyncFrame { reason: "visibility_revoked" }`, immediately hide unverified Inspector rows, delegation graph entries, and usage/activity caches, suspend sends, re-authorize under the active `profile_id` and `client_fence_epoch`, and selectively purge drafts only for confirmed-revoked targets ([profiles-spaces.md](../architecture/profiles-spaces.md) §5.2 & Trace C).
 4. **Per-Bot Full Configuration & Inspection Access:**
    - Inside **Bot View**, a header settings/config control (gear button / `⌥⌘,` on Desktop, `C` on TUI) opens **Bot Config** cleanly in the primary pane (with `< Back` / `Esc` restoring the prior `Main chat` or task state) exposing full view and edit access for that bot:
-     - **`soul.md`:** Persona / instructions file backed by Engram/XDG over Synapse.
-     - **Memories / Vault scopes:** Read/write permissions and effective `actor ∩ delegator ∩ ProfileVaultCeiling` access under the active Profile/Circle.
-     - **Documents / mounted directories / glossaries:** Accessible `mounted_dir` roots, `workspace_docs`, and admitted `terminology` glossaries.
-     - **Remaining bot configuration:** Harness/provider overrides (`OOS-28`), concurrency limits (`max_waiting` / `max_in_progress`), delegation permissions, and active Autopilot schedules.
+     - **`soul.md`:** Persona / instructions file backed by Engram/XDG over Synapse (`"profiles_spaces"`).
+     - **Memories / Vault scopes:** Read/write permissions and effective `actor ∩ delegator ∩ ProfileVaultCeiling` access under the active Profile/Circle (`"profiles_spaces"`).
+     - **Documents / mounted directories / glossaries:** Accessible `mounted_dir` roots, `workspace_docs`, and admitted `terminology` glossaries (`"profiles_spaces"`).
+     - **Remaining bot configuration:** Concurrency limits (`max_waiting` / `max_in_progress`), delegation permissions, and active Autopilot schedules (`"profiles_spaces"`).
+     - **Harness / provider overrides (`OOS-28`):** Calls the **shipped `get_bot_harness_config` / `set_bot_harness_config` RPCs** under separate capability **`"bot_harness_overrides"`** (Synapse §8.1 local-human gate & `env_keys`-only redaction). When `"bot_harness_overrides"` is absent, this section renders unavailable even if `"profiles_spaces"` is negotiated.
    - **Security invariant:** All mutations flow over **Synapse**, enforce existing authorization boundaries (`OOS-28` Synapse §8.1 local-human gate & `env_keys`-only redaction for provider overrides; Circle/Vault OBO ceilings; owner/admin gate for concurrency limits; `profile_layout:write` grants zero execution or dispatch authority), and persist back to standard committable XDG files (`ADR-0009`).
 
 **Explicit `[ + ]` concurrency slots (preserved from `OOS-45`):**
@@ -888,7 +892,7 @@ Spaces: o * | ^       |                                                      |  
 #### Soma TUI — `80 × 24` (1-pane stack) & `60 × 16` (compact)
 
 ```text
-Main chat > clara [lead] | [C:cfg] [i:aux] [g o:main]                   [BROWSE]
+soma-local/oos | Main chat: clara [lead] | [C:cfg] [i:aux]              [BROWSE]
 --------------------------------------------------------------------------------
 View: Main chat (Step 1)  ->  i / select OOS-4 (Step 2)  ->  g o (Step 3)
 Cost: unavailable (unreported)  |  Sched: 1  |  Can talk to: kit, vex, eggbot
