@@ -59,9 +59,9 @@ The key words **"MUST"**, **"MUST NOT"**, **"REQUIRED"**, **"SHALL"**, **"SHALL 
 **In scope:**
 - Concrete visual tokens, layout breakpoints, focus/selection rules, motion rules, and terminal fallbacks for Soma Desktop and Soma TUI.
 - Structural evaluation of [multica-carryover.md](multica-carryover.md) and its 15 reference screenshots under `docs/design/assets/multica/`.
-- Stable, citable contracts for the full canonical navigation: `Inbox → Approvals → Chat → Docs / Vaults → Views → Pinned Projects → All Projects → Agents & Squads → Autopilot → Settings`.
+- Stable, citable contracts for the wireframe-aligned shell (`OOS-45` / `Soma.pdf`): platform-native chrome (top-right **Inbox** icon; **Settings** in the macOS menu bar / Windows-Linux `...` overflow menu / `⌘,`), Profile-wide cross-node **bot-only Favorites grid**, **node-grouped sidebar** opening the **Node Panel** (bots grid, Tasks + Projects + Autopilot, Documents / Vaults including Shared Terminology / Glossaries), bot workload badges (`△` waiting incl. approvals + in-progress count), fold-only `Team folder ⌄` with `☆` lead pinned first, drag-and-drop & keyboard task/project dispatch, bottom **Profile-separated Space icon rail** (`○ ☆ | △`), and right **Auxiliary Panel (`Assigned tasks`: `Waiting`, `In progress`, `Up next`)** with explicit `[ + ]` concurrency slots.
 - Local **Soma Node** attach/lifecycle UX for Soma Desktop (`ExternalService` vs. `DesktopManaged`), external tracker projection UX (`external_ref` badge/link, `TrackerHealth` inline banner, conflict/offline draft preservation, manual `Sync now` over Synapse `"external_trackers"`), Settings → Infrastructure views (**Soma Nodes**, **Trackers**, **Circles**, **Vaults**, **Peer Grants**, **Tailscale**), and an **iOS Phase Alignment** note for `OOS-19`.
-- Shared keyboard action table (`⌘/` for Help, `⌥⌘B` for Inspector), event-streaming semantics, reconnect reconciliation, and approval safety invariants.
+- Shared keyboard action table (`⌘/` for Help, `⌥⌘B` for Inspector / Auxiliary Panel, `⌘,` for Settings), event-streaming semantics, reconnect reconciliation, and approval safety invariants.
 - Worked layouts for `OOS-4` across desktop and terminal viewports and a repeatable Phase 3 verification walkthrough.
 
 **Non-goals:**
@@ -77,8 +77,8 @@ The key words **"MUST"**, **"MUST NOT"**, **"REQUIRED"**, **"SHALL"**, **"SHALL 
 
 | Reference | Principle Adopted | Concrete Soma Decision |
 |---|---|---|
-| [Apple macOS HIG — Sidebars](https://developer.apple.com/design/human-interface-guidelines/sidebars) | Adaptive navigation hierarchy with native window chrome | Keep macOS traffic lights, window drag/resize/full-screen, a unified `48 pt` toolbar, and a single native `232 pt` sidebar. Restrict vibrancy to the sidebar with opaque fallback when Reduce Transparency is enabled or the platform lacks vibrancy. |
-| [Arc — Spaces and pins](https://resources.arc.net/hc/en-us/articles/44412972248471-Arc-Sunset-Key-Dates-and-What-to-Expect) | Workspace-local favorites separated from ephemeral lists | Pin projects per `(local_node, workspace)` at the top of the Pinned Projects group. Keep pinned items visually distinct from live Inbox and active session lists. |
+| [Apple macOS HIG — Sidebars](https://developer.apple.com/design/human-interface-guidelines/sidebars) | Adaptive navigation hierarchy with native window chrome | Keep macOS traffic lights + sidebar toggle on the left and the **Inbox** icon button on the top-right of the sidebar header. On Windows/Linux, pair the sidebar toggle with a `...` overflow button holding all menu-bar actions (including Settings) and keep `- □ ×` window controls on the right. Restrict vibrancy to the `232 pt` sidebar with opaque fallback. |
+| [Arc — Spaces and pins](https://resources.arc.net/hc/en-us/articles/44412972248471-Arc-Sunset-Key-Dates-and-What-to-Expect) | Cross-space favorites grid and bottom Space icon rail | Place a **bot-only Favorites tile grid** (`Bot` name + `node` subtitle) at the top of the sidebar spanning **any node within the active Profile** (hard Profile isolation preserved). Place Space icons along a bottom rail (`○ ☆ \| △`) with a vertical divider separating **Profiles**. Project pins live inside **Projects** rather than as a top-level sidebar list. |
 | [Things — Quick Find](https://culturedcode.com/things/support/articles/2803584/) | Direct keyboard jumps from anywhere | `⌘K` (Soma Desktop) and `:` (Soma TUI) open a unified command and jump palette *(visual layout proposed — no public Multica screenshot)* covering workspaces, projects, issues by ID/title, Docs / Vaults, sessions, agents, squads, settings, and actions. |
 | [Zed — Key Bindings and Contexts](https://zed.dev/docs/key-bindings) | Focus-scoped actions and predictable precedence | Single-key browse shortcuts (`c`, `m`, `v`) fire only in browse contexts. Precedence is strictly: **Modal > Editor > Pane > Workspace**. Right inspector toggles with `⌥⌘B` so `⌘/` stays Help/Keymap. |
 | [Linear — Board Layout](https://linear.app/docs/board-layout) | Consistent selection and workflow order across List and Board | Both views read the same project-defined workflow order and share the same active filter set and selected object ID when toggling views (`v`). |
@@ -117,8 +117,11 @@ Reviewed against all 15 public screenshots in `docs/design/assets/multica/` (`01
 
 Keep the platform control inset clear. Only empty toolbar space drags the window. Collapse secondary commands into More before shortening the breadcrumb. Compose a GPUI window root with separate focus handles and action contexts for navigation, collection, detail, and overlay. Keep selection and scroll anchors outside virtualized rows. Update the affected view by scoped ID without rebuilding the window on each stream event.
 
-- **Native window controls:** Keep macOS traffic lights inset in the leading end of the unified `48 pt` toolbar. Support standard titlebar dragging, window edge resizing, the system titlebar double-click preference, and native full screen.
-- **Unified toolbar height:** `48 pt` across the main window. Contains sidebar toggle (`⌘B`), current workspace/project breadcrumb, view switcher (`Chat | Issues | Overview` or `List | Board`), search trigger (`⌘K`), inspector toggle (`⌥⌘B`), and local **Soma Node** status pill (`soma@local`, `ExternalService` / `DesktopManaged`, peer count).
+- **Native window controls (platform-specific chrome):**
+  - **macOS:** Traffic lights (`● ● ●`) + sidebar toggle (`⌘B`) inset at the leading edge of the sidebar header; **Inbox** icon button at the top-right of the sidebar header (opens the user-grouped Inbox panel, including Approvals). **Settings** lives in the macOS menu bar and `⌘,` — keeping the sidebar uncluttered.
+  - **Windows / Linux:** Sidebar toggle + `...` overflow button on the left (all menu-bar items, including **Settings**, live inside `...`), with system window controls (`- □ ×`) on the right.
+  - Support standard titlebar dragging (empty space only), window edge resizing, system titlebar double-click preference, and native full screen.
+- **Unified toolbar height:** `48 pt` across the main window. Contains current workspace/project/node breadcrumb, view switcher (`Chat | Issues | Overview` or `List | Board`), search trigger (`⌘K`), Auxiliary Panel / Inspector toggle (`⌥⌘B`), and local **Soma Node** status pill (`soma@local`, `ExternalService` / `DesktopManaged`, peer count).
 - **Vibrancy policy:** Limited exclusively to the Sidebar navigation layer. Use an opaque `panel` fill (`#F5F6F8` light / `#24272E` dark) whenever **Reduce Transparency** is enabled, the window is inactive on platforms where vibrancy degrades contrast, or vibrancy is unavailable.
 - **Depth and borders:** Flat content surfaces with `1 px` (logical `1 pt` or hairline) dividers. Drop shadows appear **only** on floating layers (popovers, command palette, approval/confirmation sheets, context menus).
 
@@ -208,7 +211,7 @@ Default widths in logical points with `1 pt` hairline dividers. **Never require 
 
 - **Navigation (Sidebar):** `232 pt` default (collapsible via `⌘B` / toolbar toggle).
 - **Main / Collection (Chat, Inbox, Board, List, Docs, Roster):** `420 pt` minimum.
-- **Inspector / Companion (Issues/Overview companion, Issue Detail, Thread, Run Log, Outline):** `360 pt` default when docked (toggled via `⌥⌘B`).
+- **Inspector / Companion / Auxiliary Panel:** `360 pt` default when docked (toggled via `⌥⌘B`). When viewing a bot or task, hosts the right **Auxiliary Panel (`Assigned tasks`: `Waiting`, `In progress`, `Up next`)** with explicit concurrency slots (§6.5); in Project Chat-first view, hosts the Issues/Overview companion; on detail open, hosts Issue Detail, Thread, Run Log, or Outline.
 
 Combined fit thresholds:
 - **3-pane docked (`≥ 1014 pt`):** `232 + 1 + 420 + 1 + 360 = 1014 pt`. Sidebar, Main, and Inspector/Companion all remain visible. Extra width goes to Main (up to comfortable line length) and Inspector.
@@ -285,7 +288,14 @@ Rank authorized jumps by exact scoped ID, title prefix, then recency. Show works
 |---|---|---|---|---|
 | Command / Quick Find | `⌘K` | `:` | Global | Jumps to workspaces, projects, issues, Docs / Vaults, sessions, agents, settings, actions *(proposal layout)* |
 | Toggle / focus Sidebar | `⌘B` | `g` | Global / Browse | Collapses/expands Desktop sidebar; opens TUI navigation switcher (`g` chords below) |
-| Toggle right Inspector | `⌥⌘B` | `i` | Global / Browse | Opens/closes reusable right inspector (`360 pt` / `42 col`); keeps `⌘/` reserved for Help |
+| Open Node Panel | Click `node` header / `Return` | `Return` on `node` header | Sidebar | Opens bots grid, Tasks + Projects + Autopilot, and Documents / Vaults (incl. glossaries) |
+| Toggle right Inspector / Auxiliary Panel | `⌥⌘B` | `i` | Global / Browse | Opens/closes `360 pt` / `42 col` pane (`Assigned tasks` slots, companion, or detail); keeps `⌘/` for Help |
+| Open Inbox | Top-right Inbox icon / `g i` | `g i` | Global / Browse | Opens Inbox panel grouped by user choice (including Approvals) |
+| Open Settings | Menu bar / `...` / `⌘,` | `g ,` | Global | Keeps Settings out of the sidebar |
+| Switch Workspace (active Profile) | `⇧⌘W` | `g w` | Global / Browse | Updates `workspaces_by_host` without changing `profile_id` or `space_id` |
+| Pin / unpin Favorite bot | Star / context menu | `F` | Sidebar / Bot row | Profile-wide bot-only Favorite tile (`Bot` name + `node` subtitle) |
+| Move / assign task (status, bot, or slot) | `m` (or drag onto bot / `[ + ]` slot) | `m` | Browse-only | Opens unified Move / Assign picker with explicit **Workflow Status** and **Assignee (Bot / Slot)** sections; preserves run-start warning and `Esc` cancel; server decides per target section (`In progress` → start/queue; `Waiting` → wait/queue, never starting execution even if `In progress` slots are free) |
+| Assign project to bot or team | Drag onto bot/team / `A` | `A` | Projects / Node Panel | Keyboard equivalent of project drag-and-drop; previews team/bot target |
 | Compose | `e` | `e` | Thread or session | Focuses composer and restores draft for this exact target |
 | Resume follow | `f` | `f` | Log viewer | Jumps to latest event and clears the new-event count |
 | Quit | `⌘Q` | `q` | Workspace | Protects pending drafts & active `DesktopManaged` runs (Cancel focused); suppresses bare `q` in editors |
@@ -294,14 +304,13 @@ Rank authorized jumps by exact scoped ID, title prefix, then recency. Show works
 | Traverse focus regions | `Tab` / `Shift-Tab` | `Tab` / `Shift-Tab` | Pane / Modal | Moves between Sidebar, Main, Inspector, and controls |
 | Dismiss one layer | `Esc` | `Esc` | Layered | Closes modal → exits compose → pops detail/companion → clears active filter |
 | Create item | `c` | `c` | Browse-only | Opens unified Create Issue sheet; suppressed inside any text editor, input, or IME composition |
-| Move issue / status | `m` | `m` | Browse-only | Opens workflow Move picker with run-start warning when applicable |
 | Switch List ↔ Board | `v` | `v` | Issues view | Applies inside Issues / List / Board view; preserves active filters and selected issue ID |
 | Sync project tracker | `⇧⌘R` | `R` | Browse-only (Project / Issues / Issue Detail) | Invokes idempotent `sync_project` for externally bound projects; single-flight per project; suppressed inside editors/IME |
 | Insert newline | `Return` | `Return` | Compose | Always inserts a newline in multi-line editors |
 | Send / Submit compose | `⌘Return` | `Ctrl-G` | Compose | Submits reply/comment; preserves draft text on error/offline |
 | Help / Keymap | `⌘/` | `?` | Global | Displays visible, context-filtered key help overlay |
 
-**Optional `G <key>` browse chords** (mirroring Multica carry-over, disabled inside Compose/Modals): `g i` Inbox, `g a` Approvals, `g c` Chat, `g d` Docs / Vaults, `g m` My Issues, `g t` All Issues, `g p` All Projects, `g s` Agents & Squads, `g u` Autopilot, `g ,` Settings.
+**Optional `G <key>` browse chords** (mirroring Multica carry-over, disabled inside Compose/Modals): `g i` Inbox (incl. Approvals), `g a` Approvals view inside Inbox, `g c` Chat, `g d` Docs / Vaults, `g m` My Issues, `g t` All Issues, `g p` All Projects, `g s` Agents & Squads, `g u` Autopilot, `g w` Switch Workspace, `g ,` Settings.
 
 **Keyboard access and focus return per pane:**
 
@@ -339,53 +348,60 @@ Every surface below obeys these **shared state rules** unless overridden inline:
 
 ### 6.1 Sidebar
 
-Canonical navigation order on **both** Soma Desktop and Soma TUI (mirrored identically in the TUI `22`-col sidebar and `g` switcher). When the proposed `profiles_spaces` capability is negotiated ([profiles-spaces.md](../architecture/profiles-spaces.md), [ADR-0012](../adr/0012-profiles-spaces-and-bot-configurable-layout.md)), **Profile → Workspace → Space** and its team folders / standalone bots sit above the destination list while preserving the exact destination order below:
+The wireframe-aligned sidebar (`OOS-45` / `Soma.pdf`) replaces the former 10-item static destination list on **both** Soma Desktop (`232 pt`) and Soma TUI (`22`-col sidebar / `g` switcher). Workspace switching remains reachable via `⇧⌘W` (Desktop), `g w` (TUI), `⌘K` / `:`, and the **Node Panel** header. **Settings** lives in the macOS menu bar / Windows-Linux `...` overflow menu / `⌘,` (`g ,` in TUI), never as a static sidebar row.
 
 ```text
-[Profile / Node Switcher]    Work ▾  (soma-local · ● External | Peers: 1)
-[Workspace Switcher]         ws: oos ▾  (2 local · ⇧⌘W / g w)
-[Space Switcher]             [AC] Acme Core ▾  (1/2)
-[Quick Jump  ⌘K / :]         [New Issue  c]
+macOS:   [● ● ●] [◧]                   [Inbox ▾]
+Win/Lin: [◧] [...]                 [- □ ×] (right)
 ──────────────────────────────────────────────────────────
-Team & Bots (Space)          ▾ [S] Soma Core (3)  → lead pinned first (clara)
-                               ○ dr-eggbot        → standalone (acme-nas)
+Favorites  (active Profile · any node · bots only)
+  [ clara        ] [ dr-eggbot    ] [ (empty)      ]
+  [ soma-local   ] [ acme-nas     ] [              ]
 ──────────────────────────────────────────────────────────
-Inbox            (unread)     → Tabs: Inbox · Snoozed · Archived
-Approvals        (pending)    → Neutral-focus review sheet / queue
-Chat             (unread)     → 1:1 sessions · Project context · Wakeups
-Docs / Vaults                 → Always-accessible Mounts · Workspace Docs · Only me
+soma-local  (tap → Node Panel)   ws: oos ▾ (⇧⌘W / g w)
+  kit                          △2  [1]
+  ▾ Team folder (Soma Core) ⌄           (fold/unfold only)
+      ☆ clara                           (lead pinned first)
+      vex                      △1  [0]
+acme-nas    (tap → Node Panel)          [ONLINE]
+  dr-eggbot                    [0]
 ──────────────────────────────────────────────────────────
-Views                         → My Issues · Working · All Issues · Saved Views
-Pinned Projects               → # soma  ·  # engram  ·  …
-All Projects                  → Chat-first split (+ Board/List · Overview)
-──────────────────────────────────────────────────────────
-Agents & Squads               → Agents · Squads · Skills
-Autopilot                     → Schedules & Webhooks · Issue Wakeups
-──────────────────────────────────────────────────────────
-Settings                      → Account · Workspace · Infrastructure
+Spaces:   ○   ☆   |   △                 (| separates Profiles)
 ```
+
+- **Cross-node Favorites grid (bots only):** Tile grid at the top of the sidebar pinning **bots only** from **any node within the active Profile** (hard Profile isolation: Work and Personal bots never bleed across Profiles). Each tile displays `Bot` name + `node` subtitle. Empty grid slots stay unobtrusive; pinning/unpinning syncs over Synapse.
+- **Node headers & Node Panel:** Below Favorites, bots and team folders group under **`node`** headers (local node + enrolled federated peers inside the active Space/Profile). **Tapping a `node` header** (or pressing `Return` on it) opens the **Node Panel**, which houses:
+  1. **Bots in a grid up top** (with availability & workload chips)
+  2. **Tasks + Projects + Autopilot** (node-owned recurring schedules & triggers; opening an individual bot also surfaces that bot's active schedules)
+  3. **Documents / Vaults** (including **Shared Terminology / Glossaries**)
+- **Bot rows & live workload chips:** Compact non-color chips beside each bot show `△N` (**waiting / attention count**, including pending Approvals) and `[M]` (**in-progress count**). In `NO_COLOR` / ASCII TUI modes, render `^N [M]` or `W:N R:M` text labels.
+- **Team folders:** Tapping a `Team folder ⌄` row **strictly folds/unfolds** it (never navigates away). **`☆`** (`[lead]` in ASCII) marks the **lead bot** pinned at index 0 whenever visible.
+- **Universal drag-and-drop onto bots (with keyboard parity):** Dragging a **task** onto a bot row (or `[ + ]` slot in the Auxiliary Panel) assigns/moves it to that bot (`m` keyboard equivalent). Dragging a **project** onto a bot assigns it to that bot, or to the team when multiple bots / a team folder is targeted (`A` keyboard equivalent). Every drop/keyboard dispatch previews target provenance and obeys server-side authorization; layout permission (`profile_layout:write`) grants zero dispatch authority.
+- **Bottom Space icon rail:** Space icons sit along the bottom of the sidebar (`○ ☆ | △`) with a **vertical divider separating Profiles**. Non-color icon/monogram cues + accessible names distinguish every Space and Profile (`soma-clients.md` §4.4).
 
 | Property | Soma Desktop (GPUI) | Soma TUI (Ratatui) |
 |---|---|---|
-| Layout | Single native `232 pt` adaptive sidebar with vibrancy (opaque fallback), local-node/workspace switcher, and canonical nav order above. No second icon rail. | `22`-col wide pane or `g` switcher mirroring the exact same order, with `soma@local` + workspace header always visible |
+| Layout | Single native `232 pt` adaptive sidebar with vibrancy (opaque fallback), top-right **Inbox** icon, Favorites grid (bots only), node-grouped rows + fold-only `Team folder ⌄`, and bottom Profile-separated Space rail (`○ ☆ \| △`). No second icon rail; Settings in menu bar / `...` / `⌘,`. | `22`-col wide pane or `g` switcher mirroring the exact same order (Favorites, node headers, team folders, bottom Space rail cue), with `ws` + `soma@local` identifiable |
 | Entry | Docked (`≥ 653 pt`) or overlay drawer via `⌘B` / toolbar button (`< 653 pt`) | `Tab` to sidebar (wide) or `g` / `:` navigation switcher (narrow) |
-| Primary action | Switch workspace on local node or open any top-level destination | Same via `↑`/`↓` (`j`/`k`) + `Return`, or `g <key>` chord |
+| Primary action | Tap **node** header → Node Panel; tap **bot** → bot view + active schedules + `Assigned tasks` Auxiliary Panel; tap **Team folder** → fold/unfold only; tap **Inbox** icon → Inbox panel; click Space rail icon → switch Space/Profile | Same via `↑`/`↓` (`j`/`k`) + `Return`, `h`/`l` fold, `g i` Inbox, `g w` workspace, `[/]` Space cycle |
 | Exit / Focus return | Selecting a destination moves focus to Main; closing drawer returns focus to the triggering toolbar button | Same; `Esc` from narrow switcher returns to previous pane & row |
-| Loading / Empty / Denied / Offline | Cached workspace list stays visible with offline/mismatch badge if local node drops; empty Pinned Projects shows `Pin a project` hint | Shared rules with `[OFFLINE]`, `[UNREAD: N]`, and plain-text pin labels |
+| Loading / Empty / Denied / Offline | Cached node/bot tree stays visible with offline badge if local or peer node drops; empty Favorites hides placeholder clutter with `+ Pin bot` hint; revoked tiles/counts purge immediately on `VisibilityRevoked` or Profile switch | Shared rules with `[OFFLINE]`, `W:N R:M`, and plain-text lead/pin labels |
 
 ### 6.2 Inbox
 
-Acknowledge only through the last displayed event. A later update keeps the group unread. While navigating, defer reordering behind `Show updates`. Unsubscribe changes future delivery independently of read state.
+Opened from the **top-right Inbox icon** in the sidebar header (or `g i` / `⌘K`). Users choose how rows are grouped (e.g., by **issue**, **bot**, **node**, or **type**), and **Approvals** are grouped inside Inbox (also reflected in each bot's waiting `△` badge). Acknowledge only through the last displayed event. A later update keeps the group unread. While navigating, defer reordering behind `Show updates`. Unsubscribe changes future delivery independently of read state.
 
 | Property | Soma Desktop (GPUI) | Soma TUI (Ratatui) |
 |---|---|---|
-| Layout | `Inbox / Snoozed / Archived` tabs, rows grouped by issue ID with change preview, timestamp, unread dot, and inline triage bar (Status, Assignee, Quick actions, `H` snooze w/ natural language, `E` archive, `D` done+archive, `U` read/unread, `⇧E` unsubscribe+archive, `Z` undo within 10s) | Grouped issue rows (`OOS-4 (3 updates)`) with the same tabs and `H/E/D/U/Z` bindings; expand inline to inspect individual changes |
-| Entry | Sidebar → `Inbox`, `g i`, or `⌘K` jump | Navigation → `Inbox`, `g i`, or `:inbox` |
-| Primary action | `Return` opens the grouped issue detail preserving the Inbox anchor; explicit button/shortcut toggles read/unread | `Return` expands/opens grouped issue; `u` / `r` toggles read/unread explicitly |
-| Exit / Focus return | `Esc` or Back returns to the **exact same grouped issue row** and scroll offset | Same anchor restoration |
-| Loading / Empty / Denied / Offline | Shared rules; empty state shows `All caught up`; never auto-mark read on cursor focus; pending Approvals show badge without stealing focus | Shared rules; plain `[UNREAD]` marker and count |
+| Layout | `Inbox / Snoozed / Archived` tabs, user-selectable grouping (**Approvals** included as a group and reflected in bot `△` waiting badges), rows with change preview, timestamp, unread dot, and inline triage bar (Status, Assignee, Quick actions, `H` snooze w/ natural language, `E` archive, `D` done+archive, `U` read/unread, `⇧E` unsubscribe+archive, `Z` undo within 10s) | Grouped rows (`OOS-4 (3 updates)` / `[APPROVAL]`) with the same tabs, grouping toggle, and `H/E/D/U/Z` bindings; expand inline to inspect individual changes |
+| Entry | Top-right **Inbox** icon button, `g i`, or `⌘K` jump | Navigation → `Inbox`, `g i`, or `:inbox` |
+| Primary action | `Return` opens the grouped issue/approval detail preserving the Inbox anchor; explicit button/shortcut toggles read/unread | `Return` expands/opens grouped item; `u` / `r` toggles read/unread explicitly |
+| Exit / Focus return | `Esc` or Back returns to the **exact same grouped row** and scroll offset | Same anchor restoration |
+| Loading / Empty / Denied / Offline | Shared rules; empty state shows `All caught up`; never auto-mark read on cursor focus; pending Approvals show badge without stealing focus | Shared rules; plain `[UNREAD]` / `[APPROVAL]` markers and counts |
 
 ### 6.3 Projects
+
+Reached from the **Node Panel** (`Tasks + Projects + Autopilot`), `g p`, or `⌘K`. **Project pins live inside Projects** (not as a top-level sidebar list). Users can assign a project to a bot or team by dragging it onto a bot/folder in the sidebar or pressing `A` (keyboard equivalent).
 
 **Chat-first split view is the default on both Soma Desktop and Soma TUI:**
 - **Main pane:** Private **Lead Agent Chat** (with optional scheduled *Check-in* clock, off by default, and running-issues strip).
@@ -404,7 +420,7 @@ Acknowledge only through the last displayed event. A later update keeps the grou
 | Property | Soma Desktop (GPUI) | Soma TUI (Ratatui) |
 |---|---|---|
 | Layout | `≥ 1014 pt`: Sidebar · Chat (Main) · Issues (List or single-lane Board) or Overview (Companion). Pressing `v` in Companion toggles List ↔ Board beside Chat; entering focused Board/List moves it to Main. Issue Detail replaces Companion. `653–1013 pt`: Sidebar · in-place switcher w/ `< Back` | `120×36`: Sidebar (`22`) · Chat (Main, `54`) · Issues (List or 1-lane Board w/ neighbor counts) or Overview (Companion, `42`). Pressing `v` in Companion keeps Chat in Main; focused Board/List takes Main. Issue Detail replaces Companion. `< 120×36`: picker → stacked views w/ explicit `Esc` Back |
-| Entry | Sidebar Pinned/All Projects, `g p`, or `⌘K` | Navigation picker, `g p`, or `:project <name>` |
+| Entry | Node Panel → `Projects`, `g p`, or `⌘K` | Navigation picker, `g p`, or `:project <name>` |
 | Primary action | Message Lead Agent in Chat, toggle Issues (List/Board) or Overview in Companion, enter focused Board/List, or open an issue | Same via `Tab` (wide), `Chat \| Issues \| Overview` switcher, and `v` |
 | Exit / Focus return | View state restores per `(account_id, profile_id, local_node_id, workspace_id, project_id)`; private drafts restore strictly per `(account_id, profile_id, host_id, workspace_id, session_id, thread_id)`. `Esc` / `< Back` from Issue Detail restores the replaced Issues companion (or Main row if opened from focused Board/List) | Same |
 | Loading / Empty / Denied / Offline | Shared rules; empty filtered Issues offers `Clear filters` as primary button | Shared rules with `[NO MATCHES] Clear filters (x)` |
@@ -438,6 +454,22 @@ Create opens a sheet or full editor (`c`) with project, optional parent and stag
 | Exit / Focus return | `Esc` exits editor first, then collapses inspector / pops detail back to source row with scroll intact | `Esc` exits compose → exits log/thread → pops back to source row |
 | Loading / Empty / Denied / Offline | Shared rules; missing `engram` doc links render an inline `engram unavailable` badge without failing `somad` metadata | Shared rules |
 
+#### Right Auxiliary Panel (`Assigned tasks` & Concurrency Slots)
+
+When viewing a bot (or toggling `⌥⌘B` / `i`), the right `360 pt` Desktop pane (or `42`-col TUI pane) renders the **`Assigned tasks`** Auxiliary Panel with three ordered sections:
+
+1. **`Waiting`** — tasks awaiting input, dependencies, or human **Approvals** (count matches the bot row's `△` waiting chip).
+2. **`In progress`** — actively running tasks (count matches the bot row's `[n]` in-progress chip).
+3. **`Up next`** — queued tasks waiting for an available concurrency slot.
+
+**Explicit `[ + ]` concurrency slots:**
+- When a bot has a finite `max_waiting` or `max_in_progress` limit (served over Synapse), render unoccupied capacity as **clickable, droppable `[ + ]` boxes** matching the remaining slots — e.g., **1 occupied slot at limit `3` leaves `2` `[ + ]` targets**.
+- Clicking an **`In progress` `[ + ]` box** opens the create/assign picker targeting a running slot; dragging a task onto it (or choosing an `In progress` slot via `m`) submits the assignment with the expected capacity revision.
+- Clicking a **`Waiting` `[ + ]` box** (or dragging/assigning a task into `Waiting` via `m`) assigns the task to that bot in **`Waiting`** (awaiting input, dependency, or approval — does **not** start execution), with `somad` authoritatively validating `max_waiting` and routing to **`Up next`** if the slot filled concurrently.
+- **Full capacity (`occupied >= limit`):** Render zero `[ + ]` boxes in that section and show a clear `Full (N/N)` indicator; dropping/assigning routes to **`Up next`** unless the server frees a slot.
+- **Unlimited capacity (`limit == null` on the wire; key omitted in TOML):** Omit empty `[ + ]` slot boxes and render one compact `+ Assign / Add` action row instead of unbounded boxes.
+- **Stale capacity / race:** Clients never assume a drop starts immediately. **The server (`somad`) authoritatively decides** whether an assigned task **starts** in `In progress`, enters **`Waiting`**, or **queues** in `Up next` (returning the updated slot counts and revision). If the slot filled concurrently, show an inline notice (`Slot filled — queued in Up next`) without losing the task or resetting focus.
+
 #### External Tracker Badges, Split Assignees, Conflict Drafts, and Manual Sync (`ADR-0010`)
 
 When an issue belongs to an externally bound project (`external_ref != null` under Synapse capability `"external_trackers"`):
@@ -469,7 +501,7 @@ Key drafts by `(account_id, profile_id, host_id, workspace_id, session_id, threa
 | Property | Soma Desktop (GPUI) | Soma TUI (Ratatui) |
 |---|---|---|
 | Layout | Session list, live transcript (inline `html`/`mermaid` blocks, auto-folding tool steps), optional thread side/companion pane, `$skill` one-shot attachment *(no invented chat `/` commands in v1)*, **Steer vs. Queue** controls during active runs, chat wakeups strip, and multi-line compose box with audience label and persistent draft. No floating Quick Chat window (`⌘J`) in v1. | Session picker, scrollable transcript, and explicit `COMPOSE` mode (`Return` = newline, `Ctrl-G` = send) with audience label directly above the input |
-| Entry | Sidebar → `Chat`, `g c`, Project default view, or `⌘K` | Navigation → `Chat`, `g c`, Project default view, or `:chat` |
+| Entry | Bot row / active session, `g c`, Project default view, or `⌘K` | Navigation → `Chat`, `g c`, Project default view, or `:chat` |
 | Primary action | Switch session, read/reply in thread, steer/queue during active runs, send message | Pick session, enter `COMPOSE`, send with `Ctrl-G` |
 | Exit / Focus return | Switching targets saves current draft immediately and restores target's draft; `Esc` exits compose before leaving session | Same |
 | Loading / Empty / Denied / Offline | Shared rules; rejected send preserves draft for resend, while a lost acknowledgement reuses the operation ID or reconciles before resending (showing unknown delivery if non-idempotent) | Shared rules |
@@ -481,7 +513,7 @@ Keep **Agent identity** (name, instructions, starters, skills, harness/model con
 | Property | Soma Desktop (GPUI) | Soma TUI (Ratatui) |
 |---|---|---|
 | Layout | `Agents · Squads · Skills` tabs. Roster rows show name, squad, hosting **Soma Node** (or peer provenance), Availability + Workload badges, declared capabilities, and On-Behalf-Of (`actor ∩ delegator`) effective-scope notice. Squad detail shows leader, `leader assigns` vs. `direct handoff` mode with loop guards, and `.squad` export/import. Skills show `SKILL.md` bundle & Context receipt. | Searchable roster list with `[ONLINE]` / `[OFFLINE]` / `[WORKING]` text badges; inspect full target details (host, availability, capabilities, scope) before confirming dispatch |
-| Entry | Sidebar → `Agents & Squads`, `g s`, or assignee picker | Navigation → `Agents & Squads`, `g s`, or `:squads` |
+| Entry | Node Panel → Bots grid (or sidebar row), `g s`, or assignee picker | Navigation → `Agents & Squads`, `g s`, or `:squads` |
 | Primary action | Inspect agent/squad/skill details; preview assignment impact (warns if assignment starts a run or crosses peer boundary) | Search, inspect target, confirm assignment/dispatch |
 | Exit / Focus return | `Esc` returns to previous view or issue assignee field | Same |
 | Loading / Empty / Denied / Offline | Shared rules; unreachable peer/node marks availability `Unknown (offline)` | Shared rules with `[OFFLINE]` |
@@ -493,7 +525,7 @@ Enforce human-only approval (`BotCapTier::Approve`). For memory/document promoti
 | Property | Soma Desktop (GPUI) | Soma TUI (Ratatui) |
 |---|---|---|
 | Layout | Review sheet (floating `10 pt` radius) displaying requester, provenance node, requested action, scope/audience delta, consequences, expiry countdown, and explicit Approve / Deny / Defer controls | Full-page review view displaying the exact same fields and explicit decision controls |
-| Entry | User clicks pending approval indicator, opens from Inbox/Sidebar, `g a`, or `⌘K` — **never auto-steals focus mid-typing** | User opens from queue/navigation (`g a` / `:approvals`) — **never steals focus mid-typing** |
+| Entry | Top-right **Inbox** icon (Approvals group), bot `△` waiting badge, `g a`, or `⌘K` — **never auto-steals focus mid-typing** | User opens from Inbox / queue (`g a` / `:approvals`) — **never steals focus mid-typing** |
 | Initial focus | Always lands on a **neutral control** (e.g., `Defer / Close` or summary header), never on `Approve` or `Deny` | Same neutral initial focus |
 | Primary action | Deliberate two-step confirmation with `Back` focused first (disables duplicate submission immediately while in flight) | Same |
 | Exit / Focus return | **Before submission**, `Esc` defers without deciding and returns focus to the prior pane, draft, or editor untouched. **After submission** (request in flight), `Esc` only closes the sheet while preserving the pending locked state across dismissal and reopening until reconciled with `somad` | Same |
@@ -503,7 +535,7 @@ Enforce human-only approval (`BotCapTier::Approve`). For memory/document promoti
 
 > *Proposal — no public Multica Workspace Docs or live co-editing screenshot.* Backed by **Engram** (`engram`) over Synapse (`engram-client`).
 
-Top-level destination placed immediately below `Chat`. Pins the built-in **Terminology** typed collection (`kind = "terminology"`, [terminology.md](../architecture/terminology.md) §6) at the top—filterable by `glossary_tier` (`All Admitted`, `Workspace`, `Circle / Org`, `Family`, `Personal`) and Vault, with provenance badges, shadowed-override disclosure, and a `Candidates` review badge for human approvers—above three document roots:
+Accessed from the **Node Panel** → `Documents / Vaults` (or `g d` / `⌘K`). Pins the built-in **Terminology** typed collection (`kind = "terminology"`, [terminology.md](../architecture/terminology.md) §6) at the top—filterable by `glossary_tier` (`All Admitted`, `Workspace`, `Circle / Org`, `Family`, `Personal`) and Vault, with provenance badges, shadowed-override disclosure, and a `Candidates` review badge for human approvers—above three document roots:
 1. **Always-accessible Mounts** (`mounted_dir`) — local/shared filesystem Markdown trees mounted across workspaces (`read_only` clamped when configured).
 2. **Workspace Docs** (`workspace_docs`) — hierarchical folders and versioned Markdown documents scoped strictly to the active `workspace_id`.
 3. **Only me** — private documents and owner/agent mind views (`agent_mind` / owner-private).
@@ -518,7 +550,7 @@ Top-level destination placed immediately below `Chat`. Pins the built-in **Termi
 | Property | Soma Desktop (GPUI) | Soma TUI (Ratatui) |
 |---|---|---|
 | Layout | Sidebar tree (Mounts · Workspace Docs · Only me) · Markdown reader/editor (Main) · Heading outline / anchored quote comments / version history (Companion, `⌥⌘B`) | Tree · Rendered Markdown viewer (with `w` / `e` edit when permitted) · Outline/comments toggle |
-| Entry | Sidebar → `Docs / Vaults`, `g d`, or `⌘K` | Navigation → `Docs / Vaults`, `g d`, or `:docs` |
+| Entry | Node Panel → `Documents / Vaults` (incl. Terminology / Glossaries), `g d`, or `⌘K` | Navigation → `Docs / Vaults`, `g d`, or `:docs` |
 | Primary action | Browse/edit Markdown, inspect effective access, open anchored comment thread, *Create issue* from checklist/selection, restore prior version | Browse/read Markdown, inspect effective access, edit with `--base-revision` check |
 | Exit / Focus return | `Esc` exits editor → closes companion → returns to tree row with scroll intact | Same |
 | Loading / Empty / Denied / Offline | Missing/unauthorized docs return indistinguishable `NotFound` (`engram`); unreachable Engram renders inline `engram unavailable` without breaking `somad` Issues or Chat | Same |
@@ -529,13 +561,15 @@ Saved and built-in issue filters: `My Issues`, `Working`, `All Issues`, and cust
 
 ### 6.11 Autopilot
 
-Two tabs: **Schedules & Webhooks** and **Issue Wakeups**.
+Reached from the **Node Panel** (node-owned recurring schedules & triggers), `g u`, or `⌘K`. Opening an individual **bot** also surfaces that bot's active schedules inline. Two tabs: **Schedules & Webhooks** and **Issue Wakeups**.
 - **Schedules & Webhooks:** Runbook editor, cron trigger with timezone + next-run preview, webhook trigger with payload filter & `Idempotency-Key` dedup, mode (*Create issue* or *Run only*), and **Run history** showing trigger source, timestamp, status, linked issue/run, skip/failure reason, and delivery replay.
 - **Issue Wakeups:** Workspace-wide list of active issue/chat wakeups with step-binding status (`409 workflow_step_moved` if stale).
 
 ### 6.12 Settings (Account, Workspace, Infrastructure)
 
-Three top-level sections inside Settings:
+### 6.12 Settings (Account, Workspace, Infrastructure)
+
+Accessed from the **macOS menu bar** (`⌘,`), the **Windows/Linux `...` overflow menu**, `g ,` (TUI), or `⌘K` / `:` — keeping the sidebar uncluttered. Three top-level sections inside Settings:
 
 | Section | Pages | Notes |
 |---|---|---|
@@ -570,6 +604,7 @@ Clients never reach directly into daemon storage or infer permissions locally. *
 | Docs / Vaults (`mounted_dir`, `workspace_docs`, `--base-revision`, effective access, `VisibilityRevoked`) | `engram` over `synapse` | Flag `engram unavailable` inline on doc refs; keep `somad` Issues/Chat usable; purge cache on `VisibilityRevoked` |
 | Shared Terminology (`lookup_term`, `list_terminology`, `upsert_term`, capability `"engram_terminology_gateway"`) | `engram` via `somad` gateway over `synapse` | When capability `"engram_terminology_gateway"` is absent, hide or disable the pinned **Terminology** collection cleanly; on `VisibilityRevoked`, immediately purge cached definitions and drafts |
 | Circles, Peer Grants, Tailscale reachability | `somad` over `synapse` | Show read-only/unavailable indicator if introspection endpoint is missing; peer loss leaves local node usable |
+| Favorites grid, Space rail order, Node Panel data, workload counts (`waiting`/`in_progress`), bot concurrency limits (`max_waiting`/`max_in_progress`), slot dispatch | `somad` over `synapse` (`"profiles_spaces"`) | When capability `"profiles_spaces"` is absent, fail closed (`UnsupportedCapability`) and hide Favorites/slot editing; never keep client-only Favorites or limits; purge stale tiles/counts immediately on `VisibilityRevoked` or Profile switch |
 | External Trackers (`external_ref`, `bot_assignee`, `tracker_health`, `sync_project`, capability `"external_trackers"`) | `somad` over `synapse` | When capability `"external_trackers"` is absent or `tracker_binding` is `None`, render standard built-in Soma project/issue chrome with zero external badges or `Sync now` controls; never talk directly to GitHub/GitLab/Redmine from clients |
 
 ---
@@ -629,90 +664,95 @@ The same issue (`OOS-4: Deep dive: Apple-grade native design & interaction spec 
 
 ```text
 +------------------------------------------------------------------------------------------------------+
-| [o o o]  soma / oos   |  OOS-4                         [List | Board]  [Cmd+K]  [Opt+Cmd+B]  [Local] |  48 pt toolbar
+| [o o o] [Sidebar] [Inbox(2)] |  soma-local / oos  ·  clara              [⌘K] [Opt+Cmd+B] [Local Ext] |  48 pt toolbar
 +-------------------+---+-------------------------------------------+---+------------------------------+
-| Navigation        |   | Collection (List, workflow order)         |   | Inspector (OOS-4)            |
-| 232 pt            |   | 846 pt                                    |   | 360 pt                       |
-|-------------------|   |-------------------------------------------|   |------------------------------|
-| soma@local (Ext)  |   | > [in_progress]  (1)                      |   | OOS-4  [in_progress]         |
-|  * Inbox      (2) |   |   OOS-4  Apple-grade native spec    Kit   |   | Assignee: Kit (Soma Core)    |
-|  * Approvals  (1) |   |     [selected + focus ring]               |   | Parent: none                 |
-|  * Chat       (1) |   |                                           |   | Children: 0 staged           |
-|  * Docs / Vaults  |   | v [adversarial_review] (0)                |   |------------------------------|
-|-------------------|   |   (drop or press m to move)               |   | Description                  |
-| Views             |   |                                           |   | Canonical Phase 3 design     |
-| Pinned: # soma    |   | v [in_review] (0)                         |   | contract for Soma clients.   |
-| All Projects      |   |   (drop or press m to move)               |   |------------------------------|
-|-------------------|   |                                           |   | Run Log [FOLLOW] (collapse)  |
-| Agents & Squads   |   |                                           |   | 15:34 checkout odonckers/soma|
-| Autopilot         |   |                                           |   | 15:35 contrast checks PASS   |
-| Settings          |   |                                           |   |                              |
+| Favorites (Work)  |   | Main Pane (846 pt)                        |   | Auxiliary Panel (360 pt)     |
+| [clara][dr-eggbot]|   | Bot: clara [lead]  ·  Active schedules: 1 |   | Assigned tasks               |
+| [local][acme-nas ]|   |-------------------------------------------|   |------------------------------|
+|-------------------|   | > [in_progress]  (1/3)                    |   | Waiting (1/5)                |
+| soma-local (Panel)|   |   OOS-4  Apple-grade native spec   clara  |   |  [Approval: promote note   ] |
+|   ▾ Soma Core ⌄   |   |     [selected + focus ring]               |   |  [          +              ] |
+|     ☆ clara △1[1] |   |                                           |   |  [          +              ] |
+|     kit   △2 [1]  |   | v [adversarial_review] (0)                |   |  [          +              ] |
+|     vex   △1 [0]  |   |   (drop or press m to move/assign)        |   |  [          +              ] |
+| acme-nas   (Panel)|   |                                           |   |------------------------------|
+|   dr-eggbot  [0]  |   | v [in_review] (0)                         |   | In progress (1/3)            |
+|                   |   |   (drop or press m to move/assign)        |   |  [OOS-4  native design spec] |
+|                   |   |                                           |   |  [          +              ] |
+|                   |   |                                           |   |  [          +              ] |
+|                   |   |                                           |   |------------------------------|
+|-------------------|   |                                           |   | Up next (1)                  |
+| Spaces: ○  ☆ | △  |   |                                           |   |  [OOS-40 desktop sidebar   ] |
 +-------------------+---+-------------------------------------------+---+------------------------------+
-Math: 232 (sidebar) + 1 (divider) + 846 (collection) + 1 (divider) + 360 (inspector) = 1440 pt wide.
+Math: 232 (sidebar) + 1 (divider) + 846 (main) + 1 (divider) + 360 (auxiliary/inspector) = 1440 pt wide.
       48 (toolbar) + 852 (content) = 900 pt tall.
+      3-pane minimum fit: 232 + 1 + 420 + 1 + 360 = 1014 pt.
 ```
 
-*(Default Project view opens **private Lead Agent Chat** in the `846 pt` Main pane with shared **Issues** (List or Board) or **Overview** in the `360 pt` Companion pane. Pressing `v` inside Companion toggles List ↔ Board alongside Chat; explicitly entering focused Board/List moves it to Main, where Issue Detail replaces Companion — never a 4th pane.)*
+*(Windows/Linux replaces `[o o o]` with `[Sidebar] [...]` overflow menu on the left and window controls `- □ ×` on the right; Settings lives in the macOS menu bar / `...` overflow / `⌘,`. `clara` has `max_waiting = 5` (1 occupied → 4 `[ + ]` boxes) and `max_in_progress = 3` (1 occupied → 2 `[ + ]` boxes), matching `OOS-4` assigned to `clara`.)*
 
 ### 9.2 Soma Desktop — `800 × 600 pt` (2-pane in-place detail)
 
-Because `800 < 1014 pt` (`232 + 1 + 420 + 1 + 360`), the docked Inspector collapses and `OOS-4` opens **in place** inside the `567 pt` primary pane with a Back control returning focus/scroll to the list row.
+Because `800 < 1014 pt` (`232 + 1 + 420 + 1 + 360`), the docked Auxiliary Panel collapses and `OOS-4` opens **in place** inside the `567 pt` primary pane with a `< Back` control returning focus/scroll to the invoking row.
 
 ```text
 +----------------------------------------------------------------------+
-| [o o o]  soma   |  < Back to List   OOS-4       [Cmd+K]    [Local]   |  48 pt toolbar
+| [o o o] [Side][Inbox] | < Back  OOS-4  ·  clara       [⌘K]   [Local] |  48 pt toolbar
 +-----------------+---+------------------------------------------------+
-| Navigation      |   | In-Place Detail (567 pt)                       |
-| 232 pt          |   |------------------------------------------------|
-|-----------------|   | OOS-4  Apple-grade native design spec          |
-| soma@local      |   | Status: in_progress   Assignee: Kit            |
-|  * Inbox    (2) |   |------------------------------------------------|
-|  * Approvals(1) |   | Canonical Phase 3 contract at                  |
-|  * Chat     (1) |   | docs/design/soma-clients.md                    |
-|  * Docs/Vaults  |   |------------------------------------------------|
-|  * Views/Proj   |   | Activity Thread (2)  |  Run Log [FOLLOW]       |
-|  * Agents/Auto  |   | 15:34 Clara: PASS for triage                   |
-|  * Settings     |   | 15:35 Kit: Verifying tokens & layouts          |
+| Favorites (Work)|   | In-Place Detail (567 pt)                       |
+| [clara][eggbot ]|   |------------------------------------------------|
+| [local][nas    ]|   | OOS-4  Apple-grade native design spec          |
+|-----------------|   | Status: in_progress   Assignee: clara          |
+| soma-local (Pnl)|   | Active schedules: 1 (daily triage)             |
+|   ▾ Soma Core ⌄ |   |------------------------------------------------|
+|     ☆ clara△1[1]|   | Assigned tasks:                                |
+|     kit  △2 [1] |   |   Waiting (1/5): 4 [ + ] slots                 |
+|     vex  △1 [0] |   |   In progress (1/3): OOS-4, [ + ] [ + ]        |
+| acme-nas  (Pnl) |   |   Up next (1): OOS-40                          |
+|   dr-eggbot [0] |   |------------------------------------------------|
+|-----------------|   | Activity Thread (2)  |  Run Log [FOLLOW]       |
+| Spaces: ○ ☆ | △ |   | 15:34 Clara: PASS for triage                   |
 +-----------------+---+------------------------------------------------+
 Math: 232 (sidebar) + 1 (divider) + 567 (in-place detail) = 800 pt wide.
       48 (toolbar) + 552 (content) = 600 pt tall.
+      2-pane minimum fit: 232 + 1 + 420 = 653 pt.
 ```
 
-*(Below `653 pt` wide, the `232 pt` sidebar collapses into an overlay drawer.)*
+*(Below `653 pt` wide — e.g., `652 pt` — the `232 pt` sidebar collapses into an overlay drawer toggled via `⌘B` or toolbar button.)*
 
 ### 9.3 Soma TUI — `120 × 36` cells (3-pane wide)
 
-Header, divider, and key bar lines are exact **120** display columns (`header` and `divider` split into exact `[22, 54, 42]`, `22 + 1 + 54 + 1 + 42 = 120`). Body rows split into **`[22, 54, ≤42]`** (trailing blank inspector cells are omitted to avoid trailing whitespace). Focus (`>`) sits at col 0 and selection (`*`) at col 1 inside the collection pane (`>*OOS-4`).
+Header, divider, and key bar lines are exact **120** display columns (`header` and `divider` split into exact `[22, 54, 42]`, `22 + 1 + 54 + 1 + 42 = 120`, dividers at 1-based cols **23** and **78**). Body rows split into **`[22, 54, ≤42]`**. Focus (`>`) sits at col 0 and selection (`*`) at col 1 inside the collection pane (`>*OOS-4`).
 
 ```text
-soma@local / oos      | Projects > soma  [List]  v:board  m:move             | OOS-4  [in_progress]  Kit        [BROWSE]
+Work / oos   [Inbox:2]| soma-local > clara [lead]  v:board  m:move           | Assigned tasks  clara            [BROWSE]
 ----------------------+------------------------------------------------------+------------------------------------------
-  Inbox           (2) | in_progress (1)                                      | Title: Apple-grade native spec
-  Approvals       (1) |>*OOS-4  Apple-grade native spec               Kit    | Node:  soma@local  Workspace: oos
-  Chat            (1) |                                                      | Parent: none       Children: 0
-  Docs / Vaults       | adversarial_review (0)                               |
-  Views               |   (empty lane)                                       | Thread (2)
-  Pinned: # soma      |                                                      | Clara: PASS for triage.
-  All Projects    (*) | in_review (0)                                        | Kit:   Drafting design contract.
-  Agents & Squads     |   (empty lane)                                       |
-  Autopilot           |                                                      | Run Log [FOLLOW]
-  Settings            |                                                      | 15:34 checkout ok
-                      |                                                      | 15:35 contrast PASS
-:cmd  Tab:pane  ↑↓:nav  Enter:open  c:new  m:move  v:view  i:insp  ?:help  q:quit                       [BROWSE | Local]
+Fav: clara@local      | in_progress (1/3)                                    | Waiting (1/5)
+     eggbot@acme-nas  |>*OOS-4  Apple-grade native spec             clara    |  [Approval] promote note
+----------------------|                                                      |  [ + ] Assign/drop waiting task
+soma-local (Panel)    | adversarial_review (0)                               |  [ + ] Assign/drop waiting task
+v Soma Core (fold)    |   (empty lane)                                       |  [ + ] Assign/drop waiting task
+  ☆ clara     W:1 R:1 |                                                      |  [ + ] Assign/drop waiting task
+    kit       W:2 R:1 | in_review (0)                                        | In progress (1/3)
+    vex       W:1 R:0 |   (empty lane)                                       |  [OOS-4] Apple-grade native spec
+acme-nas (Panel)      |                                                      |  [ + ] Assign or drop task
+  dr-eggbot   W:0 R:0 | Active schedules: 1 (daily triage)                   |  [ + ] Assign or drop task
+Spaces: o * | ^       |                                                      | Up next (1): [OOS-40] Desktop sidebar
+:cmd  Tab:pane  g:nav  g w:ws  g i:inbox  m:move  A:assign-proj  i:aux  ?:help  q:quit                  [BROWSE | Local]
 ```
 
 *(Middle panes expand vertically to fill all 36 rows; row 1 is the header and row 36 is the contextual key bar.)*
 
 ### 9.4 Soma TUI — `80 × 24` cells (1-pane stack)
 
-Divider and bar lines are exact **80** display columns. Focus (`>`) sits at col 0 and selection (`*`) at col 1 (`>*Thread (2)`).
+Divider and bar lines are exact **80** display columns. Pressing `g` opens the switcher (Favorites, nodes, spaces, Inbox, workspace `g w`, Settings `g ,`); `Esc` restores focus to the exact prior row.
 
 ```text
-soma@local / oos | < List | OOS-4 [in_progress] | Kit                   [BROWSE]
+Work/oos | < Nodes | OOS-4 [in_progress] | clara                        [BROWSE]
 --------------------------------------------------------------------------------
 Title:    Apple-grade native design & interaction spec
-ID:       OOS-4     Parent: none     Children: 0     Node: soma@local
-Status:   in_progress (todo > in_progress > adversarial_review > in_review)
+ID:       OOS-4     Node: soma-local     Active schedules: 1
+Assigned: Waiting (1/5: 4 [ + ]) | In progress (1/3: 2 [ + ]) | Up next (OOS-40)
 
 Summary:
   Canonical Phase 3 contract for Soma Desktop (GPUI) and Soma TUI (Ratatui).
@@ -720,9 +760,9 @@ Summary:
 Sections:
 >*Thread (2)           - Latest: Clara (PASS for triage)
   Run Log [FOLLOW]     - 15:35 contrast checks PASS
-  Approvals (1)        - Pending review (press g a to open)
+  Inbox / Approvals(1) - Pending review (press g i / g a to open)
 --------------------------------------------------------------------------------
-:cmd  Esc:back  Enter:open  m:move  g:nav  ?:help                [80x24 | Local]
+:cmd  Esc:back  g:nav  g w:ws  m:move  A:assign  i:aux  ?:help   [80x24 | Local]
 ```
 
 ### 9.5 Soma TUI — `60 × 16` cells (compact)
@@ -730,16 +770,16 @@ Sections:
 Divider and bar lines are exact **60** display columns. Focus (`>`) sits at col 0 and selection (`*`) at col 1 (`>*Thread (2)`).
 
 ```text
-local/oos  OOS-4 [in_progress]  Kit       [BROWSE | COMPACT]
+Work/oos  OOS-4 [in_progress]  clara      [BROWSE | COMPACT]
 ------------------------------------------------------------
 Apple-grade native design & interaction spec
-for Soma Desktop (GPUI) and Soma TUI (Ratatui).
+Wait 1/5 (4 [+]) | In prog 1/3 (2 [+]) | Up next 1
 
 >*Thread (2)        Latest: Clara triage PASS
   Run Log [FOLLOW]  15:35 contrast PASS
-  Move status (m)   next: adversarial_review
+  Move / assign (m) next: adversarial_review
 ------------------------------------------------------------
-:cmd Esc:back Enter:open m:move ?:help               [60x16]
+:cmd Esc:back g:nav m:move i:aux ?:help              [60x16]
 ```
 
 ---
@@ -772,9 +812,11 @@ for Soma Desktop (GPUI) and Soma TUI (Ratatui).
 11. **External tracker projection, conflict draft, and `Sync now` (`ADR-0010`):** Open an externally bound project (`GH-*` or `GL-*`). Verify `external_ref` badge (`odonckers/soma#42` / `group/project#42`), split `bot_assignee` vs. upstream `human_assignees`, composer upstream-destination banner (including disabled `Internal note` lock on GitHub vs. enabled confidential note on GitLab), and non-disruptive `Sync now` (`⇧⌘R` / `R`) while typing a draft. Simulate `rate_limited`, `offline`, a `revision_conflict` edit, and a malformed `javascript:` `external_ref.url`.
     - *Assert:* `Sync now` locks single-flight `[SYNCING]` without stealing focus or resetting scroll/drafts; `rate_limited` shows `retry_after_at` inline without modal popups; `revision_conflict` preserves the full user draft alongside refreshed upstream state; `javascript:` URL is rendered inert and never opened.
 
+12. **Wireframe shell, Node Panel, Favorites, and Auxiliary Panel slots (`OOS-45` / `OOS-40`):** Open the top-right **Inbox** icon (verify Approvals grouped inside Inbox and reflected in bot waiting `△` badges), open **Settings** via menu bar / `...` / `⌘,` (`g ,` in TUI), pin a peer bot in **Favorites** (verify `Bot` + `node` subtitle within active Profile only; switch Profile and verify zero bleed), tap a **node** header to open **Node Panel** (bots grid, Tasks + Projects + Autopilot, Documents / Vaults incl. glossaries), tap a `Team folder ⌄` (verify fold/unfold only with `☆` lead pinned first), and inspect **Assigned tasks** (`Waiting`, `In progress` with 1 occupied + 2 `[ + ]` slots at limit `3`, `Up next`). Test full capacity (no `[ + ]` boxes), unlimited capacity (single `+ Assign` action), and stale capacity race (`somad` decides per target section: `In progress` → start or queue; `Waiting` → wait or queue without starting execution, even if `In progress` slots are free — e.g., `4/5` waiting & `1/3` running yields `5/5` waiting & `1/3` running, or queues in `Up next` if the last Waiting slot filled concurrently). Verify keyboard equivalents (`m` task assign/move, `A` project assign to bot/team). *(Runtime captures belong to `OOS-40`.)*
+
 ### 10.2 Required Future Implementation Evidence
 
-Because this checkout is spec-only (no native client code exists yet), **PR evidence for this spec** covers Markdown/link/anchor/table/width/contrast/diff checks only. Every future Phase 3 implementation PR must attach real runtime proof:
+Because this checkout is spec-only (no native client code exists yet), **PR evidence for this spec** covers Markdown/link/anchor/table/width/contrast/diff checks only. Every future Phase 3 implementation PR (starting with `OOS-40` for the Desktop & TUI sidebar) must attach real runtime proof:
 
 - **Soma Desktop (macOS GPUI window):**
   - Captures at **1× and 2×** scale in both **light and dark** modes.
