@@ -96,6 +96,12 @@ pub enum PeerAction {
     HandOff,
     Escalate,
     AcceptResult,
+    CatalogRead,
+    VaultList,
+    VaultRead,
+    VaultSearch,
+    VaultWrite,
+    VaultPrime,
 }
 
 /// Engram lifecycle mode managed by `somad`.
@@ -932,13 +938,18 @@ pub fn parse_config(raw: &str) -> Result<SomadConfig, ConfigError> {
     Ok(cfg)
 }
 
-/// Generates a minimal default `mode = "personal"` `somad.toml` for `soma up`.
-pub fn default_personal_config_toml(state_dir: &Path, daemon_name: &str) -> String {
+/// Generates a minimal default `mode = "personal"` `somad.toml` for `soma up`
+/// with explicit `state_dir` and `runtime_dir`.
+pub fn default_personal_config_toml_with_runtime(
+    state_dir: &Path,
+    runtime_dir: &Path,
+    daemon_name: &str,
+) -> String {
     let host_id = Uuid::now_v7();
     let bot_id = Uuid::now_v7();
     let key_file = state_dir.join("keys/host.ed25519");
-    let unix_sock = state_dir.join("run/somad.sock");
-    let engram_sock = state_dir.join("run/engramd.sock");
+    let unix_sock = runtime_dir.join("somad.sock");
+    let engram_sock = runtime_dir.join("engramd.sock");
     format!(
         r#"schema_version = 1
 mode = "personal"
@@ -968,6 +979,14 @@ tier_ceiling = "act"
         unix_sock = unix_sock.display(),
         engram_sock = engram_sock.display(),
     )
+}
+
+/// Generates a minimal default `mode = "personal"` `somad.toml` for `soma up`.
+///
+/// Uses `<state_dir>/run/` for runtime sockets so explicit `--state-dir`
+/// invocations remain completely self-contained.
+pub fn default_personal_config_toml(state_dir: &Path, daemon_name: &str) -> String {
+    default_personal_config_toml_with_runtime(state_dir, &state_dir.join("run"), daemon_name)
 }
 
 /// Validates and expands a `SomadConfig` into a normalized canonical form ready for policy compilation.
@@ -1561,25 +1580,58 @@ pub fn resolve_builtin_harness_kind(name: &str) -> Option<HarnessKindConfig> {
     }
 }
 
-/// Returns the default XDG config path for `somad.toml` (`ADR-0009`).
-///
-/// Prefers `$XDG_CONFIG_HOME/soma/somad.toml`, then `$HOME/.config/soma/somad.toml`,
-/// falling back to legacy `$HOME/.soma/somad.toml` only when the legacy file already
-/// exists and the XDG file does not.
-pub fn default_xdg_config_path() -> PathBuf {
+fn xdg_dir(env_var: &str, fallback_suffix: &str) -> PathBuf {
+    if let Some(val) = std::env::var_os(env_var)
+        && !val.is_empty()
+    {
+        let p = PathBuf::from(val);
+        if p.is_absolute() {
+            return p.join("soma");
+        }
+    }
     let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
-    let xdg_base = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map_or_else(|| home.join(".config"), PathBuf::from);
-    let xdg_path = xdg_base.join("soma").join("somad.toml");
-    if xdg_path.exists() {
-        return xdg_path;
+    home.join(fallback_suffix).join("soma")
+}
+
+/// Returns the pure XDG config directory (`$XDG_CONFIG_HOME/soma` or `$HOME/.config/soma`).
+pub fn default_config_dir() -> PathBuf {
+    xdg_dir("XDG_CONFIG_HOME", ".config")
+}
+
+/// Returns the pure XDG data directory (`$XDG_DATA_HOME/soma` or `$HOME/.local/share/soma`).
+pub fn default_data_dir() -> PathBuf {
+    xdg_dir("XDG_DATA_HOME", ".local/share")
+}
+
+/// Returns the pure XDG state directory (`$XDG_STATE_HOME/soma` or `$HOME/.local/state/soma`).
+pub fn default_state_dir() -> PathBuf {
+    xdg_dir("XDG_STATE_HOME", ".local/state")
+}
+
+/// Returns the pure XDG cache directory (`$XDG_CACHE_HOME/soma` or `$HOME/.cache/soma`).
+pub fn default_cache_dir() -> PathBuf {
+    xdg_dir("XDG_CACHE_HOME", ".cache")
+}
+
+/// Returns the pure XDG runtime directory (`$XDG_RUNTIME_DIR/soma`, falling back to
+/// `$XDG_STATE_HOME/soma/run` when `XDG_RUNTIME_DIR` is unset or relative, as on macOS).
+pub fn default_runtime_dir() -> PathBuf {
+    if let Some(val) = std::env::var_os("XDG_RUNTIME_DIR")
+        && !val.is_empty()
+    {
+        let p = PathBuf::from(val);
+        if p.is_absolute() {
+            return p.join("soma");
+        }
     }
-    let legacy_path = home.join(".soma").join("somad.toml");
-    if legacy_path.exists() {
-        return legacy_path;
-    }
-    xdg_path
+    default_state_dir().join("run")
+}
+
+/// Returns the default pure XDG config path for `somad.toml` (`ADR-0009`).
+///
+/// Always resolves to `$XDG_CONFIG_HOME/soma/somad.toml` or `$HOME/.config/soma/somad.toml`.
+pub fn default_xdg_config_path() -> PathBuf {
+    default_config_dir().join("somad.toml")
 }
 
 /// Serializes a `SomadConfig` to pretty TOML via `toml::Value` so sub-tables before scalars

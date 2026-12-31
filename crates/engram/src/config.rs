@@ -17,6 +17,34 @@ use uuid::Uuid;
 /// Maximum permitted `ScopeAssertion` TTL in seconds (`docs/architecture/authorization.md` §2.2).
 pub const MAX_ASSERTION_TTL_SECS: u64 = 60;
 
+fn xdg_engram_dir(env_var: &str, fallback_suffix: &str) -> PathBuf {
+    if let Some(val) = std::env::var_os(env_var)
+        && !val.is_empty()
+    {
+        let p = PathBuf::from(val);
+        if p.is_absolute() {
+            return p.join("soma").join("engram");
+        }
+    }
+    let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
+    home.join(fallback_suffix).join("soma").join("engram")
+}
+
+/// Returns `$XDG_STATE_HOME/soma/engram` (default `$HOME/.local/state/soma/engram`).
+pub fn default_engram_state_dir() -> PathBuf {
+    xdg_engram_dir("XDG_STATE_HOME", ".local/state")
+}
+
+/// Returns `$XDG_DATA_HOME/soma/engram` (default `$HOME/.local/share/soma/engram`).
+pub fn default_engram_data_dir() -> PathBuf {
+    xdg_engram_dir("XDG_DATA_HOME", ".local/share")
+}
+
+/// Returns `$XDG_CACHE_HOME/soma/engram` (default `$HOME/.cache/soma/engram`).
+pub fn default_engram_cache_dir() -> PathBuf {
+    xdg_engram_dir("XDG_CACHE_HOME", ".cache")
+}
+
 /// Errors returned when loading or validating `engram.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigError(pub String);
@@ -65,6 +93,10 @@ pub struct ServerConfig {
     pub name: DaemonName,
     #[serde(default)]
     pub state_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub data_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub cache_dir: Option<PathBuf>,
     #[serde(default)]
     pub listen_unix: Option<PathBuf>,
     #[serde(default)]
@@ -328,15 +360,40 @@ impl EngramConfig {
         Ok(())
     }
 
-    /// Resolves the effective state directory.
-    pub fn effective_state_dir(&self, config_dir: Option<&Path>) -> PathBuf {
+    /// Resolves the effective state directory (`$XDG_STATE_HOME/soma/engram` by default).
+    pub fn effective_state_dir(&self, _config_dir: Option<&Path>) -> PathBuf {
         if let Some(dir) = &self.server.state_dir {
             return dir.clone();
         }
-        if let Some(base) = config_dir {
-            return base.join("state");
+        default_engram_state_dir()
+    }
+
+    /// Resolves the effective data directory for durable Markdown Vaults.
+    ///
+    /// Uses `server.data_dir`, else `<explicit server.state_dir>` for self-contained test
+    /// sandboxes, else `$XDG_DATA_HOME/soma/engram`.
+    pub fn effective_data_dir(&self) -> PathBuf {
+        if let Some(dir) = &self.server.data_dir {
+            return dir.clone();
         }
-        PathBuf::from("state")
+        if let Some(dir) = &self.server.state_dir {
+            return dir.clone();
+        }
+        default_engram_data_dir()
+    }
+
+    /// Resolves the effective cache directory for strictly disposable `.idx` caches.
+    ///
+    /// Uses `server.cache_dir`, else `<explicit server.state_dir>/cache` for self-contained
+    /// test sandboxes, else `$XDG_CACHE_HOME/soma/engram`.
+    pub fn effective_cache_dir(&self) -> PathBuf {
+        if let Some(dir) = &self.server.cache_dir {
+            return dir.clone();
+        }
+        if let Some(dir) = &self.server.state_dir {
+            return dir.join("cache");
+        }
+        default_engram_cache_dir()
     }
 
     /// Finds a configured vault by its `VaultId`.

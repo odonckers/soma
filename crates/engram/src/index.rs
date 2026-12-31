@@ -181,9 +181,9 @@ impl VaultIndex {
         scores
     }
 
-    /// Saves the index to `<state_dir>/cache/index/<vault_id>.idx` (`0600`).
-    pub fn save(&self, state_dir: &Path, vault_id: VaultId) -> std::io::Result<()> {
-        let dir = state_dir.join("cache").join("index");
+    /// Saves the index to `<cache_dir>/index/<vault_id>.idx` (`0600`).
+    pub fn save(&self, cache_dir: &Path, vault_id: VaultId) -> std::io::Result<()> {
+        let dir = cache_dir.join("index");
         fs::create_dir_all(&dir)?;
         let payload_bytes = serde_json::to_vec(self).map_err(std::io::Error::other)?;
         let sha256 = sha256_hex(&payload_bytes);
@@ -195,18 +195,18 @@ impl VaultIndex {
         let mut out = Vec::with_capacity(INDEX_MAGIC.len() + body.len());
         out.extend_from_slice(INDEX_MAGIC);
         out.extend_from_slice(&body);
-        write_atomic_0600(&index_path(state_dir, vault_id), &out)
+        write_atomic_0600(&index_path(cache_dir, vault_id), &out)
             .map_err(|e| std::io::Error::other(e.message))
     }
 
     /// Loads an `.idx` file with `O_NOFOLLOW`, magic + SHA-256 verification, and fingerprint check.
     /// Returns `None` if missing, symlinked, corrupted, or stale.
     pub fn load_if_valid(
-        state_dir: &Path,
+        cache_dir: &Path,
         vault_id: VaultId,
         expected_fingerprint: &str,
     ) -> Option<Self> {
-        let path = index_path(state_dir, vault_id);
+        let path = index_path(cache_dir, vault_id);
         let fd = rustix::fs::open(
             &path,
             OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -263,11 +263,8 @@ pub fn vault_dir_fingerprint(state_dir: &Path, vault_id: VaultId) -> String {
     sha256_hex(acc.as_bytes())
 }
 
-fn index_path(state_dir: &Path, vault_id: VaultId) -> PathBuf {
-    state_dir
-        .join("cache")
-        .join("index")
-        .join(format!("{vault_id}.idx"))
+fn index_path(cache_dir: &Path, vault_id: VaultId) -> PathBuf {
+    cache_dir.join("index").join(format!("{vault_id}.idx"))
 }
 
 /// Simple lowercase alphanumeric tokenizer for BM25 and cue matching.
@@ -285,6 +282,34 @@ pub struct IndexManager {
 }
 
 impl IndexManager {
+    /// Loads valid `.idx` caches from `cache_dir` or rebuilds from `records` in `data_dir`.
+    ///
+    /// # Panics
+    ///
+    /// Never panics in practice; the entry is inserted immediately before lookup.
+    pub fn ensure_vault_index_split(
+        &mut self,
+        data_dir: &Path,
+        cache_dir: &Path,
+        vault_id: VaultId,
+        records: &[&StoredMemory],
+    ) -> &VaultIndex {
+        let fp = vault_dir_fingerprint(data_dir, vault_id);
+        let need_rebuild = match self.indexes.get(&vault_id) {
+            Some(existing) => existing.dir_fingerprint != fp,
+            None => true,
+        };
+        if need_rebuild {
+            let idx = VaultIndex::load_if_valid(cache_dir, vault_id, &fp).unwrap_or_else(|| {
+                let built = VaultIndex::build(vault_id, records, fp);
+                let _ = built.save(cache_dir, vault_id);
+                built
+            });
+            self.indexes.insert(vault_id, idx);
+        }
+        self.indexes.get(&vault_id).expect("index inserted")
+    }
+
     /// Loads valid `.idx` caches or rebuilds from `memories`.
     ///
     /// # Panics
@@ -296,20 +321,21 @@ impl IndexManager {
         vault_id: VaultId,
         records: &[&StoredMemory],
     ) -> &VaultIndex {
-        let fp = vault_dir_fingerprint(state_dir, vault_id);
-        let need_rebuild = match self.indexes.get(&vault_id) {
-            Some(existing) => existing.dir_fingerprint != fp,
-            None => true,
-        };
-        if need_rebuild {
-            let idx = VaultIndex::load_if_valid(state_dir, vault_id, &fp).unwrap_or_else(|| {
-                let built = VaultIndex::build(vault_id, records, fp);
-                let _ = built.save(state_dir, vault_id);
-                built
-            });
-            self.indexes.insert(vault_id, idx);
-        }
-        self.indexes.get(&vault_id).expect("index inserted")
+        self.ensure_vault_index_split(state_dir, &state_dir.join("cache"), vault_id, records)
+    }
+
+    /// Forces a full rebuild and disk write to `cache_dir` for `vault_id`.
+    pub fn rebuild_vault_split(
+        &mut self,
+        data_dir: &Path,
+        cache_dir: &Path,
+        vault_id: VaultId,
+        records: &[&StoredMemory],
+    ) {
+        let fp = vault_dir_fingerprint(data_dir, vault_id);
+        let idx = VaultIndex::build(vault_id, records, fp);
+        let _ = idx.save(cache_dir, vault_id);
+        self.indexes.insert(vault_id, idx);
     }
 
     /// Forces a full rebuild and disk write for `vault_id`.
@@ -319,10 +345,7 @@ impl IndexManager {
         vault_id: VaultId,
         records: &[&StoredMemory],
     ) {
-        let fp = vault_dir_fingerprint(state_dir, vault_id);
-        let idx = VaultIndex::build(vault_id, records, fp);
-        let _ = idx.save(state_dir, vault_id);
-        self.indexes.insert(vault_id, idx);
+        self.rebuild_vault_split(state_dir, &state_dir.join("cache"), vault_id, records);
     }
 
     /// Invalidates the in-memory index entry for `vault_id`.

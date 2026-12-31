@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use bridge::SomaBridge;
-use node::{attach_or_spawn, default_state_dir, socket_path_for};
+use node::{attach_or_spawn, default_runtime_dir, default_state_dir, socket_path_for};
 use state::DesktopState;
 use tokens::ThemeMode;
 
@@ -18,7 +18,9 @@ const APP_NAME: &str = "soma-desktop";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut state_dir = default_state_dir();
+    let mut state_dir_override: Option<PathBuf> = std::env::var_os("SOMA_STATE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
     let mut socket_override: Option<PathBuf> = None;
     let mut no_engram = false;
     let mut probe_only = false;
@@ -33,7 +35,7 @@ fn main() {
                 return;
             }
             "--state-dir" if i + 1 < args.len() => {
-                state_dir = PathBuf::from(&args[i + 1]);
+                state_dir_override = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--socket" if i + 1 < args.len() => {
@@ -68,7 +70,14 @@ fn main() {
         }
     }
 
-    let socket_path = socket_override.unwrap_or_else(|| socket_path_for(&state_dir));
+    let state_dir = state_dir_override.clone().unwrap_or_else(default_state_dir);
+    let socket_path = socket_override.unwrap_or_else(|| {
+        if let Some(dir) = &state_dir_override {
+            socket_path_for(dir)
+        } else {
+            default_runtime_dir().join("somad.sock")
+        }
+    });
 
     if probe_only {
         let rt = tokio::runtime::Builder::new_current_thread()

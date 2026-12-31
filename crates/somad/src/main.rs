@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use somad::config::{
-    EngramMode, default_personal_config_toml, load_config, load_or_create_owner,
-    validate_and_expand,
+    EngramMode, default_config_dir, default_personal_config_toml,
+    default_personal_config_toml_with_runtime, default_runtime_dir, default_state_dir, load_config,
+    load_or_create_owner, validate_and_expand,
 };
 use somad::engram_bridge::{
     ManagedEngramSupervisor, generate_managed_engram_toml_for_config, resolve_engram_bin_path,
@@ -71,7 +72,7 @@ enum Commands {
     /// Request a single-use Crockford pairing code over `LocalUnixOwner`.
     Pair {
         #[arg(long)]
-        socket: PathBuf,
+        socket: Option<PathBuf>,
         #[arg(long, default_value = "device")]
         label: String,
     },
@@ -96,14 +97,14 @@ enum PeerAction {
     /// Initialize peer TLS identity and print SPKI/Ed25519 pins.
     Init {
         #[arg(long)]
-        state_dir: PathBuf,
+        state_dir: Option<PathBuf>,
         #[arg(long, default_value = "soma")]
         name: String,
     },
     /// Enroll a new peer with `grant_revision = 1` and empty grants.
     Enroll {
         #[arg(long)]
-        state_dir: PathBuf,
+        state_dir: Option<PathBuf>,
         #[arg(long)]
         alias: String,
         #[arg(long)]
@@ -120,21 +121,15 @@ enum PeerAction {
     /// List enrolled peers and their grant revisions.
     Grants {
         #[arg(long)]
-        state_dir: PathBuf,
+        state_dir: Option<PathBuf>,
     },
     /// Revoke a peer enrollment using the 6-step fail-closed tear-down.
     Revoke {
         #[arg(long)]
-        state_dir: PathBuf,
+        state_dir: Option<PathBuf>,
         #[arg(long)]
         alias: String,
     },
-}
-
-fn default_state_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map_or_else(|| PathBuf::from("."), PathBuf::from)
-        .join(".soma")
 }
 
 fn print_version() {
@@ -180,12 +175,18 @@ async fn run(cmd: Commands) -> Result<(), Box<dyn std::error::Error + Send + Syn
         } => {
             let explicit_state_dir = state_dir.is_some();
             let state_dir = state_dir.unwrap_or_else(default_state_dir);
+            let runtime_dir = if explicit_state_dir {
+                state_dir.join("run")
+            } else {
+                default_runtime_dir()
+            };
             ensure_private_dir(&state_dir)?;
+            ensure_private_dir(&runtime_dir)?;
             let cfg_path = config.unwrap_or_else(|| {
                 if explicit_state_dir {
                     state_dir.join("somad.toml")
                 } else {
-                    somad::config::default_xdg_config_path()
+                    default_config_dir().join("somad.toml")
                 }
             });
             if !cfg_path.exists() {
@@ -194,7 +195,11 @@ async fn run(cmd: Commands) -> Result<(), Box<dyn std::error::Error + Send + Syn
                 {
                     ensure_private_dir(parent)?;
                 }
-                let content = default_personal_config_toml(&state_dir, "local");
+                let content = if explicit_state_dir {
+                    default_personal_config_toml(&state_dir, "local")
+                } else {
+                    default_personal_config_toml_with_runtime(&state_dir, &runtime_dir, "local")
+                };
                 write_private_atomic(&cfg_path, content.as_bytes())?;
             }
             serve_from_config(&cfg_path, state_dir, tailscale, no_engram).await
@@ -205,15 +210,14 @@ async fn run(cmd: Commands) -> Result<(), Box<dyn std::error::Error + Send + Syn
             tailscale,
             no_engram,
         } => {
-            let state_dir = state_dir.unwrap_or_else(|| {
-                config
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .map_or_else(default_state_dir, Path::to_path_buf)
-            });
+            let state_dir = state_dir.unwrap_or_else(default_state_dir);
+            ensure_private_dir(&state_dir)?;
             serve_from_config(&config, state_dir, tailscale, no_engram).await
         }
-        Commands::Pair { socket, label } => request_pairing_code(&socket, label).await,
+        Commands::Pair { socket, label } => {
+            let socket = socket.unwrap_or_else(|| default_runtime_dir().join("somad-admin.sock"));
+            request_pairing_code(&socket, label).await
+        }
         Commands::Peer { action } => handle_peer_action(action).await,
     }
 }
@@ -374,6 +378,7 @@ async fn handle_peer_action(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     match action {
         PeerAction::Init { state_dir, name } => {
+            let state_dir = state_dir.unwrap_or_else(default_state_dir);
             ensure_private_dir(&state_dir)?;
             let keys_dir = state_dir.join("keys");
             ensure_private_dir(&keys_dir)?;
@@ -397,6 +402,7 @@ async fn handle_peer_action(
             tls_spki_sha256,
             ed25519_pubkey_hex,
         } => {
+            let state_dir = state_dir.unwrap_or_else(default_state_dir);
             let registry = PeerRegistry::open(&state_dir)?;
             let (rec, spt) = registry
                 .enroll(
@@ -414,6 +420,7 @@ async fn handle_peer_action(
             Ok(())
         }
         PeerAction::Grants { state_dir } => {
+            let state_dir = state_dir.unwrap_or_else(default_state_dir);
             let registry = PeerRegistry::open(&state_dir)?;
             for peer in registry.list().await {
                 println!(
@@ -428,7 +435,13 @@ async fn handle_peer_action(
             Ok(())
         }
         PeerAction::Revoke { state_dir, alias } => {
-            let admin_sock = state_dir.join("run/somad-admin.sock");
+            let explicit_state_dir = state_dir.is_some();
+            let state_dir = state_dir.unwrap_or_else(default_state_dir);
+            let admin_sock = if explicit_state_dir {
+                state_dir.join("run/somad-admin.sock")
+            } else {
+                default_runtime_dir().join("somad-admin.sock")
+            };
             if admin_sock.exists()
                 && let Ok(mut stream) = tokio::net::UnixStream::connect(&admin_sock).await
             {

@@ -224,19 +224,44 @@ impl BundledBinaries {
     }
 }
 
-/// Default local state directory (`~/.soma`), overridable via `SOMA_STATE_DIR`.
+/// Default local XDG state directory (`$XDG_STATE_HOME/soma` or `~/.local/state/soma`).
 #[must_use]
 pub fn default_state_dir() -> PathBuf {
-    if let Some(explicit) = std::env::var_os("SOMA_STATE_DIR") {
+    if let Some(explicit) = std::env::var_os("SOMA_STATE_DIR")
+        && !explicit.is_empty()
+    {
         return PathBuf::from(explicit);
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home).join(".soma");
+    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME")
+        && !xdg.is_empty()
+    {
+        let p = PathBuf::from(xdg);
+        if p.is_absolute() {
+            return p.join("soma");
+        }
     }
-    PathBuf::from(".soma")
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join(".local/state/soma");
+    }
+    PathBuf::from(".local/state/soma")
 }
 
-/// Default local socket path (`<state_dir>/run/somad.sock`).
+/// Default local XDG runtime directory (`$XDG_RUNTIME_DIR/soma`, falling back to
+/// `$XDG_STATE_HOME/soma/run` when unset or relative, as on default macOS).
+#[must_use]
+pub fn default_runtime_dir() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR")
+        && !xdg.is_empty()
+    {
+        let p = PathBuf::from(xdg);
+        if p.is_absolute() {
+            return p.join("soma");
+        }
+    }
+    default_state_dir().join("run")
+}
+
+/// Default local socket path for an explicit `--state-dir` (`<state_dir>/run/somad.sock`).
 #[must_use]
 pub fn socket_path_for(state_dir: &Path) -> PathBuf {
     state_dir.join("run/somad.sock")
@@ -254,8 +279,12 @@ pub struct SpawnLock {
 impl SpawnLock {
     /// Attempts to acquire an exclusive OS-held lock on `<state_dir>/run/desktop-spawn.lock`.
     pub fn acquire(state_dir: &Path) -> Result<Self, String> {
-        let run_dir = state_dir.join("run");
-        fs::create_dir_all(&run_dir)
+        Self::acquire_in_run_dir(&state_dir.join("run"))
+    }
+
+    /// Attempts to acquire an exclusive OS-held lock on `<run_dir>/desktop-spawn.lock`.
+    pub fn acquire_in_run_dir(run_dir: &Path) -> Result<Self, String> {
+        fs::create_dir_all(run_dir)
             .map_err(|e| format!("failed to create {}: {e}", run_dir.display()))?;
         let path = run_dir.join("desktop-spawn.lock");
 
@@ -445,14 +474,18 @@ pub struct ManagedSomaProcess {
 }
 
 impl ManagedSomaProcess {
-    /// Spawns `soma up --state-dir <state_dir>` with bundled `engram` on `PATH`.
-    pub fn spawn(
+    /// Spawns `soma up` (passing `--state-dir` only when explicitly provided)
+    /// with bundled `engram` on `PATH`.
+    pub fn spawn_opt(
         bins: &BundledBinaries,
-        state_dir: &Path,
+        state_dir: Option<&Path>,
         no_engram: bool,
     ) -> Result<Self, String> {
         let mut cmd = Command::new(&bins.soma);
-        cmd.args(["up", "--state-dir"]).arg(state_dir);
+        cmd.arg("up");
+        if let Some(dir) = state_dir {
+            cmd.arg("--state-dir").arg(dir);
+        }
         if no_engram {
             cmd.arg("--no-engram");
         }
@@ -467,6 +500,15 @@ impl ManagedSomaProcess {
             .map_err(|e| format!("failed to spawn {}: {e}", bins.soma.display()))?;
         let pid = child.id();
         Ok(Self { child, pid })
+    }
+
+    /// Spawns `soma up --state-dir <state_dir>` with bundled `engram` on `PATH`.
+    pub fn spawn(
+        bins: &BundledBinaries,
+        state_dir: &Path,
+        no_engram: bool,
+    ) -> Result<Self, String> {
+        Self::spawn_opt(bins, Some(state_dir), no_engram)
     }
 
     /// Stops the managed node cleanly (never called for `ExternalService`).
@@ -553,7 +595,11 @@ pub async fn attach_or_spawn(
             None,
         ),
         ProbeOutcome::Absent { .. } => {
-            let Ok(_lock) = SpawnLock::acquire(state_dir) else {
+            let run_dir = socket_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map_or_else(|| state_dir.join("run"), Path::to_path_buf);
+            let Ok(_lock) = SpawnLock::acquire_in_run_dir(&run_dir) else {
                 // Re-probe once in case a concurrent launch just brought the socket up.
                 let (reprobe, reprobe_conn) = probe_local_socket(socket_path, timeout).await;
                 if let ProbeOutcome::Healthy {
@@ -674,7 +720,14 @@ pub async fn attach_or_spawn(
                 );
             };
 
-            let mut proc = match ManagedSomaProcess::spawn(&bins, state_dir, no_engram) {
+            let explicit = if socket_path == default_runtime_dir().join("somad.sock")
+                && std::env::var_os("SOMA_STATE_DIR").is_none()
+            {
+                None
+            } else {
+                Some(state_dir)
+            };
+            let mut proc = match ManagedSomaProcess::spawn_opt(&bins, explicit, no_engram) {
                 Ok(p) => p,
                 Err(err) => {
                     return (

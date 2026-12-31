@@ -8,7 +8,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use engram::config::EngramConfig;
-use engram::server::{EngramCore, serve, serve_stdio};
+use engram::server::{EngramCore, serve_split, serve_stdio_split};
 use tokio::sync::watch;
 
 #[derive(Parser)]
@@ -281,29 +281,41 @@ async fn main() -> ExitCode {
     let result = match cli.command.expect("checked above") {
         Command::Serve { config } => match load_config_and_state(&config) {
             Ok((cfg, state_dir)) => {
+                let data_dir = cfg.effective_data_dir();
+                let cache_dir = cfg.effective_cache_dir();
                 let (tx, rx) = watch::channel(false);
                 tokio::spawn(async move {
                     let _ = tokio::signal::ctrl_c().await;
                     let _ = tx.send(true);
                 });
-                serve(cfg, state_dir, rx).await.map_err(|e| e.to_string())
+                serve_split(cfg, state_dir, data_dir, cache_dir, rx)
+                    .await
+                    .map_err(|e| e.to_string())
             }
             Err(e) => Err(e),
         },
         Command::Reindex { config } => match load_config_and_state(&config) {
-            Ok((cfg, state_dir)) => EngramCore::open(cfg, state_dir)
-                .map(|mut core| {
-                    let count = core.reindex_all();
-                    println!("reindexed {count} vault(s)");
-                })
-                .map_err(|e| e.to_string()),
+            Ok((cfg, state_dir)) => {
+                let data_dir = cfg.effective_data_dir();
+                let cache_dir = cfg.effective_cache_dir();
+                EngramCore::open_split(cfg, state_dir, data_dir, cache_dir)
+                    .map(|mut core| {
+                        let count = core.reindex_all();
+                        println!("reindexed {count} vault(s)");
+                    })
+                    .map_err(|e| e.to_string())
+            }
             Err(e) => Err(e),
         },
         Command::Dream { config } => match load_config_and_state(&config) {
-            Ok((cfg, state_dir)) => EngramCore::open(cfg, state_dir)
-                .and_then(|mut core| core.dream_all())
-                .map(|count| println!("consolidated {count} record(s)"))
-                .map_err(|e| e.to_string()),
+            Ok((cfg, state_dir)) => {
+                let data_dir = cfg.effective_data_dir();
+                let cache_dir = cfg.effective_cache_dir();
+                EngramCore::open_split(cfg, state_dir, data_dir, cache_dir)
+                    .and_then(|mut core| core.dream_all())
+                    .map(|count| println!("consolidated {count} record(s)"))
+                    .map_err(|e| e.to_string())
+            }
             Err(e) => Err(e),
         },
         Command::Backup { config, out } => match load_config_and_state(&config) {
@@ -424,7 +436,13 @@ async fn main() -> ExitCode {
             Err(e) => Err(e),
         },
         Command::Stdio { config } => match load_config_and_state(&config) {
-            Ok((cfg, state_dir)) => serve_stdio(cfg, state_dir).await.map_err(|e| e.to_string()),
+            Ok((cfg, state_dir)) => {
+                let data_dir = cfg.effective_data_dir();
+                let cache_dir = cfg.effective_cache_dir();
+                serve_stdio_split(cfg, state_dir, data_dir, cache_dir)
+                    .await
+                    .map_err(|e| e.to_string())
+            }
             Err(e) => Err(e),
         },
     };
