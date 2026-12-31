@@ -1681,25 +1681,26 @@ async fn concurrent_invite_reply_never_reports_active_at_revoked_generation() {
     let node = test_node(&tmp);
     let mut ctx = owner_ctx(&node);
     ctx.delegators.clear();
-    let grants = AuthorizedGrantSummary {
-        target_bots: vec!["hearth".to_owned()],
-        allowed_actions: ["message"].into_iter().map(str::to_owned).collect(),
-        max_tier: EffectiveBotTierWire::Chat,
-        max_hops: 1,
-        vault_ceiling: BTreeMap::new(),
-        expires_at: None,
-    };
-    for round in 0..20u64 {
+    let host_id = HostId::from_uuid(node.config.host.id);
+    let invite_id = create_invite_helper(&node, &ctx, 1).await;
+    let token = {
         let (created, _) = node
             .handle_request(
                 &ctx,
-                RequestId(100 + round * 10),
+                RequestId(2),
                 SomadRequest::CreateInvite {
                     command_id: CommandId::new_v4(),
                     alias_hint: None,
                     endpoint: "100.64.0.40:7444".to_owned(),
                     preapproved_circles: vec![],
-                    preapproved_grants: grants.clone(),
+                    preapproved_grants: AuthorizedGrantSummary {
+                        target_bots: vec!["hearth".to_owned()],
+                        allowed_actions: ["message"].into_iter().map(str::to_owned).collect(),
+                        max_tier: EffectiveBotTierWire::Chat,
+                        max_hops: 1,
+                        vault_ceiling: BTreeMap::new(),
+                        expires_at: None,
+                    },
                     default_space_hint: None,
                     expires_at: None,
                     bound_invitee: None,
@@ -1707,112 +1708,123 @@ async fn concurrent_invite_reply_never_reports_active_at_revoked_generation() {
             )
             .await
             .expect("CreateInvite");
-        let (invite_id, token) = match created {
+        match created {
             SomadResponse::InviteCreated {
-                invite_id,
+                invite_id: _,
                 invite_token,
                 ..
-            } => (invite_id, invite_token),
+            } => invite_token,
             other => panic!("unexpected: {other:?}"),
-        };
-        let accept_cmd = CommandId::new_v4();
-        let barrier = Arc::new(tokio::sync::Barrier::new(4));
+        }
+    };
+    let _ = invite_id;
+    let raw = somad::fs_util::hex_decode(&token).unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    let target_invite_id = Uuid::parse_str(parsed["invite_id"].as_str().unwrap()).unwrap();
+    let accept_cmd = CommandId::new_v4();
 
-        let spawn_accept = |req_id: u64| {
-            let n = Arc::clone(&node);
-            let c = ctx.clone();
-            let b = Arc::clone(&barrier);
-            let tok = token.clone();
-            tokio::spawn(async move {
-                b.wait().await;
-                n.handle_request(
-                    &c,
-                    RequestId(req_id),
-                    SomadRequest::AcceptInvite {
-                        command_id: accept_cmd,
-                        invite_token: tok,
-                        target_profile_id: None,
-                    },
-                )
-                .await
-            })
-        };
-        let t_a1 = spawn_accept(1000 + round * 10);
-        let t_a2 = spawn_accept(1001 + round * 10);
-        let receipt_task = {
-            let n = Arc::clone(&node);
-            let c = ctx.clone();
-            let b = Arc::clone(&barrier);
-            let tok = token.clone();
-            tokio::spawn(async move {
-                b.wait().await;
-                n.handle_request(
-                    &c,
-                    RequestId(1002 + round * 10),
-                    SomadRequest::GetInviteReceipt {
-                        target_host_id: None,
-                        invite_token: Some(tok),
-                        invite_id,
-                        original_command_id: accept_cmd,
-                    },
-                )
-                .await
-            })
-        };
-        let revoke_task = {
-            let n = Arc::clone(&node);
-            let c = ctx.clone();
-            let b = Arc::clone(&barrier);
-            tokio::spawn(async move {
-                b.wait().await;
-                n.handle_request(
-                    &c,
-                    RequestId(1003 + round * 10),
-                    SomadRequest::RevokeInvite {
-                        command_id: CommandId::new_v4(),
-                        invite_id,
-                    },
-                )
-                .await
-            })
-        };
+    // Hold policy_reload_lock so initial AcceptInvite commits its receipt, then replay and
+    // GetInviteReceipt both capture the pre-revocation record and wait on policy_reload_lock.
+    let reload_guard = node.policy_reload_lock.lock().await;
+    let spawn_accept = |req_id: u64| {
+        let n = Arc::clone(&node);
+        let c = ctx.clone();
+        let tok = token.clone();
+        tokio::spawn(async move {
+            n.handle_request(
+                &c,
+                RequestId(req_id),
+                SomadRequest::AcceptInvite {
+                    command_id: accept_cmd,
+                    invite_token: tok,
+                    target_profile_id: None,
+                },
+            )
+            .await
+        })
+    };
+    let accept_initial = spawn_accept(10);
+    while node
+        .invites
+        .lock()
+        .await
+        .get_receipt(host_id, accept_cmd)
+        .is_none()
+    {
+        tokio::task::yield_now().await;
+    }
+    let accept_replay = spawn_accept(11);
+    let receipt_task = {
+        let n = Arc::clone(&node);
+        let c = ctx.clone();
+        let tok = token.clone();
+        tokio::spawn(async move {
+            n.handle_request(
+                &c,
+                RequestId(12),
+                SomadRequest::GetInviteReceipt {
+                    target_host_id: None,
+                    invite_token: Some(tok),
+                    invite_id: target_invite_id,
+                    original_command_id: accept_cmd,
+                },
+            )
+            .await
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
-        let (ra1, ra2, receipt_res, revoke_res) =
-            tokio::join!(t_a1, t_a2, receipt_task, revoke_task);
-        let revoke_gen = match revoke_res.unwrap().expect("RevokeInvite") {
-            (
-                SomadResponse::InviteRevoked {
-                    policy_generation, ..
-                },
-                _,
-            ) => policy_generation,
-            other => panic!("unexpected: {other:?}"),
-        };
-        for resp in [ra1.unwrap(), ra2.unwrap(), receipt_res.unwrap()]
-            .into_iter()
-            .flatten()
-        {
-            if let (
-                SomadResponse::InviteAccepted {
-                    current_policy_generation,
-                    status,
-                    current_authorized_grants,
-                    ..
-                },
-                _,
-            ) = resp
-                && current_policy_generation >= revoke_gen
-            {
+    // Revoke the invite and advance live policy while all three callers are parked before
+    // finish_invite_activation's final snapshot.
+    let revoke_gen = node.epoch_store.lock().await.bump().unwrap();
+    node.invites
+        .lock()
+        .await
+        .revoke_with_command(
+            ctx.principal_uuid,
+            CommandId::new_v4(),
+            somad::fs_util::sha256_hex(format!("revoke_invite:{target_invite_id}").as_bytes()),
+            target_invite_id,
+            revoke_gen,
+            false,
+        )
+        .unwrap();
+    let live_cfg = node.live_config.read().await.clone();
+    let recompiled =
+        somad::authz::CompiledPolicy::compile(&live_cfg, node.owner.as_ref(), revoke_gen).unwrap();
+    *node.policy.write().await = Arc::new(recompiled);
+    drop(reload_guard);
+
+    let (r_initial, r_replay, r_receipt) =
+        tokio::join!(accept_initial, accept_replay, receipt_task);
+    for (label, res) in [
+        ("initial AcceptInvite", r_initial.unwrap()),
+        ("replay AcceptInvite", r_replay.unwrap()),
+        ("GetInviteReceipt", r_receipt.unwrap()),
+    ] {
+        let (resp, _) = res.unwrap_or_else(|e| panic!("{label} must succeed: {e:?}"));
+        match resp {
+            SomadResponse::InviteAccepted {
+                current_policy_generation,
+                status,
+                current_authorized_grants,
+                ..
+            } => {
+                assert!(
+                    current_policy_generation >= revoke_gen,
+                    "{label}: expected gen >= {revoke_gen}, got {current_policy_generation}"
+                );
                 assert_eq!(
                     status,
                     InviteEnrollmentStatus::Revoked,
-                    "round {round}: gen {current_policy_generation} >= revoke {revoke_gen} must be Revoked"
+                    "{label}: gen {current_policy_generation} >= revoke {revoke_gen} must be Revoked"
                 );
                 assert!(
                     current_authorized_grants.is_empty(),
-                    "round {round}: gen {current_policy_generation} >= revoke {revoke_gen} must have empty grants"
+                    "{label}: gen {current_policy_generation} >= revoke {revoke_gen} must have empty grants"
                 );
             }
+            other => panic!("{label}: unexpected response {other:?}"),
         }
     }
     let _ = fs::remove_dir_all(&tmp);
