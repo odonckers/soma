@@ -285,6 +285,8 @@ env = { CLAUDE_CONFIG_DIR = "/Users/owner/.claude-work" }
 | `list_favorites` / `pin_favorite_bot` / `unpin_favorite_bot` / `reorder_favorites` | **PROPOSED** | `profiles_spaces` | Scoped to one `profile_id`. **Bots only** (rejects non-bot IDs and cross-Profile hosts/bots). Returns `Bot` name + `node` (`daemon_name`) subtitle. |
 | `get_node_panel` | **PROPOSED** | `profiles_spaces` | Returns authorized Node Panel data for `(profile_id, target_host_id)` via the local node: bots grid (with availability + `waiting_count` / `in_progress_count` / limits), Tasks, Projects, Autopilot schedules, and Documents / Vaults (including Shared Terminology / Glossaries). |
 | `get_bot_assigned_tasks` / `set_bot_concurrency_limits` | **PROPOSED** | `profiles_spaces` | Returns `Waiting` (incl. Approvals), `In progress`, and `Up next` lists with `max_waiting` / `max_in_progress` (`Option<u32>`) and `capacity_revision`. Limit mutations require owner/admin gate (`profile_layout:write` alone denied). |
+| `get_bot_inspector_snapshot` / `BotInspector` subscription | **PROPOSED** | `profiles_spaces` | Keyed by `(profile_id, target_host_id, bot_id, selection)` plus **client-supplied `selection_generation: u64`**, which `somad` echoes verbatim on the snapshot reply and every event. `selection` is `{ kind: "main_thread", thread_id?: Uuid }` (omitting `thread_id` performs a **bot-only lookup** without requiring `list_sessions`, which caps at 500 with no paging/bot selector) or `{ kind: "task", task_id: Uuid, run_id?: Uuid }` (where `task_id` maps directly to `issue_id` and `run_id` is `null` when queued/waiting with no active run). Returns `main_thread_binding: { session_id, thread_id, label }` (used to subscribe to the orchestrator thread without starting work), echoed `selection_generation`, `cost_usage` (explicitly distinguishing `cost_status: "reported"` with `amount_micros: u64` from `cost_status: "unreported"` with `amount_micros: null` — never encoding unreported cost as zero), compact live `activity[]`, `up_next[]`, `active_schedules[]`, `active_run_id: Option<Uuid>` (emitted when a queued task starts or retries with a new `run_id` so clients attach/replace the live log stream without reselecting — buffering, deduplicating, and detecting gaps by dense **`(run_id, run_seq)`** while keeping the sparse event-envelope replay cursor `sequence` separate), and `delegation_graph` (`can_talk_to[]` outbound bots/squads/peers filtered by `bot_rights ∩ viewer_visibility`; `delegated_by[]` visible active human/bot delegators under OBO or lead-bot hierarchy). Excludes private identities and hidden counts. |
+| `get_bot_config` / `update_bot_config` | **PROPOSED** | `profiles_spaces` | Per-bot inspection and configuration over Synapse persisting to XDG TOML / Engram files: `soul.md` (with optimistic `expected_revision`), accessible memory/Vault scopes (`actor ∩ delegator ∩ ProfileVaultCeiling`), accessible documents/mounted dirs/glossaries, delegation permissions, concurrency limits (owner/admin gate), and active Autopilot schedules. **Does NOT carry raw harness/provider override reads or writes:** the Harness / Provider Overrides section inside Bot Config calls the shipped `get_bot_harness_config` / `set_bot_harness_config` RPCs under separate capability `"bot_harness_overrides"` (Synapse §8.1 local-human gate & `env_keys`-only redaction). When `"bot_harness_overrides"` is absent, that section renders unavailable even if `"profiles_spaces"` is negotiated. `profile_layout:write` alone CANNOT mutate execution settings, Vault ceilings, or concurrency limits. |
 | `assign_task_to_slot` / `assign_project_to_bot_or_team` | **PROPOSED** | `profiles_spaces` | Backing RPCs for drag-and-drop & keyboard assignment (`m` / `A`). Accepts `target_section: "waiting" \| "in_progress"` for slot assignment. **Caller must hold task/project/bot dispatch permission** (`profile_layout:write` grants zero dispatch authority). **Server authoritatively decides** per target section: for `"in_progress"`, start or queue in `Up next`; for `"waiting"`, place in `Waiting` or queue in `Up next` (**never** starts execution, even if `In progress` slots are free). |
 | `place_bot` / `reorder_team_folder` / `update_bot_persona` | **PROPOSED** | `profiles_spaces` | Accepts host-qualified `(target_host_id: HostId, bot_id \| squad_id)`. Callable by authorized bots (e.g., Chief bot) holding `profile_layout:write`. Cannot mutate `harness`, `provider`, or `profile_id`. |
 | `get_catalog` / `Catalog` subscription | **PROPOSED** | `profiles_spaces` / `catalog_v1` | Aligned with [onboarding-discovery.md](onboarding-discovery.md#3-authorized-bot-team--space-discovery-catalog). Binds `{ profile_id, workspaces_by_host }` into `CursorBinding`; pushes sparse updates for Favorites, Space order, workload counts, and concurrency limits. |
@@ -302,7 +304,13 @@ env = { CLAUDE_CONFIG_DIR = "/Users/owner/.claude-work" }
    - Sparse events MUST use `EventEnvelope<T>` (`crates/synapse/src/envelopes.rs:41–50`): `{ subscription_id, previous, sequence, body }`.
    - Errors MUST use top-level `ErrorFrame` (`crates/synapse/src/error.rs:181–190`): `{ id, code, message, retryable }` with lowercase snake_case `code` (`"forbidden"`, `"not_found"`, `"revision_conflict"`).
    - Revocation resyncs MUST use `ResyncFrame` (`crates/synapse/src/envelopes.rs:53–61`): `{ subscription_id, reason: "visibility_revoked", high_water }`.
-5. **Client fencing & revocation (`onboarding-discovery.md` §6.1):** Because `ResyncFrame { subscription_id, reason: "visibility_revoked", high_water }` carries **no** per-entity revocation list, and because authorized **private** bots are omitted from `Catalog` (`authorization.md:137`, `onboarding-discovery.md:305`), clients follow the unified 5-step sequence: (1) bump `client_fence_epoch` (never client-side `policy_generation += 1`) and drop stale replies; (2) cancel in-flight ops, **immediately hide** unverified views/caches, clear cursors, and **suspend sends** without speculatively deleting drafts; (3) re-subscribe `Catalog` with `after: null`; (4) **revalidate** any unlisted quarantined target (such as an exact-resolved private chat) under the current `profile_id` and `client_fence_epoch` via exact resolve / resource permission check; (5) selectively purge drafts/queued writes **only** for confirmed-revoked targets (keeping unresolved ones hidden & suspended), preserve authorized drafts, and restore focus.
+5. **Client fencing & revocation (`onboarding-discovery.md` §6.1):** Because `ResyncFrame { subscription_id, reason: "visibility_revoked", high_water }` carries **no** per-entity revocation list, and because authorized **private** bots are omitted from `Catalog` (`authorization.md:137`, `onboarding-discovery.md:305`), clients follow the unified 5-step sequence: (1) bump `client_fence_epoch` (never client-side `policy_generation += 1`) and drop stale replies; (2) cancel in-flight ops, **immediately hide** unverified views/caches (including `Main chat` Inspector usage, compact activity, `can_talk_to` / `delegated_by` edges, and Bot Config panels), clear cursors, and **suspend sends** without speculatively deleting drafts; (3) re-subscribe `Catalog` (and active `BotInspector`) with `after: null`; (4) **revalidate** any unlisted quarantined target (such as an exact-resolved private chat) under the current `profile_id` and `client_fence_epoch` via exact resolve / resource permission check; (5) selectively purge drafts/queued writes **only** for confirmed-revoked targets (keeping unresolved ones hidden & suspended), preserve authorized drafts, and restore focus.
+6. **Selection-generation fencing, queued-to-run routing & visibility rules for Bot Inspector (`OOS-48`):**
+   - **Bot-only `Main chat` lookup:** On fresh open (e.g., from a Favorite tile carrying only `(profile_id, target_host_id, bot_id)`), clients send `selection = { kind: "main_thread" }` (omitting `thread_id`). `somad` resolves and returns `main_thread_binding: { session_id, thread_id, label }` without starting work; the client then subscribes to that authorized thread binding (never relying on `list_sessions`, which caps at 500 with no paging or bot selector).
+   - **Client-supplied `selection_generation` echoed by server:** Both `get_bot_inspector_snapshot` and `BotInspector` subscribe requests carry a client-incremented `selection_generation: u64`. `somad` echoes that exact value verbatim on the reply and on every `bot_inspector_updated` event for that subscription. Because the client increments `selection_generation` on every local switch — even if an intermediate request was cancelled before leaving the client (e.g., `Main chat [gen 1] → task [gen 2, cancelled] → Main chat [gen 3]`) — any delayed reply or event stamped with `selection_generation < active_selection_generation` (`1 < 3`) is deterministically dropped.
+   - **Queued task → live run stream transition & retry discard:** Every task `selection.task_id` maps directly to `issue_id` for existing Synapse issue updates (`crates/synapse/src/somad/mod.rs`). When a queued/waiting task (`run_id: null`) starts a run, or when a task retries with a new `run_id`, `BotInspector` emits `bot_inspector_updated` carrying the new `active_run_id: Uuid` (plus `selection_generation`). While that task stays open — **without reselecting or starting work** — the client automatically attaches the existing run log stream for `active_run_id` and keys buffered log lines, deduplication, and gap detection by dense **`(run_id, run_seq)`** (keeping the sparse event-envelope replay cursor `sequence` separate so missing `run_seq` lines are never masked by contiguous envelope `sequence` numbers), immediately discarding/replacing buffered lines from any superseded `run_id` so old and new attempts never interleave.
+   - `cost_usage` MUST distinguish `cost_status: "reported"` (authoritative provider figure, including `amount_micros: 0` when genuinely free) from `cost_status: "unreported"` (`amount_micros: null`, displayed as unavailable / provider-unreported — never `$0.00`).
+   - `delegation_graph.can_talk_to` MUST intersect the bot's own permitted outbound bots, squads, and federated peers with **the viewer's active visibility** under `profile_id`. `delegation_graph.delegated_by` MUST return only **visible, active** human and bot delegators holding live OBO authority or lead-bot hierarchy. Both lists MUST omit private identities and MUST NOT emit hidden/redacted counts (zero existence oracle).
 
 ### 5.3 Proposed Wire Traces (Unified Worked Example)
 
@@ -437,6 +445,106 @@ Exact client recovery sequence (aligned with `onboarding-discovery.md` §6.1):
    - *Case 2 (`dr-eggbot` AND private chat both revoked):* Both are absent from `{clara}` and exact resolve fails (`not_found` / `forbidden`) for the private chat—purge **both** targets' cached rows, queued writes, and drafts.
    - *Case 3 (`clara` revoked; `dr-eggbot` still visible):* Under the identical `ResyncFrame`, purge **only** `(…a001, …0011)` state and preserve `dr-eggbot`'s draft; restore focus to next visible sibling (`kit`) → previous sibling → Space heading.
 
+#### Trace D: Bot-Only `Main chat` Lookup, Queued-to-Run Transition & Client-Supplied `selection_generation` (`OOS-48`)
+
+The user freshly opens `clara` from a Favorite tile (only `profile_id`, `target_host_id = "...a001"`, `bot_id = "...0011"` are known — **no `thread_id` yet**) with client-supplied `selection_generation: 1`. Later, switching `Main chat (gen 1) → OOS-40 (gen 2, cancelled before send) → Main chat (gen 3)` leaves the client at `selection_generation: 3` on the exact same `Main chat` key:
+
+```json
+// PROPOSED somad_client (bot-only Main chat lookup; no thread_id required)
+{
+  "frame": "request",
+  "id": 51,
+  "body": {
+    "method": "get_bot_inspector_snapshot",
+    "profile_id": "01950000-0000-7000-8000-000000000101",
+    "target_host_id": "01950000-0000-7000-8000-00000000a001",
+    "bot_id": "01950000-0000-7000-8000-000000000011",
+    "selection_generation": 1,
+    "selection": { "kind": "main_thread" }
+  }
+}
+```
+
+```json
+// PROPOSED somad_server (echoes selection_generation: 1; supplies main_thread_binding; cost is unreported)
+{
+  "frame": "response",
+  "id": 51,
+  "body": {
+    "result": "bot_inspector_snapshot",
+    "profile_id": "01950000-0000-7000-8000-000000000101",
+    "target_host_id": "01950000-0000-7000-8000-00000000a001",
+    "bot_id": "01950000-0000-7000-8000-000000000011",
+    "selection_generation": 1,
+    "selection": { "kind": "main_thread", "thread_id": "01950000-0000-7000-8000-000000000701" },
+    "main_thread_binding": {
+      "session_id": "01950000-0000-7000-8000-000000000601",
+      "thread_id": "01950000-0000-7000-8000-000000000701",
+      "label": "Main chat"
+    },
+    "cost_usage": {
+      "cost_status": "unreported",
+      "amount_micros": null,
+      "input_tokens": 0,
+      "output_tokens": 0
+    },
+    "activity": [],
+    "up_next": [{ "task_id": "01950000-0000-7000-8000-000000000840", "key": "OOS-40", "run_id": null }],
+    "active_schedules": [{ "schedule_id": "01950000-0000-7000-8000-000000000501", "name": "daily triage" }],
+    "delegation_graph": {
+      "can_talk_to": [
+        { "kind": "bot", "target_host_id": "01950000-0000-7000-8000-00000000a001", "resource_id": "01950000-0000-7000-8000-000000000012", "display_name": "kit" },
+        { "kind": "bot", "target_host_id": "01950000-0000-7000-8000-00000000a002", "resource_id": "01950000-0000-7000-8000-000000000014", "display_name": "dr-eggbot" }
+      ],
+      "delegated_by": [
+        { "kind": "human", "principal_id": "01950000-0000-7000-8000-000000000001", "display_name": "Owen", "authority": "obo" }
+      ]
+    },
+    "policy_generation": 12
+  }
+}
+```
+
+```json
+// PROPOSED somad_server (delayed gen-1 event arriving AFTER return to Main chat at gen 3 -> DROPPED)
+{
+  "frame": "event",
+  "subscription_id": 7,
+  "previous": 10,
+  "sequence": 11,
+  "body": {
+    "event": "bot_inspector_updated",
+    "profile_id": "01950000-0000-7000-8000-000000000101",
+    "target_host_id": "01950000-0000-7000-8000-00000000a001",
+    "bot_id": "01950000-0000-7000-8000-000000000011",
+    "selection_generation": 1,
+    "selection": { "kind": "main_thread", "thread_id": "01950000-0000-7000-8000-000000000701" },
+    "cost_usage": { "cost_status": "reported", "amount_micros": 140000, "input_tokens": 18200, "output_tokens": 4100 }
+  }
+}
+```
+
+```json
+// PROPOSED somad_server (queued task OOS-40 starts -> emits active_run_id; client attaches run log stream)
+{
+  "frame": "event",
+  "subscription_id": 9,
+  "previous": 4,
+  "sequence": 5,
+  "body": {
+    "event": "bot_inspector_updated",
+    "profile_id": "01950000-0000-7000-8000-000000000101",
+    "target_host_id": "01950000-0000-7000-8000-00000000a001",
+    "bot_id": "01950000-0000-7000-8000-000000000011",
+    "selection_generation": 4,
+    "selection": { "kind": "task", "task_id": "01950000-0000-7000-8000-000000000840", "run_id": null },
+    "active_run_id": "01950000-0000-7000-8000-000000000940"
+  }
+}
+```
+
+Because `event.selection_generation (1) < active selection_generation (3)`, the client **silently rejects** the delayed `gen 1` event even though it targets the exact same `Main chat` key. When viewing queued `OOS-40` (`selection.task_id` == `issue_id`, `run_id: null`) and `somad` emits `active_run_id`, the client automatically attaches the run log stream for `...0940` without reselecting or starting work, discarding any buffered lines from a superseded `run_id` on retry. If a private bot or delegator is invisible to the viewer, `somad` omits it completely from `can_talk_to` / `delegated_by` with no hidden count field.
+
 ---
 
 ## 6. Sidebar UX & Interaction Contract (Desktop & TUI)
@@ -481,7 +589,9 @@ A Profile MAY access multiple workspaces on its local and peer Nodes (e.g., `oos
 | **Reorder** | Desktop drag-and-drop and keyboard (`⌥↑` / `⌥↓` or move sheet); TUI `J` / `K` inside Space/Sidebar focus. Sends `expected_layout_revision` and rolls back on `revision_conflict` with inline notice. |
 | **Collapse / Expand Team Folder** | Tapping a `Team folder ⌄` row (or pressing `←`/`→`, `h`/`l` in TUI) **strictly folds/unfolds** it. Lead bot (`☆` / `[lead]`) remains pinned at index 0 whenever expanded. |
 | **Task & Project Assignment** | Dragging a task onto a bot row or `[ + ]` slot (`m` keyboard equivalent) assigns/moves it with `target_section: "waiting" \| "in_progress"`; dragging a project onto a bot or team folder (`A` keyboard equivalent) assigns the project to that bot or team. Server enforces caller permissions and decides per target section (`"in_progress"` → start/queue; `"waiting"` → wait/queue, never starting execution); `profile_layout:write` grants zero dispatch authority. |
-| **Auxiliary Panel Concurrency Slots** | Renders `Waiting` (incl. Approvals), `In progress`, and `Up next`. Finite limits show clickable/droppable `[ + ]` boxes for remaining slots (e.g., 1 occupied at limit `3` → `2` `[ + ]` targets). Full capacity shows `Full (N/N)` with zero `[ + ]` boxes; unlimited omits empty slot boxes; stale capacity is reconciled by `somad` (`"in_progress"` → start or queue; `"waiting"` → wait or queue, never starting execution even if `In progress` slots are free). |
+| **Auxiliary Panel Concurrency Slots** | Renders pinned **`Main chat`** at top, then `Waiting` (incl. Approvals), `In progress`, and `Up next`. Finite limits show clickable/droppable `[ + ]` boxes for remaining slots (e.g., 1 occupied at limit `3` → `2` `[ + ]` targets). Full capacity shows `Full (N/N)` with zero `[ + ]` boxes; unlimited omits empty slot boxes; stale capacity is reconciled by `somad` (`"in_progress"` → start or queue; `"waiting"` → wait or queue, never starting execution even if `In progress` slots are free). |
+| **Bot `Main chat` & Task Takeover (`OOS-48`)** | Fresh bot open selects pinned **`Main chat`** (standing orchestrator thread) in Main. Activating any assigned task — including queued `Up next` tasks with `run_id: null` — replaces Main with that task's activity/run stream (**never** starts work). Ordinary Issue Detail navigation remains separate. Selecting **`Main chat`** (`⌥⌘M` / `g o` / click) returns directly to the standing orchestrator thread, restoring row focus, unsent draft, scroll offset, and log `follow` state across switches and resizes (`1014`/`653`/`652 pt`, `120×36`/`80×24`/`60×16`). |
+| **Context-Aware Inspector & Bot Config (`OOS-48`)** | Scopes cost/usage (`unreported` ≠ `$0.00`), compact live activity, `Up next`, `can_talk_to` / `delegated_by` (no private identities or hidden counts), and active Autopilot schedules to the active selection, dropping late events with stale `selection_generation`. Header Bot Config (`⌥⌘,` / `C`) exposes `soul.md`, memory/Vault scopes, documents/mounts/glossaries, `OOS-28` overrides (redacted `env_keys`, local-human gate), concurrency limits, delegation permissions, and schedules — all over Synapse persisting to XDG files. |
 | **Stale Tiles & Counts Purge** | Switching Profiles or receiving `ResyncFrame { reason: "visibility_revoked" }` MUST immediately purge stale Favorite tiles, node counts, and `△`/`[n]` workload badges before displaying the refreshed snapshot. |
 | **Focus restoration** | Switching Spaces, closing overlays, or receiving `catalog_updated` restores focus to the prior focused ID. If that item was removed or revoked (`visibility_revoked`), focus moves to: next visible sibling → previous visible sibling → Space heading, with accessible announcement. |
 | **Long names** | Truncate with single ellipsis (`…` Unicode / `...` ASCII), preserving the non-color Space cue (`[AC]`) and lead badge (`★`/`[lead]`) intact. Never clip stable IDs in detail headers. |
@@ -504,6 +614,8 @@ A Profile MAY access multiple workspaces on its local and peer Nodes (e.g., `oos
 | Open Inbox / Settings | Top-right Inbox icon / menu bar `...` `⌘,` | `g i` / `g ,` | Approvals grouped in Inbox; Settings out of sidebar. |
 | Toggle / Focus Sidebar | `⌘B` | `g` | Collapses/expands `232 pt` sidebar; opens TUI switcher when narrow. |
 | Collapse / Expand Team Folder | `←` / `→` | `h` / `l` (or `←` / `→`) | Lead stays index 0 when expanded. |
+| Return to bot `Main chat` | `⌥⌘M` (or click `Main chat`) | `g o` (or `Return`) | Direct return to standing orchestrator thread from task takeover or Bot Config; preserves draft, scroll, and `follow` state. |
+| Open Bot Config / Inspection | Header gear / `⌥⌘,` | `C` | Opens full per-bot config (`soul.md`, Vault/doc/glossary scopes, `OOS-28` overrides, limits, delegation, schedules) over Synapse. |
 | Reorder Focused Row | `⌥↑` / `⌥↓` | `J` / `K` | Suppressed in editors/IME; sends `expected_layout_revision`. |
 
 ### 6.5 Worked Viewport Layouts (Unified Viewport Worked Example)
@@ -643,3 +755,7 @@ Future implementation PRs for `"profiles_spaces"` MUST verify each requirement b
 | `PS-09` | Favorites isolation & stale purge | Pin bot from peer node in `Work`; confirm tile shows `Bot` + `node`, zero bleed into `Personal`, and non-bot IDs rejected. Trigger `VisibilityRevoked` and Profile switch; verify stale Favorite tiles and `△`/`[n]` counts purge immediately. |
 | `PS-10` | Layout rights grant no dispatch authority | Attempt `assign_task_to_slot` and `assign_project_to_bot_or_team` with only `profile_layout:write`; confirm `forbidden` denial and zero unintended task/project dispatch. |
 | `PS-11` | Auxiliary Panel concurrency slots & Node Panel | Verify `get_node_panel` returns bots grid, Tasks + Projects + Autopilot, Documents/Vaults incl. glossaries (and active schedules on bot open). At limit `3` with `1` occupied, verify `2` `[ + ]` slots; test full (`0` boxes), unlimited (`None`), and stale capacity race where `somad` decides per target section: dropping a blocked task into `target_section: "waiting"` at `4/5` waiting & `1/3` running yields `5/5` waiting & `1/3` running, and if the final waiting slot fills concurrently, queues in `Up next` even with `2` running slots free. |
+| `PS-12` | Bot-only `Main chat` lookup, queued-to-run routing & `selection_generation` fencing | Verify fresh open from a Favorite (no `thread_id`, session outside first 500 `list_sessions` entries) resolves `main_thread_binding` and subscribes without starting work. Verify leaving queued `OOS-40` (`task_id == issue_id`, `run_id: null`) open when `somad` emits `active_run_id` attaches the live run log stream automatically and discards prior-run events on retry. Key log buffering, deduplication, and gap detection by dense **`(run_id, run_seq)`** separately from the sparse event-envelope replay cursor `sequence` (e.g., envelope `sequence` `[1, 2]` with `run_seq` `[1, 4]` MUST detect and display 2 unavailable lines for `run_seq` `2–3`, matching `crates/soma-client/tests/integration.rs`). Verify switching `chat (gen 1) → task (gen 2, cancelled before send) → chat (gen 3)` drops a delayed `gen 1` event echoed by the server. |
+| `PS-13` | Inspector cost `unreported` vs. `$0.00` | Verify `cost_status: "unreported"` (`amount_micros: null`) renders as unavailable/provider-unreported rather than `$0.00`, while `cost_status: "reported"` with `amount_micros: 0` renders `$0.00`. |
+| `PS-14` | Delegation graph dual-filter & revocation purge | Verify `can_talk_to` intersects bot rights with viewer visibility, `delegated_by` includes only visible active OBO/lead delegators, private identities and hidden counts are absent, and `ResyncFrame { reason: "visibility_revoked" }` immediately hides stale rows, revalidates under `client_fence_epoch`, and selectively purges drafts only for confirmed-revoked targets. |
+| `PS-15` | Per-bot full config over Synapse, capability split & XDG persistence | Verify `get_bot_config` / `update_bot_config` (`"profiles_spaces"`) reads/writes `soul.md` (optimistic revision), memory/Vault scopes, docs/mounts/glossaries, delegation permissions, concurrency limits (owner/admin gate), and active schedules, persisting to committable XDG files; `profile_layout:write` alone fails closed with `forbidden`. Verify the Harness / Provider Overrides section delegates exclusively to shipped `get_bot_harness_config` / `set_bot_harness_config` (`"bot_harness_overrides"`, Synapse §8.1 local-human gate & redacted `env_keys`), and renders unavailable when `"bot_harness_overrides"` is absent even if `"profiles_spaces"` is negotiated. |
