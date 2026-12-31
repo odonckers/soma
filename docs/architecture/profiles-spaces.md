@@ -34,7 +34,7 @@ This document specifies Soma's **Arc/Ardia-inspired Profile → Space → Team F
     - [Trace B: Denied Cross-Profile Request](#trace-b-denied-cross-profile-request)
     - [Trace C: Revocation Clearing Stale Results](#trace-c-revocation-clearing-stale-results)
     - [Trace D: Worker Bot-Only `Main chat` Lookup, Queued-to-Run Transition & Client-Supplied `selection_generation` (`OOS-48`)](#trace-d-worker-bot-only-main-chat-lookup-queued-to-run-transition--client-supplied-selection_generation-oos-48)
-    - [Trace E: Lead `Main chat` Hidden `InternalRoutingThread`, Routing Receipt, Idempotent Reroute & Mid-Flight Revocation (`OOS-49`)](#trace-e-lead-main-chat-hidden-internalroutingthread-routing-receipt-idempotent-reroute--mid-flight-revocation-oos-49)
+    - [Trace E: Lead `Main chat` Pending Intake → Bound `InternalRoutingThread`, Idempotent Reroute & Mid-Flight Revocation (`OOS-49`)](#trace-e-lead-main-chat-pending-intake--bound-internalroutingthread-idempotent-reroute--mid-flight-revocation-oos-49)
     - [Trace F: Denied `Main chat` Access for `direct_chat_allowed == false` (`OOS-49`)](#trace-f-denied-main-chat-access-for-direct_chat_allowed--false-oos-49)
 - [6. Sidebar UX & Interaction Contract (Desktop & TUI)](#6-sidebar-ux--interaction-contract-desktop--tui)
   - [6.1 Reconciled Navigation Order](#61-reconciled-navigation-order)
@@ -110,8 +110,8 @@ Profile (isolation boundary + [profiles.<slug>] provider defaults)
 | `TeamFolder` | `(host_id: HostId, squad_id: Uuid)` | owning `somad` | `display_name`, `collapsed_default` | Sidebar folder nested under its `node` header inside a Space. Tapping **strictly folds/unfolds** it; visible `lead_bot_id` (`☆` / `[lead]`) is pinned at index 0. |
 | `StandaloneBot` | `(host_id: HostId, bot_id: Uuid)` | owning `somad` | `display_name`, `persona` | Host-qualified placement of a bot under its `node` header outside any `TeamFolder` inside a Space. |
 | `BotWorkload` | `(target_host_id, bot_id)` | owning `somad` | `bot_role`, `direct_chat_allowed`, `waiting_count`, `in_progress_count`, `max_waiting`, `max_in_progress` | Live badge counts (`waiting_count` includes pending Approvals), `bot_role: "worker" \| "lead"` (leads carry zero personal worker execution slots), `direct_chat_allowed: bool`, and optional finite concurrency limits (`None` = unlimited; workers only) driving Auxiliary Panel `[ + ]` slots. |
-| `InternalRoutingThread` | `(profile_id, project_id, lead_bot_id, internal_thread_id)` | owning `somad` | `intake_policy`, `routing_revision`, `status` | WAL-backed `SessionKind::InternalRoutingThread` **hidden from default sidebar/chat lists**. Context-gapped per `(profile_id, project_id)` to isolate Engram Vaults, recall, glossaries, and prompts while honoring `ProfileVaultCeiling`. |
-| `RoutingReceipt` | `(receipt_id, command_id)` | owning `somad` | `routing_state`, `intake_policy_applied`, `internal_thread_id`, `project_id?`, `task_id?`, `target_bot_id?` | Compact glass-box inline chip (`ADR-0009`) emitted in a Lead's `Main chat` whenever unstructured input is routed to an `InternalRoutingThread`, project, or task. Supports inspection and idempotent rerouting. |
+| `InternalRoutingThread` | `(profile_id, project_id, lead_bot_id, internal_thread_id)` | owning `somad` | `intake_policy`, `routing_revision`, `status`, `harness_override_scope` | WAL-backed `SessionKind::InternalRoutingThread` **hidden from default sidebar/chat lists**. Context-gapped per `(profile_id, project_id)` to isolate Engram Vaults, recall, glossaries, and prompts while honoring `ProfileVaultCeiling`. Unresolved inputs with no `project_id` stay in a WAL-backed **`pending_project`** intake state (`internal_thread_id: null`, zero project context loaded) until resolved or manually routed. Supports independent harness/provider/model selection via `"bot_harness_overrides"`. |
+| `RoutingReceipt` | `(receipt_id, command_id)` | owning `somad` | `routing_state`, `intake_policy_applied`, `internal_thread_id?`, `project_id?`, `task_id?`, `target_bot_id?` | Compact glass-box inline chip (`ADR-0009`) emitted in a Lead's `Main chat` whenever unstructured input is stored as `pending_project` or routed to an `InternalRoutingThread`, project, or task. Supports inspection and idempotent rerouting. |
 | `HostRef` | `host_id: HostId` (UUID per `crates/synapse/src/ids.rs:169`) | `somad` | `daemon_name` (e.g., `soma-local`, `acme-nas`) | Local node or enrolled peer reached strictly via the local node ([ADR-0007](../adr/0007-apple-first-local-node-and-tailscale-networking.md)). Tapping a node header opens the **Node Panel** (bots grid, Tasks + Projects + Autopilot, Documents/Vaults incl. glossaries). |
 
 1. **Host-qualified identity:** Every bot or squad reference crossing a host boundary MUST use `HostQualifiedId = (host_id: HostId, resource_id: Uuid)` per [onboarding-discovery.md](onboarding-discovery.md#32-host-qualified-identifiers--proposed-catalog-schema). Display labels (`daemon_name`, `ops-peer`) and event issuer (`issuer_host_id`) MUST remain separate from target identity (`target_host_id`).
@@ -147,7 +147,7 @@ Every TOML excerpt (Section 4), wire trace (Section 5), and viewport layout (Sec
 - **Expanded Team Folder:** `Soma Core` (`target_host_id = "01950000-0000-7000-8000-00000000a001"`, `squad_id = "01950000-0000-7000-8000-000000000301"`, `collapsed_default = false`, `sort_order = 10`)
   1. `clara` (`host_id = "...a001"`, `bot_id = "01950000-0000-7000-8000-000000000011"`, **lead**, `bot_role = "lead"`, `direct_chat_allowed = true`, `intake_policy = "triage_only"`, **zero personal worker execution slots**, pinned first, `sort_order = 0`)
   2. `kit` (`host_id = "...a001"`, `bot_id = "01950000-0000-7000-8000-000000000012"`, member, `bot_role = "worker"`, `direct_chat_allowed = true`, `max_waiting = 5`, `max_in_progress = 3`, `Waiting (1/5)`, `In progress (1/3)`, `Up next (1: OOS-40)`, `sort_order = 10`)
-  3. `vex` (`host_id = "...a001"`, `bot_id = "01950000-0000-7000-8000-000000000013"`, member, `bot_role = "worker"`, `direct_chat_allowed = false`, `sort_order = 20`)
+  3. `vex` (`host_id = "...a001"`, `bot_id = "01950000-0000-7000-8000-000000000013"`, member, `bot_role = "worker"`, `direct_chat_allowed = false`, `max_waiting = 3`, `max_in_progress = 2`, `Waiting (1/3: Approval audit note)`, `In progress (0/2)`, `Up next (1: OOS-41)`, `sort_order = 20`)
 - **Standalone Bot (on peer):** `dr-eggbot` (`target_host_id = "01950000-0000-7000-8000-00000000a002"`, `bot_id = "01950000-0000-7000-8000-000000000014"`, `bot_role = "worker"`, `direct_chat_allowed = true`, `placement = "standalone"`, `sort_order = 20`)
 - **Additional fixture (Mode 3b reference):** `ops-lead` (`host_id = "...a001"`, `bot_id = "01950000-0000-7000-8000-000000000015"`, `bot_role = "lead"`, `direct_chat_allowed = false`, zero personal worker execution slots)
 
@@ -200,14 +200,18 @@ Soma already ships `ProfileDefaultsConfig` (`[profiles.<slug>]`) in `crates/soma
 | `allowed_vaults` / `vault_ceiling` | **Proposed** | Optional Vault allowlist and max `VaultPerm` set (`ProfileVaultCeiling`). |
 | `spaces` | **Proposed** | Ordered `[[profiles.<slug>.spaces]]` tables owned by this Profile. |
 
-Provider resolution preserves the shipped **3-layer precedence** from `OOS-28` (`crates/somad/src/config.rs:1736–1740,1781–1787`):
+Provider resolution preserves the shipped **3-layer precedence** from `OOS-28` (`crates/somad/src/config.rs:1736–1740,1781–1787`) and extends it additively for **Team Lead two-phase harness/model selection** (`OOS-49`):
 
 1. **Global:** `[harnesses]` (`provider` / `providers.<kind>`)
 2. **Profile:** `[profiles.<slug>]` (`provider` / `providers.<kind>`)
-3. **Bot:** `[bots.<slug>]` (`provider` / `providers.<kind>`)
+3. **Per-bot (Lead `Main chat`):** `[bots.<slug>]` (`provider` / `providers.<kind>`)
+4. **Lead internal-thread default:** `[bots.<slug>.internal_routing_provider]` (`harness` / `provider` / `model` — applies to `SessionKind::InternalRoutingThread` for this Lead when no project override is set)
+5. **Per-project internal-thread override:** `[projects.<slug>.internal_routing_provider]` (`harness` / `provider` / `model` — overrides the Lead internal-thread default for that project's `InternalRoutingThread`)
+
+Concrete examples: `clara` can run **`Antigravity`** in `Main chat` (layer 3) while a complex project (`acme-core`) runs **`Opus`** on its `InternalRoutingThread` (layer 5) and a mechanical/strict-prompt project (`ops-chores`) runs **`Haiku`** on its `InternalRoutingThread` (layer 5).
 
 **Execution & Redaction Invariants (Synapse §8.1):**
-- **Full local-human gate applies to BOTH bot AND Profile execution settings:** Creating or updating Profile execution settings (`harness`, `provider`, `providers`) via `create_profile` / `update_profile`, as well as calling `get_bot_harness_config` / `set_bot_harness_config`, MUST require `TransportTrust::LocalUnixOwner`, `ConnectionRole::Operator`, an authenticated local human identity, AND `circle:owner` (or direct `approve` grant on the target bot for bot-level RPCs).
+- **Full local-human gate applies to ALL bot, Lead internal-thread, per-project internal-thread, AND Profile execution settings:** Creating or updating Profile execution settings (`harness`, `provider`, `providers`) via `create_profile` / `update_profile`, as well as calling `get_bot_harness_config` / `set_bot_harness_config` (across `scope: "main_chat" | "internal_routing_default" | { "internal_routing_project": project_id }`), MUST require `TransportTrust::LocalUnixOwner`, `ConnectionRole::Operator`, an authenticated local human identity, AND `circle:owner` (or direct `approve` grant on the target bot for bot-level RPCs).
 - **Remote-owner denial:** A **remote** human `circle:owner` connecting over TLS/Tailscale MUST be denied with `ErrorFrame { code: "forbidden", retryable: false }` when attempting to create or modify Profile `harness`, `provider`, or `providers` (since bots inherit `profiles.<slug>.provider.command` / `args` / `env`).
 - **Redaction:** Responses, events, and WAL/audit entries MUST return redacted `ProviderOverrideSummary` values containing sorted `env_keys` only — **never** raw environment variable values.
 - **No escalation via layout permission:** A bot or principal holding `profile_layout:write` (or persona-editing permission) MUST NOT be permitted to modify `harness`, `provider` (`command`, `args`, `env`), `allowed_hosts`, `allowed_vaults`, `vault_ceiling`, or rebind a bot's `profile_id` to escape Profile isolation. Such attempts MUST fail closed with `code: "forbidden"` and emit a denied audit event.
@@ -279,6 +283,25 @@ env = { CLAUDE_CONFIG_DIR = "/Users/owner/.claude-work" }
 # [projects.acme-core]
 # intake_policy = "auto_dispatch"
 #
+# PROPOSED Two-phase Team Lead harness/model selection (OOS-49, gated by OOS-28 / Synapse §8.1):
+# Precedence: Global -> Profile -> Per-bot (Lead Main chat) -> Lead internal-thread default -> Per-project internal-thread override
+#
+# [bots.clara.provider]                     # Layer 3: Lead Main chat (e.g., Antigravity)
+# command = "/opt/bin/antigravity"
+# args = ["--mode", "orchestrator"]
+#
+# [bots.clara.internal_routing_provider]    # Layer 4: Lead default for InternalRoutingThread
+# harness = "claude_code"
+# model = "sonnet"
+#
+# [projects.acme-core.internal_routing_provider]   # Layer 5: complex project thinking/planning thread
+# harness = "claude_code"
+# model = "opus"
+#
+# [projects.ops-chores.internal_routing_provider]  # Layer 5: mechanical/strict-prompt project thread
+# harness = "claude_code"
+# model = "haiku"
+#
 # PROPOSED Space & host-qualified placement tables:
 # [[profiles.work.spaces]]
 # space_id = "01950000-0000-7000-8000-000000000201"
@@ -309,7 +332,7 @@ env = { CLAUDE_CONFIG_DIR = "/Users/owner/.claude-work" }
 
 | Operation | Status | Capability | Auth Gate / Notes |
 | --- | --- | --- | --- |
-| `get_bot_harness_config` / `set_bot_harness_config` | **Shipped (`OOS-28`)** | `bot_harness_overrides` | Synapse §8.1: `LocalUnixOwner` + `Operator` + local human + `circle:owner`/direct `approve`; redacted `env_keys`. |
+| `get_bot_harness_config` / `set_bot_harness_config` | **Shipped (`OOS-28`)** (+ **PROPOSED** `scope` param) | `bot_harness_overrides` | Synapse §8.1: `LocalUnixOwner` + `Operator` + local human + `circle:owner`/direct `approve`; redacted `env_keys`. **PROPOSED (`OOS-49`)** optional `scope` selects `"main_chat"` (default), `"internal_routing_default"`, or `{ "internal_routing_project": project_id }` so Team Leads can configure `Main chat` vs. `InternalRoutingThread` (and per-project overrides) independently without widening `profile_layout:write`. |
 | `list_bots`, `list_sessions`, `get_thread_history` | **Shipped** | core `somad` | Existing flat/session RPCs retained for compatibility. |
 | `engram_doc_gateway` | **Shipped** | core `somad` | Dual-scope Vault docs gateway. |
 | `list_profiles` / `get_profile` | **PROPOSED** | `profiles_spaces` | Returns authorized Profiles (`profile_id`, `slug`, `display_name`, `cue`, `accent_token`, `layout_revision`, allowed UUID `host_ids`). Never exposes raw provider `env`. |
@@ -321,9 +344,9 @@ env = { CLAUDE_CONFIG_DIR = "/Users/owner/.claude-work" }
 | `get_bot_assigned_tasks` / `set_bot_concurrency_limits` | **PROPOSED** | `profiles_spaces` | Returns `bot_role`, `direct_chat_allowed`, and (for workers) `Waiting` (incl. Approvals), `In progress`, and `Up next` lists with `max_waiting` / `max_in_progress` (`Option<u32>`) and `capacity_revision`. Leads (`bot_role == "lead"`) always return zero personal worker execution slots (`max_waiting: null`, `max_in_progress: null`, `slots_disabled: true`). Limit mutations require owner/admin gate (`profile_layout:write` alone denied). |
 | `list_team_assignments` | **PROPOSED** | `profiles_spaces` | Returns squad **Project Sets & Assignments** for `(profile_id, target_host_id, lead_bot_id)` grouped into **`Blocked`**, **`Waiting`**, **`In progress`**, and **`Review`**, with per-project Kanban lanes/items and `intake_policy`. Strictly filtered by viewer OBO visibility and `ProfileVaultCeiling`; unauthorized projects, bots, and counts are omitted completely (zero existence oracle). |
 | `get_bot_inspector_snapshot` / `BotInspector` subscription | **PROPOSED** | `profiles_spaces` | Keyed by `(profile_id, target_host_id, bot_id, selection)` plus **client-supplied `selection_generation: u64`**, which `somad` echoes verbatim on the snapshot reply and every event. Returns `bot_role` and `direct_chat_allowed`. `selection` is `{ kind: "main_thread", thread_id?: Uuid }` (omitting `thread_id` performs a **bot-only lookup** without requiring `list_sessions`, which caps at 500 with no paging/bot selector — **denied server-side with `ErrorFrame { code: "forbidden", retryable: false }` when `direct_chat_allowed == false`**) or `{ kind: "task", task_id: Uuid, run_id?: Uuid }` (where `task_id` maps directly to `issue_id` and `run_id` is `null` when queued/waiting with no active run). Returns `main_thread_binding: { session_id, thread_id, label }` (omitted/null when `direct_chat_allowed == false`), echoed `selection_generation`, `cost_usage` (explicitly distinguishing `cost_status: "reported"` with `amount_micros: u64` from `cost_status: "unreported"` with `amount_micros: null` — never encoding unreported cost as zero), compact live `activity[]`, `up_next[]`, `active_schedules[]`, `active_run_id: Option<Uuid>` (emitted when a queued task starts or retries with a new `run_id` so clients attach/replace the live log stream without reselecting — buffering, deduplicating, and detecting gaps by dense **`(run_id, run_seq)`** while keeping the sparse event-envelope replay cursor `sequence` separate), and `delegation_graph` (`can_talk_to[]` outbound bots/squads/peers filtered by `bot_rights ∩ viewer_visibility`; `delegated_by[]` visible active human/bot delegators under OBO or lead-bot hierarchy). Excludes private identities and hidden counts. |
-| `route_main_chat_input` / `reroute_routing_receipt` | **PROPOSED** | `profiles_spaces` | Backs Team Lead **`SessionKind::InternalRoutingThread`** routing and manual reroute (message-bubble drag-and-drop or keyboard `m`). Accepts `command_id`, `expected_routing_revision`, `profile_id`, `lead_bot_id`, `message_id`, optional target `project_id` or `target_bot_id`, and resolves `intake_policy` (`project > lead > "triage_only"`). **Hidden from default `list_sessions` unless explicit authorized `include_internal_routing: true`.** Emits/updates a WAL-backed inline `RoutingReceipt` (`receipt_id`, `command_id`, `internal_thread_id`, `intake_policy_applied`, `project_id?`, `project_label?`, `task_id?`, `target_bot_id?`, `status: "triaged" \| "dispatched" \| "superseded" \| "revoked"`). Rechecks OBO and `ProfileVaultCeiling` on every route, inspection, and reroute; idempotent `command_id` prevents duplicate dispatch on replay. |
-| `get_bot_config` / `update_bot_config` | **PROPOSED** | `profiles_spaces` | Per-bot inspection and configuration over Synapse persisting to XDG TOML / Engram files: `soul.md` (with optimistic `expected_revision`), accessible memory/Vault scopes (`actor ∩ delegator ∩ ProfileVaultCeiling`), accessible documents/mounted dirs/glossaries, delegation permissions, concurrency limits (owner/admin gate), and active Autopilot schedules. **Does NOT carry raw harness/provider override reads or writes:** the Harness / Provider Overrides section inside Bot Config calls the shipped `get_bot_harness_config` / `set_bot_harness_config` RPCs under separate capability `"bot_harness_overrides"` (Synapse §8.1 local-human gate & `env_keys`-only redaction). When `"bot_harness_overrides"` is absent, that section renders unavailable even if `"profiles_spaces"` is negotiated. `profile_layout:write` alone CANNOT mutate execution settings, Vault ceilings, or concurrency limits. |
-| `assign_task_to_slot` / `assign_project_to_bot_or_team` | **PROPOSED** | `profiles_spaces` | Backing RPCs for drag-and-drop & keyboard assignment (`m` / `A`). Accepts `target_section: "waiting" \| "in_progress"` for slot assignment. **Caller must hold task/project/bot dispatch permission** (`profile_layout:write` grants zero dispatch authority). **Server authoritatively decides** per target section: for `"in_progress"`, start or queue in `Up next`; for `"waiting"`, place in `Waiting` or queue in `Up next` (**never** starts execution, even if `In progress` slots are free). |
+| `route_main_chat_input` / `reroute_routing_receipt` | **PROPOSED** | `profiles_spaces` | Backs Team Lead **`SessionKind::InternalRoutingThread`** routing and manual reroute (message-bubble drag-and-drop or keyboard `m`). Accepts `command_id`, **`expected_routing_revision`**, `profile_id`, `lead_bot_id`, `message_id`, optional target `project_id` or `target_bot_id`, and resolves `intake_policy` (`project > lead > "triage_only"`). **Unresolved inputs (no project selected or inferred)** stay in a WAL-backed **`pending_project`** state with `internal_thread_id: null`, `project_id: null`, `intake_policy_applied: "triage_only"` and load **zero** project Vault/recall/glossary/prompt context until a project is later resolved or manually bound. **Hidden from default `list_sessions` unless explicit authorized `include_internal_routing: true`.** Emits/updates a WAL-backed inline `RoutingReceipt` (`receipt_id`, `command_id`, `routing_revision`, `internal_thread_id?`, `intake_policy_applied`, `project_id?`, `project_label?`, `task_id?`, `target_bot_id?`, `status: "pending_project" \| "triaged" \| "dispatched" \| "superseded" \| "revoked"`). Rechecks OBO and `ProfileVaultCeiling` on every route, inspection, and reroute; idempotent `command_id` prevents duplicate dispatch on replay. |
+| `get_bot_config` / `update_bot_config` | **PROPOSED** | `profiles_spaces` | Per-bot inspection and configuration over Synapse persisting to XDG TOML / Engram files: `soul.md` (with optimistic `expected_revision`), accessible memory/Vault scopes (`actor ∩ delegator ∩ ProfileVaultCeiling`), accessible documents/mounted dirs/glossaries, delegation permissions, concurrency limits (owner/admin gate, workers only), `intake_policy` (leads), and active Autopilot schedules. **Does NOT carry raw harness/provider/model override reads or writes:** the Harness / Provider Overrides section inside Bot Config (including Lead two-phase `Main chat` vs. `internal_routing_default` and per-project `internal_routing_project` overrides) calls `get_bot_harness_config` / `set_bot_harness_config` under separate capability `"bot_harness_overrides"` (Synapse §8.1 local-human gate & `env_keys`-only redaction). When `"bot_harness_overrides"` is absent, that section renders unavailable even if `"profiles_spaces"` is negotiated. `profile_layout:write` alone CANNOT mutate execution settings, Vault ceilings, or concurrency limits. |
+| `assign_task_to_slot` / `assign_project_to_bot_or_team` | **PROPOSED** | `profiles_spaces` | Backing RPCs for drag-and-drop & keyboard assignment (`m` / `A`). Accepts `command_id`, `expected_capacity_revision` (workers) or `expected_routing_revision` (leads), and `target_section: "waiting" \| "in_progress" \| "squad_intake"`. **Caller must hold task/project/bot dispatch permission** (`profile_layout:write` grants zero dispatch authority). For **workers (`bot_role == "worker"`)**: `"in_progress"` → start or queue in `Up next`; `"waiting"` → place in `Waiting` or queue (**never** starts execution); `"squad_intake"` fails closed with `malformed`. For **Team Leads (`bot_role == "lead"`, both Mode 3a and Mode 3b)**: `"squad_intake"` inserts the task into the squad's intake/assignment queue surfaced by `list_team_assignments` (zero personal worker slot or run is created); sending personal `"waiting"` or `"in_progress"` slot targets to a Lead fails closed with `malformed`. |
 | `place_bot` / `reorder_team_folder` / `update_bot_persona` | **PROPOSED** | `profiles_spaces` | Accepts host-qualified `(target_host_id: HostId, bot_id \| squad_id)`. Callable by authorized bots (e.g., Chief bot) holding `profile_layout:write`. Cannot mutate `harness`, `provider`, or `profile_id`. |
 | `get_catalog` / `Catalog` subscription | **PROPOSED** | `profiles_spaces` / `catalog_v1` | Aligned with [onboarding-discovery.md](onboarding-discovery.md#3-authorized-bot-team--space-discovery-catalog). Binds `{ profile_id, workspaces_by_host }` into `CursorBinding`; pushes sparse updates for Favorites, Space order, workload counts, and concurrency limits. |
 
@@ -334,7 +357,7 @@ env = { CLAUDE_CONFIG_DIR = "/Users/owner/.claude-work" }
    - Profile binding/isolation fields (`slug`, `allowed_hosts`, `allowed_vaults`, `vault_ceiling`, `create_profile`, `delete_profile`) require human `circle:owner` **only** (non-owners and `profile_layout:write` bots fail closed with `forbidden`).
    - Concurrency limit overrides (`set_bot_concurrency_limits`) require human `circle:owner` or explicit admin policy (and fail closed with `forbidden` for `profile_layout:write` bots).
    - `bot_harness_overrides` AND Profile execution-setting mutations (`harness`, `provider`, `providers`) remain **strictly separate** and require the full Synapse §8.1 local-human gate (`LocalUnixOwner` + `Operator` + authenticated local human + `circle:owner`, with direct bot `approve` applying **only** to bot-level RPCs). A bot holding `profile_layout:write` or a remote human owner MUST NOT mutate execution settings.
-2. **Optimistic concurrency & idempotency:** Every mutation carries `command_id: Uuid` and `expected_layout_revision: u64`. Stale revisions MUST return `ErrorFrame { code: "revision_conflict", retryable: false }` so callers re-read and retry cleanly. Duplicate `command_id` retries MUST return the original receipt without duplicating writes.
+2. **Optimistic concurrency & idempotency:** Every mutation carries `command_id: Uuid` plus the optimistic revision matching its domain: **layout mutations** (`place_bot`, `reorder_team_folder`, Space/Favorite mutations, `update_bot_persona`) carry `expected_layout_revision: u64`; **routing mutations** (`route_main_chat_input`, `reroute_routing_receipt`, and Lead `assign_task_to_slot` with `target_section: "squad_intake"`) carry `expected_routing_revision: u64`; **worker slot/concurrency mutations** (`set_bot_concurrency_limits`, worker `assign_task_to_slot`) carry `expected_capacity_revision: u64`. Stale revisions MUST return `ErrorFrame { code: "revision_conflict", retryable: false }` so callers re-read and retry cleanly. Duplicate `command_id` retries MUST return the original receipt without duplicating writes.
 3. **Audit trail:** Every successful or denied mutation MUST append a redacted entry to the hash-chained audit log recording `actor_principal`, `delegator_chain`, `profile_id`, `space_id?`, `target_host_id?`, `method`, `command_id`, `layout_revision`, `outcome` (`allowed` | `denied`), and `reason_code?`. Raw `env` values MUST NEVER be logged.
 4. **Envelope conformance:**
    - Sparse events MUST use `EventEnvelope<T>` (`crates/synapse/src/envelopes.rs:41–50`): `{ subscription_id, previous, sequence, body }`.
@@ -349,8 +372,9 @@ env = { CLAUDE_CONFIG_DIR = "/Users/owner/.claude-work" }
    - `delegation_graph.can_talk_to` MUST intersect the bot's own permitted outbound bots, squads, and federated peers with **the viewer's active visibility** under `profile_id`. `delegation_graph.delegated_by` MUST return only **visible, active** human and bot delegators holding live OBO authority or lead-bot hierarchy. Both lists MUST omit private identities and MUST NOT emit hidden/redacted counts (zero existence oracle).
 7. **Three Bot View modes, hidden internal routing threads, `intake_policy`, & receipt revocation (`OOS-49`):**
    - **Server-side `direct_chat_allowed` enforcement:** When `direct_chat_allowed == false`, clients MUST omit `Main chat`, `Main chat` lookup, composer, and `⌥⌘M` / `g o` return shortcuts. Server-side calls to `get_bot_inspector_snapshot { selection: { kind: "main_thread" } }` or direct chat sends/subscriptions MUST fail closed with `ErrorFrame { code: "forbidden", retryable: false }` and log a denied audit record.
-   - **Lead zero personal execution slots:** When `bot_role == "lead"`, `somad` exposes zero personal worker execution slots (no personal `In progress` `[ + ]` slots). Task/project drops onto a Lead enter the squad's intake/assignment queue served by `list_team_assignments`.
-   - **Context-gapped `SessionKind::InternalRoutingThread`:** Behind a Lead's `Main chat`, `somad` maintains WAL-backed `SessionKind::InternalRoutingThread` threads **hidden from default sidebar and `list_sessions` results**. Each internal thread is strictly bound to `(profile_id, project_id)` so Engram Vaults, recall, terminology glossaries, and prompt context never cross project or Profile boundaries, honoring `ProfileVaultCeiling`.
+   - **Lead zero personal execution slots:** When `bot_role == "lead"`, `somad` exposes zero personal worker execution slots (no personal `In progress` `[ + ]` slots). Task/project drops onto a Lead use `assign_task_to_slot` with **`target_section: "squad_intake"`** (or `assign_project_to_bot_or_team`) to enter the squad's intake/assignment queue served by `list_team_assignments`. Sending `"waiting"` or `"in_progress"` personal slot targets to a Lead fails closed with `malformed` without creating any slot or run.
+   - **Context-gapped `SessionKind::InternalRoutingThread` & unresolved `pending_project` state:** Behind a Lead's `Main chat`, `somad` maintains WAL-backed `SessionKind::InternalRoutingThread` threads **hidden from default sidebar and `list_sessions` results**. Each internal thread is strictly bound to `(profile_id, project_id)` so Engram Vaults, recall, terminology glossaries, and prompt context never cross project or Profile boundaries, honoring `ProfileVaultCeiling`. **Before a project is resolved** (e.g., `"maybe revisit this"` with no project selected or inferred), `somad` records a WAL-backed **`pending_project`** intake entry (`status: "pending_project"`, `internal_thread_id: null`, `project_id: null`, `intake_policy_applied: "triage_only"`) and loads **zero** project context. Only once a project is resolved or manually bound via `reroute_routing_receipt` does `somad` atomically bind the single `(profile_id, project_id, lead_bot_id, internal_thread_id)` thread.
+   - **Two-phase configurable harness/model selection (`OOS-28` extension):** Team Leads independently resolve harness/provider/model for `Main chat` vs. `InternalRoutingThread` (including per-project overrides): `Global → Profile → Per-bot (Lead Main chat) → Lead internal-thread default → Per-project internal-thread override`. Configured via `"bot_harness_overrides"` (`get_bot_harness_config` / `set_bot_harness_config` with optional `scope`), strictly requiring Synapse §8.1 local-human authority and write-only `env_keys` redaction. Layout-only permissions (`profile_layout:write`) and remote human owners fail closed with `forbidden`.
    - **Two-speed `intake_policy` precedence:**
      1. When a target project is resolved and the input is clear, unambiguous, and authorized: **`project.intake_policy` overrides `lead.intake_policy`**, which defaults to **`"triage_only"`**.
      2. When the input is vague/ambiguous or no project is resolved yet: **`"triage_only"` ALWAYS applies** (never auto-dispatches unclear thoughts).
@@ -593,12 +617,12 @@ The user freshly opens worker bot **`kit`** (`bot_role = "worker"`, `direct_chat
 
 Because `event.selection_generation (1) < active selection_generation (3)`, the client **silently rejects** the delayed `gen 1` event even though it targets the exact same `Main chat` key. When viewing queued `OOS-40` (`selection.task_id` == `issue_id`, `run_id: null`) and `somad` emits `active_run_id`, the client automatically attaches the run log stream for `...0940` without reselecting or starting work, discarding any buffered lines from a superseded `run_id` on retry. If a private bot or delegator is invisible to the viewer, `somad` omits it completely from `can_talk_to` / `delegated_by` with no hidden count field.
 
-#### Trace E: Lead `Main chat` Hidden `InternalRoutingThread`, Routing Receipt, Idempotent Reroute & Mid-Flight Revocation (`OOS-49`)
+#### Trace E: Lead `Main chat` Pending Intake → Bound `InternalRoutingThread`, Idempotent Reroute & Mid-Flight Revocation (`OOS-49`)
 
-The user drops unstructured text into `clara`'s `Main chat` (`bot_role = "lead"`, `direct_chat_allowed = true`, `intake_policy = "triage_only"`). `somad` creates/reuses a hidden WAL-backed `SessionKind::InternalRoutingThread` bound to `(profile_id, project_id)` (omitted from default `list_sessions`), emits a compact inline **routing receipt chip**, and supports idempotent rerouting to a worker (`kit`) or project:
+The user drops ambiguous text (`"maybe revisit this"`) into `clara`'s `Main chat` (`bot_role = "lead"`, `direct_chat_allowed = true`, `intake_policy = "triage_only"`) with **no project selected or inferred**. `somad` first emits a WAL-backed **`pending_project`** receipt (`internal_thread_id: null`, `project_id: null`, zero project context loaded). When the user later drags the message bubble onto `Acme Core` (or presses `m`), `somad` atomically binds one `SessionKind::InternalRoutingThread` for `(profile_id, project_id)` and transitions the receipt to `"triaged"` (`expected_routing_revision: 1`, idempotent `command_id`):
 
 ```json
-// PROPOSED somad_server (inline RoutingReceipt emitted in clara Main chat)
+// PROPOSED somad_server (step 1: unresolved input -> pending_project; zero project context loaded)
 {
   "frame": "event",
   "subscription_id": 12,
@@ -614,6 +638,49 @@ The user drops unstructured text into `clara`'s `Main chat` (`bot_role = "lead"`
       "command_id": "01950000-0000-7000-8000-000000001301",
       "routing_revision": 1,
       "session_kind": "internal_routing_thread",
+      "internal_thread_id": null,
+      "intake_policy_applied": "triage_only",
+      "project_id": null,
+      "project_label": null,
+      "task_id": null,
+      "target_bot_id": null,
+      "status": "pending_project"
+    },
+    "policy_generation": 12
+  }
+}
+```
+
+```json
+// PROPOSED somad_client (step 2: manual route/reroute via drag-and-drop or keyboard 'm'; expected_routing_revision matches §5.2)
+{
+  "frame": "request",
+  "id": 62,
+  "body": {
+    "method": "reroute_routing_receipt",
+    "command_id": "01950000-0000-7000-8000-000000001302",
+    "profile_id": "01950000-0000-7000-8000-000000000101",
+    "lead_bot_id": "01950000-0000-7000-8000-000000000011",
+    "message_id": "01950000-0000-7000-8000-000000001101",
+    "receipt_id": "01950000-0000-7000-8000-000000001201",
+    "expected_routing_revision": 1,
+    "project_id": "01950000-0000-7000-8000-00000000c001"
+  }
+}
+```
+
+```json
+// PROPOSED somad_server (step 3: atomically bound to (profile_id, project_id) internal thread; routing_revision 1 -> 2)
+{
+  "frame": "response",
+  "id": 62,
+  "body": {
+    "result": "routing_receipt_updated",
+    "receipt": {
+      "receipt_id": "01950000-0000-7000-8000-000000001201",
+      "command_id": "01950000-0000-7000-8000-000000001302",
+      "routing_revision": 2,
+      "session_kind": "internal_routing_thread",
       "internal_thread_id": "01950000-0000-7000-8000-000000001401",
       "intake_policy_applied": "triage_only",
       "project_id": "01950000-0000-7000-8000-00000000c001",
@@ -627,23 +694,7 @@ The user drops unstructured text into `clara`'s `Main chat` (`bot_role = "lead"`
 }
 ```
 
-```json
-// PROPOSED somad_client (manual reroute via drag-and-drop or keyboard 'm'; replaying command_id is idempotent)
-{
-  "frame": "request",
-  "id": 62,
-  "body": {
-    "method": "reroute_routing_receipt",
-    "command_id": "01950000-0000-7000-8000-000000001302",
-    "profile_id": "01950000-0000-7000-8000-000000000101",
-    "lead_bot_id": "01950000-0000-7000-8000-000000000011",
-    "message_id": "01950000-0000-7000-8000-000000001101",
-    "receipt_id": "01950000-0000-7000-8000-000000001201",
-    "expected_routing_revision": 1,
-    "target_bot_id": "01950000-0000-7000-8000-000000000012"
-  }
-}
-```
+Replaying request `62` with the same `command_id` (`...1302`) returns the original `routing_revision: 2` receipt with zero duplicate thread binding or dispatch. A different `command_id` carrying stale `expected_routing_revision: 1` fails with `ErrorFrame { code: "revision_conflict", retryable: false }`.
 
 If `ResyncFrame { reason: "visibility_revoked" }` arrives while a receipt inspection request is in flight (`sent_at_fence_epoch: 5`):
 1. Client increments `client_fence_epoch` (`5 → 6`) and drops the delayed receipt response.
@@ -908,6 +959,7 @@ Future implementation PRs for `"profiles_spaces"` MUST verify each requirement b
 | `PS-14` | Delegation graph dual-filter & revocation purge | Verify `can_talk_to` intersects bot rights with viewer visibility, `delegated_by` includes only visible active OBO/lead delegators, private identities and hidden counts are absent, and `ResyncFrame { reason: "visibility_revoked" }` immediately hides stale rows, revalidates under `client_fence_epoch`, and selectively purges drafts only for confirmed-revoked targets. |
 | `PS-15` | Per-bot full config over Synapse, capability split & XDG persistence | Verify `get_bot_config` / `update_bot_config` (`"profiles_spaces"`) reads/writes `soul.md` (optimistic revision), memory/Vault scopes, docs/mounts/glossaries, delegation permissions, concurrency limits (owner/admin gate), and active schedules, persisting to committable XDG files; `profile_layout:write` alone fails closed with `forbidden`. Verify the Harness / Provider Overrides section delegates exclusively to shipped `get_bot_harness_config` / `set_bot_harness_config` (`"bot_harness_overrides"`, Synapse §8.1 local-human gate & redacted `env_keys`), and renders unavailable when `"bot_harness_overrides"` is absent even if `"profiles_spaces"` is negotiated. |
 | `PS-16` | Four `(bot_role, direct_chat_allowed)` combinations & server-side denial | Exercise `("worker", true)` (`kit`), `("worker", false)` (`vex`), `("lead", true)` (`clara`), and `("lead", false)` (`ops-lead`). Verify `direct_chat_allowed == false` omits `Main chat`, lookup, composer, and `⌥⌘M`/`g o`, lands focus on the task/assignment list with detail on the right, never starts work on selection, and fails closed with `ErrorFrame { code: "forbidden", retryable: false }` when `main_thread` is requested directly over Synapse. |
-| `PS-17` | Team Lead zero execution slots & `list_team_assignments` | Verify `bot_role == "lead"` exposes zero personal worker execution slots (`In progress` `[ + ]` omitted), task/project drops enter squad intake, and `list_team_assignments` returns Project Sets grouped by `Blocked` / `Waiting` / `In progress` / `Review` with compact rail at `360 pt`, 50/50 Kanban split at `>= 1280 pt` (`280 pt` lanes + `12 pt` gaps, horizontal scroll), and promoted board at `< 1280 pt`. |
-| `PS-18` | Hidden `InternalRoutingThread`, `intake_policy`, receipt inspection & idempotent reroute | Verify unstructured Lead `Main chat` input creates a WAL-backed `SessionKind::InternalRoutingThread` hidden from default `list_sessions`, isolated by `(profile_id, project_id)` (Vaults, recall, glossaries, prompts, `ProfileVaultCeiling`). Verify `intake_policy` precedence (`project > lead > "triage_only"`), vague input defaulting to `"triage_only"`, `"auto_dispatch"` allowed only for clear authorized work, inline receipt inspection, drag-and-drop / keyboard `m` rerouting, and duplicate `command_id` replay producing zero duplicate dispatches. |
+| `PS-17` | Team Lead zero execution slots, `squad_intake` write contract & `list_team_assignments` | Verify `bot_role == "lead"` exposes zero personal worker execution slots (`In progress` `[ + ]` omitted). Verify task drops onto either Lead mode use `assign_task_to_slot` with `target_section: "squad_intake"` (entering `list_team_assignments` with zero personal slot or run created; personal `"waiting"`/`"in_progress"` targets on a Lead and `"squad_intake"` on a worker both fail closed with `malformed`). Verify `list_team_assignments` returns Project Sets grouped by `Blocked` / `Waiting` / `In progress` / `Review`. **Mode 3a (`clara`, `direct_chat_allowed == true`):** verify compact rail at `360 pt`, 50/50 Kanban split at `>= 1280 pt` (`232+1+603+1+603` at `1440`, `232+1+523+1+523` at `1280`, `280 pt` lanes + `12 pt` gaps, horizontal scroll), and promoted board at `< 1280 pt`. **Mode 3b (`ops-lead`, `direct_chat_allowed == false`):** verify master-detail list → detail layout (`1440`: `232+1+360+1+846`; `1280`: `232+1+360+1+686`; `1014`: `232+1+360+1+420`; TUI `120×36`: `22+1+54+1+42` dividers at `23` and `78`). |
+| `PS-18` | Hidden `InternalRoutingThread`, `pending_project` intake, `intake_policy`, receipt inspection & idempotent reroute | Verify ambiguous input (`"maybe revisit this"`) with no project selected/inferred stores a WAL-backed `pending_project` receipt (`internal_thread_id: null`, `project_id: null`, `intake_policy_applied: "triage_only"`) without loading any project Vault/recall/glossary/prompt context. Verify manual route (`reroute_routing_receipt` with `expected_routing_revision` and `command_id`) atomically binds one WAL-backed `SessionKind::InternalRoutingThread` hidden from default `list_sessions` and isolated by `(profile_id, project_id)` honoring `ProfileVaultCeiling`. Verify `intake_policy` precedence (`project > lead > "triage_only"`), `"auto_dispatch"` allowed only for clear authorized work, stale `expected_routing_revision` returning `revision_conflict`, and duplicate `command_id` replay producing zero duplicate binding or dispatch. |
 | `PS-19` | `VisibilityRevoked` mid-flight receipt request fencing | Trigger `ResyncFrame { reason: "visibility_revoked" }` while a `RoutingReceipt` inspection or `list_team_assignments` request is outstanding. Verify `client_fence_epoch` bumps, delayed reply is dropped, receipts and assignments hide immediately, revalidation completes before redisplay, and zero unauthorized project names, IDs, or hidden counts leak. |
+| `PS-20` | Two-phase Team Lead harness/model selection (`OOS-28` extension) | Verify resolution precedence `Global → Profile → Per-bot (Lead Main chat) → Lead internal-thread default → Per-project internal-thread override` (e.g., `clara` `Main chat` = `Antigravity`, `acme-core` internal thread = `Opus`, `ops-chores` internal thread = `Haiku`). Verify Bot Config and per-project routing settings invoke `"bot_harness_overrides"` (`get_bot_harness_config` / `set_bot_harness_config` with `scope`), persist to XDG TOML, enforce Synapse §8.1 local-human gate (layout-only `profile_layout:write` and remote owners denied with `forbidden`), and return write-only `env_keys` redaction. |
