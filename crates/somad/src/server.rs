@@ -1366,11 +1366,8 @@ impl SomadNode {
         sender_host_id: HostId,
         command_id: synapse::ids::CommandId,
         receipt: &crate::invites::InviteReceiptRecord,
-    ) -> Result<u64, ErrorFrame> {
+    ) -> Result<(u64, Option<crate::invites::InviteRecord>), ErrorFrame> {
         let map_err = |code: ErrorCode, msg: &str| ErrorFrame::request(id, code, msg, false);
-        if !receipt.pending_epoch_bump && !receipt.pending_engram_ack {
-            return Ok(self.policy.read().await.policy_generation);
-        }
         let _reload_guard = self.policy_reload_lock.lock().await;
         let (pending_bump, pending_ack) = {
             let invites = self.invites.lock().await;
@@ -1429,7 +1426,11 @@ impl SomadNode {
                 .resync_tx
                 .send((receipt.enrollment_id, ResyncReason::VisibilityRevoked));
         }
-        Ok(effective_gen)
+        // Snapshot invite status and policy_generation together under policy_reload_lock so
+        // concurrent RevokeInvite can never yield Active grants at a revoked generation.
+        let latest_rec = self.invites.lock().await.get(receipt.invite_id).cloned();
+        let final_gen = self.policy.read().await.policy_generation;
+        Ok((final_gen, latest_rec))
     }
 
     async fn lock_store_for_command(
@@ -3206,22 +3207,8 @@ impl SomadNode {
                                         "command_id already committed for a different invite",
                                     ));
                                 }
-                                let (status, current_grant_revision, current_authorized_grants) =
-                                    if rec.revoked {
-                                        (
-                                            synapse::somad::InviteEnrollmentStatus::Revoked,
-                                            receipt.receipt_grant_revision,
-                                            Vec::new(),
-                                        )
-                                    } else {
-                                        (
-                                            synapse::somad::InviteEnrollmentStatus::Active,
-                                            receipt.receipt_grant_revision.max(2),
-                                            vec![rec.preapproved_grants.clone()],
-                                        )
-                                    };
                                 drop(invites);
-                                let current_policy_generation = self
+                                let (current_policy_generation, latest_rec) = self
                                     .finish_invite_activation(
                                         id,
                                         policy.host_id,
@@ -3230,6 +3217,19 @@ impl SomadNode {
                                         &receipt,
                                     )
                                     .await?;
+                                let (status, current_grant_revision, current_authorized_grants) =
+                                    match latest_rec.as_ref() {
+                                        Some(r) if !r.revoked => (
+                                            synapse::somad::InviteEnrollmentStatus::Active,
+                                            receipt.receipt_grant_revision.max(2),
+                                            vec![r.preapproved_grants.clone()],
+                                        ),
+                                        _ => (
+                                            synapse::somad::InviteEnrollmentStatus::Revoked,
+                                            receipt.receipt_grant_revision,
+                                            Vec::new(),
+                                        ),
+                                    };
                                 return Ok((
                                     SomadResponse::InviteAccepted {
                                         peer_host_id: HostId::from_uuid(host_id),
@@ -3243,7 +3243,8 @@ impl SomadNode {
                                         current_policy_generation,
                                         status,
                                         current_authorized_grants,
-                                        default_space_hint: rec.default_space_hint,
+                                        default_space_hint: latest_rec
+                                            .and_then(|r| r.default_space_hint),
                                     },
                                     Vec::new(),
                                 ));
@@ -3319,8 +3320,8 @@ impl SomadNode {
                             None
                         }
                     };
-                    if let Some((receipt, committed_at, rec)) = commit_outcome {
-                        let new_gen = self
+                    if let Some((receipt, committed_at, _rec)) = commit_outcome {
+                        let (new_gen, latest_rec) = self
                             .finish_invite_activation(
                                 id,
                                 policy.host_id,
@@ -3329,6 +3330,13 @@ impl SomadNode {
                                 &receipt,
                             )
                             .await?;
+                        let (status, current_authorized_grants) = match latest_rec.as_ref() {
+                            Some(r) if !r.revoked => (
+                                synapse::somad::InviteEnrollmentStatus::Active,
+                                vec![r.preapproved_grants.clone()],
+                            ),
+                            _ => (synapse::somad::InviteEnrollmentStatus::Revoked, Vec::new()),
+                        };
                         return Ok((
                             SomadResponse::InviteAccepted {
                                 peer_host_id: HostId::from_uuid(host_id),
@@ -3339,9 +3347,9 @@ impl SomadNode {
                                 committed_at,
                                 current_grant_revision: 2,
                                 current_policy_generation: new_gen,
-                                status: synapse::somad::InviteEnrollmentStatus::Active,
-                                current_authorized_grants: vec![rec.preapproved_grants],
-                                default_space_hint: rec.default_space_hint,
+                                status,
+                                current_authorized_grants,
+                                default_space_hint: latest_rec.and_then(|r| r.default_space_hint),
                             },
                             Vec::new(),
                         ));
@@ -3361,7 +3369,7 @@ impl SomadNode {
                 original_command_id,
             } => {
                 let sender = target_host_id.unwrap_or_else(|| HostId::from_uuid(policy.host_id));
-                let (receipt, rec) = {
+                let receipt = {
                     let invites = self.invites.lock().await;
                     let Some(receipt) = invites.get_receipt(sender, original_command_id).cloned()
                     else {
@@ -3373,10 +3381,9 @@ impl SomadNode {
                             "invite_id does not match committed receipt",
                         ));
                     }
-                    let rec = invites.get(receipt.invite_id).cloned();
-                    (receipt, rec)
+                    receipt
                 };
-                let current_policy_generation = self
+                let (current_policy_generation, rec) = self
                     .finish_invite_activation(
                         id,
                         policy.host_id,
@@ -3386,8 +3393,17 @@ impl SomadNode {
                     )
                     .await?;
                 let live = self.peers.get_by_enrollment(receipt.enrollment_id).await;
+                let is_revoked = rec.as_ref().is_none_or(|r| r.revoked);
                 let (status, current_grant_revision, current_authorized_grants, daemon_name) =
-                    if let Some(p) = live {
+                    if is_revoked {
+                        (
+                            synapse::somad::InviteEnrollmentStatus::Revoked,
+                            receipt.receipt_grant_revision,
+                            Vec::new(),
+                            DaemonName::parse(&self.config.host.name)
+                                .unwrap_or_else(|_| DaemonName::parse("local").expect("valid")),
+                        )
+                    } else if let Some(p) = live {
                         (
                             synapse::somad::InviteEnrollmentStatus::Active,
                             p.grant_revision.max(receipt.receipt_grant_revision),
@@ -3397,21 +3413,13 @@ impl SomadNode {
                             DaemonName::parse(&p.daemon_name)
                                 .unwrap_or_else(|_| DaemonName::parse("peer").expect("valid")),
                         )
-                    } else if rec.as_ref().is_some_and(|r| !r.revoked) {
+                    } else {
                         (
                             synapse::somad::InviteEnrollmentStatus::Active,
                             receipt.receipt_grant_revision,
                             rec.as_ref()
                                 .map(|r| vec![r.preapproved_grants.clone()])
                                 .unwrap_or_default(),
-                            DaemonName::parse(&self.config.host.name)
-                                .unwrap_or_else(|_| DaemonName::parse("local").expect("valid")),
-                        )
-                    } else {
-                        (
-                            synapse::somad::InviteEnrollmentStatus::Revoked,
-                            receipt.receipt_grant_revision,
-                            Vec::new(),
                             DaemonName::parse(&self.config.host.name)
                                 .unwrap_or_else(|_| DaemonName::parse("local").expect("valid")),
                         )
