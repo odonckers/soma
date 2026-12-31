@@ -143,6 +143,8 @@ pub struct SomadConfig {
     #[serde(default)]
     pub grants: GrantsConfig,
     #[serde(default)]
+    pub trackers: BTreeMap<String, TrackerConfig>,
+    #[serde(default)]
     pub bots: BTreeMap<String, BotConfig>,
     #[serde(default)]
     pub peers: BTreeMap<String, PeerConfig>,
@@ -608,6 +610,12 @@ pub struct PrincipalConfig {
     pub display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_classification: Option<Classification>,
+    /// Immutable upstream tracker user ID bindings (`tracker_alias -> external_user_id`).
+    #[serde(default)]
+    pub external: BTreeMap<String, String>,
+    /// Optional per-principal secret refs (`tracker_alias -> SecretRef`).
+    #[serde(default)]
+    pub tracker_secrets: BTreeMap<String, crate::tracker_secrets::SecretRef>,
 }
 
 /// `[circles.<slug>]` entry.
@@ -628,6 +636,79 @@ pub struct GrantsConfig {
     pub bot: Vec<BotGrantConfig>,
     #[serde(default)]
     pub vault: Vec<VaultGrantConfig>,
+    #[serde(default)]
+    pub tracker: Vec<TrackerGrantConfig>,
+}
+
+/// External tracker permission set (`ADR-0010`, `INV-TRACKER-OBO`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackerPerm {
+    Read,
+    Comment,
+    Write,
+    Admin,
+}
+
+/// `[[grants.tracker]]` rule.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrackerGrantConfig {
+    pub subjects: Vec<String>,
+    pub trackers: Vec<String>,
+    pub perms: Vec<TrackerPerm>,
+}
+
+/// `[trackers.<alias>]` configuration table (`deny_unknown_fields` rejects inline tokens).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrackerConfig {
+    pub kind: synapse::tracker::TrackerProviderKind,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub repo: Option<String>,
+    #[serde(default)]
+    pub project_path: Option<String>,
+    #[serde(default)]
+    pub project_identifier: Option<String>,
+    #[serde(default)]
+    pub status_prefix: Option<String>,
+    #[serde(default)]
+    pub scoped_labels: bool,
+    #[serde(default)]
+    pub optimistic_lock: bool,
+    #[serde(default)]
+    pub status_id_map: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub closed_status_ids: Vec<u64>,
+    #[serde(default)]
+    pub auth: Option<crate::tracker_secrets::SecretRef>,
+    #[serde(default)]
+    pub webhook_secret: Option<crate::tracker_secrets::SecretRef>,
+    #[serde(default)]
+    pub credential_ceiling: Vec<TrackerPerm>,
+    #[serde(default)]
+    pub private_notes_circles: Vec<String>,
+    #[serde(default)]
+    pub plugin_command: Option<String>,
+    #[serde(default)]
+    pub plugin_args: Vec<String>,
+}
+
+/// `[projects.<slug>.tracker]` binding table.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectTrackerBindingConfig {
+    pub tracker: String,
+    #[serde(default)]
+    pub write_mode: synapse::tracker::WriteMode,
+    #[serde(default)]
+    pub post_run_summary_comment: bool,
+    #[serde(default)]
+    pub auto_start_on_external_transition: bool,
 }
 
 /// `[[grants.bot]]` rule.
@@ -661,6 +742,8 @@ pub struct BotConfig {
     pub tier_ceiling: BotCapTier,
     #[serde(default)]
     pub vaults: BTreeMap<String, Vec<VaultPerm>>,
+    #[serde(default)]
+    pub trackers: BTreeMap<String, Vec<TrackerPerm>>,
     #[serde(default)]
     pub policy: BotPolicyConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -752,6 +835,8 @@ pub struct InboundPeerGrantConfig {
     pub max_hops: u8,
     #[serde(default)]
     pub vault_ceiling: BTreeMap<String, Vec<VaultPerm>>,
+    #[serde(default)]
+    pub tracker_ceiling: BTreeMap<String, Vec<TrackerPerm>>,
     #[serde(default, deserialize_with = "deserialize_optional_toml_timestamp")]
     pub expires_at: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -810,6 +895,8 @@ pub struct WorkspaceBootstrapConfig {
     pub display_name: String,
     #[serde(default)]
     pub viewers: Vec<String>,
+    #[serde(default)]
+    pub tracker: Option<ProjectTrackerBindingConfig>,
 }
 
 /// Optional declarative `[projects.<slug>]` bootstrap entry.
@@ -833,6 +920,8 @@ pub struct ProjectBootstrapConfig {
     pub lead_bot: Option<String>,
     #[serde(default)]
     pub viewers: Vec<String>,
+    #[serde(default)]
+    pub tracker: Option<ProjectTrackerBindingConfig>,
 }
 
 fn default_execution_mode() -> ExecutionMode {
@@ -1137,6 +1226,8 @@ pub fn validate_and_expand(
                 oidc_sub: None,
                 display_name: Some("Owner".to_owned()),
                 max_classification: None,
+                external: BTreeMap::new(),
+                tracker_secrets: BTreeMap::new(),
             });
         let owner_circle = cfg.circles.entry("owner".to_owned()).or_default();
         if !owner_circle.members.iter().any(|m| m == "human:owner") {

@@ -684,6 +684,9 @@ name = "Team"
                 priority: IssuePriority::Medium,
                 parent_id: None,
                 stage: None,
+                labels: Vec::new(),
+                human_assignees: Vec::new(),
+                bot_assignee: None,
             },
         )
         .await

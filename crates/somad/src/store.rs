@@ -116,6 +116,24 @@ pub enum StoredEvent {
     PeerTurnsCancelled {
         enrollment_id: Uuid,
     },
+    /// Durable external tracker ID alias (`"<tracker_uuid>:<external_id>" -> canonical IssueId`).
+    ExternalAliasRecorded {
+        alias_key: String,
+        canonical_issue_id: IssueId,
+    },
+    /// Atomic alias merge reparenting a provisional destination issue onto the canonical source issue.
+    ExternalAliasMerged {
+        provisional_issue_id: IssueId,
+        canonical_issue_id: IssueId,
+        alias_key: String,
+    },
+    /// Durable two-phase `ExternalCreateIntent` record (`ADR-0010`).
+    CreateIntentUpserted(crate::tracker_sync::ExternalCreateIntentRecord),
+    /// Last synced upstream version (`ETag` / `updated_at` / `lock_version`) for an issue.
+    IssueUpstreamVersionRecorded {
+        issue_id: IssueId,
+        upstream_version: String,
+    },
 }
 
 /// Cached idempotent command entry keyed by `(principal, command_id)`.
@@ -182,6 +200,21 @@ pub struct StoreState {
     pub handoff_deliveries: BTreeMap<ItemId, Uuid>,
     #[serde(default)]
     pub harness_sessions: BTreeMap<String, crate::harness::HarnessSessionBinding>,
+    /// Durable external tracker ID aliases (`"<tracker_uuid>:<external_id>" -> canonical IssueId`).
+    #[serde(default)]
+    pub external_aliases: BTreeMap<String, IssueId>,
+    /// Forwarding tombstones after order-independent move merge (`provisional -> canonical`).
+    #[serde(default)]
+    pub issue_redirects: BTreeMap<IssueId, IssueId>,
+    /// Last synced upstream version per issue (`ETag` / `updated_at` / `lock_version`).
+    #[serde(default)]
+    pub issue_upstream_versions: BTreeMap<IssueId, String>,
+    /// Durable two-phase `ExternalCreateIntent` records keyed by `intent_id`.
+    #[serde(default)]
+    pub create_intents: BTreeMap<Uuid, crate::tracker_sync::ExternalCreateIntentRecord>,
+    /// Index of `(principal, command_id)` -> `intent_id` preventing duplicate create posts.
+    #[serde(default)]
+    pub create_intent_commands: BTreeMap<String, Uuid>,
 }
 
 /// Formats a JSON-serializable map key for `(principal, command_id)`.
@@ -252,6 +285,11 @@ impl StoreState {
             issue_ancestors: BTreeMap::new(),
             handoff_deliveries: BTreeMap::new(),
             harness_sessions: BTreeMap::new(),
+            external_aliases: BTreeMap::new(),
+            issue_redirects: BTreeMap::new(),
+            issue_upstream_versions: BTreeMap::new(),
+            create_intents: BTreeMap::new(),
+            create_intent_commands: BTreeMap::new(),
         }
     }
 
@@ -405,6 +443,83 @@ impl StoreState {
                     }
                 }
                 let _ = enrollment_id;
+            }
+            StoredEvent::ExternalAliasRecorded {
+                alias_key,
+                canonical_issue_id,
+            } => {
+                self.external_aliases.insert(alias_key, canonical_issue_id);
+            }
+            StoredEvent::ExternalAliasMerged {
+                provisional_issue_id,
+                canonical_issue_id,
+                alias_key,
+            } => {
+                self.external_aliases.insert(alias_key, canonical_issue_id);
+                if provisional_issue_id != canonical_issue_id {
+                    self.issue_redirects
+                        .insert(provisional_issue_id, canonical_issue_id);
+                    // Reparent comments
+                    if let Some(mut prov_comments) = self.comments.remove(&provisional_issue_id) {
+                        for c in &mut prov_comments {
+                            c.issue_id = canonical_issue_id;
+                        }
+                        self.comments
+                            .entry(canonical_issue_id)
+                            .or_default()
+                            .extend(prov_comments);
+                    }
+                    // Reparent runs
+                    for run in self.runs.values_mut() {
+                        if run.issue_id == provisional_issue_id {
+                            run.issue_id = canonical_issue_id;
+                        }
+                    }
+                    // Reparent inbox items
+                    for user_inbox in self.inbox.values_mut() {
+                        if let Some(mut item) = user_inbox.remove(&provisional_issue_id) {
+                            item.issue_id = canonical_issue_id;
+                            user_inbox.entry(canonical_issue_id).or_insert(item);
+                        }
+                    }
+                    // Reparent held runs inside approval_meta
+                    for meta in self.approval_meta.values_mut() {
+                        if let Some(held) = &mut meta.held_run
+                            && held.issue_id == provisional_issue_id
+                        {
+                            held.issue_id = canonical_issue_id;
+                        }
+                    }
+                    // Reparent issue hops & ancestors
+                    let prov_key = provisional_issue_id.to_string();
+                    let canon_key = canonical_issue_id.to_string();
+                    if let Some(h) = self.issue_hops.remove(&prov_key) {
+                        self.issue_hops.entry(canon_key.clone()).or_insert(h);
+                    }
+                    if let Some(a) = self.issue_ancestors.remove(&prov_key) {
+                        self.issue_ancestors.entry(canon_key).or_insert(a);
+                    }
+                    // Remove provisional duplicate if canonical already exists
+                    if self.issues.contains_key(&canonical_issue_id) {
+                        self.issues.remove(&provisional_issue_id);
+                    } else if let Some(mut moved) = self.issues.remove(&provisional_issue_id) {
+                        moved.issue_id = canonical_issue_id;
+                        self.issues.insert(canonical_issue_id, moved);
+                    }
+                }
+            }
+            StoredEvent::CreateIntentUpserted(intent) => {
+                let cmd_key = command_map_key(intent.principal_uuid, intent.command_id.as_uuid());
+                self.create_intent_commands
+                    .insert(cmd_key, intent.intent_id);
+                self.create_intents.insert(intent.intent_id, intent);
+            }
+            StoredEvent::IssueUpstreamVersionRecorded {
+                issue_id,
+                upstream_version,
+            } => {
+                self.issue_upstream_versions
+                    .insert(issue_id, upstream_version);
             }
         }
     }
@@ -582,6 +697,7 @@ impl EventStore {
     }
     /// Opens or initializes `<state_dir>/snapshot.json` and `<state_dir>/events.wal.jsonl`,
     /// repairing torn final WAL tails and rejecting mid-log corruption.
+    #[allow(clippy::too_many_lines)]
     pub fn open(state_dir: &Path) -> std::io::Result<Self> {
         let wal_path = state_dir.join("events.wal.jsonl");
         let snapshot_path = state_dir.join("snapshot.json");
@@ -673,14 +789,37 @@ impl EventStore {
             write_json_atomic(&snapshot_path, &state)?;
         }
 
-        Ok(Self {
+        let mut store = Self {
             wal_path,
             snapshot_path,
             state,
             wal_entries_since_compact,
             retained_events: VecDeque::new(),
             pending_broadcasts: Vec::new(),
-        })
+        };
+
+        // ADR-0010 startup recovery: any in-flight ExternalCreateIntent becomes unknown_outcome.
+        let stale_intents: Vec<crate::tracker_sync::ExternalCreateIntentRecord> = store
+            .state
+            .create_intents
+            .values()
+            .filter(|i| i.state == synapse::tracker::ExternalCreateIntentState::InFlight)
+            .cloned()
+            .collect();
+        if !stale_intents.is_empty() {
+            let mut batch = Vec::with_capacity(stale_intents.len());
+            for mut intent in stale_intents {
+                intent.state = synapse::tracker::ExternalCreateIntentState::UnknownOutcome;
+                if intent.diagnostic.is_none() {
+                    intent.diagnostic =
+                        Some("daemon restarted while create_task was in_flight".to_owned());
+                }
+                batch.push(StoredEvent::CreateIntentUpserted(intent));
+            }
+            store.append(StoredEvent::Batch(batch))?;
+        }
+
+        Ok(store)
     }
 
     fn has_valid_line_after(reader: &mut BufReader<File>) -> std::io::Result<bool> {
@@ -793,6 +932,133 @@ impl EventStore {
         std::mem::take(&mut self.pending_broadcasts)
     }
 
+    /// Formats the durable external-ID alias key (`"<tracker_uuid>:<external_id>"`).
+    pub fn external_alias_key(tracker_uuid: Uuid, external_id: &str) -> String {
+        format!("{tracker_uuid}:{external_id}")
+    }
+
+    /// Resolves an [`IssueId`] through any forwarding tombstone redirects created by move merges.
+    pub fn resolve_issue_id(&self, mut issue_id: IssueId) -> IssueId {
+        for _ in 0..8 {
+            if let Some(next) = self.state.issue_redirects.get(&issue_id).copied() {
+                if next == issue_id {
+                    break;
+                }
+                issue_id = next;
+            } else {
+                break;
+            }
+        }
+        issue_id
+    }
+
+    /// Resolves an external issue ID to its canonical Soma [`IssueId`] via the durable alias table.
+    pub fn lookup_external_issue_id(
+        &self,
+        tracker_uuid: Uuid,
+        external_id: &str,
+    ) -> Option<IssueId> {
+        let key = Self::external_alias_key(tracker_uuid, external_id);
+        self.state
+            .external_aliases
+            .get(&key)
+            .copied()
+            .map(|id| self.resolve_issue_id(id))
+    }
+
+    /// Order-independent GitLab/GitHub move reconciliation (`ADR-0010` §3.1).
+    ///
+    /// - Source-first: registers `(tracker_uuid, moved_to_id) -> canonical_id(source)`.
+    /// - Destination-first: atomically merges `provisional_id` onto `canonical_id`, reparenting
+    ///   comments, runs, approvals, inbox items, and `issue_hops`, and keeping `provisional_id`
+    ///   as a forwarding tombstone alias.
+    pub fn reconcile_external_move(
+        &mut self,
+        tracker_uuid: Uuid,
+        source_external_id: &str,
+        moved_to_external_id: &str,
+    ) -> Result<IssueId, ErrorCode> {
+        let src_key = Self::external_alias_key(tracker_uuid, source_external_id);
+        let dst_key = Self::external_alias_key(tracker_uuid, moved_to_external_id);
+        let canonical_id = self
+            .state
+            .external_aliases
+            .get(&src_key)
+            .copied()
+            .map_or_else(
+                || synapse::ids::derive_tracker_issue_id(tracker_uuid, source_external_id),
+                |id| self.resolve_issue_id(id),
+            );
+
+        if let Some(existing_dst) = self
+            .state
+            .external_aliases
+            .get(&dst_key)
+            .copied()
+            .map(|id| self.resolve_issue_id(id))
+            && existing_dst != canonical_id
+        {
+            self.append(StoredEvent::Batch(vec![
+                StoredEvent::ExternalAliasRecorded {
+                    alias_key: src_key,
+                    canonical_issue_id: canonical_id,
+                },
+                StoredEvent::ExternalAliasMerged {
+                    provisional_issue_id: existing_dst,
+                    canonical_issue_id: canonical_id,
+                    alias_key: dst_key,
+                },
+            ]))
+            .map_err(|_| ErrorCode::Internal)?;
+        } else {
+            self.append(StoredEvent::Batch(vec![
+                StoredEvent::ExternalAliasRecorded {
+                    alias_key: src_key,
+                    canonical_issue_id: canonical_id,
+                },
+                StoredEvent::ExternalAliasRecorded {
+                    alias_key: dst_key,
+                    canonical_issue_id: canonical_id,
+                },
+            ]))
+            .map_err(|_| ErrorCode::Internal)?;
+        }
+        Ok(canonical_id)
+    }
+
+    /// Checks whether `(principal, command_id)` already reserves an `ExternalCreateIntent`.
+    pub fn find_create_intent_by_command(
+        &self,
+        principal: Uuid,
+        command_id: CommandId,
+    ) -> Option<&crate::tracker_sync::ExternalCreateIntentRecord> {
+        let key = command_map_key(principal, command_id.as_uuid());
+        let id = self.state.create_intent_commands.get(&key)?;
+        self.state.create_intents.get(id)
+    }
+
+    /// Persists an `ExternalCreateIntentRecord` durably to the WAL.
+    pub fn upsert_create_intent(
+        &mut self,
+        intent: crate::tracker_sync::ExternalCreateIntentRecord,
+    ) -> Result<Sequence, ErrorCode> {
+        self.append(StoredEvent::CreateIntentUpserted(intent))
+            .map_err(|_| ErrorCode::Internal)
+    }
+
+    /// Lists all `ExternalCreateIntent` records belonging to `project_id`.
+    pub fn list_create_intents(
+        &self,
+        project_id: ProjectId,
+    ) -> Vec<synapse::tracker::ExternalCreateIntentSummary> {
+        self.state
+            .create_intents
+            .values()
+            .filter(|i| i.project_id == project_id)
+            .map(crate::tracker_sync::ExternalCreateIntentRecord::to_summary)
+            .collect()
+    }
+
     /// Appends a mutation event together with its `CommandRecorded` entry in a single atomic WAL line.
     pub fn append_with_command(
         &mut self,
@@ -840,6 +1106,8 @@ impl EventStore {
                     saved_views: Vec::new(),
                     lead_thread_id: None,
                     private_chat: None,
+                    tracker_binding: None,
+                    tracker_health: None,
                     revision: 1,
                 }))?;
                 self.append(StoredEvent::WorkflowUpserted(default_workflow(proj_id)))?;
@@ -914,6 +1182,8 @@ impl EventStore {
                         .collect(),
                     lead_thread_id: None,
                     private_chat: None,
+                    tracker_binding: None,
+                    tracker_health: None,
                     revision: 1,
                 }))?;
                 let wf = if proj.workflow.is_empty() {
@@ -1355,6 +1625,12 @@ impl EventStore {
             stage,
             blocked_by: Vec::new(),
             properties: BTreeMap::new(),
+            external_ref: None,
+            human_assignees: Vec::new(),
+            bot_assignee: None,
+            labels: Vec::new(),
+            sync_state: synapse::tracker::IssueSyncState::Native,
+            source_integrity: synapse::engram::authz::IntegrityTier::T1VerifiedHuman,
             revision: 1,
             updated_at: now_timestamp(),
         };
@@ -1447,6 +1723,12 @@ impl EventStore {
             stage,
             blocked_by: Vec::new(),
             properties: BTreeMap::new(),
+            external_ref: None,
+            human_assignees: Vec::new(),
+            bot_assignee: None,
+            labels: Vec::new(),
+            sync_state: synapse::tracker::IssueSyncState::Native,
+            source_integrity: synapse::engram::authz::IntegrityTier::T1VerifiedHuman,
             revision: 1,
             updated_at: now_timestamp(),
         };
@@ -1679,6 +1961,10 @@ impl EventStore {
             origin,
             body: body.to_owned(),
             actions,
+            external_comment_id: None,
+            visibility: synapse::tracker::CommentVisibility::Public,
+            sync_state: synapse::tracker::IssueSyncState::Native,
+            source_integrity: synapse::engram::authz::IntegrityTier::T1VerifiedHuman,
             created_at: now_timestamp(),
         };
         let next_seq = Sequence(self.state.high_water + 1);

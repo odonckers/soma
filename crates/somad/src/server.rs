@@ -94,6 +94,7 @@ pub fn somad_offered_capabilities() -> BTreeSet<Capability> {
         Capability::VaultOwnershipQuery,
         Capability::PolicyEpochFence,
         Capability::EngramTerminologyGateway,
+        Capability::ExternalTrackers,
     ]
     .into_iter()
     .collect()
@@ -277,6 +278,8 @@ pub struct SomadNode {
     pub in_flight_handoffs: Mutex<BTreeSet<ItemId>>,
     pub active_peer_conns: Mutex<ActivePeerConnMap>,
     pub invites: Mutex<crate::invites::InviteStore>,
+    pub tracker_coord: Arc<crate::tracker_sync::TrackerCoordinator>,
+    pub secret_broker: Arc<dyn crate::tracker_secrets::SecretBroker>,
 }
 
 impl SomadNode {
@@ -413,6 +416,8 @@ impl SomadNode {
             active_bot_turns: Mutex::new(BTreeMap::new()),
             in_flight_handoffs: Mutex::new(BTreeSet::new()),
             active_peer_conns: Mutex::new(BTreeMap::new()),
+            tracker_coord: Arc::new(crate::tracker_sync::TrackerCoordinator::new()),
+            secret_broker: Arc::new(crate::tracker_secrets::LocalSecretBroker::new()),
         }))
     }
 
@@ -901,6 +906,14 @@ impl SomadNode {
                                                 .contains(&Capability::PolicyEpochFence) =>
                                     {
                                         Some("vault_ownership_query and policy_epoch_fence required")
+                                    }
+                                    SomadRequest::SyncProject { .. }
+                                    | SomadRequest::ListCreateIntents { .. }
+                                    | SomadRequest::ResolveCreateIntent { .. }
+                                        if !negotiated_caps
+                                            .contains(&Capability::ExternalTrackers) =>
+                                    {
+                                        Some("external_trackers capability required")
                                     }
                                     _ => None,
                                 };
@@ -1626,6 +1639,20 @@ impl SomadNode {
                 ))
             }
             SomadRequest::GetWorkflow { project_id } => {
+                let actor = Self::caller_auth_principal(&policy, ctx);
+                if let Some(binding) = policy.project_trackers.get(&project_id) {
+                    let eff = crate::tracker_sync::evaluate_effective_tracker_perms(
+                        &policy,
+                        &binding.tracker,
+                        &actor,
+                        &ctx.delegators,
+                        &[],
+                        None,
+                    );
+                    if !eff.contains(&crate::config::TrackerPerm::Read) {
+                        return Err(map_err(ErrorCode::NotFound, "workflow not found"));
+                    }
+                }
                 let store = self.store.read().await;
                 let wf = store
                     .state()
@@ -1639,20 +1666,55 @@ impl SomadNode {
                 issue_id,
                 to_status,
             } => {
+                let actor = Self::caller_auth_principal(&policy, ctx);
                 let store = self.store.read().await;
+                let resolved_id = store.resolve_issue_id(issue_id);
+                let issue = store
+                    .state()
+                    .issues
+                    .get(&resolved_id)
+                    .ok_or_else(|| map_err(ErrorCode::NotFound, "cannot preview transition"))?;
+                if let Some(binding) = policy.project_trackers.get(&issue.project_id) {
+                    let eff = crate::tracker_sync::evaluate_effective_tracker_perms(
+                        &policy,
+                        &binding.tracker,
+                        &actor,
+                        &ctx.delegators,
+                        &[],
+                        None,
+                    );
+                    if !eff.contains(&crate::config::TrackerPerm::Read) {
+                        return Err(map_err(ErrorCode::NotFound, "cannot preview transition"));
+                    }
+                }
                 let preview = store
-                    .preview_transition(issue_id, &to_status)
+                    .preview_transition(resolved_id, &to_status)
                     .map_err(|c| map_err(c, "cannot preview transition"))?;
                 Ok((SomadResponse::TransitionPreview { preview }, Vec::new()))
             }
             SomadRequest::GetIssue { issue_id } => {
+                let actor = Self::caller_auth_principal(&policy, ctx);
                 let store = self.store.read().await;
+                let resolved_id = store.resolve_issue_id(issue_id);
                 let issue = store
                     .state()
                     .issues
-                    .get(&issue_id)
+                    .get(&resolved_id)
                     .cloned()
                     .ok_or_else(|| map_err(ErrorCode::NotFound, "issue not found"))?;
+                if let Some(binding) = policy.project_trackers.get(&issue.project_id) {
+                    let eff = crate::tracker_sync::evaluate_effective_tracker_perms(
+                        &policy,
+                        &binding.tracker,
+                        &actor,
+                        &ctx.delegators,
+                        &[],
+                        None,
+                    );
+                    if !eff.contains(&crate::config::TrackerPerm::Read) {
+                        return Err(map_err(ErrorCode::NotFound, "issue not found"));
+                    }
+                }
                 Ok((SomadResponse::Issue { issue }, Vec::new()))
             }
             SomadRequest::CreateIssue {
@@ -1663,17 +1725,63 @@ impl SomadNode {
                 priority,
                 parent_id,
                 stage,
+                labels,
+                human_assignees,
+                bot_assignee,
             } => {
+                if ctx.role == ConnectionRole::Observer {
+                    return Err(map_err(
+                        ErrorCode::Forbidden,
+                        "observers cannot create issues",
+                    ));
+                }
+                let actor = Self::caller_auth_principal(&policy, ctx);
+                if let Some(binding) = policy.project_trackers.get(&project_id) {
+                    let eff = crate::tracker_sync::evaluate_effective_tracker_perms(
+                        &policy,
+                        &binding.tracker,
+                        &actor,
+                        &ctx.delegators,
+                        &[],
+                        None,
+                    );
+                    if !eff.contains(&crate::config::TrackerPerm::Write) {
+                        return Err(map_err(ErrorCode::NotFound, "project not found"));
+                    }
+                }
                 let (_inv, mut store) = self
                     .lock_store_for_command(id, ctx, policy.host_id, command_id)
                     .await?;
+                if let Some(intent) =
+                    store.find_create_intent_by_command(ctx.principal_uuid, command_id)
+                {
+                    if intent.request_digest != full_digest {
+                        return Err(map_err(
+                            ErrorCode::CommandIdTaken,
+                            "command_id already reserved by a different create intent",
+                        ));
+                    }
+                    if matches!(
+                        intent.state,
+                        synapse::tracker::ExternalCreateIntentState::InFlight
+                            | synapse::tracker::ExternalCreateIntentState::UnknownOutcome
+                    ) {
+                        return Err(map_err(
+                            ErrorCode::Unavailable,
+                            &format!(
+                                "create intent {} is awaiting reconciliation ({:?})",
+                                intent.intent_id, intent.state
+                            ),
+                        ));
+                    }
+                }
                 if let Some(cached) = store
                     .check_command(ctx.principal_uuid, command_id, &full_digest)
                     .map_err(|c| map_err(c, "command id check failed"))?
                 {
                     return Ok((cached, Vec::new()));
                 }
-                let (issue, _) = store
+                let (mut issue, _) = store
                     .create_issue_with_command(
                         project_id,
                         title,
@@ -1686,10 +1794,125 @@ impl SomadNode {
                         full_digest,
                     )
                     .map_err(|c| map_err(c, "create issue failed"))?;
+                if !labels.is_empty() || !human_assignees.is_empty() || bot_assignee.is_some() {
+                    issue.labels = labels;
+                    issue.human_assignees = human_assignees;
+                    issue.bot_assignee = bot_assignee;
+                    let _ = store.append(crate::store::StoredEvent::IssueUpdated(issue.clone()));
+                }
                 for evt in store.drain_broadcasts() {
                     let _ = self.events_tx.send(evt);
                 }
                 let resp = SomadResponse::Issue { issue };
+                Ok((resp, Vec::new()))
+            }
+            SomadRequest::UpdateIssue {
+                command_id,
+                issue_id,
+                base_revision,
+                title,
+                description,
+                priority,
+                add_labels,
+                remove_labels,
+                human_assignees,
+                bot_assignee,
+                clear_bot_assignee,
+                parent_id,
+                blocked_by,
+            } => {
+                if ctx.role == ConnectionRole::Observer {
+                    return Err(map_err(
+                        ErrorCode::Forbidden,
+                        "observers cannot update issues",
+                    ));
+                }
+                let actor = Self::caller_auth_principal(&policy, ctx);
+                let (_inv, mut store) = self
+                    .lock_store_for_command(id, ctx, policy.host_id, command_id)
+                    .await?;
+                if let Some(cached) = store
+                    .check_command(ctx.principal_uuid, command_id, &full_digest)
+                    .map_err(|c| map_err(c, "command id check failed"))?
+                {
+                    return Ok((cached, Vec::new()));
+                }
+                let resolved_id = store.resolve_issue_id(issue_id);
+                let mut issue = store
+                    .state()
+                    .issues
+                    .get(&resolved_id)
+                    .cloned()
+                    .ok_or_else(|| map_err(ErrorCode::NotFound, "issue not found"))?;
+                if let Some(binding) = policy.project_trackers.get(&issue.project_id) {
+                    let eff = crate::tracker_sync::evaluate_effective_tracker_perms(
+                        &policy,
+                        &binding.tracker,
+                        &actor,
+                        &ctx.delegators,
+                        &[],
+                        None,
+                    );
+                    if !eff.contains(&crate::config::TrackerPerm::Write) {
+                        return Err(map_err(ErrorCode::NotFound, "issue not found"));
+                    }
+                }
+                if issue.revision != base_revision {
+                    return Err(map_err(
+                        ErrorCode::RevisionConflict,
+                        "issue revision conflict",
+                    ));
+                }
+                if let Some(t) = title {
+                    issue.title = t;
+                }
+                if let Some(d) = description {
+                    issue.description = d;
+                }
+                if let Some(p) = priority {
+                    issue.priority = p;
+                }
+                for rem in &remove_labels {
+                    issue.labels.retain(|l| l != rem);
+                }
+                for add in add_labels {
+                    if !issue.labels.contains(&add) {
+                        issue.labels.push(add);
+                    }
+                }
+                if let Some(ha) = human_assignees {
+                    issue.human_assignees = ha;
+                }
+                if clear_bot_assignee {
+                    issue.bot_assignee = None;
+                } else if let Some(ba) = bot_assignee {
+                    issue.bot_assignee = Some(ba);
+                }
+                if let Some(pid) = parent_id {
+                    issue.parent_id = Some(pid);
+                }
+                if let Some(bb) = blocked_by {
+                    issue.blocked_by = bb;
+                }
+                issue.revision = issue.revision.saturating_add(1);
+                issue.updated_at = crate::fs_util::now_timestamp();
+                let resp = SomadResponse::Issue {
+                    issue: issue.clone(),
+                };
+                store
+                    .append(crate::store::StoredEvent::Batch(vec![
+                        crate::store::StoredEvent::IssueUpdated(issue),
+                        crate::store::StoredEvent::CommandRecorded {
+                            principal: ctx.principal_uuid,
+                            command_id: command_id.as_uuid(),
+                            request_digest: full_digest,
+                            response: resp.clone(),
+                        },
+                    ]))
+                    .map_err(|_| map_err(ErrorCode::Internal, "failed to persist issue update"))?;
+                for evt in store.drain_broadcasts() {
+                    let _ = self.events_tx.send(evt);
+                }
                 Ok((resp, Vec::new()))
             }
             SomadRequest::TransitionIssue {
@@ -1752,7 +1975,15 @@ impl SomadNode {
                 parent_comment_id,
                 body,
                 actions,
+                visibility,
             } => {
+                if ctx.role == ConnectionRole::Observer {
+                    return Err(map_err(
+                        ErrorCode::Forbidden,
+                        "observers cannot add comments",
+                    ));
+                }
+                let actor = Self::caller_auth_principal(&policy, ctx);
                 let (_inv, mut store) = self
                     .lock_store_for_command(id, ctx, policy.host_id, command_id)
                     .await?;
@@ -1762,19 +1993,54 @@ impl SomadNode {
                 {
                     return Ok((cached, Vec::new()));
                 }
+                let resolved_id = store.resolve_issue_id(issue_id);
+                if let Some(issue) = store.state().issues.get(&resolved_id)
+                    && let Some(binding) = policy.project_trackers.get(&issue.project_id)
+                {
+                    let eff = crate::tracker_sync::evaluate_effective_tracker_perms(
+                        &policy,
+                        &binding.tracker,
+                        &actor,
+                        &ctx.delegators,
+                        &[],
+                        None,
+                    );
+                    if !eff.contains(&crate::config::TrackerPerm::Comment)
+                        && !eff.contains(&crate::config::TrackerPerm::Write)
+                    {
+                        return Err(map_err(ErrorCode::NotFound, "issue not found"));
+                    }
+                    if visibility == synapse::tracker::CommentVisibility::Internal
+                        && let Some(tc) = policy.trackers.get(&binding.tracker)
+                        && tc.kind == synapse::tracker::TrackerProviderKind::Github
+                    {
+                        return Err(map_err(
+                            ErrorCode::UnsupportedCapability,
+                            "GitHub Issues does not support private/internal notes",
+                        ));
+                    }
+                }
                 let humans_by_slug: BTreeMap<String, Uuid> = policy
                     .humans_by_id
                     .iter()
                     .map(|(uid, slug)| (slug.clone(), *uid))
                     .collect();
-                let origin = EventStore::local_human_origin(
-                    &policy.daemon_name,
-                    &ctx.principal_id,
-                    ctx.principal_uuid,
-                );
-                let (comment, _) = store
+                let origin = if let Some(ref bot_slug) = ctx.scoped_bot {
+                    EventStore::local_bot_origin(
+                        &policy.daemon_name,
+                        bot_slug.as_str(),
+                        ctx.principal_uuid,
+                    )
+                } else {
+                    EventStore::local_human_origin(
+                        &policy.daemon_name,
+                        &ctx.principal_id,
+                        ctx.principal_uuid,
+                    )
+                };
+                let (mut comment, _) = store
                     .add_comment_with_command(
-                        issue_id,
+                        resolved_id,
                         parent_comment_id,
                         origin,
                         &body,
@@ -1783,10 +2049,247 @@ impl SomadNode {
                         Some((ctx.principal_uuid, command_id, full_digest)),
                     )
                     .map_err(|c| map_err(c, "add comment failed"))?;
+                comment.visibility = visibility;
                 for evt in store.drain_broadcasts() {
                     let _ = self.events_tx.send(evt);
                 }
                 let resp = SomadResponse::Comment { comment };
+                Ok((resp, Vec::new()))
+            }
+            SomadRequest::SyncProject {
+                command_id: _,
+                project_id,
+            } => {
+                let actor = Self::caller_auth_principal(&policy, ctx);
+                if let Some(binding) = policy.project_trackers.get(&project_id) {
+                    let eff = crate::tracker_sync::evaluate_effective_tracker_perms(
+                        &policy,
+                        &binding.tracker,
+                        &actor,
+                        &ctx.delegators,
+                        &[],
+                        None,
+                    );
+                    if !eff.contains(&crate::config::TrackerPerm::Read) {
+                        return Err(map_err(ErrorCode::NotFound, "project not found"));
+                    }
+                    if let Some(rl) = self.tracker_coord.active_rate_limit(project_id).await {
+                        return Ok((
+                            SomadResponse::ProjectSynced {
+                                project_id,
+                                applied_events: 0,
+                                tracker_health: rl,
+                            },
+                            Vec::new(),
+                        ));
+                    }
+                } else if !self
+                    .store
+                    .read()
+                    .await
+                    .state()
+                    .projects
+                    .contains_key(&project_id)
+                {
+                    return Err(map_err(ErrorCode::NotFound, "project not found"));
+                }
+                let now = crate::fs_util::now_timestamp();
+                self.tracker_coord.set_online(project_id, now).await;
+                let health = self.tracker_coord.get_health(project_id).await;
+                Ok((
+                    SomadResponse::ProjectSynced {
+                        project_id,
+                        applied_events: 0,
+                        tracker_health: health,
+                    },
+                    Vec::new(),
+                ))
+            }
+            SomadRequest::ListCreateIntents { project_id } => {
+                let actor = Self::caller_auth_principal(&policy, ctx);
+                if let Some(binding) = policy.project_trackers.get(&project_id) {
+                    let eff = crate::tracker_sync::evaluate_effective_tracker_perms(
+                        &policy,
+                        &binding.tracker,
+                        &actor,
+                        &ctx.delegators,
+                        &[],
+                        None,
+                    );
+                    if !eff.contains(&crate::config::TrackerPerm::Read) {
+                        return Err(map_err(ErrorCode::NotFound, "project not found"));
+                    }
+                }
+                let store = self.store.read().await;
+                let create_intents = store.list_create_intents(project_id);
+                Ok((SomadResponse::CreateIntents { create_intents }, Vec::new()))
+            }
+            SomadRequest::ResolveCreateIntent {
+                command_id,
+                intent_id,
+                resolution,
+            } => {
+                if ctx.role == ConnectionRole::Observer {
+                    return Err(map_err(
+                        ErrorCode::Forbidden,
+                        "observers cannot resolve create intents",
+                    ));
+                }
+                let actor = Self::caller_auth_principal(&policy, ctx);
+                let (_inv, mut store) = self
+                    .lock_store_for_command(id, ctx, policy.host_id, command_id)
+                    .await?;
+                if let Some(cached) = store
+                    .check_command(ctx.principal_uuid, command_id, &full_digest)
+                    .map_err(|c| map_err(c, "command id check failed"))?
+                {
+                    return Ok((cached, Vec::new()));
+                }
+                let mut intent = store
+                    .state()
+                    .create_intents
+                    .get(&intent_id)
+                    .cloned()
+                    .ok_or_else(|| map_err(ErrorCode::NotFound, "create intent not found"))?;
+                let eff = crate::tracker_sync::evaluate_effective_tracker_perms(
+                    &policy,
+                    &intent.tracker_alias,
+                    &actor,
+                    &ctx.delegators,
+                    &[],
+                    None,
+                );
+                if !eff.contains(&crate::config::TrackerPerm::Write) {
+                    return Err(map_err(ErrorCode::NotFound, "create intent not found"));
+                }
+                if intent.principal_uuid != ctx.principal_uuid
+                    && !eff.contains(&crate::config::TrackerPerm::Admin)
+                {
+                    return Err(map_err(
+                        ErrorCode::Forbidden,
+                        "cannot resolve another principal's create intent",
+                    ));
+                }
+                if intent.state != synapse::tracker::ExternalCreateIntentState::UnknownOutcome {
+                    return Err(map_err(
+                        ErrorCode::RevisionConflict,
+                        "create intent is no longer in unknown_outcome state",
+                    ));
+                }
+                let (resp, batch) = match resolution {
+                    synapse::tracker::CreateIntentResolution::Discard => {
+                        intent.state = synapse::tracker::ExternalCreateIntentState::Discarded;
+                        let r = SomadResponse::CreateIntentResolved {
+                            intent_id,
+                            state: intent.state,
+                            issue_id: None,
+                            successor_intent_id: None,
+                        };
+                        (
+                            r.clone(),
+                            vec![
+                                crate::store::StoredEvent::CreateIntentUpserted(intent),
+                                crate::store::StoredEvent::CommandRecorded {
+                                    principal: ctx.principal_uuid,
+                                    command_id: command_id.as_uuid(),
+                                    request_digest: full_digest,
+                                    response: r,
+                                },
+                            ],
+                        )
+                    }
+                    synapse::tracker::CreateIntentResolution::AttachExisting { external_id } => {
+                        let tracker_uuid = synapse::ids::derive_tracker_uuid(
+                            HostId::from_uuid(policy.host_id),
+                            &intent.tracker_alias,
+                        );
+                        let canonical_id = store
+                            .lookup_external_issue_id(tracker_uuid, &external_id)
+                            .unwrap_or_else(|| {
+                                synapse::ids::derive_tracker_issue_id(tracker_uuid, &external_id)
+                            });
+                        intent.state = synapse::tracker::ExternalCreateIntentState::Committed;
+                        intent.resolved_issue_id = Some(canonical_id);
+                        let alias_key = EventStore::external_alias_key(tracker_uuid, &external_id);
+                        let r = SomadResponse::CreateIntentResolved {
+                            intent_id,
+                            state: intent.state,
+                            issue_id: Some(canonical_id),
+                            successor_intent_id: None,
+                        };
+                        (
+                            r.clone(),
+                            vec![
+                                crate::store::StoredEvent::ExternalAliasRecorded {
+                                    alias_key,
+                                    canonical_issue_id: canonical_id,
+                                },
+                                crate::store::StoredEvent::CreateIntentUpserted(intent),
+                                crate::store::StoredEvent::CommandRecorded {
+                                    principal: ctx.principal_uuid,
+                                    command_id: command_id.as_uuid(),
+                                    request_digest: full_digest,
+                                    response: r,
+                                },
+                            ],
+                        )
+                    }
+                    synapse::tracker::CreateIntentResolution::ConfirmNotCreatedAndRetry => {
+                        let new_intent_id = Uuid::now_v7();
+                        let new_cmd_id = synapse::ids::CommandId::new_v7();
+                        let tracker_uuid = synapse::ids::derive_tracker_uuid(
+                            HostId::from_uuid(policy.host_id),
+                            &intent.tracker_alias,
+                        );
+                        let new_marker = synapse::ids::derive_tracker_correlation_marker(
+                            tracker_uuid,
+                            intent.project_id,
+                            &intent.principal_id,
+                            new_cmd_id,
+                        )
+                        .to_string();
+                        let successor = crate::tracker_sync::ExternalCreateIntentRecord {
+                            intent_id: new_intent_id,
+                            principal_uuid: intent.principal_uuid,
+                            principal_id: intent.principal_id.clone(),
+                            command_id: new_cmd_id,
+                            request_digest: intent.request_digest.clone(),
+                            tracker_alias: intent.tracker_alias.clone(),
+                            project_id: intent.project_id,
+                            correlation_marker: new_marker,
+                            draft: intent.draft.clone(),
+                            state: synapse::tracker::ExternalCreateIntentState::InFlight,
+                            created_at: crate::fs_util::now_timestamp(),
+                            resolved_issue_id: None,
+                            successor_intent_id: None,
+                            diagnostic: None,
+                        };
+                        intent.state = synapse::tracker::ExternalCreateIntentState::Discarded;
+                        intent.successor_intent_id = Some(new_intent_id);
+                        let r = SomadResponse::CreateIntentResolved {
+                            intent_id,
+                            state: intent.state,
+                            issue_id: None,
+                            successor_intent_id: Some(new_intent_id),
+                        };
+                        (
+                            r.clone(),
+                            vec![
+                                crate::store::StoredEvent::CreateIntentUpserted(intent),
+                                crate::store::StoredEvent::CreateIntentUpserted(successor),
+                                crate::store::StoredEvent::CommandRecorded {
+                                    principal: ctx.principal_uuid,
+                                    command_id: command_id.as_uuid(),
+                                    request_digest: full_digest,
+                                    response: r,
+                                },
+                            ],
+                        )
+                    }
+                };
+                store
+                    .append(crate::store::StoredEvent::Batch(batch))
+                    .map_err(|_| map_err(ErrorCode::Internal, "failed to resolve create intent"))?;
                 Ok((resp, Vec::new()))
             }
             SomadRequest::StartRun {
@@ -5617,12 +6120,39 @@ impl SomadNode {
                 policy.can_view_workspace(*workspace_id, actor, &ctx.delegators)
             }
             SomadSubscriptionTarget::Project { project_id } => {
+                if let Some(binding) = policy.project_trackers.get(project_id) {
+                    let eff = crate::tracker_sync::evaluate_effective_tracker_perms(
+                        policy,
+                        &binding.tracker,
+                        actor,
+                        &ctx.delegators,
+                        &[],
+                        None,
+                    );
+                    if !eff.contains(&crate::config::TrackerPerm::Read) {
+                        return false;
+                    }
+                }
                 store.state().projects.get(project_id).is_some_and(|p| {
                     policy.can_view_project(p.workspace_id, *project_id, actor, &ctx.delegators)
                 })
             }
             SomadSubscriptionTarget::Issue { issue_id } => {
-                store.state().issues.get(issue_id).is_some_and(|i| {
+                let resolved_id = store.resolve_issue_id(*issue_id);
+                store.state().issues.get(&resolved_id).is_some_and(|i| {
+                    if let Some(binding) = policy.project_trackers.get(&i.project_id) {
+                        let eff = crate::tracker_sync::evaluate_effective_tracker_perms(
+                            policy,
+                            &binding.tracker,
+                            actor,
+                            &ctx.delegators,
+                            &[],
+                            None,
+                        );
+                        if !eff.contains(&crate::config::TrackerPerm::Read) {
+                            return false;
+                        }
+                    }
                     store.state().projects.get(&i.project_id).is_some_and(|p| {
                         policy.can_view_project(
                             p.workspace_id,

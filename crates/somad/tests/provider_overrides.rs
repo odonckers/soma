@@ -120,6 +120,9 @@ async fn create_issue_for_project(
             priority: IssuePriority::Medium,
             parent_id: None,
             stage: None,
+            labels: Vec::new(),
+            human_assignees: Vec::new(),
+            bot_assignee: None,
         },
     )
     .await

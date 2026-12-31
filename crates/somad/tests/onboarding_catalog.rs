@@ -1110,6 +1110,9 @@ async fn create_issue_cannot_steal_invite_command_id() {
                 priority: synapse::somad::IssuePriority::Medium,
                 parent_id: None,
                 stage: None,
+                labels: Vec::new(),
+                human_assignees: Vec::new(),
+                bot_assignee: None,
             },
         )
         .await
