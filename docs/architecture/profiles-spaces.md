@@ -33,17 +33,20 @@ This document specifies Soma's **Arc/Ardia-inspired Profile → Space → Team F
     - [Trace A: Authorized Chief Bot Edit → Second Client Refresh](#trace-a-authorized-chief-bot-edit--second-client-refresh)
     - [Trace B: Denied Cross-Profile Request](#trace-b-denied-cross-profile-request)
     - [Trace C: Revocation Clearing Stale Results](#trace-c-revocation-clearing-stale-results)
+    - [Trace D: Worker Bot-Only `Main chat` Lookup, Queued-to-Run Transition & Client-Supplied `selection_generation` (`OOS-48`)](#trace-d-worker-bot-only-main-chat-lookup-queued-to-run-transition--client-supplied-selection_generation-oos-48)
+    - [Trace E: Lead `Main chat` Hidden `InternalRoutingThread`, Routing Receipt, Idempotent Reroute & Mid-Flight Revocation (`OOS-49`)](#trace-e-lead-main-chat-hidden-internalroutingthread-routing-receipt-idempotent-reroute--mid-flight-revocation-oos-49)
+    - [Trace F: Denied `Main chat` Access for `direct_chat_allowed == false` (`OOS-49`)](#trace-f-denied-main-chat-access-for-direct_chat_allowed--false-oos-49)
 - [6. Sidebar UX & Interaction Contract (Desktop & TUI)](#6-sidebar-ux--interaction-contract-desktop--tui)
   - [6.1 Reconciled Navigation Order](#61-reconciled-navigation-order)
   - [6.2 Workspace Switching Under a Profile](#62-workspace-switching-under-a-profile)
   - [6.3 Operations, Edge States, and Focus Restoration](#63-operations-edge-states-and-focus-restoration)
   - [6.4 Keyboard Navigation Table](#64-keyboard-navigation-table)
   - [6.5 Worked Viewport Layouts (Unified Worked Example)](#65-worked-viewport-layouts-unified-viewport-worked-example)
-    - [Desktop `1014 pt` (3-pane docked)](#desktop-1014-pt-3-pane-docked)
-    - [Desktop `653 pt` (2-pane docked)](#desktop-653-pt-2-pane-docked)
-    - [Desktop `652 pt` (1-pane overlay drawer)](#desktop-652-pt-1-pane-overlay-drawer)
-    - [TUI `120 × 36` (3-pane wide)](#tui-120--36-3-pane-wide)
-    - [TUI `80 × 24` (1-pane stack + switcher)](#tui-80--24-1-pane-stack--switcher)
+    - [Desktop `1014 pt` (3-pane docked — Mode 1 Worker `kit`)](#desktop-1014-pt-3-pane-docked--mode-1-worker-kit)
+    - [Desktop `653 pt` (2-pane docked — Mode 1 Worker `kit`)](#desktop-653-pt-2-pane-docked--mode-1-worker-kit)
+    - [Desktop `652 pt` (1-pane overlay drawer — Mode 1 Worker `kit`)](#desktop-652-pt-1-pane-overlay-drawer--mode-1-worker-kit)
+    - [TUI `120 × 36` (3-pane wide — Mode 1 Worker `kit`)](#tui-120--36-3-pane-wide--mode-1-worker-kit)
+    - [TUI `80 × 24` (1-pane stack + switcher — Mode 1 Worker `kit`)](#tui-80--24-1-pane-stack--switcher--mode-1-worker-kit)
 - [7. Security Considerations](#7-security-considerations)
 - [8. Conformance & Verification Matrix](#8-conformance--verification-matrix)
 
@@ -106,7 +109,9 @@ Profile (isolation boundary + [profiles.<slug>] provider defaults)
 | `Space` | `space_id: Uuid` | `somad` | `name`, `cue` (monogram/icon), `accent_token`, `sort_order` | Switchable sidebar container scoped to exactly one `profile_id`; rendered in the bottom rail (`○ ☆ \| △`) with a vertical divider separating Profiles. Grants **zero** authorization. |
 | `TeamFolder` | `(host_id: HostId, squad_id: Uuid)` | owning `somad` | `display_name`, `collapsed_default` | Sidebar folder nested under its `node` header inside a Space. Tapping **strictly folds/unfolds** it; visible `lead_bot_id` (`☆` / `[lead]`) is pinned at index 0. |
 | `StandaloneBot` | `(host_id: HostId, bot_id: Uuid)` | owning `somad` | `display_name`, `persona` | Host-qualified placement of a bot under its `node` header outside any `TeamFolder` inside a Space. |
-| `BotWorkload` | `(target_host_id, bot_id)` | owning `somad` | `waiting_count`, `in_progress_count`, `max_waiting`, `max_in_progress` | Live badge counts (`waiting_count` includes pending Approvals) and optional finite concurrency limits (`None` = unlimited) driving Auxiliary Panel `[ + ]` slots. |
+| `BotWorkload` | `(target_host_id, bot_id)` | owning `somad` | `bot_role`, `direct_chat_allowed`, `waiting_count`, `in_progress_count`, `max_waiting`, `max_in_progress` | Live badge counts (`waiting_count` includes pending Approvals), `bot_role: "worker" \| "lead"` (leads carry zero personal worker execution slots), `direct_chat_allowed: bool`, and optional finite concurrency limits (`None` = unlimited; workers only) driving Auxiliary Panel `[ + ]` slots. |
+| `InternalRoutingThread` | `(profile_id, project_id, lead_bot_id, internal_thread_id)` | owning `somad` | `intake_policy`, `routing_revision`, `status` | WAL-backed `SessionKind::InternalRoutingThread` **hidden from default sidebar/chat lists**. Context-gapped per `(profile_id, project_id)` to isolate Engram Vaults, recall, glossaries, and prompts while honoring `ProfileVaultCeiling`. |
+| `RoutingReceipt` | `(receipt_id, command_id)` | owning `somad` | `routing_state`, `intake_policy_applied`, `internal_thread_id`, `project_id?`, `task_id?`, `target_bot_id?` | Compact glass-box inline chip (`ADR-0009`) emitted in a Lead's `Main chat` whenever unstructured input is routed to an `InternalRoutingThread`, project, or task. Supports inspection and idempotent rerouting. |
 | `HostRef` | `host_id: HostId` (UUID per `crates/synapse/src/ids.rs:169`) | `somad` | `daemon_name` (e.g., `soma-local`, `acme-nas`) | Local node or enrolled peer reached strictly via the local node ([ADR-0007](../adr/0007-apple-first-local-node-and-tailscale-networking.md)). Tapping a node header opens the **Node Panel** (bots grid, Tasks + Projects + Autopilot, Documents/Vaults incl. glossaries). |
 
 1. **Host-qualified identity:** Every bot or squad reference crossing a host boundary MUST use `HostQualifiedId = (host_id: HostId, resource_id: Uuid)` per [onboarding-discovery.md](onboarding-discovery.md#32-host-qualified-identifiers--proposed-catalog-schema). Display labels (`daemon_name`, `ops-peer`) and event issuer (`issuer_host_id`) MUST remain separate from target identity (`target_host_id`).
@@ -140,10 +145,20 @@ Every TOML excerpt (Section 4), wire trace (Section 5), and viewport layout (Sec
   - Secondary Workspace: `infra` (`workspace_id = "01950000-0000-7000-8000-00000000b002"`)
 - **Active Space:** `Acme Core` (`space_id = "01950000-0000-7000-8000-000000000201"`, non-color cue `[AC]`, `accent_token = "cobalt"`, `layout_revision = 7`)
 - **Expanded Team Folder:** `Soma Core` (`target_host_id = "01950000-0000-7000-8000-00000000a001"`, `squad_id = "01950000-0000-7000-8000-000000000301"`, `collapsed_default = false`, `sort_order = 10`)
-  1. `clara` (`host_id = "...a001"`, `bot_id = "01950000-0000-7000-8000-000000000011"`, **lead**, pinned first, `sort_order = 0`)
-  2. `kit` (`host_id = "...a001"`, `bot_id = "01950000-0000-7000-8000-000000000012"`, member, `sort_order = 10`)
-  3. `vex` (`host_id = "...a001"`, `bot_id = "01950000-0000-7000-8000-000000000013"`, member, `sort_order = 20`)
-- **Standalone Bot (on peer):** `dr-eggbot` (`target_host_id = "01950000-0000-7000-8000-00000000a002"`, `bot_id = "01950000-0000-7000-8000-000000000014"`, `placement = "standalone"`, `sort_order = 20`)
+  1. `clara` (`host_id = "...a001"`, `bot_id = "01950000-0000-7000-8000-000000000011"`, **lead**, `bot_role = "lead"`, `direct_chat_allowed = true`, `intake_policy = "triage_only"`, **zero personal worker execution slots**, pinned first, `sort_order = 0`)
+  2. `kit` (`host_id = "...a001"`, `bot_id = "01950000-0000-7000-8000-000000000012"`, member, `bot_role = "worker"`, `direct_chat_allowed = true`, `max_waiting = 5`, `max_in_progress = 3`, `Waiting (1/5)`, `In progress (1/3)`, `Up next (1: OOS-40)`, `sort_order = 10`)
+  3. `vex` (`host_id = "...a001"`, `bot_id = "01950000-0000-7000-8000-000000000013"`, member, `bot_role = "worker"`, `direct_chat_allowed = false`, `sort_order = 20`)
+- **Standalone Bot (on peer):** `dr-eggbot` (`target_host_id = "01950000-0000-7000-8000-00000000a002"`, `bot_id = "01950000-0000-7000-8000-000000000014"`, `bot_role = "worker"`, `direct_chat_allowed = true`, `placement = "standalone"`, `sort_order = 20`)
+- **Additional fixture (Mode 3b reference):** `ops-lead` (`host_id = "...a001"`, `bot_id = "01950000-0000-7000-8000-000000000015"`, `bot_role = "lead"`, `direct_chat_allowed = false`, zero personal worker execution slots)
+
+**Four-Combination `(bot_role, direct_chat_allowed)` Matrix (`OOS-49`):**
+
+| `bot_role` | `direct_chat_allowed` | Layout Mode | Fixture | Primary Entry & Focus | Workload & Drop Behavior |
+| --- | --- | --- | --- | --- | --- |
+| `"worker"` | `true` | **Mode 1 — Direct-Chat Worker** | `kit` | Opens `Main chat` in Main; focus lands in Main (`OOS-48` contract). | Personal `Waiting` / `In progress` / `Up next` with `[ + ]` slots; drops target bot slots. |
+| `"worker"` | `false` | **Mode 2 — No-Direct-Chat Worker** | `vex` | No `Main chat`, composer, or `⌥⌘M`/`g o` shortcut. Master-detail: Tasks list (left) → Task detail (right); focus lands on list. | Personal `Waiting` / `In progress` / `Up next` with `[ + ]` slots; selection never starts work. |
+| `"lead"` | `true` | **Mode 3a — Chat-Enabled Team Lead** | `clara` | Opens `Main chat` with Lead Auxiliary (`Project Sets & Assignments`) rail, 50/50 Kanban split at `>= 1280 pt`, or promoted board; focus lands in Main. | **Zero personal execution slots.** Drops route to squad intake (`list_team_assignments`). Hidden `InternalRoutingThread` + inline routing receipts. |
+| `"lead"` | `false` | **Mode 3b — No-Direct-Chat Team Lead** | `ops-lead` | No `Main chat`, composer, or `⌥⌘M`/`g o` shortcut. Master-detail: Project Sets/Assignments (left) → Project/task detail (right); focus lands on list. | **Zero personal execution slots.** Drops route to squad intake. Selection never starts work. |
 
 ---
 
@@ -240,10 +255,29 @@ env = { CLAUDE_CONFIG_DIR = "/Users/owner/.claude-work" }
 # bot_id = "01950000-0000-7000-8000-000000000014" # dr-eggbot (acme-nas)
 # sort_order = 10
 #
-# Optional per-bot concurrency limits (omit key = unlimited in TOML; wire uses JSON null):
-# [bots.clara.concurrency]
+# Role, direct-chat policy, and intake policy (PROPOSED):
+# [bots.clara]
+# bot_role = "lead"              # zero personal worker execution slots
+# direct_chat_allowed = true
+# intake_policy = "triage_only"  # default; "auto_dispatch" for clear authorized work
+#
+# [bots.kit]
+# bot_role = "worker"
+# direct_chat_allowed = true
+#
+# [bots.vex]
+# bot_role = "worker"
+# direct_chat_allowed = false    # Mode 2 master-detail; Main chat denied server-side
+#
+# Optional per-worker concurrency limits (omit key = unlimited in TOML; wire uses JSON null).
+# Leads (bot_role = "lead") carry zero personal worker execution slots.
+# [bots.kit.concurrency]
 # max_waiting = 5
 # max_in_progress = 3
+#
+# Optional per-project intake policy override (overrides lead.intake_policy when resolved):
+# [projects.acme-core]
+# intake_policy = "auto_dispatch"
 #
 # PROPOSED Space & host-qualified placement tables:
 # [[profiles.work.spaces]]
@@ -284,8 +318,10 @@ env = { CLAUDE_CONFIG_DIR = "/Users/owner/.claude-work" }
 | `list_spaces` / `create_space` / `update_space` / `reorder_spaces` / `delete_space` | **PROPOSED** | `profiles_spaces` | Scoped to one `profile_id`. Requires `profile_layout:write` on that Profile. Drives bottom rail ordering (`○ ☆ \| △`). |
 | `list_favorites` / `pin_favorite_bot` / `unpin_favorite_bot` / `reorder_favorites` | **PROPOSED** | `profiles_spaces` | Scoped to one `profile_id`. **Bots only** (rejects non-bot IDs and cross-Profile hosts/bots). Returns `Bot` name + `node` (`daemon_name`) subtitle. |
 | `get_node_panel` | **PROPOSED** | `profiles_spaces` | Returns authorized Node Panel data for `(profile_id, target_host_id)` via the local node: bots grid (with availability + `waiting_count` / `in_progress_count` / limits), Tasks, Projects, Autopilot schedules, and Documents / Vaults (including Shared Terminology / Glossaries). |
-| `get_bot_assigned_tasks` / `set_bot_concurrency_limits` | **PROPOSED** | `profiles_spaces` | Returns `Waiting` (incl. Approvals), `In progress`, and `Up next` lists with `max_waiting` / `max_in_progress` (`Option<u32>`) and `capacity_revision`. Limit mutations require owner/admin gate (`profile_layout:write` alone denied). |
-| `get_bot_inspector_snapshot` / `BotInspector` subscription | **PROPOSED** | `profiles_spaces` | Keyed by `(profile_id, target_host_id, bot_id, selection)` plus **client-supplied `selection_generation: u64`**, which `somad` echoes verbatim on the snapshot reply and every event. `selection` is `{ kind: "main_thread", thread_id?: Uuid }` (omitting `thread_id` performs a **bot-only lookup** without requiring `list_sessions`, which caps at 500 with no paging/bot selector) or `{ kind: "task", task_id: Uuid, run_id?: Uuid }` (where `task_id` maps directly to `issue_id` and `run_id` is `null` when queued/waiting with no active run). Returns `main_thread_binding: { session_id, thread_id, label }` (used to subscribe to the orchestrator thread without starting work), echoed `selection_generation`, `cost_usage` (explicitly distinguishing `cost_status: "reported"` with `amount_micros: u64` from `cost_status: "unreported"` with `amount_micros: null` — never encoding unreported cost as zero), compact live `activity[]`, `up_next[]`, `active_schedules[]`, `active_run_id: Option<Uuid>` (emitted when a queued task starts or retries with a new `run_id` so clients attach/replace the live log stream without reselecting — buffering, deduplicating, and detecting gaps by dense **`(run_id, run_seq)`** while keeping the sparse event-envelope replay cursor `sequence` separate), and `delegation_graph` (`can_talk_to[]` outbound bots/squads/peers filtered by `bot_rights ∩ viewer_visibility`; `delegated_by[]` visible active human/bot delegators under OBO or lead-bot hierarchy). Excludes private identities and hidden counts. |
+| `get_bot_assigned_tasks` / `set_bot_concurrency_limits` | **PROPOSED** | `profiles_spaces` | Returns `bot_role`, `direct_chat_allowed`, and (for workers) `Waiting` (incl. Approvals), `In progress`, and `Up next` lists with `max_waiting` / `max_in_progress` (`Option<u32>`) and `capacity_revision`. Leads (`bot_role == "lead"`) always return zero personal worker execution slots (`max_waiting: null`, `max_in_progress: null`, `slots_disabled: true`). Limit mutations require owner/admin gate (`profile_layout:write` alone denied). |
+| `list_team_assignments` | **PROPOSED** | `profiles_spaces` | Returns squad **Project Sets & Assignments** for `(profile_id, target_host_id, lead_bot_id)` grouped into **`Blocked`**, **`Waiting`**, **`In progress`**, and **`Review`**, with per-project Kanban lanes/items and `intake_policy`. Strictly filtered by viewer OBO visibility and `ProfileVaultCeiling`; unauthorized projects, bots, and counts are omitted completely (zero existence oracle). |
+| `get_bot_inspector_snapshot` / `BotInspector` subscription | **PROPOSED** | `profiles_spaces` | Keyed by `(profile_id, target_host_id, bot_id, selection)` plus **client-supplied `selection_generation: u64`**, which `somad` echoes verbatim on the snapshot reply and every event. Returns `bot_role` and `direct_chat_allowed`. `selection` is `{ kind: "main_thread", thread_id?: Uuid }` (omitting `thread_id` performs a **bot-only lookup** without requiring `list_sessions`, which caps at 500 with no paging/bot selector — **denied server-side with `ErrorFrame { code: "forbidden", retryable: false }` when `direct_chat_allowed == false`**) or `{ kind: "task", task_id: Uuid, run_id?: Uuid }` (where `task_id` maps directly to `issue_id` and `run_id` is `null` when queued/waiting with no active run). Returns `main_thread_binding: { session_id, thread_id, label }` (omitted/null when `direct_chat_allowed == false`), echoed `selection_generation`, `cost_usage` (explicitly distinguishing `cost_status: "reported"` with `amount_micros: u64` from `cost_status: "unreported"` with `amount_micros: null` — never encoding unreported cost as zero), compact live `activity[]`, `up_next[]`, `active_schedules[]`, `active_run_id: Option<Uuid>` (emitted when a queued task starts or retries with a new `run_id` so clients attach/replace the live log stream without reselecting — buffering, deduplicating, and detecting gaps by dense **`(run_id, run_seq)`** while keeping the sparse event-envelope replay cursor `sequence` separate), and `delegation_graph` (`can_talk_to[]` outbound bots/squads/peers filtered by `bot_rights ∩ viewer_visibility`; `delegated_by[]` visible active human/bot delegators under OBO or lead-bot hierarchy). Excludes private identities and hidden counts. |
+| `route_main_chat_input` / `reroute_routing_receipt` | **PROPOSED** | `profiles_spaces` | Backs Team Lead **`SessionKind::InternalRoutingThread`** routing and manual reroute (message-bubble drag-and-drop or keyboard `m`). Accepts `command_id`, `expected_routing_revision`, `profile_id`, `lead_bot_id`, `message_id`, optional target `project_id` or `target_bot_id`, and resolves `intake_policy` (`project > lead > "triage_only"`). **Hidden from default `list_sessions` unless explicit authorized `include_internal_routing: true`.** Emits/updates a WAL-backed inline `RoutingReceipt` (`receipt_id`, `command_id`, `internal_thread_id`, `intake_policy_applied`, `project_id?`, `project_label?`, `task_id?`, `target_bot_id?`, `status: "triaged" \| "dispatched" \| "superseded" \| "revoked"`). Rechecks OBO and `ProfileVaultCeiling` on every route, inspection, and reroute; idempotent `command_id` prevents duplicate dispatch on replay. |
 | `get_bot_config` / `update_bot_config` | **PROPOSED** | `profiles_spaces` | Per-bot inspection and configuration over Synapse persisting to XDG TOML / Engram files: `soul.md` (with optimistic `expected_revision`), accessible memory/Vault scopes (`actor ∩ delegator ∩ ProfileVaultCeiling`), accessible documents/mounted dirs/glossaries, delegation permissions, concurrency limits (owner/admin gate), and active Autopilot schedules. **Does NOT carry raw harness/provider override reads or writes:** the Harness / Provider Overrides section inside Bot Config calls the shipped `get_bot_harness_config` / `set_bot_harness_config` RPCs under separate capability `"bot_harness_overrides"` (Synapse §8.1 local-human gate & `env_keys`-only redaction). When `"bot_harness_overrides"` is absent, that section renders unavailable even if `"profiles_spaces"` is negotiated. `profile_layout:write` alone CANNOT mutate execution settings, Vault ceilings, or concurrency limits. |
 | `assign_task_to_slot` / `assign_project_to_bot_or_team` | **PROPOSED** | `profiles_spaces` | Backing RPCs for drag-and-drop & keyboard assignment (`m` / `A`). Accepts `target_section: "waiting" \| "in_progress"` for slot assignment. **Caller must hold task/project/bot dispatch permission** (`profile_layout:write` grants zero dispatch authority). **Server authoritatively decides** per target section: for `"in_progress"`, start or queue in `Up next`; for `"waiting"`, place in `Waiting` or queue in `Up next` (**never** starts execution, even if `In progress` slots are free). |
 | `place_bot` / `reorder_team_folder` / `update_bot_persona` | **PROPOSED** | `profiles_spaces` | Accepts host-qualified `(target_host_id: HostId, bot_id \| squad_id)`. Callable by authorized bots (e.g., Chief bot) holding `profile_layout:write`. Cannot mutate `harness`, `provider`, or `profile_id`. |
@@ -311,6 +347,16 @@ env = { CLAUDE_CONFIG_DIR = "/Users/owner/.claude-work" }
    - **Queued task → live run stream transition & retry discard:** Every task `selection.task_id` maps directly to `issue_id` for existing Synapse issue updates (`crates/synapse/src/somad/mod.rs`). When a queued/waiting task (`run_id: null`) starts a run, or when a task retries with a new `run_id`, `BotInspector` emits `bot_inspector_updated` carrying the new `active_run_id: Uuid` (plus `selection_generation`). While that task stays open — **without reselecting or starting work** — the client automatically attaches the existing run log stream for `active_run_id` and keys buffered log lines, deduplication, and gap detection by dense **`(run_id, run_seq)`** (keeping the sparse event-envelope replay cursor `sequence` separate so missing `run_seq` lines are never masked by contiguous envelope `sequence` numbers), immediately discarding/replacing buffered lines from any superseded `run_id` so old and new attempts never interleave.
    - `cost_usage` MUST distinguish `cost_status: "reported"` (authoritative provider figure, including `amount_micros: 0` when genuinely free) from `cost_status: "unreported"` (`amount_micros: null`, displayed as unavailable / provider-unreported — never `$0.00`).
    - `delegation_graph.can_talk_to` MUST intersect the bot's own permitted outbound bots, squads, and federated peers with **the viewer's active visibility** under `profile_id`. `delegation_graph.delegated_by` MUST return only **visible, active** human and bot delegators holding live OBO authority or lead-bot hierarchy. Both lists MUST omit private identities and MUST NOT emit hidden/redacted counts (zero existence oracle).
+7. **Three Bot View modes, hidden internal routing threads, `intake_policy`, & receipt revocation (`OOS-49`):**
+   - **Server-side `direct_chat_allowed` enforcement:** When `direct_chat_allowed == false`, clients MUST omit `Main chat`, `Main chat` lookup, composer, and `⌥⌘M` / `g o` return shortcuts. Server-side calls to `get_bot_inspector_snapshot { selection: { kind: "main_thread" } }` or direct chat sends/subscriptions MUST fail closed with `ErrorFrame { code: "forbidden", retryable: false }` and log a denied audit record.
+   - **Lead zero personal execution slots:** When `bot_role == "lead"`, `somad` exposes zero personal worker execution slots (no personal `In progress` `[ + ]` slots). Task/project drops onto a Lead enter the squad's intake/assignment queue served by `list_team_assignments`.
+   - **Context-gapped `SessionKind::InternalRoutingThread`:** Behind a Lead's `Main chat`, `somad` maintains WAL-backed `SessionKind::InternalRoutingThread` threads **hidden from default sidebar and `list_sessions` results**. Each internal thread is strictly bound to `(profile_id, project_id)` so Engram Vaults, recall, terminology glossaries, and prompt context never cross project or Profile boundaries, honoring `ProfileVaultCeiling`.
+   - **Two-speed `intake_policy` precedence:**
+     1. When a target project is resolved and the input is clear, unambiguous, and authorized: **`project.intake_policy` overrides `lead.intake_policy`**, which defaults to **`"triage_only"`**.
+     2. When the input is vague/ambiguous or no project is resolved yet: **`"triage_only"` ALWAYS applies** (never auto-dispatches unclear thoughts).
+     3. **`"auto_dispatch"`** is permitted **only** for clear, authorized work after rechecking caller OBO authority, `ProfileVaultCeiling`, and dispatch permissions.
+   - **Glass-box routing receipts & idempotent reroute (`ADR-0009`):** Each routed input emits a compact inline `RoutingReceipt` chip in `Main chat`. Users may inspect the linked internal thread or reroute a message bubble (drag-and-drop onto a Project in the Lead Auxiliary Panel or a worker bot in the sidebar, or keyboard `m` equivalent). Reroutes carry `command_id` and `expected_routing_revision`: duplicate `command_id` replays return the original receipt with zero duplicate dispatch; stale revisions fail with `revision_conflict`; successful reroutes mark the prior receipt `superseded`.
+   - **Revocation during receipt inspection / `list_team_assignments`:** On `ResyncFrame { reason: "visibility_revoked" }`, clients increment `client_fence_epoch`, drop any outstanding receipt inspection or `list_team_assignments` reply stamped below the new epoch, **immediately hide** all unverified routing receipts and assignment rows/counts, revalidate under the active `profile_id` and `client_fence_epoch`, and expose **zero unauthorized project names, IDs, or hidden counts**.
 
 ### 5.3 Proposed Wire Traces (Unified Worked Example)
 
@@ -445,9 +491,9 @@ Exact client recovery sequence (aligned with `onboarding-discovery.md` §6.1):
    - *Case 2 (`dr-eggbot` AND private chat both revoked):* Both are absent from `{clara}` and exact resolve fails (`not_found` / `forbidden`) for the private chat—purge **both** targets' cached rows, queued writes, and drafts.
    - *Case 3 (`clara` revoked; `dr-eggbot` still visible):* Under the identical `ResyncFrame`, purge **only** `(…a001, …0011)` state and preserve `dr-eggbot`'s draft; restore focus to next visible sibling (`kit`) → previous sibling → Space heading.
 
-#### Trace D: Bot-Only `Main chat` Lookup, Queued-to-Run Transition & Client-Supplied `selection_generation` (`OOS-48`)
+#### Trace D: Worker Bot-Only `Main chat` Lookup, Queued-to-Run Transition & Client-Supplied `selection_generation` (`OOS-48`)
 
-The user freshly opens `clara` from a Favorite tile (only `profile_id`, `target_host_id = "...a001"`, `bot_id = "...0011"` are known — **no `thread_id` yet**) with client-supplied `selection_generation: 1`. Later, switching `Main chat (gen 1) → OOS-40 (gen 2, cancelled before send) → Main chat (gen 3)` leaves the client at `selection_generation: 3` on the exact same `Main chat` key:
+The user freshly opens worker bot **`kit`** (`bot_role = "worker"`, `direct_chat_allowed = true`, `target_host_id = "...a001"`, `bot_id = "...0012"`, `max_waiting = 5`, `max_in_progress = 3`) from a Favorite tile (only `profile_id`, `target_host_id`, `bot_id` are known — **no `thread_id` yet**) with client-supplied `selection_generation: 1`. Later, switching `Main chat (gen 1) → OOS-40 (gen 2, cancelled before send) → Main chat (gen 3)` leaves the client at `selection_generation: 3` on the exact same `Main chat` key:
 
 ```json
 // PROPOSED somad_client (bot-only Main chat lookup; no thread_id required)
@@ -458,7 +504,7 @@ The user freshly opens `clara` from a Favorite tile (only `profile_id`, `target_
     "method": "get_bot_inspector_snapshot",
     "profile_id": "01950000-0000-7000-8000-000000000101",
     "target_host_id": "01950000-0000-7000-8000-00000000a001",
-    "bot_id": "01950000-0000-7000-8000-000000000011",
+    "bot_id": "01950000-0000-7000-8000-000000000012",
     "selection_generation": 1,
     "selection": { "kind": "main_thread" }
   }
@@ -474,7 +520,9 @@ The user freshly opens `clara` from a Favorite tile (only `profile_id`, `target_
     "result": "bot_inspector_snapshot",
     "profile_id": "01950000-0000-7000-8000-000000000101",
     "target_host_id": "01950000-0000-7000-8000-00000000a001",
-    "bot_id": "01950000-0000-7000-8000-000000000011",
+    "bot_id": "01950000-0000-7000-8000-000000000012",
+    "bot_role": "worker",
+    "direct_chat_allowed": true,
     "selection_generation": 1,
     "selection": { "kind": "main_thread", "thread_id": "01950000-0000-7000-8000-000000000701" },
     "main_thread_binding": {
@@ -493,7 +541,7 @@ The user freshly opens `clara` from a Favorite tile (only `profile_id`, `target_
     "active_schedules": [{ "schedule_id": "01950000-0000-7000-8000-000000000501", "name": "daily triage" }],
     "delegation_graph": {
       "can_talk_to": [
-        { "kind": "bot", "target_host_id": "01950000-0000-7000-8000-00000000a001", "resource_id": "01950000-0000-7000-8000-000000000012", "display_name": "kit" },
+        { "kind": "bot", "target_host_id": "01950000-0000-7000-8000-00000000a001", "resource_id": "01950000-0000-7000-8000-000000000011", "display_name": "clara" },
         { "kind": "bot", "target_host_id": "01950000-0000-7000-8000-00000000a002", "resource_id": "01950000-0000-7000-8000-000000000014", "display_name": "dr-eggbot" }
       ],
       "delegated_by": [
@@ -516,7 +564,7 @@ The user freshly opens `clara` from a Favorite tile (only `profile_id`, `target_
     "event": "bot_inspector_updated",
     "profile_id": "01950000-0000-7000-8000-000000000101",
     "target_host_id": "01950000-0000-7000-8000-00000000a001",
-    "bot_id": "01950000-0000-7000-8000-000000000011",
+    "bot_id": "01950000-0000-7000-8000-000000000012",
     "selection_generation": 1,
     "selection": { "kind": "main_thread", "thread_id": "01950000-0000-7000-8000-000000000701" },
     "cost_usage": { "cost_status": "reported", "amount_micros": 140000, "input_tokens": 18200, "output_tokens": 4100 }
@@ -535,7 +583,7 @@ The user freshly opens `clara` from a Favorite tile (only `profile_id`, `target_
     "event": "bot_inspector_updated",
     "profile_id": "01950000-0000-7000-8000-000000000101",
     "target_host_id": "01950000-0000-7000-8000-00000000a001",
-    "bot_id": "01950000-0000-7000-8000-000000000011",
+    "bot_id": "01950000-0000-7000-8000-000000000012",
     "selection_generation": 4,
     "selection": { "kind": "task", "task_id": "01950000-0000-7000-8000-000000000840", "run_id": null },
     "active_run_id": "01950000-0000-7000-8000-000000000940"
@@ -544,6 +592,92 @@ The user freshly opens `clara` from a Favorite tile (only `profile_id`, `target_
 ```
 
 Because `event.selection_generation (1) < active selection_generation (3)`, the client **silently rejects** the delayed `gen 1` event even though it targets the exact same `Main chat` key. When viewing queued `OOS-40` (`selection.task_id` == `issue_id`, `run_id: null`) and `somad` emits `active_run_id`, the client automatically attaches the run log stream for `...0940` without reselecting or starting work, discarding any buffered lines from a superseded `run_id` on retry. If a private bot or delegator is invisible to the viewer, `somad` omits it completely from `can_talk_to` / `delegated_by` with no hidden count field.
+
+#### Trace E: Lead `Main chat` Hidden `InternalRoutingThread`, Routing Receipt, Idempotent Reroute & Mid-Flight Revocation (`OOS-49`)
+
+The user drops unstructured text into `clara`'s `Main chat` (`bot_role = "lead"`, `direct_chat_allowed = true`, `intake_policy = "triage_only"`). `somad` creates/reuses a hidden WAL-backed `SessionKind::InternalRoutingThread` bound to `(profile_id, project_id)` (omitted from default `list_sessions`), emits a compact inline **routing receipt chip**, and supports idempotent rerouting to a worker (`kit`) or project:
+
+```json
+// PROPOSED somad_server (inline RoutingReceipt emitted in clara Main chat)
+{
+  "frame": "event",
+  "subscription_id": 12,
+  "previous": 8,
+  "sequence": 9,
+  "body": {
+    "event": "routing_receipt_updated",
+    "profile_id": "01950000-0000-7000-8000-000000000101",
+    "lead_bot_id": "01950000-0000-7000-8000-000000000011",
+    "message_id": "01950000-0000-7000-8000-000000001101",
+    "receipt": {
+      "receipt_id": "01950000-0000-7000-8000-000000001201",
+      "command_id": "01950000-0000-7000-8000-000000001301",
+      "routing_revision": 1,
+      "session_kind": "internal_routing_thread",
+      "internal_thread_id": "01950000-0000-7000-8000-000000001401",
+      "intake_policy_applied": "triage_only",
+      "project_id": "01950000-0000-7000-8000-00000000c001",
+      "project_label": "Acme Core",
+      "task_id": null,
+      "target_bot_id": null,
+      "status": "triaged"
+    },
+    "policy_generation": 12
+  }
+}
+```
+
+```json
+// PROPOSED somad_client (manual reroute via drag-and-drop or keyboard 'm'; replaying command_id is idempotent)
+{
+  "frame": "request",
+  "id": 62,
+  "body": {
+    "method": "reroute_routing_receipt",
+    "command_id": "01950000-0000-7000-8000-000000001302",
+    "profile_id": "01950000-0000-7000-8000-000000000101",
+    "lead_bot_id": "01950000-0000-7000-8000-000000000011",
+    "message_id": "01950000-0000-7000-8000-000000001101",
+    "receipt_id": "01950000-0000-7000-8000-000000001201",
+    "expected_routing_revision": 1,
+    "target_bot_id": "01950000-0000-7000-8000-000000000012"
+  }
+}
+```
+
+If `ResyncFrame { reason: "visibility_revoked" }` arrives while a receipt inspection request is in flight (`sent_at_fence_epoch: 5`):
+1. Client increments `client_fence_epoch` (`5 → 6`) and drops the delayed receipt response.
+2. Client **immediately hides** all unverified `RoutingReceipt` chips and `list_team_assignments` rows/counts.
+3. Client revalidates under the current `profile_id` and `client_fence_epoch`; revoked receipts omit `project_id`, `project_label`, `task_id`, and any hidden count (rendering inert `Routing unavailable` only where a message anchor remains, with zero unauthorized metadata).
+
+#### Trace F: Denied `Main chat` Access for `direct_chat_allowed == false` (`OOS-49`)
+
+```json
+// PROPOSED somad_client (attempting Main chat lookup on Mode 2 bot vex)
+{
+  "frame": "request",
+  "id": 70,
+  "body": {
+    "method": "get_bot_inspector_snapshot",
+    "profile_id": "01950000-0000-7000-8000-000000000101",
+    "target_host_id": "01950000-0000-7000-8000-00000000a001",
+    "bot_id": "01950000-0000-7000-8000-000000000013",
+    "selection_generation": 1,
+    "selection": { "kind": "main_thread" }
+  }
+}
+```
+
+```json
+// Shipped ErrorFrame shape: server enforces denial even if a client bypasses UI hiding
+{
+  "frame": "error",
+  "id": 70,
+  "code": "forbidden",
+  "message": "direct chat is disabled for this bot",
+  "retryable": false
+}
+```
 
 ---
 
@@ -589,8 +723,9 @@ A Profile MAY access multiple workspaces on its local and peer Nodes (e.g., `oos
 | **Reorder** | Desktop drag-and-drop and keyboard (`⌥↑` / `⌥↓` or move sheet); TUI `J` / `K` inside Space/Sidebar focus. Sends `expected_layout_revision` and rolls back on `revision_conflict` with inline notice. |
 | **Collapse / Expand Team Folder** | Tapping a `Team folder ⌄` row (or pressing `←`/`→`, `h`/`l` in TUI) **strictly folds/unfolds** it. Lead bot (`☆` / `[lead]`) remains pinned at index 0 whenever expanded. |
 | **Task & Project Assignment** | Dragging a task onto a bot row or `[ + ]` slot (`m` keyboard equivalent) assigns/moves it with `target_section: "waiting" \| "in_progress"`; dragging a project onto a bot or team folder (`A` keyboard equivalent) assigns the project to that bot or team. Server enforces caller permissions and decides per target section (`"in_progress"` → start/queue; `"waiting"` → wait/queue, never starting execution); `profile_layout:write` grants zero dispatch authority. |
-| **Auxiliary Panel Concurrency Slots** | Renders pinned **`Main chat`** at top, then `Waiting` (incl. Approvals), `In progress`, and `Up next`. Finite limits show clickable/droppable `[ + ]` boxes for remaining slots (e.g., 1 occupied at limit `3` → `2` `[ + ]` targets). Full capacity shows `Full (N/N)` with zero `[ + ]` boxes; unlimited omits empty slot boxes; stale capacity is reconciled by `somad` (`"in_progress"` → start or queue; `"waiting"` → wait or queue, never starting execution even if `In progress` slots are free). |
-| **Bot `Main chat` & Task Takeover (`OOS-48`)** | Fresh bot open selects pinned **`Main chat`** (standing orchestrator thread) in Main. Activating any assigned task — including queued `Up next` tasks with `run_id: null` — replaces Main with that task's activity/run stream (**never** starts work). Ordinary Issue Detail navigation remains separate. Selecting **`Main chat`** (`⌥⌘M` / `g o` / click) returns directly to the standing orchestrator thread, restoring row focus, unsent draft, scroll offset, and log `follow` state across switches and resizes (`1014`/`653`/`652 pt`, `120×36`/`80×24`/`60×16`). |
+| **Auxiliary Panel Concurrency Slots** | For **worker** bots (`bot_role == "worker"`), renders pinned **`Main chat`** at top (when `direct_chat_allowed == true`), then `Waiting` (incl. Approvals), `In progress`, and `Up next`. Finite limits show clickable/droppable `[ + ]` boxes for remaining slots (e.g., 1 occupied at limit `3` → `2` `[ + ]` targets). Full capacity shows `Full (N/N)` with zero `[ + ]` boxes; unlimited omits empty slot boxes; stale capacity is reconciled by `somad` (`"in_progress"` → start or queue; `"waiting"` → wait or queue, never starting execution even if `In progress` slots are free). **Leads (`bot_role == "lead"`) carry zero personal worker execution slots**; their Auxiliary Panel displays **`Project Sets & Assignments`** (`Blocked` / `Waiting` / `In progress` / `Review`). |
+| **Bot `Main chat`, Master-Detail & Task Takeover (`OOS-48` / `OOS-49`)** | When `direct_chat_allowed == true`, fresh bot open selects pinned **`Main chat`** (standing orchestrator thread) in Main with focus in Main. When `direct_chat_allowed == false` (Mode 2), `Main chat`, composer, and `⌥⌘M`/`g o` are omitted; focus lands directly on the Tasks (or Project Sets) list with selected detail on the right. Activating any assigned task — including queued `Up next` tasks with `run_id: null` — displays that task's activity/run stream (**never** starts work). Selecting **`Main chat`** (`⌥⌘M` / `g o` / click) returns directly to the standing orchestrator thread, restoring row focus, unsent draft, scroll offset, and log `follow` state across switches and resizes (`1440`/`1280`/`1014`/`653`/`652 pt`, `120×36`/`80×24`/`60×16`). |
+| **Lead `InternalRoutingThread` & Message-Bubble Reroute (`OOS-49`)** | Unstructured input in a Lead's `Main chat` routes into a hidden WAL-backed `SessionKind::InternalRoutingThread` bound to `(profile_id, project_id)` with `intake_policy` (`project > lead > "triage_only"`), emitting an inline **routing receipt chip** (`ADR-0009`). Users can inspect or drag a message bubble onto a Project in the Lead Auxiliary Panel or a worker bot in the sidebar (keyboard `m` equivalent) to reroute idempotently via `command_id`. |
 | **Context-Aware Inspector & Bot Config (`OOS-48`)** | Scopes cost/usage (`unreported` ≠ `$0.00`), compact live activity, `Up next`, `can_talk_to` / `delegated_by` (no private identities or hidden counts), and active Autopilot schedules to the active selection, dropping late events with stale `selection_generation`. Header Bot Config (`⌥⌘,` / `C`) exposes `soul.md`, memory/Vault scopes, documents/mounts/glossaries, `OOS-28` overrides (redacted `env_keys`, local-human gate), concurrency limits, delegation permissions, and schedules — all over Synapse persisting to XDG files. |
 | **Stale Tiles & Counts Purge** | Switching Profiles or receiving `ResyncFrame { reason: "visibility_revoked" }` MUST immediately purge stale Favorite tiles, node counts, and `△`/`[n]` workload badges before displaying the refreshed snapshot. |
 | **Focus restoration** | Switching Spaces, closing overlays, or receiving `catalog_updated` restores focus to the prior focused ID. If that item was removed or revoked (`visibility_revoked`), focus moves to: next visible sibling → previous visible sibling → Space heading, with accessible announcement. |
@@ -614,28 +749,41 @@ A Profile MAY access multiple workspaces on its local and peer Nodes (e.g., `oos
 | Open Inbox / Settings | Top-right Inbox icon / menu bar `...` `⌘,` | `g i` / `g ,` | Approvals grouped in Inbox; Settings out of sidebar. |
 | Toggle / Focus Sidebar | `⌘B` | `g` | Collapses/expands `232 pt` sidebar; opens TUI switcher when narrow. |
 | Collapse / Expand Team Folder | `←` / `→` | `h` / `l` (or `←` / `→`) | Lead stays index 0 when expanded. |
-| Return to bot `Main chat` | `⌥⌘M` (or click `Main chat`) | `g o` (or `Return`) | Direct return to standing orchestrator thread from task takeover or Bot Config; preserves draft, scroll, and `follow` state. |
+| Return to bot `Main chat` | `⌥⌘M` (or click `Main chat`) | `g o` (or `Return`) | Direct return to standing orchestrator thread from task takeover or Bot Config (omitted when `direct_chat_allowed == false`); preserves draft, scroll, and `follow` state. |
+| Route / Reroute Lead message bubble | Drag onto Project / sidebar worker, or `m` | `m` (focused bubble) | Reroutes a Lead `Main chat` message bubble / receipt to a Project or worker bot (`command_id` idempotent); zero effect on unauthorized targets. |
 | Open Bot Config / Inspection | Header gear / `⌥⌘,` | `C` | Opens full per-bot config (`soul.md`, Vault/doc/glossary scopes, `OOS-28` overrides, limits, delegation, schedules) over Synapse. |
 | Reorder Focused Row | `⌥↑` / `⌥↓` | `J` / `K` | Suppressed in editors/IME; sends `expected_layout_revision`. |
 
 ### 6.5 Worked Viewport Layouts (Unified Viewport Worked Example)
 
-All five layouts below render the **exact same state** from Section 2.3 (`Work`, `ws: oos`, `[AC] Acme Core`, expanded `Soma Core` with `clara` lead first, `kit`, `vex`, standalone `dr-eggbot` on `acme-nas`).
+All layouts below render the **exact same state** from Section 2.3 (`Work`, `ws: oos`, `[AC] Acme Core`, expanded `Soma Core` with `clara` lead first — zero personal worker slots, `kit` worker with `max_waiting = 5`, `max_in_progress = 3`, `vex` no-direct-chat worker, and standalone `dr-eggbot` on `acme-nas`).
 
-#### Desktop `1014 pt` (3-pane docked)
+**Breakpoint Width Summary Including Dividers (`OOS-49`):**
+
+| Viewport | Mode 1 (Worker Chat) | Mode 2 / 3b (Master-Detail) | Mode 3a (Lead Chat + Project Sets / Kanban) |
+| --- | --- | --- | --- |
+| Desktop `1440×900` | `232+1+846+1+360 = 1440` | `232+1+360+1+846 = 1440` | `232+1+603+1+603 = 1440` (50/50 split; `280 pt` lanes + `12 pt` gaps, horizontal scroll) |
+| Desktop `1280 pt` | `232+1+686+1+360 = 1280` | `232+1+360+1+686 = 1280` | `232+1+523+1+523 = 1280` (50/50 split; `280 pt` lanes + `12 pt` gaps, horizontal scroll) |
+| Desktop `1014 pt` | `232+1+420+1+360 = 1014` | `232+1+360+1+420 = 1014` | `232+1+420+1+360 = 1014` (compact rail; select/expand promotes Kanban to primary canvas) |
+| Desktop `653 pt` | `232+1+420 = 653` stack | `232+1+420 = 653` stack | `232+1+420 = 653` stack (in-place switch/promote) |
+| Desktop `652 pt` | full `652` + overlay drawer | full `652` + overlay drawer | full `652` + overlay drawer |
+| TUI `120×36` | `22+1+54+1+42 = 120` (cols `23`, `78`) | `22+1+54+1+42 = 120` (cols `23`, `78`, list → detail) | `22+1+54+1+42 = 120` (cols `23`, `78`, compact status groups) |
+| TUI `80×24` / `60×16` | full `80` / `60` stack | full `80` / `60` stack | full `80` / `60` stack |
+
+#### Desktop `1014 pt` (3-pane docked — Mode 1 Worker `kit`)
 
 Math: `232` (sidebar) + `1` + `420` (main) + `1` + `360` (auxiliary/inspector) = `1014 pt`.
 
 ```text
 +-----------------------+---+----------------------------------------+---+----------------------------------+
-| [o o o] [◧]  [Inbox2] |   | [AC] Acme Core · soma-local · clara    |   | Assigned tasks: clara [lead]     |
+| [o o o] [◧]  [Inbox2] |   | [AC] Acme Core · soma-local · kit      |   | Assigned tasks: kit [worker]     |
 | Fav: [clara][eggbot]  |   | Main Pane (420 pt)                     |   | Auxiliary Panel (360 pt)         |
 |      [local][acme-nas]|   |----------------------------------------|   |----------------------------------|
-|-----------------------|   | > Thread with clara (Work / oos)       |   | Waiting (1/5)                    |
+|-----------------------|   | > Thread with kit (Work / oos)         |   | Waiting (1/5)                    |
 | soma-local (Panel)    |   |   Active schedules: 1 (daily triage)   |   |  [Approval: promote note       ] |
-|   ▾ Soma Core ⌄       |   |   clara: Ready to organize Acme Core.  |   |  [             +               ] |
-|     ☆ clara △1  [1]   |   |   You:   Pin dr-eggbot above team.     |   |  [             +               ] |
-|     kit      △2  [1]  |   |                                        |   |  [             +               ] |
+|   ▾ Soma Core ⌄       |   |   kit:   Ready for Acme Core tasks.    |   |  [             +               ] |
+|     ☆ clara           |   |   You:   Start OOS-4 spec update.      |   |  [             +               ] |
+|     kit      △1  [1]  |   |                                        |   |  [             +               ] |
 |     vex      △1  [0]  |   | [Draft: preserved per profile_id]      |   |  [             +               ] |
 | acme-nas   (Panel)    |   |                                        |   |----------------------------------|
 |   dr-eggbot      [0]  |   |                                        |   | In progress (1/3)                |
@@ -648,60 +796,60 @@ Math: `232` (sidebar) + `1` + `420` (main) + `1` + `360` (auxiliary/inspector) =
 +-----------------------+---+----------------------------------------+---+----------------------------------+
 ```
 
-*(Windows/Linux puts `[◧] [...]` overflow menu on the left and `- □ ×` window controls on the right; Settings lives in the platform menu / `...` / `⌘,`. `clara` has `max_waiting = 5` (1 occupied → 4 `[ + ]` boxes) and `max_in_progress = 3` (1 occupied → 2 `[ + ]` boxes); `kit` and `vex` remain inside `Soma Core` per §2.3.)*
+*(Windows/Linux puts `[◧] [...]` overflow menu on the left and `- □ ×` window controls on the right; Settings lives in the platform menu / `...` / `⌘,`. Worker `kit` has `max_waiting = 5` (1 occupied → 4 `[ + ]` boxes) and `max_in_progress = 3` (1 occupied → 2 `[ + ]` boxes); lead `clara` carries zero personal execution slots.)*
 
-#### Desktop `653 pt` (2-pane docked)
+#### Desktop `653 pt` (2-pane docked — Mode 1 Worker `kit`)
 
 Math: `232` (sidebar) + `1` + `420` (main, in-place detail) = `653 pt`.
 
 ```text
 +-----------------------+---+----------------------------------------+
-| [o o o] [◧]  [Inbox2] |   | < Back  [AC] Acme Core · clara [lead]  |
+| [o o o] [◧]  [Inbox2] |   | < Back  [AC] Acme Core · kit [worker]  |
 | Fav: [clara][eggbot]  |   | In-Place Main / Detail (420 pt)        |
 |      [local][acme-nas]|   |----------------------------------------|
 |-----------------------|   | Profile: Work   ws: oos (⇧⌘W switch)   |
 | soma-local (Panel)    |   | Active schedules: 1 (daily triage)     |
 |   ▾ Soma Core ⌄       |   |----------------------------------------|
-|     ☆ clara △1  [1]   |   | Assigned tasks:                        |
-|     kit      △2  [1]  |   |   Waiting (1/5): 4 [ + ] slots         |
+|     ☆ clara           |   | Assigned tasks:                        |
+|     kit      △1  [1]  |   |   Waiting (1/5): 4 [ + ] slots         |
 |     vex      △1  [0]  |   |   In progress (1/3): OOS-4, [ + ] [ + ]|
 | acme-nas   (Panel)    |   |   Up next (1): OOS-40                  |
 |   dr-eggbot      [0]  |   |----------------------------------------|
-|-----------------------|   | clara: Ready to organize Acme Core.    |
+|-----------------------|   | kit: Ready for Acme Core tasks.        |
 | Spaces:  ○  ☆  |  △   |   | [Composer — draft keyed w/ profile_id] |
 +-----------------------+---+----------------------------------------+
 ```
 
-#### Desktop `652 pt` (1-pane overlay drawer)
+#### Desktop `652 pt` (1-pane overlay drawer — Mode 1 Worker `kit`)
 
 Below `653 pt` (`232 + 1 + 420`), the `232 pt` sidebar collapses into an overlay drawer toggled via `⌘B` or toolbar button.
 
 ```text
 +--------------------------------------------------------------------+
-| [◧ Sidebar] [Inbox(2)]  Work / oos · clara [lead]           [⌘K]   |
+| [◧ Sidebar] [Inbox(2)]  Work / oos · kit [worker]           [⌘K]   |
 |--------------------------------------------------------------------|
 | Main Pane (full 652 pt; drawer overlays when ⌘B pressed)           |
 |   Profile: Work  ws: oos (⇧⌘W)  Space: [AC] Acme Core              |
 |   Assigned: Wait(1/5: 4 [ + ]) · InProg(1/3: 2 [ + ]) · UpNext(1)  |
-|   clara: Ready to organize Acme Core.                              |
+|   kit: Ready for Acme Core tasks.                                  |
 |   [Composer — draft keyed w/ profile_id]                           |
 +--------------------------------------------------------------------+
 ```
 
-#### TUI `120 × 36` (3-pane wide)
+#### TUI `120 × 36` (3-pane wide — Mode 1 Worker `kit`)
 
 Header, divider, and key bar are exact **120** display columns with dividers at columns **23** and **78** (1-based: `[22, 54, 42]`, `22 + 1 + 54 + 1 + 42 = 120`).
 
 ```text
-Work / oos   [Inbox:2]| soma-local > clara [lead]                    [BROWSE]| Assigned tasks  clara               [AUX]
+Work / oos   [Inbox:2]| soma-local > kit [worker]                    [BROWSE]| Assigned tasks  kit                 [AUX]
 ----------------------+------------------------------------------------------+------------------------------------------
-Fav: clara@local      | Thread: clara  (Work / oos / [AC] Acme Core)         | Waiting (1/5)
+Fav: clara@local      | Thread: kit  (Work / oos / [AC] Acme Core)           | Waiting (1/5)
      eggbot@acme-nas  | Active schedules: 1 (daily triage)                   |  [Approval] promote note
 ----------------------|                                                      |  [ + ] Assign/drop waiting task
-soma-local (Panel)    | clara: Ready to organize Acme Core.                  |  [ + ] Assign/drop waiting task
+soma-local (Panel)    | kit: Ready for Acme Core tasks.                      |  [ + ] Assign/drop waiting task
 v Soma Core (fold)    |                                                      |  [ + ] Assign/drop waiting task
->*clara [lead] W:1 R:1| [Peers: acme-nas ONLINE via soma-local]              |  [ + ] Assign/drop waiting task
-    kit       W:2 R:1 |                                                      | In progress (1/3)
+  ☆ clara [lead]      | [Peers: acme-nas ONLINE via soma-local]              |  [ + ] Assign/drop waiting task
+>*kit         W:1 R:1 |                                                      | In progress (1/3)
     vex       W:1 R:0 | Tasks / Projects / Autopilot / Docs via Node Panel   |  [OOS-4] native design spec
 acme-nas (Panel)      |                                                      |  [ + ] Assign or drop task
   dr-eggbot   W:0 R:0 |                                                      |  [ + ] Assign or drop task
@@ -709,7 +857,7 @@ Spaces: o * | ^       |                                                      | U
 :cmd  Tab:pane  g:nav  g w:ws  g i:inbox  m:move  A:assign-proj  i:aux  ?:help  q:quit                 [BROWSE|Work|oos]
 ```
 
-#### TUI `80 × 24` (1-pane stack + switcher)
+#### TUI `80 × 24` (1-pane stack + switcher — Mode 1 Worker `kit`)
 
 Exact `80`-col width; pressing `g` opens the switcher (Favorites, nodes, spaces, Inbox, workspace `g w`, Settings `g ,`); `Esc` restores focus to the exact prior row.
 
@@ -717,8 +865,8 @@ Exact `80`-col width; pressing `g` opens the switcher (Favorites, nodes, spaces,
 Work / oos / [AC] Acme Core | [Inbox:2] | soma-local                    [BROWSE]
 --------------------------------------------------------------------------------
 Fav: clara@local | eggbot@acme-nas   (Profile: Work)
-soma-local (Panel):  v Soma Core (fold) -> *clara W:1 R:1, kit W:2 R:1, vex W:1
->*clara [lead]  - Wait(1/5: 4 [ + ]) | InProg(1/3: 2 [ + ]) | Up next(1: OOS-40)
+soma-local (Panel):  v Soma Core (fold) -> *clara [lead], kit W:1 R:1, vex W:1
+>*kit [worker]  - Wait(1/5: 4 [ + ]) | InProg(1/3: 2 [ + ]) | Up next(1: OOS-40)
 acme-nas (Panel):    dr-eggbot W:0 R:0 [ONLINE]
 --------------------------------------------------------------------------------
 Spaces: o * | ^   (| separates Profiles)
@@ -759,3 +907,7 @@ Future implementation PRs for `"profiles_spaces"` MUST verify each requirement b
 | `PS-13` | Inspector cost `unreported` vs. `$0.00` | Verify `cost_status: "unreported"` (`amount_micros: null`) renders as unavailable/provider-unreported rather than `$0.00`, while `cost_status: "reported"` with `amount_micros: 0` renders `$0.00`. |
 | `PS-14` | Delegation graph dual-filter & revocation purge | Verify `can_talk_to` intersects bot rights with viewer visibility, `delegated_by` includes only visible active OBO/lead delegators, private identities and hidden counts are absent, and `ResyncFrame { reason: "visibility_revoked" }` immediately hides stale rows, revalidates under `client_fence_epoch`, and selectively purges drafts only for confirmed-revoked targets. |
 | `PS-15` | Per-bot full config over Synapse, capability split & XDG persistence | Verify `get_bot_config` / `update_bot_config` (`"profiles_spaces"`) reads/writes `soul.md` (optimistic revision), memory/Vault scopes, docs/mounts/glossaries, delegation permissions, concurrency limits (owner/admin gate), and active schedules, persisting to committable XDG files; `profile_layout:write` alone fails closed with `forbidden`. Verify the Harness / Provider Overrides section delegates exclusively to shipped `get_bot_harness_config` / `set_bot_harness_config` (`"bot_harness_overrides"`, Synapse §8.1 local-human gate & redacted `env_keys`), and renders unavailable when `"bot_harness_overrides"` is absent even if `"profiles_spaces"` is negotiated. |
+| `PS-16` | Four `(bot_role, direct_chat_allowed)` combinations & server-side denial | Exercise `("worker", true)` (`kit`), `("worker", false)` (`vex`), `("lead", true)` (`clara`), and `("lead", false)` (`ops-lead`). Verify `direct_chat_allowed == false` omits `Main chat`, lookup, composer, and `⌥⌘M`/`g o`, lands focus on the task/assignment list with detail on the right, never starts work on selection, and fails closed with `ErrorFrame { code: "forbidden", retryable: false }` when `main_thread` is requested directly over Synapse. |
+| `PS-17` | Team Lead zero execution slots & `list_team_assignments` | Verify `bot_role == "lead"` exposes zero personal worker execution slots (`In progress` `[ + ]` omitted), task/project drops enter squad intake, and `list_team_assignments` returns Project Sets grouped by `Blocked` / `Waiting` / `In progress` / `Review` with compact rail at `360 pt`, 50/50 Kanban split at `>= 1280 pt` (`280 pt` lanes + `12 pt` gaps, horizontal scroll), and promoted board at `< 1280 pt`. |
+| `PS-18` | Hidden `InternalRoutingThread`, `intake_policy`, receipt inspection & idempotent reroute | Verify unstructured Lead `Main chat` input creates a WAL-backed `SessionKind::InternalRoutingThread` hidden from default `list_sessions`, isolated by `(profile_id, project_id)` (Vaults, recall, glossaries, prompts, `ProfileVaultCeiling`). Verify `intake_policy` precedence (`project > lead > "triage_only"`), vague input defaulting to `"triage_only"`, `"auto_dispatch"` allowed only for clear authorized work, inline receipt inspection, drag-and-drop / keyboard `m` rerouting, and duplicate `command_id` replay producing zero duplicate dispatches. |
+| `PS-19` | `VisibilityRevoked` mid-flight receipt request fencing | Trigger `ResyncFrame { reason: "visibility_revoked" }` while a `RoutingReceipt` inspection or `list_team_assignments` request is outstanding. Verify `client_fence_epoch` bumps, delayed reply is dropped, receipts and assignments hide immediately, revalidation completes before redisplay, and zero unauthorized project names, IDs, or hidden counts leak. |
