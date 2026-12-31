@@ -285,7 +285,7 @@ env = { CLAUDE_CONFIG_DIR = "/Users/owner/.claude-work" }
 | `list_favorites` / `pin_favorite_bot` / `unpin_favorite_bot` / `reorder_favorites` | **PROPOSED** | `profiles_spaces` | Scoped to one `profile_id`. **Bots only** (rejects non-bot IDs and cross-Profile hosts/bots). Returns `Bot` name + `node` (`daemon_name`) subtitle. |
 | `get_node_panel` | **PROPOSED** | `profiles_spaces` | Returns authorized Node Panel data for `(profile_id, target_host_id)` via the local node: bots grid (with availability + `waiting_count` / `in_progress_count` / limits), Tasks, Projects, Autopilot schedules, and Documents / Vaults (including Shared Terminology / Glossaries). |
 | `get_bot_assigned_tasks` / `set_bot_concurrency_limits` | **PROPOSED** | `profiles_spaces` | Returns `Waiting` (incl. Approvals), `In progress`, and `Up next` lists with `max_waiting` / `max_in_progress` (`Option<u32>`) and `capacity_revision`. Limit mutations require owner/admin gate (`profile_layout:write` alone denied). |
-| `assign_task_to_slot` / `assign_project_to_bot_or_team` | **PROPOSED** | `profiles_spaces` | Backing RPCs for drag-and-drop & keyboard assignment (`m` / `A`). **Caller must hold task/project/bot dispatch permission** (`profile_layout:write` grants zero dispatch authority). **Server authoritatively decides** start (`In progress`) vs. queue (`Up next`) when capacity is full or stale. |
+| `assign_task_to_slot` / `assign_project_to_bot_or_team` | **PROPOSED** | `profiles_spaces` | Backing RPCs for drag-and-drop & keyboard assignment (`m` / `A`). Accepts `target_section: "waiting" \| "in_progress"` for slot assignment. **Caller must hold task/project/bot dispatch permission** (`profile_layout:write` grants zero dispatch authority). **Server authoritatively decides** per target section: for `"in_progress"`, start or queue in `Up next`; for `"waiting"`, place in `Waiting` or queue in `Up next` (**never** starts execution, even if `In progress` slots are free). |
 | `place_bot` / `reorder_team_folder` / `update_bot_persona` | **PROPOSED** | `profiles_spaces` | Accepts host-qualified `(target_host_id: HostId, bot_id \| squad_id)`. Callable by authorized bots (e.g., Chief bot) holding `profile_layout:write`. Cannot mutate `harness`, `provider`, or `profile_id`. |
 | `get_catalog` / `Catalog` subscription | **PROPOSED** | `profiles_spaces` / `catalog_v1` | Aligned with [onboarding-discovery.md](onboarding-discovery.md#3-authorized-bot-team--space-discovery-catalog). Binds `{ profile_id, workspaces_by_host }` into `CursorBinding`; pushes sparse updates for Favorites, Space order, workload counts, and concurrency limits. |
 
@@ -455,7 +455,7 @@ Favorites  (Work Profile · any node · bots only)
 ──────────────────────────────────────────────────────────
 soma-local  (tap → Node Panel)   ws: oos ▾ (⇧⌘W / g w)
   ▾ [S] Soma Core ⌄                     (fold/unfold only)
-      ☆ clara [lead]
+      ☆ clara [lead]           △1  [1]
       kit                      △2  [1]
       vex                      △1  [0]
 acme-nas    (tap → Node Panel)          [ONLINE]
@@ -480,8 +480,8 @@ A Profile MAY access multiple workspaces on its local and peer Nodes (e.g., `oos
 | **Switch Profile / Space** | Switches view state keyed by `(account_id, profile_id, local_node_id, workspace_id, object_id)` and restores drafts keyed with `profile_id`. Never flashes or carries over rows from the prior Profile. |
 | **Reorder** | Desktop drag-and-drop and keyboard (`⌥↑` / `⌥↓` or move sheet); TUI `J` / `K` inside Space/Sidebar focus. Sends `expected_layout_revision` and rolls back on `revision_conflict` with inline notice. |
 | **Collapse / Expand Team Folder** | Tapping a `Team folder ⌄` row (or pressing `←`/`→`, `h`/`l` in TUI) **strictly folds/unfolds** it. Lead bot (`☆` / `[lead]`) remains pinned at index 0 whenever expanded. |
-| **Task & Project Assignment** | Dragging a task onto a bot row or `[ + ]` slot (`m` keyboard equivalent) assigns/moves it; dragging a project onto a bot or team folder (`A` keyboard equivalent) assigns the project to that bot or team. Server enforces caller permissions and decides start vs. queue; `profile_layout:write` grants zero dispatch authority. |
-| **Auxiliary Panel Concurrency Slots** | Renders `Waiting` (incl. Approvals), `In progress`, and `Up next`. Finite limits show clickable/droppable `[ + ]` boxes for remaining slots (e.g., 1 occupied at limit `3` → `2` `[ + ]` targets). Full capacity shows `Full (N/N)` with zero `[ + ]` boxes; unlimited omits empty slot boxes; stale capacity is reconciled by `somad` (start vs. queue). |
+| **Task & Project Assignment** | Dragging a task onto a bot row or `[ + ]` slot (`m` keyboard equivalent) assigns/moves it with `target_section: "waiting" \| "in_progress"`; dragging a project onto a bot or team folder (`A` keyboard equivalent) assigns the project to that bot or team. Server enforces caller permissions and decides per target section (`"in_progress"` → start/queue; `"waiting"` → wait/queue, never starting execution); `profile_layout:write` grants zero dispatch authority. |
+| **Auxiliary Panel Concurrency Slots** | Renders `Waiting` (incl. Approvals), `In progress`, and `Up next`. Finite limits show clickable/droppable `[ + ]` boxes for remaining slots (e.g., 1 occupied at limit `3` → `2` `[ + ]` targets). Full capacity shows `Full (N/N)` with zero `[ + ]` boxes; unlimited omits empty slot boxes; stale capacity is reconciled by `somad` (`"in_progress"` → start or queue; `"waiting"` → wait or queue, never starting execution even if `In progress` slots are free). |
 | **Stale Tiles & Counts Purge** | Switching Profiles or receiving `ResyncFrame { reason: "visibility_revoked" }` MUST immediately purge stale Favorite tiles, node counts, and `△`/`[n]` workload badges before displaying the refreshed snapshot. |
 | **Focus restoration** | Switching Spaces, closing overlays, or receiving `catalog_updated` restores focus to the prior focused ID. If that item was removed or revoked (`visibility_revoked`), focus moves to: next visible sibling → previous visible sibling → Space heading, with accessible announcement. |
 | **Long names** | Truncate with single ellipsis (`…` Unicode / `...` ASCII), preserving the non-color Space cue (`[AC]`) and lead badge (`★`/`[lead]`) intact. Never clip stable IDs in detail headers. |
@@ -499,7 +499,7 @@ A Profile MAY access multiple workspaces on its local and peer Nodes (e.g., `oos
 | Open Profile Switcher / Space Rail | Click bottom rail (`○ ☆ \| △`) / `⇧⌘P` | `g P` | Switches isolation boundary cleanly; clears stale Favorites/counts. |
 | Open Node Panel | Click `node` header / `Return` | `Return` on `node` header | Shows bots grid, Tasks + Projects + Autopilot, Documents / Vaults (incl. glossaries). |
 | Pin / Unpin Favorite Bot | Star / context menu | `F` | Profile-wide, bots only (`Bot` + `node` subtitle). |
-| Assign / Move Task | Drag onto bot or `[ + ]` slot / `m` | `m` | Keyboard equivalent of drag-and-drop; server decides start vs. queue. |
+| Assign / Move Task | Drag onto bot or `[ + ]` slot / `m` | `m` | Unified picker (`Workflow Status` + `Assignee / Slot`); server decides start, wait, or queue per target section (`Waiting` never starts execution). |
 | Assign Project to Bot / Team | Drag onto bot or team / `A` | `A` | Keyboard equivalent of project drag-and-drop; previews target. |
 | Open Inbox / Settings | Top-right Inbox icon / menu bar `...` `⌘,` | `g i` / `g ,` | Approvals grouped in Inbox; Settings out of sidebar. |
 | Toggle / Focus Sidebar | `⌘B` | `g` | Collapses/expands `232 pt` sidebar; opens TUI switcher when narrow. |
@@ -522,7 +522,7 @@ Math: `232` (sidebar) + `1` + `420` (main) + `1` + `360` (auxiliary/inspector) =
 |-----------------------|   | > Thread with clara (Work / oos)       |   | Waiting (1/5)                    |
 | soma-local (Panel)    |   |   Active schedules: 1 (daily triage)   |   |  [Approval: promote note       ] |
 |   ▾ Soma Core ⌄       |   |   clara: Ready to organize Acme Core.  |   |  [             +               ] |
-|     ☆ clara [lead]    |   |   You:   Pin dr-eggbot above team.     |   |  [             +               ] |
+|     ☆ clara △1  [1]   |   |   You:   Pin dr-eggbot above team.     |   |  [             +               ] |
 |     kit      △2  [1]  |   |                                        |   |  [             +               ] |
 |     vex      △1  [0]  |   | [Draft: preserved per profile_id]      |   |  [             +               ] |
 | acme-nas   (Panel)    |   |                                        |   |----------------------------------|
@@ -550,7 +550,7 @@ Math: `232` (sidebar) + `1` + `420` (main, in-place detail) = `653 pt`.
 |-----------------------|   | Profile: Work   ws: oos (⇧⌘W switch)   |
 | soma-local (Panel)    |   | Active schedules: 1 (daily triage)     |
 |   ▾ Soma Core ⌄       |   |----------------------------------------|
-|     ☆ clara [lead]    |   | Assigned tasks:                        |
+|     ☆ clara △1  [1]   |   | Assigned tasks:                        |
 |     kit      △2  [1]  |   |   Waiting (1/5): 4 [ + ] slots         |
 |     vex      △1  [0]  |   |   In progress (1/3): OOS-4, [ + ] [ + ]|
 | acme-nas   (Panel)    |   |   Up next (1): OOS-40                  |
@@ -588,7 +588,7 @@ Fav: clara@local      | Thread: clara  (Work / oos / [AC] Acme Core)         | W
 ----------------------|                                                      |  [ + ] Assign/drop waiting task
 soma-local (Panel)    | clara: Ready to organize Acme Core.                  |  [ + ] Assign/drop waiting task
 v Soma Core (fold)    |                                                      |  [ + ] Assign/drop waiting task
->* clara [lead]       | [Peers: acme-nas ONLINE via soma-local]              |  [ + ] Assign/drop waiting task
+>*clara       W:1 R:1 | [Peers: acme-nas ONLINE via soma-local]              |  [ + ] Assign/drop waiting task
     kit       W:2 R:1 |                                                      | In progress (1/3)
     vex       W:1 R:0 | Tasks / Projects / Autopilot / Docs via Node Panel   |  [OOS-4] native design spec
 acme-nas (Panel)      |                                                      |  [ + ] Assign or drop task
@@ -605,7 +605,7 @@ Exact `80`-col width; pressing `g` opens the switcher (Favorites, nodes, spaces,
 Work / oos / [AC] Acme Core | [Inbox:2] | soma-local                    [BROWSE]
 --------------------------------------------------------------------------------
 Fav: clara@local | eggbot@acme-nas   (Profile: Work)
-soma-local (Panel):  v Soma Core (fold) -> *clara [lead], kit W:2 R:1, vex W:1
+soma-local (Panel):  v Soma Core (fold) -> *clara W:1 R:1, kit W:2 R:1, vex W:1
 >*clara [lead]  - Wait(1/5: 4 [ + ]) | InProg(1/3: 2 [ + ]) | Up next(1: OOS-40)
 acme-nas (Panel):    dr-eggbot W:0 R:0 [ONLINE]
 --------------------------------------------------------------------------------
@@ -642,4 +642,4 @@ Future implementation PRs for `"profiles_spaces"` MUST verify each requirement b
 | `PS-08` | Breakpoints & non-color cues | Desktop captures at `1014`, `653`, and `652 pt` (light/dark, VoiceOver) and TUI PTY captures at `120×36` (dividers at cols 23 & 78) and `80×24` (`NO_COLOR=1`, ASCII mode) — runtime captures delivered in `OOS-40`. |
 | `PS-09` | Favorites isolation & stale purge | Pin bot from peer node in `Work`; confirm tile shows `Bot` + `node`, zero bleed into `Personal`, and non-bot IDs rejected. Trigger `VisibilityRevoked` and Profile switch; verify stale Favorite tiles and `△`/`[n]` counts purge immediately. |
 | `PS-10` | Layout rights grant no dispatch authority | Attempt `assign_task_to_slot` and `assign_project_to_bot_or_team` with only `profile_layout:write`; confirm `forbidden` denial and zero unintended task/project dispatch. |
-| `PS-11` | Auxiliary Panel concurrency slots & Node Panel | Verify `get_node_panel` returns bots grid, Tasks + Projects + Autopilot, Documents/Vaults incl. glossaries (and active schedules on bot open). At limit `3` with `1` occupied, verify `2` `[ + ]` slots; test full (`0` boxes), unlimited (`None`), and stale capacity race where `somad` decides start vs. queue. |
+| `PS-11` | Auxiliary Panel concurrency slots & Node Panel | Verify `get_node_panel` returns bots grid, Tasks + Projects + Autopilot, Documents/Vaults incl. glossaries (and active schedules on bot open). At limit `3` with `1` occupied, verify `2` `[ + ]` slots; test full (`0` boxes), unlimited (`None`), and stale capacity race where `somad` decides per target section: dropping a blocked task into `target_section: "waiting"` at `4/5` waiting & `1/3` running yields `5/5` waiting & `1/3` running, and if the final waiting slot fills concurrently, queues in `Up next` even with `2` running slots free. |

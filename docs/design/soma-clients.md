@@ -672,7 +672,7 @@ The same issue (`OOS-4: Deep dive: Apple-grade native design & interaction spec 
 |-------------------|   | > [in_progress]  (1/3)                    |   | Waiting (1/5)                |
 | soma-local (Panel)|   |   OOS-4  Apple-grade native spec   clara  |   |  [Approval: promote note   ] |
 |   ▾ Soma Core ⌄   |   |     [selected + focus ring]               |   |  [          +              ] |
-|     ☆ clara       |   |                                           |   |  [          +              ] |
+|     ☆ clara △1[1] |   |                                           |   |  [          +              ] |
 |     kit   △2 [1]  |   | v [adversarial_review] (0)                |   |  [          +              ] |
 |     vex   △1 [0]  |   |   (drop or press m to move/assign)        |   |  [          +              ] |
 | acme-nas   (Panel)|   |                                           |   |------------------------------|
@@ -705,7 +705,7 @@ Because `800 < 1014 pt` (`232 + 1 + 420 + 1 + 360`), the docked Auxiliary Panel 
 |-----------------|   | Status: in_progress   Assignee: clara          |
 | soma-local (Pnl)|   | Active schedules: 1 (daily triage)             |
 |   ▾ Soma Core ⌄ |   |------------------------------------------------|
-|     ☆ clara     |   | Assigned tasks:                                |
+|     ☆ clara△1[1]|   | Assigned tasks:                                |
 |     kit  △2 [1] |   |   Waiting (1/5): 4 [ + ] slots                 |
 |     vex  △1 [0] |   |   In progress (1/3): OOS-4, [ + ] [ + ]        |
 | acme-nas  (Pnl) |   |   Up next (1): OOS-40                          |
@@ -732,7 +732,7 @@ Fav: clara@local      | in_progress (1/3)                                    | W
 ----------------------|                                                      |  [ + ] Assign/drop waiting task
 soma-local (Panel)    | adversarial_review (0)                               |  [ + ] Assign/drop waiting task
 v Soma Core (fold)    |   (empty lane)                                       |  [ + ] Assign/drop waiting task
-  ☆ clara [lead]      |                                                      |  [ + ] Assign/drop waiting task
+  ☆ clara     W:1 R:1 |                                                      |  [ + ] Assign/drop waiting task
     kit       W:2 R:1 | in_review (0)                                        | In progress (1/3)
     vex       W:1 R:0 |   (empty lane)                                       |  [OOS-4] Apple-grade native spec
 acme-nas (Panel)      |                                                      |  [ + ] Assign or drop task
