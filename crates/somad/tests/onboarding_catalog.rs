@@ -1262,3 +1262,97 @@ async fn concurrent_set_bot_harness_config_and_create_invite_single_winner() {
     }
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn accept_invite_retry_rejects_changed_target_profile() {
+    let tmp = std::env::temp_dir().join(format!("soma-accept-profile-{}", Uuid::now_v7()));
+    fs::create_dir_all(&tmp).unwrap();
+    let node = test_node(&tmp);
+    let mut ctx = owner_ctx(&node);
+    ctx.delegators.clear();
+    let (created, _) = node
+        .handle_request(
+            &ctx,
+            RequestId(1),
+            SomadRequest::CreateInvite {
+                command_id: CommandId::new_v4(),
+                alias_hint: None,
+                endpoint: "100.64.0.40:7444".to_owned(),
+                preapproved_circles: vec![],
+                preapproved_grants: AuthorizedGrantSummary {
+                    target_bots: vec!["hearth".to_owned()],
+                    allowed_actions: ["message"].into_iter().map(str::to_owned).collect(),
+                    max_tier: EffectiveBotTierWire::Chat,
+                    max_hops: 1,
+                    vault_ceiling: BTreeMap::new(),
+                    expires_at: None,
+                },
+                default_space_hint: None,
+                expires_at: None,
+                bound_invitee: None,
+            },
+        )
+        .await
+        .expect("CreateInvite");
+    let token = match created {
+        SomadResponse::InviteCreated { invite_token, .. } => invite_token,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let cmd = CommandId::new_v4();
+    let profile_p = Uuid::now_v7();
+    let profile_q = Uuid::now_v7();
+
+    let (r1, _) = node
+        .handle_request(
+            &ctx,
+            RequestId(2),
+            SomadRequest::AcceptInvite {
+                command_id: cmd,
+                invite_token: token.clone(),
+                target_profile_id: Some(profile_p),
+            },
+        )
+        .await
+        .expect("AcceptInvite with profile P");
+    let enrollment_id = match r1 {
+        SomadResponse::InviteAccepted { enrollment_id, .. } => enrollment_id,
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    for (req_id, prof) in [(3, Some(profile_q)), (4, None)] {
+        let err = node
+            .handle_request(
+                &ctx,
+                RequestId(req_id),
+                SomadRequest::AcceptInvite {
+                    command_id: cmd,
+                    invite_token: token.clone(),
+                    target_profile_id: prof,
+                },
+            )
+            .await
+            .expect_err("changed target_profile_id must return CommandIdTaken");
+        assert_eq!(err.code, ErrorCode::CommandIdTaken);
+    }
+
+    let (retry, _) = node
+        .handle_request(
+            &ctx,
+            RequestId(5),
+            SomadRequest::AcceptInvite {
+                command_id: cmd,
+                invite_token: token,
+                target_profile_id: Some(profile_p),
+            },
+        )
+        .await
+        .expect("matching retry must succeed");
+    match retry {
+        SomadResponse::InviteAccepted {
+            enrollment_id: retry_id,
+            ..
+        } => assert_eq!(retry_id, enrollment_id),
+        other => panic!("unexpected: {other:?}"),
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}

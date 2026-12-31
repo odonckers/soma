@@ -3052,7 +3052,7 @@ impl SomadNode {
             SomadRequest::AcceptInvite {
                 command_id,
                 invite_token,
-                target_profile_id: _,
+                target_profile_id,
             } => {
                 Box::pin(async {
                     if command_id.as_uuid().get_version_num() == 5 {
@@ -3119,7 +3119,8 @@ impl SomadNode {
                                 .cloned()
                             {
                                 let expected_digest = crate::fs_util::sha256_hex(
-                                    format!("{invite_id}:{host_id}").as_bytes(),
+                                    format!("{invite_id}:{host_id}:{target_profile_id:?}")
+                                        .as_bytes(),
                                 );
                                 if receipt.invite_id != invite_id
                                     || !crate::fs_util::constant_time_eq(
@@ -3231,7 +3232,8 @@ impl SomadNode {
                                 receipt_grant_revision: 2,
                                 committed_at: committed_at.clone(),
                                 request_digest_sha256: crate::fs_util::sha256_hex(
-                                    format!("{invite_id}:{host_id}").as_bytes(),
+                                    format!("{invite_id}:{host_id}:{target_profile_id:?}")
+                                        .as_bytes(),
                                 ),
                                 pending_engram_ack: !self.engram.is_disabled(),
                             };
