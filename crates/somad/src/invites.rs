@@ -61,6 +61,21 @@ struct InviteStoreData {
     receipts: BTreeMap<Uuid, InviteReceiptRecord>,
 }
 
+/// Error returned when an atomic invite redemption commit fails.
+#[derive(Debug)]
+pub enum CommitRedemptionError {
+    NotFound,
+    AlreadyConsumedOrRevoked,
+    DuplicateCommandId,
+    Io(std::io::Error),
+}
+
+impl From<std::io::Error> for CommitRedemptionError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
 /// Atomic file-backed invite and receipt store (`<state_dir>/invites.json`).
 #[derive(Debug, Clone)]
 pub struct InviteStore {
@@ -148,17 +163,43 @@ impl InviteStore {
         self.data.receipts.get(&id)
     }
 
-    /// Atomically marks an invite consumed and records its committed receipt.
+    /// Atomically verifies the invite is unconsumed/unrevoked and the dedup key is unused,
+    /// then marks the invite consumed and records its committed receipt.
     pub fn commit_redemption(
         &mut self,
         invite_id: Uuid,
         receipt: InviteReceiptRecord,
-    ) -> std::io::Result<()> {
-        if let Some(rec) = self.data.invites.get_mut(&invite_id) {
-            rec.consumed = true;
-            rec.enrollment_id = Some(receipt.enrollment_id);
+    ) -> Result<(), CommitRedemptionError> {
+        if self.data.receipts.contains_key(&receipt.dedup_id) {
+            return Err(CommitRedemptionError::DuplicateCommandId);
         }
+        let rec = self
+            .data
+            .invites
+            .get_mut(&invite_id)
+            .ok_or(CommitRedemptionError::NotFound)?;
+        if rec.revoked || rec.consumed {
+            return Err(CommitRedemptionError::AlreadyConsumedOrRevoked);
+        }
+        rec.consumed = true;
+        rec.enrollment_id = Some(receipt.enrollment_id);
         self.data.receipts.insert(receipt.dedup_id, receipt);
-        self.persist()
+        self.persist()?;
+        Ok(())
+    }
+
+    /// Marks the enrollment bound to `invite_id` as revoked (persisted atomically).
+    pub fn revoke_by_enrollment(&mut self, enrollment_id: Uuid) -> std::io::Result<bool> {
+        let mut changed = false;
+        for rec in self.data.invites.values_mut() {
+            if rec.enrollment_id == Some(enrollment_id) {
+                rec.revoked = true;
+                changed = true;
+            }
+        }
+        if changed {
+            self.persist()?;
+        }
+        Ok(changed)
     }
 }

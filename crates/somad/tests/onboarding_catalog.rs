@@ -251,8 +251,8 @@ async fn invite_lifecycle_redacts_secret_and_handles_expiry_retry_and_receipt() 
         other => panic!("unexpected response: {other:?}"),
     };
 
-    // 4. GetInviteReceipt after revocation/absence returns Revoked + empty grants (never reactivates).
-    let (receipt_resp, _) = node
+    // 4a. GetInviteReceipt BEFORE revoke returns Active (never falsely Revoked).
+    let (receipt_active, _) = node
         .handle_request(
             &ctx,
             RequestId(4),
@@ -264,7 +264,48 @@ async fn invite_lifecycle_redacts_secret_and_handles_expiry_retry_and_receipt() 
             },
         )
         .await
-        .expect("get invite receipt");
+        .expect("get invite receipt active");
+    match receipt_active {
+        SomadResponse::InviteAccepted {
+            enrollment_id: rid,
+            receipt_status,
+            status,
+            current_authorized_grants,
+            ..
+        } => {
+            assert_eq!(rid, enrollment_id);
+            assert_eq!(receipt_status, InviteReceiptStatus::Committed);
+            assert_eq!(status, InviteEnrollmentStatus::Active);
+            assert_eq!(current_authorized_grants.len(), 1);
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+
+    // 4b. Explicit RevokeInvite flips GetInviteReceipt to Revoked + empty grants.
+    let _ = node
+        .handle_request(
+            &ctx,
+            RequestId(41),
+            SomadRequest::RevokeInvite {
+                command_id: CommandId::new_v4(),
+                invite_id,
+            },
+        )
+        .await
+        .expect("revoke invite");
+    let (receipt_resp, _) = node
+        .handle_request(
+            &ctx,
+            RequestId(42),
+            SomadRequest::GetInviteReceipt {
+                target_host_id: Some(HostId::from_uuid(node.config.host.id)),
+                invite_token: None,
+                invite_id,
+                original_command_id: accept_cmd,
+            },
+        )
+        .await
+        .expect("get invite receipt revoked");
     match receipt_resp {
         SomadResponse::InviteAccepted {
             enrollment_id: rid,
@@ -364,7 +405,7 @@ async fn catalog_pre_filters_private_and_internal_bots_and_reports_engram_health
         other => panic!("unexpected response: {other:?}"),
     }
 
-    // Exact resolve: private succeeds, internal returns NotFound.
+    // Exact resolve: private succeeds with tier clamped to ceiling (`Act`, never `Approve`).
     let (resolved, _) = node
         .handle_request(
             &ctx,
@@ -379,10 +420,26 @@ async fn catalog_pre_filters_private_and_internal_bots_and_reports_engram_health
     match resolved {
         SomadResponse::CatalogEntry { bot, .. } => {
             assert_eq!(bot.address.as_str(), "secret-helper@home-nas");
+            assert_eq!(bot.effective_tier, EffectiveBotTierWire::Act);
         }
         other => panic!("unexpected: {other:?}"),
     }
 
+    // Wrong host suffix must return NotFound (never fall back to local host).
+    let wrong_host_err = node
+        .handle_request(
+            &ctx,
+            RequestId(81),
+            SomadRequest::ResolveCatalogEntry {
+                query: "secret-helper@other-host".to_owned(),
+                profile_id: None,
+            },
+        )
+        .await
+        .expect_err("wrong host suffix must return NotFound");
+    assert_eq!(wrong_host_err.code, ErrorCode::NotFound);
+
+    // Unused imports guard for future extensions.
     let err = node
         .handle_request(
             &ctx,
@@ -399,4 +456,100 @@ async fn catalog_pre_filters_private_and_internal_bots_and_reports_engram_health
     // Unused imports guard for future extensions.
     let _ = (BotId::new_v4(), std::mem::size_of::<AuthContext>());
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn concurrent_invite_redemption_has_strictly_one_winner() {
+    let tmp = std::env::temp_dir().join(format!("soma-invite-race-{}", Uuid::now_v7()));
+    fs::create_dir_all(&tmp).unwrap();
+    let node = test_node(&tmp);
+    let ctx = owner_ctx(&node);
+    let grants = AuthorizedGrantSummary {
+        target_bots: vec!["hearth".to_owned()],
+        allowed_actions: ["message"].into_iter().map(str::to_owned).collect(),
+        max_tier: EffectiveBotTierWire::Chat,
+        max_hops: 1,
+        vault_ceiling: BTreeMap::new(),
+        expires_at: None,
+    };
+    let (resp, _) = node
+        .handle_request(
+            &ctx,
+            RequestId(1),
+            SomadRequest::CreateInvite {
+                command_id: CommandId::new_v4(),
+                alias_hint: None,
+                endpoint: "100.64.0.20:7444".to_owned(),
+                preapproved_circles: vec![],
+                preapproved_grants: grants,
+                default_space_hint: None,
+                expires_at: Some(format_unix_secs(now_unix_secs() + 600)),
+                bound_invitee: None,
+            },
+        )
+        .await
+        .expect("create invite");
+    let token = match resp {
+        SomadResponse::InviteCreated { invite_token, .. } => invite_token,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let n1 = Arc::clone(&node);
+    let n2 = Arc::clone(&node);
+    let c1 = ctx.clone();
+    let c2 = ctx.clone();
+    let t1 = token.clone();
+    let t2 = token;
+    let (r1, r2) = tokio::join!(
+        n1.handle_request(
+            &c1,
+            RequestId(2),
+            SomadRequest::AcceptInvite {
+                command_id: CommandId::new_v4(),
+                invite_token: t1,
+                target_profile_id: None,
+            },
+        ),
+        n2.handle_request(
+            &c2,
+            RequestId(3),
+            SomadRequest::AcceptInvite {
+                command_id: CommandId::new_v4(),
+                invite_token: t2,
+                target_profile_id: None,
+            },
+        ),
+    );
+    let winners = usize::from(r1.is_ok()) + usize::from(r2.is_ok());
+    assert_eq!(winners, 1, "strictly one concurrent redemption may commit");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn sandbox_engram_toml_stays_inside_explicit_state_dir() {
+    let tmp = std::path::Path::new("/tmp/soma-sandbox-check");
+    let cfg = parse_config(&default_personal_config_toml(tmp, "sandbox")).unwrap();
+    let toml_out = somad::engram_bridge::generate_managed_engram_toml_for_config_with_state_dir(
+        &cfg,
+        &"a".repeat(64),
+        &tmp.join("run/engramd.sock"),
+        Some(tmp),
+    );
+    assert!(toml_out.contains("state_dir = \"/tmp/soma-sandbox-check/engram\""));
+    assert!(toml_out.contains("data_dir = \"/tmp/soma-sandbox-check/engram\""));
+    assert!(toml_out.contains("cache_dir = \"/tmp/soma-sandbox-check/engram/cache\""));
+
+    let owner = load_or_create_owner(
+        &std::env::temp_dir().join(format!("soma-owner-grants-{}", Uuid::now_v7())),
+    )
+    .unwrap();
+    let expanded = somad::config::validate_and_expand(&cfg, Some(&owner)).unwrap();
+    let owner_vaults: BTreeSet<String> = expanded
+        .grants
+        .vault
+        .iter()
+        .flat_map(|g| g.vaults.iter().cloned())
+        .collect();
+    assert!(owner_vaults.contains("vault:owner-mind"));
+    assert!(owner_vaults.contains("vault:ws-default"));
+    assert!(owner_vaults.contains("vault:notes"));
 }

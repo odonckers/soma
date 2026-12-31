@@ -319,8 +319,13 @@ async fn main() -> ExitCode {
             Err(e) => Err(e),
         },
         Command::Backup { config, out } => match load_config_and_state(&config) {
-            Ok((_cfg, state_dir)) => {
+            Ok((cfg, state_dir)) => {
+                let data_dir = cfg.effective_data_dir();
                 if let Err(e) = check_no_overlap(&out, &state_dir, "backup destination") {
+                    Err(e)
+                } else if data_dir != state_dir
+                    && let Err(e) = check_no_overlap(&out, &data_dir, "backup destination")
+                {
                     Err(e)
                 } else {
                     match engram::store::StoreLock::acquire(&state_dir) {
@@ -331,6 +336,14 @@ async fn main() -> ExitCode {
                                 out.display()
                             )),
                             Ok(false) => copy_dir_recursive(&state_dir, &out)
+                                .and_then(|()| {
+                                    let minds_src = data_dir.join("minds");
+                                    if data_dir != state_dir && minds_src.is_dir() {
+                                        copy_dir_recursive(&minds_src, &out.join("minds"))
+                                    } else {
+                                        Ok(())
+                                    }
+                                })
                                 .map_err(|e| e.to_string())
                                 .and_then(|()| write_backup_manifest(&out))
                                 .map(|()| {
@@ -349,6 +362,7 @@ async fn main() -> ExitCode {
         },
         Command::Restore { config, from } => match load_config_and_state(&config) {
             Ok((cfg, state_dir)) => {
+                let data_dir = cfg.effective_data_dir();
                 let lock = engram::store::StoreLock::acquire(&state_dir).map_err(|e| e.to_string());
                 match lock {
                     Ok(_guard) => validate_backup_source(&from, &state_dir).and_then(|()| {
@@ -389,6 +403,16 @@ async fn main() -> ExitCode {
                         if let Err(err) = stage_res {
                             let _ = fs::remove_dir_all(&stage);
                             return Err(err);
+                        }
+                        if data_dir != state_dir && stage.join("minds").is_dir() {
+                            let target_minds = data_dir.join("minds");
+                            let _ = fs::remove_dir_all(&target_minds);
+                            if let Some(p) = target_minds.parent() {
+                                fs::create_dir_all(p).map_err(|e| e.to_string())?;
+                            }
+                            copy_dir_recursive(&stage.join("minds"), &target_minds)
+                                .map_err(|e| e.to_string())?;
+                            let _ = fs::remove_dir_all(stage.join("minds"));
                         }
                         let parked = match move_dir_entries_except_lock(&state_dir, &prev) {
                             Ok(m) => m,

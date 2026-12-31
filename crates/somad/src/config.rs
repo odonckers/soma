@@ -1140,13 +1140,19 @@ pub fn validate_and_expand(
             });
         }
 
-        // Collect all declared vaults referenced by bots for owner grants.
+        // Collect all declared vaults referenced by bots plus personal first-run vaults for owner grants.
         let mut all_vaults = BTreeSet::new();
         for bot in cfg.bots.values() {
             for vault_ref in bot.vaults.keys() {
                 all_vaults.insert(vault_ref.clone());
             }
             all_vaults.insert(format!("vault:mind-{}", bot.id));
+        }
+        all_vaults.insert("vault:owner-mind".to_owned());
+        all_vaults.insert("vault:ws-default".to_owned());
+        all_vaults.insert("vault:notes".to_owned());
+        for slug in cfg.workspaces.keys() {
+            all_vaults.insert(format!("vault:ws-{slug}"));
         }
         if !all_vaults.is_empty() {
             cfg.grants.vault.push(VaultGrantConfig {

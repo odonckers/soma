@@ -510,6 +510,7 @@ impl SomadNode {
         };
 
         let server_hello = self.build_server_hello(&hello, &conn_ctx, None).await;
+        let negotiated_caps = server_hello.capabilities.clone();
         if write_async_frame(
             &mut stream,
             &SomadServerFrame::Hello(server_hello),
@@ -524,7 +525,8 @@ impl SomadNode {
         if !trailing.is_empty() && decoder.push(&trailing).is_err() {
             return;
         }
-        self.run_authenticated_loop(stream, decoder, conn_ctx).await;
+        self.run_authenticated_loop(stream, decoder, conn_ctx, negotiated_caps)
+            .await;
     }
 
     /// Serves a TLS 1.3 `PairedTls` stream.
@@ -646,6 +648,7 @@ impl SomadNode {
         let server_hello = self
             .build_server_hello(&hello, &conn_ctx, paired_reply)
             .await;
+        let negotiated_caps = server_hello.capabilities.clone();
         if write_async_frame(
             &mut stream,
             &SomadServerFrame::Hello(server_hello),
@@ -660,7 +663,8 @@ impl SomadNode {
         if !trailing.is_empty() && decoder.push(&trailing).is_err() {
             return;
         }
-        self.run_authenticated_loop(stream, decoder, conn_ctx).await;
+        self.run_authenticated_loop(stream, decoder, conn_ctx, negotiated_caps)
+            .await;
     }
 
     pub async fn owner_principal_identity(&self) -> (String, Uuid) {
@@ -720,6 +724,7 @@ impl SomadNode {
         mut stream: S,
         mut decoder: synapse::framing::FrameDecoder,
         ctx: ConnectionContext,
+        negotiated_caps: BTreeSet<Capability>,
     ) where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -799,6 +804,23 @@ impl SomadNode {
                                 ).await;
                             }
                             SomadClientFrame::Subscribe(req) => {
+                                if matches!(req.target, SomadSubscriptionTarget::Catalog { .. })
+                                    && (!negotiated_caps.contains(&Capability::FederatedCatalog)
+                                        || !negotiated_caps.contains(&Capability::PolicyEpochFence))
+                                {
+                                    let _ = write_async_frame(
+                                        &mut stream,
+                                        &SomadServerFrame::Error(ErrorFrame::request(
+                                            req.id,
+                                            ErrorCode::UnsupportedCapability,
+                                            "catalog subscription requires federated_catalog and policy_epoch_fence",
+                                            false,
+                                        )),
+                                        MAX_FRAME_BYTES,
+                                    )
+                                    .await;
+                                    continue;
+                                }
                                 let sub_id = SubscriptionId(next_sub_id);
                                 next_sub_id += 1;
                                 let target = req.target.clone();
@@ -825,6 +847,49 @@ impl SomadNode {
                                 }
                             }
                             SomadClientFrame::Request(env) => {
+                                let cap_err = match &env.body {
+                                    SomadRequest::CreateInvite { .. }
+                                    | SomadRequest::RevokeInvite { .. }
+                                    | SomadRequest::AcceptInvite { .. }
+                                    | SomadRequest::GetInviteReceipt { .. }
+                                        if !negotiated_caps
+                                            .contains(&Capability::InviteOnboarding) =>
+                                    {
+                                        Some("invite onboarding capability not negotiated")
+                                    }
+                                    SomadRequest::GetCatalog { .. }
+                                    | SomadRequest::ResolveCatalogEntry { .. }
+                                        if !negotiated_caps
+                                            .contains(&Capability::FederatedCatalog)
+                                            || !negotiated_caps
+                                                .contains(&Capability::PolicyEpochFence) =>
+                                    {
+                                        Some("federated_catalog and policy_epoch_fence required")
+                                    }
+                                    SomadRequest::ListVaults { .. }
+                                        if !negotiated_caps
+                                            .contains(&Capability::VaultOwnershipQuery)
+                                            || !negotiated_caps
+                                                .contains(&Capability::PolicyEpochFence) =>
+                                    {
+                                        Some("vault_ownership_query and policy_epoch_fence required")
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(msg) = cap_err {
+                                    let _ = write_async_frame(
+                                        &mut stream,
+                                        &SomadServerFrame::Error(ErrorFrame::request(
+                                            env.id,
+                                            ErrorCode::UnsupportedCapability,
+                                            msg,
+                                            false,
+                                        )),
+                                        MAX_FRAME_BYTES,
+                                    )
+                                    .await;
+                                    continue;
+                                }
                                 match self.handle_request(&ctx, env.id, env.body).await {
                                     Ok((resp, delta_frames)) => {
                                         let _ = write_async_frame(
@@ -1053,8 +1118,9 @@ impl SomadNode {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn handle_subscribe<S: AsyncWrite + Unpin>(
-        &self,
+        self: &Arc<Self>,
         stream: &mut S,
         ctx: &ConnectionContext,
         subscription_id: SubscriptionId,
@@ -1108,17 +1174,69 @@ impl SomadNode {
                 Ok(prev)
             }
             ServerResumePlan::SnapshotAt { snapshot_at, .. } => {
-                let mut snapshot = store
-                    .build_snapshot(
-                        &req.target,
-                        hosts,
-                        bots,
-                        ctx.principal_uuid,
-                        include_peer_tainted,
-                    )
-                    .map_err(|code| ErrorFrame::request(req.id, code, "snapshot failed", false))?;
+                let mut snapshot = if let SomadSubscriptionTarget::Catalog {
+                    profile_id,
+                    workspaces_by_host,
+                } = &req.target
+                {
+                    let pid = *profile_id;
+                    let wbh = workspaces_by_host.clone();
+                    drop(store);
+                    let (resp, _) = self
+                        .handle_request(
+                            ctx,
+                            req.id,
+                            SomadRequest::GetCatalog {
+                                profile_id: pid,
+                                workspaces_by_host: wbh,
+                                include_offline: true,
+                            },
+                        )
+                        .await?;
+                    match resp {
+                        SomadResponse::Catalog {
+                            catalog_revision,
+                            hosts,
+                            workspaces,
+                            spaces,
+                            squads,
+                            bots,
+                            vaults,
+                            ..
+                        } => SomadSnapshot::Catalog {
+                            catalog_revision,
+                            hosts,
+                            workspaces,
+                            spaces,
+                            squads,
+                            bots,
+                            vaults,
+                        },
+                        _ => {
+                            return Err(ErrorFrame::request(
+                                req.id,
+                                ErrorCode::Internal,
+                                "unexpected catalog snapshot response",
+                                false,
+                            ));
+                        }
+                    }
+                } else {
+                    store
+                        .build_snapshot(
+                            &req.target,
+                            hosts,
+                            bots,
+                            ctx.principal_uuid,
+                            include_peer_tainted,
+                        )
+                        .map_err(|code| {
+                            ErrorFrame::request(req.id, code, "snapshot failed", false)
+                        })?
+                };
                 match &mut snapshot {
                     SomadSnapshot::Workspace { projects, .. } => {
+                        let store = self.store.read().await;
                         projects.retain(|p| {
                             policy.can_view_project(
                                 p.workspace_id,
@@ -1132,6 +1250,7 @@ impl SomadNode {
                         }
                     }
                     SomadSnapshot::Project { project, .. } => {
+                        let store = self.store.read().await;
                         *project = Self::decorate_project_for_caller(
                             &policy, ctx, &actor, &store, project,
                         );
@@ -2637,6 +2756,14 @@ impl SomadNode {
                         .bump()
                         .map_err(|_e| map_err(ErrorCode::Internal, "bump epoch failed"))?
                 };
+                {
+                    let live_cfg = self.live_config.read().await.clone();
+                    if let Ok(recompiled) =
+                        CompiledPolicy::compile(&live_cfg, self.owner.as_ref(), new_gen)
+                    {
+                        *self.policy.write().await = Arc::new(recompiled);
+                    }
+                }
                 let _ = self
                     .engram
                     .invalidate_policy_generation(HostId::from_uuid(policy.host_id), new_gen)
@@ -2692,103 +2819,132 @@ impl SomadNode {
                         .unwrap_or("peer");
                     let peer_daemon_name = DaemonName::parse(daemon_name_str)
                         .map_err(|_| map_err(ErrorCode::Malformed, "invalid daemon_name"))?;
-                    // Check local invite store first (supports same-host / in-process test verification).
-                    let local_rec = {
-                        let invites = self.invites.lock().await;
-                        invites.get(invite_id).cloned()
+                    // Hold invite store lock across check + commit so concurrent redemptions
+                    // with distinct CommandIds have strictly one winner.
+                    let commit_outcome = {
+                        let mut invites = self.invites.lock().await;
+                        if let Some(rec) = invites.get(invite_id).cloned() {
+                            // Step 1: check dedup receipt before expiry.
+                            if let Some(receipt) = invites
+                                .get_receipt(HostId::from_uuid(policy.host_id), command_id)
+                                .cloned()
+                            {
+                                let (status, current_grant_revision, current_authorized_grants) =
+                                    if rec.revoked {
+                                        (
+                                            synapse::somad::InviteEnrollmentStatus::Revoked,
+                                            receipt.receipt_grant_revision,
+                                            Vec::new(),
+                                        )
+                                    } else {
+                                        (
+                                            synapse::somad::InviteEnrollmentStatus::Active,
+                                            receipt.receipt_grant_revision.max(2),
+                                            vec![rec.preapproved_grants.clone()],
+                                        )
+                                    };
+                                drop(invites);
+                                return Ok((
+                                    SomadResponse::InviteAccepted {
+                                        peer_host_id: HostId::from_uuid(host_id),
+                                        peer_daemon_name,
+                                        enrollment_id: receipt.enrollment_id,
+                                        receipt_status:
+                                            synapse::somad::InviteReceiptStatus::Committed,
+                                        receipt_grant_revision: receipt.receipt_grant_revision,
+                                        committed_at: receipt.committed_at,
+                                        current_grant_revision,
+                                        current_policy_generation: policy.policy_generation,
+                                        status,
+                                        current_authorized_grants,
+                                        default_space_hint: rec.default_space_hint,
+                                    },
+                                    Vec::new(),
+                                ));
+                            }
+                            // Step 2: first-use validation under the same lock.
+                            if rec.revoked || rec.consumed {
+                                return Err(map_err(
+                                    ErrorCode::Forbidden,
+                                    "invite already consumed or revoked",
+                                ));
+                            }
+                            if let Some(exp) = &rec.expires_at
+                                && crate::fs_util::format_unix_secs(crate::fs_util::now_unix_secs())
+                                    >= *exp
+                            {
+                                return Err(map_err(ErrorCode::ApprovalExpired, "invite expired"));
+                            }
+                            if !crate::fs_util::constant_time_eq(
+                                rec.secret_sha256.as_bytes(),
+                                secret_sha.as_bytes(),
+                            ) {
+                                return Err(map_err(
+                                    ErrorCode::InvalidPairingCode,
+                                    "invalid invite secret",
+                                ));
+                            }
+                            let enrollment_id = Uuid::now_v7();
+                            let committed_at =
+                                crate::fs_util::format_unix_secs(crate::fs_util::now_unix_secs());
+                            let dedup_id = crate::invites::InviteStore::dedup_id(
+                                HostId::from_uuid(policy.host_id),
+                                command_id,
+                            );
+                            let receipt = crate::invites::InviteReceiptRecord {
+                                dedup_id,
+                                invite_id,
+                                sender_host_id: HostId::from_uuid(policy.host_id),
+                                sender_ed25519_pubkey_sha256: self.signing_key.pubkey_sha256_hex(),
+                                enrollment_id,
+                                receipt_grant_revision: 2,
+                                committed_at: committed_at.clone(),
+                                request_digest_sha256: crate::fs_util::sha256_hex(
+                                    format!("{invite_id}:{host_id}").as_bytes(),
+                                ),
+                            };
+                            match invites.commit_redemption(invite_id, receipt) {
+                                Ok(()) => Some((enrollment_id, committed_at, rec)),
+                                Err(
+                                    crate::invites::CommitRedemptionError::AlreadyConsumedOrRevoked,
+                                ) => {
+                                    return Err(map_err(
+                                        ErrorCode::Forbidden,
+                                        "invite already consumed or revoked",
+                                    ));
+                                }
+                                Err(crate::invites::CommitRedemptionError::DuplicateCommandId) => {
+                                    return Err(map_err(
+                                        ErrorCode::CommandIdTaken,
+                                        "command_id already committed",
+                                    ));
+                                }
+                                Err(_) => {
+                                    return Err(map_err(
+                                        ErrorCode::Internal,
+                                        "commit invite failed",
+                                    ));
+                                }
+                            }
+                        } else {
+                            None
+                        }
                     };
-                    if let Some(rec) = local_rec {
-                        // Step 1: check dedup receipt before expiry.
-                        if let Some(receipt) = self
-                            .invites
-                            .lock()
-                            .await
-                            .get_receipt(HostId::from_uuid(policy.host_id), command_id)
-                            .cloned()
-                        {
-                            let live = self.peers.get_by_enrollment(receipt.enrollment_id).await;
-                            let (status, current_grant_revision, current_authorized_grants) =
-                                match live {
-                                    Some(p) => (
-                                        synapse::somad::InviteEnrollmentStatus::Active,
-                                        p.grant_revision.max(2),
-                                        vec![rec.preapproved_grants.clone()],
-                                    ),
-                                    None => (
-                                        synapse::somad::InviteEnrollmentStatus::Revoked,
-                                        receipt.receipt_grant_revision,
-                                        Vec::new(),
-                                    ),
-                                };
-                            return Ok((
-                                SomadResponse::InviteAccepted {
-                                    peer_host_id: HostId::from_uuid(host_id),
-                                    peer_daemon_name,
-                                    enrollment_id: receipt.enrollment_id,
-                                    receipt_status: synapse::somad::InviteReceiptStatus::Committed,
-                                    receipt_grant_revision: receipt.receipt_grant_revision,
-                                    committed_at: receipt.committed_at,
-                                    current_grant_revision,
-                                    current_policy_generation: policy.policy_generation,
-                                    status,
-                                    current_authorized_grants,
-                                    default_space_hint: rec.default_space_hint,
-                                },
-                                Vec::new(),
-                            ));
-                        }
-                        // Step 2: first-use validation.
-                        if rec.revoked || rec.consumed {
-                            return Err(map_err(
-                                ErrorCode::Forbidden,
-                                "invite already consumed or revoked",
-                            ));
-                        }
-                        if let Some(exp) = &rec.expires_at
-                            && crate::fs_util::format_unix_secs(crate::fs_util::now_unix_secs())
-                                >= *exp
-                        {
-                            return Err(map_err(ErrorCode::ApprovalExpired, "invite expired"));
-                        }
-                        if !crate::fs_util::constant_time_eq(
-                            rec.secret_sha256.as_bytes(),
-                            secret_sha.as_bytes(),
-                        ) {
-                            return Err(map_err(
-                                ErrorCode::InvalidPairingCode,
-                                "invalid invite secret",
-                            ));
-                        }
-                        let enrollment_id = Uuid::now_v7();
-                        let committed_at =
-                            crate::fs_util::format_unix_secs(crate::fs_util::now_unix_secs());
-                        let dedup_id = crate::invites::InviteStore::dedup_id(
-                            HostId::from_uuid(policy.host_id),
-                            command_id,
-                        );
-                        let receipt = crate::invites::InviteReceiptRecord {
-                            dedup_id,
-                            invite_id,
-                            sender_host_id: HostId::from_uuid(policy.host_id),
-                            sender_ed25519_pubkey_sha256: self.signing_key.pubkey_sha256_hex(),
-                            enrollment_id,
-                            receipt_grant_revision: 2,
-                            committed_at: committed_at.clone(),
-                            request_digest_sha256: crate::fs_util::sha256_hex(
-                                format!("{invite_id}:{host_id}").as_bytes(),
-                            ),
-                        };
-                        self.invites
-                            .lock()
-                            .await
-                            .commit_redemption(invite_id, receipt)
-                            .map_err(|_e| map_err(ErrorCode::Internal, "commit invite failed"))?;
+                    if let Some((enrollment_id, committed_at, rec)) = commit_outcome {
                         let new_gen = {
                             let mut epoch = self.epoch_store.lock().await;
                             epoch
                                 .bump()
                                 .map_err(|_e| map_err(ErrorCode::Internal, "bump epoch failed"))?
                         };
+                        {
+                            let live_cfg = self.live_config.read().await.clone();
+                            if let Ok(recompiled) =
+                                CompiledPolicy::compile(&live_cfg, self.owner.as_ref(), new_gen)
+                            {
+                                *self.policy.write().await = Arc::new(recompiled);
+                            }
+                        }
                         let _ = self
                             .engram
                             .invalidate_policy_generation(
@@ -2831,21 +2987,19 @@ impl SomadNode {
                 original_command_id,
             } => {
                 let sender = target_host_id.unwrap_or_else(|| HostId::from_uuid(policy.host_id));
-                let receipt = {
+                let (receipt, rec) = {
                     let invites = self.invites.lock().await;
-                    invites.get_receipt(sender, original_command_id).cloned()
-                };
-                let Some(receipt) = receipt else {
-                    return Err(map_err(ErrorCode::NotFound, "invite receipt not found"));
-                };
-                let rec = {
-                    let invites = self.invites.lock().await;
-                    invites.get(receipt.invite_id).cloned()
+                    let Some(receipt) = invites.get_receipt(sender, original_command_id).cloned()
+                    else {
+                        return Err(map_err(ErrorCode::NotFound, "invite receipt not found"));
+                    };
+                    let rec = invites.get(receipt.invite_id).cloned();
+                    (receipt, rec)
                 };
                 let live = self.peers.get_by_enrollment(receipt.enrollment_id).await;
                 let (status, current_grant_revision, current_authorized_grants, daemon_name) =
-                    match live {
-                        Some(p) => (
+                    if let Some(p) = live {
+                        (
                             synapse::somad::InviteEnrollmentStatus::Active,
                             p.grant_revision.max(receipt.receipt_grant_revision),
                             rec.as_ref()
@@ -2853,14 +3007,25 @@ impl SomadNode {
                                 .unwrap_or_default(),
                             DaemonName::parse(&p.daemon_name)
                                 .unwrap_or_else(|_| DaemonName::parse("peer").expect("valid")),
-                        ),
-                        None => (
+                        )
+                    } else if rec.as_ref().is_some_and(|r| !r.revoked) {
+                        (
+                            synapse::somad::InviteEnrollmentStatus::Active,
+                            receipt.receipt_grant_revision,
+                            rec.as_ref()
+                                .map(|r| vec![r.preapproved_grants.clone()])
+                                .unwrap_or_default(),
+                            DaemonName::parse(&self.config.host.name)
+                                .unwrap_or_else(|_| DaemonName::parse("local").expect("valid")),
+                        )
+                    } else {
+                        (
                             synapse::somad::InviteEnrollmentStatus::Revoked,
                             receipt.receipt_grant_revision,
                             Vec::new(),
                             DaemonName::parse(&self.config.host.name)
                                 .unwrap_or_else(|_| DaemonName::parse("local").expect("valid")),
-                        ),
+                        )
                     };
                 Ok((
                     SomadResponse::InviteAccepted {
@@ -3010,7 +3175,7 @@ impl SomadNode {
                         if cbot.contact != synapse::visibility::ContactVisibility::Public {
                             continue;
                         }
-                        let tier = policy.grant_tier(&caller, slug);
+                        let tier = policy.grant_tier(&caller, slug).min(cbot.tier_ceiling);
                         let wire_tier = match tier {
                             crate::config::BotCapTier::None => continue,
                             crate::config::BotCapTier::Observe => {
@@ -3122,14 +3287,22 @@ impl SomadNode {
             } => {
                 let caller = AuthPrincipal::local_human(policy.host_id, ctx.principal_uuid);
                 let host_id = HostId::from_uuid(policy.host_id);
-                let slug = query.split('@').next().unwrap_or(&query);
+                let (slug, target_host) = match query.split_once('@') {
+                    Some((s, h)) => (s, Some(h)),
+                    None => (query.as_str(), None),
+                };
+                if let Some(h) = target_host
+                    && h != self.config.host.name
+                {
+                    return Err(map_err(ErrorCode::NotFound, "catalog entry not found"));
+                }
                 let Some(cbot) = policy.bots_by_slug.get(slug) else {
                     return Err(map_err(ErrorCode::NotFound, "catalog entry not found"));
                 };
                 if cbot.contact == synapse::visibility::ContactVisibility::Internal {
                     return Err(map_err(ErrorCode::NotFound, "catalog entry not found"));
                 }
-                let wire_tier = match policy.grant_tier(&caller, slug) {
+                let wire_tier = match policy.grant_tier(&caller, slug).min(cbot.tier_ceiling) {
                     crate::config::BotCapTier::None => {
                         return Err(map_err(ErrorCode::NotFound, "catalog entry not found"));
                     }
@@ -3258,6 +3431,16 @@ impl SomadNode {
                     ));
                 }
                 let mut store = self.store.write().await;
+                if let Some(from_id) = from_squad_id
+                    && !store.state().squads.contains_key(&from_id)
+                {
+                    return Err(map_err(ErrorCode::NotFound, "source squad not found"));
+                }
+                if let Some(to_id) = to_squad_id
+                    && !store.state().squads.contains_key(&to_id)
+                {
+                    return Err(map_err(ErrorCode::NotFound, "destination squad not found"));
+                }
                 let mut updated = Vec::new();
                 let mut removed_squad_ids = Vec::new();
                 let host_id = HostId::from_uuid(policy.host_id);

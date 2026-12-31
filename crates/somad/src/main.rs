@@ -12,7 +12,8 @@ use somad::config::{
     load_or_create_owner, validate_and_expand,
 };
 use somad::engram_bridge::{
-    ManagedEngramSupervisor, generate_managed_engram_toml_for_config, resolve_engram_bin_path,
+    ManagedEngramSupervisor, generate_managed_engram_toml_for_config_with_state_dir,
+    resolve_engram_bin_path,
 };
 use somad::fs_util::{ensure_private_dir, resolve_path, write_private_atomic};
 use somad::server::SomadNode;
@@ -202,7 +203,14 @@ async fn run(cmd: Commands) -> Result<(), Box<dyn std::error::Error + Send + Syn
                 };
                 write_private_atomic(&cfg_path, content.as_bytes())?;
             }
-            serve_from_config(&cfg_path, state_dir, tailscale, no_engram).await
+            serve_from_config(
+                &cfg_path,
+                state_dir,
+                explicit_state_dir,
+                tailscale,
+                no_engram,
+            )
+            .await
         }
         Commands::Serve {
             config,
@@ -210,12 +218,13 @@ async fn run(cmd: Commands) -> Result<(), Box<dyn std::error::Error + Send + Syn
             tailscale,
             no_engram,
         } => {
+            let explicit_state_dir = state_dir.is_some();
             let state_dir = state_dir.unwrap_or_else(default_state_dir);
             ensure_private_dir(&state_dir)?;
-            serve_from_config(&config, state_dir, tailscale, no_engram).await
+            serve_from_config(&config, state_dir, explicit_state_dir, tailscale, no_engram).await
         }
         Commands::Pair { socket, label } => {
-            let socket = socket.unwrap_or_else(|| default_runtime_dir().join("somad-admin.sock"));
+            let socket = socket.unwrap_or_else(|| default_runtime_dir().join("somad.sock"));
             request_pairing_code(&socket, label).await
         }
         Commands::Peer { action } => handle_peer_action(action).await,
@@ -225,6 +234,7 @@ async fn run(cmd: Commands) -> Result<(), Box<dyn std::error::Error + Send + Syn
 async fn serve_from_config(
     cfg_path: &Path,
     state_dir: PathBuf,
+    explicit_state_dir: bool,
     tailscale_flag: bool,
     no_engram: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -282,10 +292,12 @@ async fn serve_from_config(
             |p| resolve_path(base_dir, p),
         );
         if !engram_cfg_path.exists() {
-            let content = generate_managed_engram_toml_for_config(
+            let explicit_dir = explicit_state_dir.then_some(state_dir.as_path());
+            let content = generate_managed_engram_toml_for_config_with_state_dir(
                 &raw,
                 &node.signing_key.pubkey_sha256_hex(),
                 &engram_sock,
+                explicit_dir,
             );
             write_private_atomic(&engram_cfg_path, content.as_bytes())?;
         }

@@ -420,6 +420,52 @@ impl ConnectionInner {
         true
     }
 
+    fn merge_epoch_pair(&self, host_id: HostId, epoch_gen: u64) {
+        let mut known = self
+            .known_policy_generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = known.entry(host_id).or_insert(epoch_gen);
+        *entry = (*entry).max(epoch_gen);
+    }
+
+    fn merge_snapshot_epochs(&self, snapshot: &SomadSnapshot) {
+        if let SomadSnapshot::Catalog { hosts, .. } = snapshot {
+            for h in hosts {
+                self.merge_epoch_pair(h.host_id, h.policy_generation);
+            }
+        }
+    }
+
+    fn merge_event_epochs(&self, event: &SomadEvent) {
+        match event {
+            SomadEvent::CatalogUpdated {
+                host_id,
+                policy_generation,
+                host,
+                ..
+            } => {
+                self.merge_epoch_pair(*host_id, *policy_generation);
+                if let Some(h) = host {
+                    self.merge_epoch_pair(h.host_id, h.policy_generation);
+                }
+            }
+            SomadEvent::CatalogEntryRemoved {
+                host_id,
+                policy_generation,
+                ..
+            }
+            | SomadEvent::TeamMoved {
+                host_id,
+                policy_generation,
+                ..
+            } => {
+                self.merge_epoch_pair(*host_id, *policy_generation);
+            }
+            _ => {}
+        }
+    }
+
     fn bindings_differ(
         prev: &(ServerHello, Option<CertFingerprint>),
         new_hello: &ServerHello,
@@ -783,6 +829,7 @@ impl ConnectionInner {
         at_sequence: Option<Sequence>,
         snapshot: SomadSnapshot,
     ) {
+        self.merge_snapshot_epochs(&snapshot);
         let local_key = self
             .active_subs
             .lock()
@@ -892,6 +939,7 @@ impl ConnectionInner {
         sequence: Sequence,
         event: SomadEvent,
     ) {
+        self.merge_event_epochs(&event);
         let local_key = self
             .active_subs
             .lock()
@@ -1001,26 +1049,40 @@ impl ConnectionInner {
         reason: ResyncReason,
         high_water: Option<Sequence>,
     ) {
+        let mut resubs = Vec::new();
         if reason == ResyncReason::VisibilityRevoked {
             self.client_fence_epoch.fetch_add(1, Ordering::AcqRel);
-        }
-        let local_key = self
-            .active_subs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&sub_id)
-            .map(|a| a.local_key);
-        let mut resub = None;
-        if let Some(key) = local_key
-            && let Some(sub) = self
+            let mut saved = self
                 .saved_subs
                 .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let keys: Vec<u64> = saved.keys().copied().collect();
+            for key in keys {
+                if let Some(sub) = saved.get_mut(&key)
+                    && let Some(req) = self.start_gap_resync(key, sub)
+                {
+                    resubs.push(req);
+                }
+            }
+        } else {
+            let local_key = self
+                .active_subs
+                .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get_mut(&key)
-        {
-            resub = self.start_gap_resync(key, sub);
+                .get(&sub_id)
+                .map(|a| a.local_key);
+            if let Some(key) = local_key
+                && let Some(sub) = self
+                    .saved_subs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get_mut(&key)
+                && let Some(req) = self.start_gap_resync(key, sub)
+            {
+                resubs.push(req);
+            }
         }
-        if let Some(req) = resub {
+        for req in resubs {
             self.send_internal_frame(SomadClientFrame::Subscribe(req));
         }
         let _ = self.events_tx.send(ConnectionEvent::Resync {

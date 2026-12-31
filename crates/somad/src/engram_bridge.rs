@@ -1232,6 +1232,22 @@ pub fn generate_managed_engram_toml_for_config(
     issuer_ed25519_pubkey_sha256: &str,
     socket_path: &Path,
 ) -> String {
+    generate_managed_engram_toml_for_config_with_state_dir(
+        cfg,
+        issuer_ed25519_pubkey_sha256,
+        socket_path,
+        None,
+    )
+}
+
+/// Expands [`generate_managed_engram_toml`] with vaults derived from `SomadConfig` and
+/// optional explicit sandbox storage isolation (`state_dir`, `data_dir`, `cache_dir`).
+pub fn generate_managed_engram_toml_for_config_with_state_dir(
+    cfg: &SomadConfig,
+    issuer_ed25519_pubkey_sha256: &str,
+    socket_path: &Path,
+    explicit_state_dir: Option<&Path>,
+) -> String {
     let mut out = generate_managed_engram_toml(
         cfg.mode,
         cfg.host.id,
@@ -1239,6 +1255,17 @@ pub fn generate_managed_engram_toml_for_config(
         issuer_ed25519_pubkey_sha256,
         socket_path,
     );
+    if let Some(dir) = explicit_state_dir {
+        let eng_state = dir.join("engram");
+        let eng_cache = eng_state.join("cache");
+        let marker = format!("listen_unix = \"{}\"\n", socket_path.display());
+        let replacement = format!(
+            "state_dir = \"{state}\"\ndata_dir = \"{state}\"\ncache_dir = \"{cache}\"\n{marker}",
+            state = eng_state.display(),
+            cache = eng_cache.display(),
+        );
+        out = out.replacen(&marker, &replacement, 1);
+    }
     let resolver = VaultIdResolver::new(cfg.host.id, cfg.engram.vault_ids.clone(), None);
     let mut emitted_ids = BTreeSet::new();
 
