@@ -1137,7 +1137,16 @@ impl SomadNode {
         let min_retained = store.retained_events().front().map(|e| e.sequence);
 
         let is_visible = Self::is_target_authorized(&policy, ctx, &actor, &store, &req.target);
-        let plan = evaluate_server_resume(req.after, min_retained, hw, is_visible);
+        let plan = if matches!(req.target, SomadSubscriptionTarget::Catalog { .. }) && is_visible {
+            // Always send a fresh pre-filtered Catalog snapshot on resume so filtered
+            // moves or visibility changes are never silently skipped.
+            ServerResumePlan::SnapshotAt {
+                snapshot_at: hw,
+                reason: ResyncReason::Behind,
+            }
+        } else {
+            evaluate_server_resume(req.after, min_retained, hw, is_visible)
+        };
         match plan {
             ServerResumePlan::NotFound => Err(ErrorFrame::request(
                 req.id,
@@ -2750,6 +2759,7 @@ impl SomadNode {
                 if !revoked {
                     return Err(map_err(ErrorCode::NotFound, "invite not found"));
                 }
+                let _reload_guard = self.policy_reload_lock.lock().await;
                 let new_gen = {
                     let mut epoch = self.epoch_store.lock().await;
                     epoch
@@ -2764,10 +2774,16 @@ impl SomadNode {
                         *self.policy.write().await = Arc::new(recompiled);
                     }
                 }
-                let _ = self
+                let acked = self
                     .engram
                     .invalidate_policy_generation(HostId::from_uuid(policy.host_id), new_gen)
                     .await;
+                if !self.engram.is_disabled() && !acked {
+                    return Err(map_err(
+                        ErrorCode::EngramUnavailable,
+                        "engram failed to acknowledge policy generation bump",
+                    ));
+                }
                 let _ = self
                     .resync_tx
                     .send((invite_id, ResyncReason::VisibilityRevoked));
@@ -2945,6 +2961,7 @@ impl SomadNode {
                         }
                     };
                     if let Some((enrollment_id, committed_at, rec)) = commit_outcome {
+                        let _reload_guard = self.policy_reload_lock.lock().await;
                         let new_gen = {
                             let mut epoch = self.epoch_store.lock().await;
                             epoch
@@ -2959,13 +2976,19 @@ impl SomadNode {
                                 *self.policy.write().await = Arc::new(recompiled);
                             }
                         }
-                        let _ = self
+                        let acked = self
                             .engram
                             .invalidate_policy_generation(
                                 HostId::from_uuid(policy.host_id),
                                 new_gen,
                             )
                             .await;
+                        if !self.engram.is_disabled() && !acked {
+                            return Err(map_err(
+                                ErrorCode::EngramUnavailable,
+                                "engram failed to acknowledge policy generation bump",
+                            ));
+                        }
                         let _ = self
                             .resync_tx
                             .send((enrollment_id, ResyncReason::VisibilityRevoked));
@@ -3445,7 +3468,18 @@ impl SomadNode {
                     ));
                 }
                 let host_id = HostId::from_uuid(policy.host_id);
-                let (updated_records, removed_squad_ids, last_seq, all_squads) = {
+                let caller = AuthPrincipal::local_human(policy.host_id, ctx.principal_uuid);
+                let visible_bot_ids: BTreeSet<BotId> = policy
+                    .bots_by_slug
+                    .iter()
+                    .filter(|(slug, cbot)| {
+                        cbot.contact == synapse::visibility::ContactVisibility::Public
+                            && policy.grant_tier(&caller, slug).min(cbot.tier_ceiling)
+                                != crate::config::BotCapTier::None
+                    })
+                    .map(|(_, cbot)| BotId::from_uuid(cbot.id))
+                    .collect();
+                let (updated_records, mut removed_squad_ids, last_seq, all_squads) = {
                     let mut store = self.store.write().await;
                     let (u, r, seq) = store
                         .move_squad_member(host_id, bot_id, from_squad_id, to_squad_id)
@@ -3453,33 +3487,45 @@ impl SomadNode {
                     let all: Vec<_> = store.state().squads.values().cloned().collect();
                     (u, r, seq, all)
                 };
-                let updated_squads: Vec<synapse::somad::CatalogSquadEntry> = updated_records
-                    .into_iter()
-                    .map(|sq| {
-                        let members: Vec<synapse::somad::HostQualifiedId> = sq
-                            .member_bot_ids
-                            .iter()
-                            .map(|mid| synapse::somad::HostQualifiedId {
-                                host_id,
-                                resource_id: mid.as_uuid(),
-                            })
-                            .collect();
-                        let lead = sq.leader_bot_id.map(|lid| synapse::somad::HostQualifiedId {
+                let mut updated_squads = Vec::new();
+                for sq in updated_records {
+                    let members: Vec<synapse::somad::HostQualifiedId> = sq
+                        .member_bot_ids
+                        .iter()
+                        .filter(|mid| visible_bot_ids.contains(mid))
+                        .map(|mid| synapse::somad::HostQualifiedId {
+                            host_id,
+                            resource_id: mid.as_uuid(),
+                        })
+                        .collect();
+                    if members.is_empty() {
+                        let qid = synapse::somad::HostQualifiedId {
+                            host_id,
+                            resource_id: sq.squad_id.as_uuid(),
+                        };
+                        if !removed_squad_ids.contains(&qid) {
+                            removed_squad_ids.push(qid);
+                        }
+                        continue;
+                    }
+                    let lead = sq
+                        .leader_bot_id
+                        .filter(|lid| visible_bot_ids.contains(lid))
+                        .map(|lid| synapse::somad::HostQualifiedId {
                             host_id,
                             resource_id: lid.as_uuid(),
                         });
-                        synapse::somad::CatalogSquadEntry {
-                            host_id,
-                            squad_id: sq.squad_id,
-                            name: sq.name,
-                            mode: sq.mode,
-                            visible_lead_bot_id: lead,
-                            visible_member_bot_ids: members,
-                            space_placements: Vec::new(),
-                            policy_generation: policy.policy_generation,
-                        }
-                    })
-                    .collect();
+                    updated_squads.push(synapse::somad::CatalogSquadEntry {
+                        host_id,
+                        squad_id: sq.squad_id,
+                        name: sq.name,
+                        mode: sq.mode,
+                        visible_lead_bot_id: lead,
+                        visible_member_bot_ids: members,
+                        space_placements: Vec::new(),
+                        policy_generation: policy.policy_generation,
+                    });
+                }
                 let _ = self.events_tx.send(BroadcastEvent {
                     sequence: last_seq,
                     target_hint: crate::store::EventTargetHint::Catalog,

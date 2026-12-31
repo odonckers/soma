@@ -52,6 +52,9 @@ pub enum StoredEvent {
     ProjectUpserted(ProjectRecord),
     WorkflowUpserted(WorkflowDefinition),
     SquadUpserted(SquadRecord),
+    SquadMoved {
+        squads: Vec<SquadRecord>,
+    },
     AutopilotUpserted(AutopilotRecord),
     SessionCreated(SessionRecord),
     ProjectChatSessionCreated {
@@ -262,6 +265,11 @@ impl StoreState {
             }
             StoredEvent::SquadUpserted(squad) => {
                 self.squads.insert(squad.squad_id, squad);
+            }
+            StoredEvent::SquadMoved { squads } => {
+                for squad in squads {
+                    self.squads.insert(squad.squad_id, squad);
+                }
             }
             StoredEvent::AutopilotUpserted(auto) => {
                 self.autopilots.insert(auto.autopilot_id, auto);
@@ -493,8 +501,8 @@ impl EventStore {
             return Err(ErrorCode::NotFound);
         }
         let mut updated_records = Vec::new();
+        let mut wal_records = Vec::new();
         let mut removed_squad_ids = Vec::new();
-        let mut last_seq = Sequence(self.state.high_water);
         if let Some(from_id) = from_squad_id
             && let Some(mut sq) = self.state.squads.get(&from_id).cloned()
         {
@@ -510,9 +518,7 @@ impl EventStore {
             } else {
                 updated_records.push(sq.clone());
             }
-            last_seq = self
-                .append(StoredEvent::SquadUpserted(sq))
-                .map_err(|_| ErrorCode::Internal)?;
+            wal_records.push(sq);
         }
         if let Some(to_id) = to_squad_id
             && let Some(mut sq) = self.state.squads.get(&to_id).cloned()
@@ -521,10 +527,16 @@ impl EventStore {
                 sq.member_bot_ids.push(bot_id);
             }
             updated_records.push(sq.clone());
-            last_seq = self
-                .append(StoredEvent::SquadUpserted(sq))
-                .map_err(|_| ErrorCode::Internal)?;
+            wal_records.push(sq);
         }
+        let last_seq = if wal_records.is_empty() {
+            Sequence(self.state.high_water)
+        } else {
+            self.append(StoredEvent::SquadMoved {
+                squads: wal_records,
+            })
+            .map_err(|_| ErrorCode::Internal)?
+        };
         Ok((updated_records, removed_squad_ids, last_seq))
     }
     /// Opens or initializes `<state_dir>/snapshot.json` and `<state_dir>/events.wal.jsonl`,

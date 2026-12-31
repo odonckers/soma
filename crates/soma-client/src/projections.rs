@@ -815,4 +815,11 @@ impl SubscriptionProjection {
     pub fn on_turn_delta(&mut self, delta: &TurnDeltaFrame) {
         self.state.apply_turn_delta(delta);
     }
+
+    /// Quarantines cached `Catalog` entries on disconnect or `VisibilityRevoked`.
+    pub fn quarantine_catalog(&mut self) {
+        if let ProjectionState::Catalog(proj) = &mut self.state {
+            proj.quarantine();
+        }
+    }
 }

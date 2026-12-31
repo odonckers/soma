@@ -358,6 +358,10 @@ impl ConnectionInner {
                 *sub.current_sub_id
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                sub.projection
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .quarantine_catalog();
             }
         }
     }
