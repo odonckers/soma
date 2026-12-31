@@ -1040,3 +1040,94 @@ async fn concurrent_revoke_and_move_share_command_id_single_winner() {
     }
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn create_issue_cannot_steal_invite_command_id() {
+    let tmp = std::env::temp_dir().join(format!("soma-issue-cmd-conflict-{}", Uuid::now_v7()));
+    fs::create_dir_all(&tmp).unwrap();
+    let node = test_node(&tmp);
+    let ctx = owner_ctx(&node);
+    let project_id = *node
+        .store
+        .read()
+        .await
+        .state()
+        .projects
+        .keys()
+        .next()
+        .expect("default project");
+    let shared_cmd = CommandId::new_v4();
+    let grants = AuthorizedGrantSummary {
+        target_bots: vec!["hearth".to_owned()],
+        allowed_actions: ["message"].into_iter().map(str::to_owned).collect(),
+        max_tier: EffectiveBotTierWire::Chat,
+        max_hops: 1,
+        vault_ceiling: BTreeMap::new(),
+        expires_at: None,
+    };
+    let (r1, _) = node
+        .handle_request(
+            &ctx,
+            RequestId(2),
+            SomadRequest::CreateInvite {
+                command_id: shared_cmd,
+                alias_hint: None,
+                endpoint: "100.64.0.40:7444".to_owned(),
+                preapproved_circles: vec![],
+                preapproved_grants: grants.clone(),
+                default_space_hint: None,
+                expires_at: None,
+                bound_invitee: None,
+            },
+        )
+        .await
+        .expect("CreateInvite");
+    let invite_id = match r1 {
+        SomadResponse::InviteCreated { invite_id, .. } => invite_id,
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    let err = node
+        .handle_request(
+            &ctx,
+            RequestId(3),
+            SomadRequest::CreateIssue {
+                command_id: shared_cmd,
+                project_id,
+                title: "should fail".to_owned(),
+                description: String::new(),
+                priority: synapse::somad::IssuePriority::Medium,
+                parent_id: None,
+                stage: None,
+            },
+        )
+        .await
+        .expect_err("CreateIssue must not steal invite command_id");
+    assert_eq!(err.code, ErrorCode::CommandIdTaken);
+
+    let (retry, _) = node
+        .handle_request(
+            &ctx,
+            RequestId(4),
+            SomadRequest::CreateInvite {
+                command_id: shared_cmd,
+                alias_hint: None,
+                endpoint: "100.64.0.40:7444".to_owned(),
+                preapproved_circles: vec![],
+                preapproved_grants: grants,
+                default_space_hint: None,
+                expires_at: None,
+                bound_invitee: None,
+            },
+        )
+        .await
+        .expect("CreateInvite retry must still succeed");
+    match retry {
+        SomadResponse::InviteCreated {
+            invite_id: retry_id,
+            ..
+        } => assert_eq!(retry_id, invite_id),
+        other => panic!("unexpected: {other:?}"),
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}

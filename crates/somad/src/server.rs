@@ -1359,6 +1359,34 @@ impl SomadNode {
             .map(|(resp, _)| resp)
     }
 
+    async fn lock_store_for_command(
+        &self,
+        id: RequestId,
+        ctx: &ConnectionContext,
+        host_id: Uuid,
+        command_id: synapse::ids::CommandId,
+    ) -> Result<
+        (
+            tokio::sync::MutexGuard<'_, crate::invites::InviteStore>,
+            tokio::sync::RwLockWriteGuard<'_, EventStore>,
+        ),
+        ErrorFrame,
+    > {
+        let invites = self.invites.lock().await;
+        if invites.has_command_key(ctx.principal_uuid, command_id)
+            || invites.has_command_key(host_id, command_id)
+        {
+            return Err(ErrorFrame::request(
+                id,
+                ErrorCode::CommandIdTaken,
+                "command_id already used by an invite command",
+                false,
+            ));
+        }
+        let store = self.store.write().await;
+        Ok((invites, store))
+    }
+
     #[allow(clippy::too_many_lines, clippy::missing_panics_doc)]
     pub async fn handle_request(
         self: &Arc<Self>,
@@ -1536,7 +1564,9 @@ impl SomadNode {
                 parent_id,
                 stage,
             } => {
-                let mut store = self.store.write().await;
+                let (_inv, mut store) = self
+                    .lock_store_for_command(id, ctx, policy.host_id, command_id)
+                    .await?;
                 if let Some(cached) = store
                     .check_command(ctx.principal_uuid, command_id, &full_digest)
                     .map_err(|c| map_err(c, "command id check failed"))?
@@ -1568,7 +1598,9 @@ impl SomadNode {
                 base_revision,
                 to_status,
             } => {
-                let mut store = self.store.write().await;
+                let (_inv, mut store) = self
+                    .lock_store_for_command(id, ctx, policy.host_id, command_id)
+                    .await?;
                 if let Some(cached) = store
                     .check_command(ctx.principal_uuid, command_id, &full_digest)
                     .map_err(|c| map_err(c, "command id check failed"))?
@@ -1621,7 +1653,9 @@ impl SomadNode {
                 body,
                 actions,
             } => {
-                let mut store = self.store.write().await;
+                let (_inv, mut store) = self
+                    .lock_store_for_command(id, ctx, policy.host_id, command_id)
+                    .await?;
                 if let Some(cached) = store
                     .check_command(ctx.principal_uuid, command_id, &full_digest)
                     .map_err(|c| map_err(c, "command id check failed"))?
@@ -1705,7 +1739,9 @@ impl SomadNode {
                     ));
                 }
                 // Check command idempotency and existing approval holds BEFORE creating a new hold.
-                let mut store = self.store.write().await;
+                let (_inv, mut store) = self
+                    .lock_store_for_command(id, ctx, policy.host_id, command_id)
+                    .await?;
                 if let Some(cached) = store
                     .check_command(ctx.principal_uuid, command_id, &full_digest)
                     .map_err(|c| map_err(c, "command id check failed"))?
@@ -1826,7 +1862,9 @@ impl SomadNode {
                 Ok((resp, Vec::new()))
             }
             SomadRequest::CancelRun { command_id, run_id } => {
-                let mut store = self.store.write().await;
+                let (_inv, mut store) = self
+                    .lock_store_for_command(id, ctx, policy.host_id, command_id)
+                    .await?;
                 if let Some(cached) = store
                     .check_command(ctx.principal_uuid, command_id, &full_digest)
                     .map_err(|c| map_err(c, "command id check failed"))?
@@ -1858,6 +1896,15 @@ impl SomadNode {
             } => {
                 // Check command idempotency FIRST so identical retries never fail cycle checks.
                 let (persisted_hops, mut persisted_ancestors) = {
+                    let invites = self.invites.lock().await;
+                    if invites.has_command_key(ctx.principal_uuid, command_id)
+                        || invites.has_command_key(policy.host_id, command_id)
+                    {
+                        return Err(map_err(
+                            ErrorCode::CommandIdTaken,
+                            "command_id already used by an invite command",
+                        ));
+                    }
                     let store = self.store.read().await;
                     if let Some(cached) = store
                         .check_command(ctx.principal_uuid, command_id, &full_digest)
@@ -1972,7 +2019,9 @@ impl SomadNode {
                     }
                 }
 
-                let mut store = self.store.write().await;
+                let (_inv, mut store) = self
+                    .lock_store_for_command(id, ctx, policy.host_id, command_id)
+                    .await?;
                 if let Some(cached) = store
                     .check_command(ctx.principal_uuid, command_id, &full_digest)
                     .map_err(|c| map_err(c, "command id check failed"))?
@@ -2038,7 +2087,9 @@ impl SomadNode {
                     ),
                 }
                 let prep = {
-                    let mut store = self.store.write().await;
+                    let (_inv, mut store) = self
+                        .lock_store_for_command(id, ctx, policy.host_id, command_id)
+                        .await?;
                     if let Some(cached) = store
                         .check_command(ctx.principal_uuid, command_id, &full_digest)
                         .map_err(|c| map_err(c, "command id check failed"))?
@@ -2086,7 +2137,9 @@ impl SomadNode {
                 match prep {
                     ReviewPrep::Cached(cached) => Ok((*cached, Vec::new())),
                     ReviewPrep::CommitLocal => {
-                        let mut store = self.store.write().await;
+                        let (_inv, mut store) = self
+                            .lock_store_for_command(id, ctx, policy.host_id, command_id)
+                            .await?;
                         if let Some(cached) = store
                             .check_command(ctx.principal_uuid, command_id, &full_digest)
                             .map_err(|c| map_err(c, "command id check failed"))?
@@ -2146,7 +2199,9 @@ impl SomadNode {
                                 "remote peer rejected cross-server handoff",
                             ));
                         }
-                        let mut store = self.store.write().await;
+                        let (_inv, mut store) = self
+                            .lock_store_for_command(id, ctx, policy.host_id, command_id)
+                            .await?;
                         if let Some(cached) = store
                             .check_command(ctx.principal_uuid, command_id, &full_digest)
                             .map_err(|c| map_err(c, "command id check failed"))?
@@ -2173,7 +2228,9 @@ impl SomadNode {
                 command_id,
                 mutation,
             } => {
-                let mut store = self.store.write().await;
+                let (_inv, mut store) = self
+                    .lock_store_for_command(id, ctx, policy.host_id, command_id)
+                    .await?;
                 if let Some(cached) = store
                     .check_command(ctx.principal_uuid, command_id, &full_digest)
                     .map_err(|c| map_err(c, "command id check failed"))?
@@ -2208,7 +2265,9 @@ impl SomadNode {
                 base_revision,
                 decision,
             } => {
-                let mut store = self.store.write().await;
+                let (_inv, mut store) = self
+                    .lock_store_for_command(id, ctx, policy.host_id, command_id)
+                    .await?;
                 if let Some(cached) = store
                     .check_command(ctx.principal_uuid, command_id, &full_digest)
                     .map_err(|c| map_err(c, "command id check failed"))?
@@ -2282,7 +2341,9 @@ impl SomadNode {
                 text,
             } => {
                 let actor = Self::caller_auth_principal(&policy, ctx);
-                let mut store = self.store.write().await;
+                let (_inv, mut store) = self
+                    .lock_store_for_command(id, ctx, policy.host_id, command_id)
+                    .await?;
                 if let Some(cached) = store
                     .check_command(ctx.principal_uuid, command_id, &full_digest)
                     .map_err(|c| map_err(c, "command id check failed"))?
@@ -2574,14 +2635,25 @@ impl SomadNode {
                     ));
                 }
 
-                if let Some(cached) = self
-                    .store
-                    .read()
-                    .await
-                    .check_command(ctx.principal_uuid, command_id, &full_digest)
-                    .map_err(|c| map_err(c, "command id check failed"))?
                 {
-                    return Ok((cached, Vec::new()));
+                    let invites = self.invites.lock().await;
+                    if invites.has_command_key(ctx.principal_uuid, command_id)
+                        || invites.has_command_key(policy_snapshot.host_id, command_id)
+                    {
+                        return Err(map_err(
+                            ErrorCode::CommandIdTaken,
+                            "command_id already used by an invite command",
+                        ));
+                    }
+                    if let Some(cached) = self
+                        .store
+                        .read()
+                        .await
+                        .check_command(ctx.principal_uuid, command_id, &full_digest)
+                        .map_err(|c| map_err(c, "command id check failed"))?
+                    {
+                        return Ok((cached, Vec::new()));
+                    }
                 }
 
                 let current_gen = policy_snapshot.policy_generation;
@@ -2662,7 +2734,9 @@ impl SomadNode {
                 let resp = SomadResponse::BotHarnessConfig {
                     config: view.clone(),
                 };
-                let mut store = self.store.write().await;
+                let (_inv, mut store) = self
+                    .lock_store_for_command(id, ctx, new_policy.host_id, command_id)
+                    .await?;
                 let origin = EventStore::local_human_origin(
                     &new_policy.daemon_name,
                     &ctx.principal_id,
