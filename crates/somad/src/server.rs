@@ -2768,19 +2768,33 @@ impl SomadNode {
                     )
                     .as_bytes(),
                 );
-                if let Some(cached) = self
-                    .store
-                    .read()
-                    .await
-                    .check_command(ctx.principal_uuid, command_id, &digest)
-                    .map_err(|c| map_err(c, "command_id conflict on CreateInvite"))?
-                {
-                    return Ok((cached, Vec::new()));
+                if let Some(existing) = {
+                    let invites = self.invites.lock().await;
+                    match invites.check_create_command(ctx.principal_uuid, command_id, &digest) {
+                        Ok(opt) => opt,
+                        Err(code) => {
+                            return Err(map_err(code, "command_id conflict on CreateInvite"));
+                        }
+                    }
+                } {
+                    return Ok((
+                        SomadResponse::InviteCreated {
+                            invite_id: existing.invite_id,
+                            invite_token: String::new(),
+                            expires_at: existing.expires_at,
+                            policy_generation: existing.policy_generation,
+                        },
+                        Vec::new(),
+                    ));
                 }
                 let (rec, spt_secret) = {
                     let mut invites = self.invites.lock().await;
                     invites
-                        .create(
+                        .create_with_command(
+                            ctx.principal_uuid,
+                            command_id,
+                            digest,
+                            policy.policy_generation,
                             alias_hint,
                             endpoint,
                             preapproved_circles,
@@ -2804,27 +2818,14 @@ impl SomadNode {
                 let resp = SomadResponse::InviteCreated {
                     invite_id: rec.invite_id,
                     invite_token,
-                    expires_at: expires_at.clone(),
-                    policy_generation: policy.policy_generation,
-                };
-                // Redact plaintext spt_ secret before recording in WAL command ledger.
-                let redacted = SomadResponse::InviteCreated {
-                    invite_id: rec.invite_id,
-                    invite_token: String::new(),
                     expires_at,
                     policy_generation: policy.policy_generation,
                 };
-                let _ = self.store.write().await.record_command(
-                    ctx.principal_uuid,
-                    command_id,
-                    digest,
-                    redacted,
-                );
                 Ok((resp, Vec::new()))
             }
 
             SomadRequest::RevokeInvite {
-                command_id: _,
+                command_id,
                 invite_id,
             } => {
                 if !synapse::visibility::can_perform_operator_action(
@@ -2836,6 +2837,17 @@ impl SomadNode {
                         ErrorCode::Forbidden,
                         "invite revocation requires local unix owner operator",
                     ));
+                }
+                let digest =
+                    crate::fs_util::sha256_hex(format!("revoke_invite:{invite_id}").as_bytes());
+                if let Some(cached) = self
+                    .store
+                    .read()
+                    .await
+                    .check_command(ctx.principal_uuid, command_id, &digest)
+                    .map_err(|c| map_err(c, "command_id conflict on RevokeInvite"))?
+                {
+                    return Ok((cached, Vec::new()));
                 }
                 let revoked = {
                     let mut invites = self.invites.lock().await;
@@ -2874,13 +2886,16 @@ impl SomadNode {
                 let _ = self
                     .resync_tx
                     .send((invite_id, ResyncReason::VisibilityRevoked));
-                Ok((
-                    SomadResponse::InviteRevoked {
-                        invite_id,
-                        policy_generation: new_gen,
-                    },
-                    Vec::new(),
-                ))
+                let resp = SomadResponse::InviteRevoked {
+                    invite_id,
+                    policy_generation: new_gen,
+                };
+                self.store
+                    .write()
+                    .await
+                    .record_command(ctx.principal_uuid, command_id, digest, resp.clone())
+                    .map_err(|_| map_err(ErrorCode::Internal, "record revoke command failed"))?;
+                Ok((resp, Vec::new()))
             }
 
             SomadRequest::AcceptInvite {
@@ -3143,7 +3158,7 @@ impl SomadNode {
             SomadRequest::GetInviteReceipt {
                 target_host_id,
                 invite_token: _,
-                invite_id: _,
+                invite_id,
                 original_command_id,
             } => {
                 let sender = target_host_id.unwrap_or_else(|| HostId::from_uuid(policy.host_id));
@@ -3153,6 +3168,12 @@ impl SomadNode {
                     else {
                         return Err(map_err(ErrorCode::NotFound, "invite receipt not found"));
                     };
+                    if receipt.invite_id != invite_id {
+                        return Err(map_err(
+                            ErrorCode::CommandIdTaken,
+                            "invite_id does not match committed receipt",
+                        ));
+                    }
                     let rec = invites.get(receipt.invite_id).cloned();
                     (receipt, rec)
                 };
@@ -3652,11 +3673,15 @@ impl SomadNode {
                     .collect();
                 let (updated_records, mut removed_squad_ids, last_seq, all_squads) = {
                     let mut store = self.store.write().await;
-                    let (u, r, seq) = store
-                        .move_squad_member(host_id, bot_id, from_squad_id, to_squad_id)
-                        .map_err(|c| map_err(c, "squad move failed"))?;
-                    let all: Vec<_> = store.state().squads.values().cloned().collect();
-                    (u, r, seq, all)
+                    store
+                        .move_squad_member(
+                            host_id,
+                            bot_id,
+                            from_squad_id,
+                            to_squad_id,
+                            Some((ctx.principal_uuid, command_id, digest)),
+                        )
+                        .map_err(|c| map_err(c, "squad move failed"))?
                 };
                 let mut updated_squads = Vec::new();
                 for sq in updated_records {
@@ -3698,12 +3723,6 @@ impl SomadNode {
                     });
                 }
                 let resp = SomadResponse::Squads { squads: all_squads };
-                let _ = self.store.write().await.record_command(
-                    ctx.principal_uuid,
-                    command_id,
-                    digest,
-                    resp.clone(),
-                );
                 if from_squad_id != to_squad_id {
                     let _ = self.events_tx.send(BroadcastEvent {
                         sequence: last_seq,

@@ -464,6 +464,14 @@ impl EventTargetHint {
     }
 }
 
+/// Return payload from [`EventStore::move_squad_member`].
+pub type SquadMoveOutcome = (
+    Vec<SquadRecord>,
+    Vec<synapse::somad::HostQualifiedId>,
+    Sequence,
+    Vec<SquadRecord>,
+);
+
 /// Single-writer durable event store backed by `snapshot.json` + `events.wal.jsonl`.
 pub struct EventStore {
     wal_path: PathBuf,
@@ -475,21 +483,16 @@ pub struct EventStore {
 }
 
 impl EventStore {
-    /// Atomically persists a bot move between squads and returns updated records + removed IDs.
+    /// Atomically persists a bot move between squads (optionally bundled with `CommandRecorded`
+    /// in a single WAL batch line) and returns updated records, removed IDs, and sequence.
     pub fn move_squad_member(
         &mut self,
         host_id: HostId,
         bot_id: BotId,
         from_squad_id: Option<SquadId>,
         to_squad_id: Option<SquadId>,
-    ) -> Result<
-        (
-            Vec<SquadRecord>,
-            Vec<synapse::somad::HostQualifiedId>,
-            Sequence,
-        ),
-        ErrorCode,
-    > {
+        command: Option<(Uuid, CommandId, String)>,
+    ) -> Result<SquadMoveOutcome, ErrorCode> {
         if let Some(from_id) = from_squad_id
             && !self.state.squads.contains_key(&from_id)
         {
@@ -501,7 +504,8 @@ impl EventStore {
             return Err(ErrorCode::NotFound);
         }
         if from_squad_id == to_squad_id {
-            return Ok((Vec::new(), Vec::new(), Sequence(self.state.high_water)));
+            let all: Vec<_> = self.state.squads.values().cloned().collect();
+            return Ok((Vec::new(), Vec::new(), Sequence(self.state.high_water), all));
         }
         let mut updated_records = Vec::new();
         let mut wal_records = Vec::new();
@@ -532,15 +536,33 @@ impl EventStore {
             updated_records.push(sq.clone());
             wal_records.push(sq);
         }
+        let mut predicted: BTreeMap<SquadId, SquadRecord> = self.state.squads.clone();
+        for sq in &wal_records {
+            predicted.insert(sq.squad_id, sq.clone());
+        }
+        let all_squads: Vec<SquadRecord> = predicted.values().cloned().collect();
         let last_seq = if wal_records.is_empty() {
             Sequence(self.state.high_water)
+        } else if let Some((principal, cmd_id, digest)) = command {
+            self.append_with_command(
+                StoredEvent::SquadMoved {
+                    squads: wal_records,
+                },
+                principal,
+                cmd_id,
+                digest,
+                SomadResponse::Squads {
+                    squads: all_squads.clone(),
+                },
+            )
+            .map_err(|_| ErrorCode::Internal)?
         } else {
             self.append(StoredEvent::SquadMoved {
                 squads: wal_records,
             })
             .map_err(|_| ErrorCode::Internal)?
         };
-        Ok((updated_records, removed_squad_ids, last_seq))
+        Ok((updated_records, removed_squad_ids, last_seq, all_squads))
     }
     /// Opens or initializes `<state_dir>/snapshot.json` and `<state_dir>/events.wal.jsonl`,
     /// repairing torn final WAL tails and rejecting mid-log corruption.

@@ -55,12 +55,24 @@ pub struct InviteReceiptRecord {
     pub pending_engram_ack: bool,
 }
 
+/// Durable idempotency record for `CreateInvite` stored atomically inside `invites.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateInviteCommandRecord {
+    pub invite_id: Uuid,
+    pub request_digest_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Timestamp>,
+    pub policy_generation: u64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct InviteStoreData {
     #[serde(default)]
     invites: BTreeMap<Uuid, InviteRecord>,
     #[serde(default)]
     receipts: BTreeMap<Uuid, InviteReceiptRecord>,
+    #[serde(default)]
+    create_commands: BTreeMap<Uuid, CreateInviteCommandRecord>,
 }
 
 /// Error returned when an atomic invite redemption commit fails.
@@ -103,6 +115,77 @@ impl InviteStore {
         bytes.extend_from_slice(sender_host_id.as_uuid().as_bytes());
         bytes.extend_from_slice(command_id.as_uuid().as_bytes());
         Uuid::new_v5(&SERVER_COMMAND_NAMESPACE, &bytes)
+    }
+
+    /// Looks up a previously committed `CreateInvite` command by `(principal, command_id)`.
+    pub fn check_create_command(
+        &self,
+        principal: Uuid,
+        command_id: CommandId,
+        request_digest_sha256: &str,
+    ) -> Result<Option<CreateInviteCommandRecord>, synapse::error::ErrorCode> {
+        let key = Self::dedup_id(HostId::from_uuid(principal), command_id);
+        if let Some(existing) = self.data.create_commands.get(&key) {
+            if existing.request_digest_sha256 == request_digest_sha256 {
+                return Ok(Some(existing.clone()));
+            }
+            return Err(synapse::error::ErrorCode::CommandIdTaken);
+        }
+        Ok(None)
+    }
+
+    /// Creates a new invite AND persists its `create_commands` dedup record atomically in
+    /// `invites.json` (never persisting plaintext `spt_` secrets).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_with_command(
+        &mut self,
+        principal: Uuid,
+        command_id: CommandId,
+        request_digest_sha256: String,
+        policy_generation: u64,
+        alias_hint: Option<String>,
+        endpoint: String,
+        preapproved_circles: Vec<String>,
+        preapproved_grants: AuthorizedGrantSummary,
+        default_space_hint: Option<Uuid>,
+        expires_at: Option<Timestamp>,
+        bound_invitee: Option<Uuid>,
+    ) -> std::io::Result<(InviteRecord, String)> {
+        let mut raw = [0u8; 32];
+        OsRng.fill_bytes(&mut raw);
+        let spt_secret = format!("spt_{}", hex_encode(&raw));
+        let secret_sha256 = sha256_hex(spt_secret.as_bytes());
+        let record = InviteRecord {
+            invite_id: Uuid::now_v7(),
+            alias_hint,
+            endpoint,
+            secret_sha256,
+            preapproved_circles,
+            preapproved_grants,
+            default_space_hint,
+            expires_at: expires_at.clone(),
+            bound_invitee,
+            revoked: false,
+            consumed: false,
+            enrollment_id: None,
+        };
+        let key = Self::dedup_id(HostId::from_uuid(principal), command_id);
+        self.data.invites.insert(record.invite_id, record.clone());
+        self.data.create_commands.insert(
+            key,
+            CreateInviteCommandRecord {
+                invite_id: record.invite_id,
+                request_digest_sha256,
+                expires_at,
+                policy_generation,
+            },
+        );
+        if let Err(err) = self.persist() {
+            self.data.invites.remove(&record.invite_id);
+            self.data.create_commands.remove(&key);
+            return Err(err);
+        }
+        Ok((record, spt_secret))
     }
 
     /// Creates a new invite, persisting only `secret_sha256`, and returns `(record, spt_secret)`.

@@ -443,6 +443,7 @@ impl CatalogProjection {
                 squad_id,
                 vault_id,
             } => {
+                self.catalog_revision = self.catalog_revision.max(sequence.0);
                 if let Some(entry) = self.hosts.get_mut(host_id) {
                     entry.policy_generation = entry.policy_generation.max(*policy_generation);
                 }
@@ -455,6 +456,7 @@ impl CatalogProjection {
                 if let Some(vid) = vault_id {
                     self.vaults.remove(&(*host_id, *vid));
                 }
+                self.recompute_space_counts();
             }
             SomadEvent::TeamMoved {
                 host_id,
