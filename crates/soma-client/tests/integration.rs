@@ -175,6 +175,12 @@ impl MockState {
             stage: None,
             blocked_by: vec![],
             properties: BTreeMap::default(),
+            external_ref: None,
+            human_assignees: vec![],
+            bot_assignee: None,
+            labels: vec![],
+            sync_state: synapse::tracker::IssueSyncState::Native,
+            source_integrity: synapse::engram::authz::IntegrityTier::T1VerifiedHuman,
             revision: rev,
             updated_at: ts(),
         }
@@ -608,6 +614,8 @@ fn handle_rpc(id: RequestId, req: SomadRequest, state: &MockState) -> SomadServe
                 saved_views: vec![],
                 lead_thread_id: None,
                 private_chat: None,
+                tracker_binding: None,
+                tracker_health: None,
                 revision: 1,
             }],
         },
@@ -681,6 +689,10 @@ fn handle_rpc(id: RequestId, req: SomadRequest, state: &MockState) -> SomadServe
                 origin: test_origin(),
                 body,
                 actions,
+                external_comment_id: None,
+                visibility: synapse::tracker::CommentVisibility::Public,
+                sync_state: synapse::tracker::IssueSyncState::Native,
+                source_integrity: synapse::engram::authz::IntegrityTier::T1VerifiedHuman,
                 created_at: ts(),
             },
         },
@@ -929,7 +941,11 @@ fn handle_rpc(id: RequestId, req: SomadRequest, state: &MockState) -> SomadServe
         | SomadRequest::GetCatalog { .. }
         | SomadRequest::ResolveCatalogEntry { .. }
         | SomadRequest::ListVaults { .. }
-        | SomadRequest::MoveSquadMember { .. } => {
+        | SomadRequest::MoveSquadMember { .. }
+        | SomadRequest::UpdateIssue { .. }
+        | SomadRequest::SyncProject { .. }
+        | SomadRequest::ListCreateIntents { .. }
+        | SomadRequest::ResolveCreateIntent { .. } => {
             return SomadServerFrame::Error(ErrorFrame::request(
                 id,
                 ErrorCode::UnsupportedCapability,

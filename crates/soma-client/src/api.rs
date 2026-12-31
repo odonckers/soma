@@ -277,6 +277,9 @@ impl HostConnection {
                 priority,
                 parent_id,
                 stage,
+                labels: Vec::new(),
+                human_assignees: Vec::new(),
+                bot_assignee: None,
             })
             .await?
         {
@@ -321,11 +324,138 @@ impl HostConnection {
                 parent_comment_id,
                 body: body.into(),
                 actions,
+                visibility: synapse::tracker::CommentVisibility::Public,
             })
             .await?
         {
             SomadResponse::Comment { comment } => Ok(comment),
             other => Err(unexpected("comment", &other)),
+        }
+    }
+
+    pub async fn add_comment_with_visibility(
+        &self,
+        command_id: CommandId,
+        issue_id: IssueId,
+        parent_comment_id: Option<ItemId>,
+        body: impl Into<String>,
+        actions: Vec<ReplyAction>,
+        visibility: synapse::tracker::CommentVisibility,
+    ) -> Result<IssueComment, ClientError> {
+        match self
+            .request(SomadRequest::AddComment {
+                command_id,
+                issue_id,
+                parent_comment_id,
+                body: body.into(),
+                actions,
+                visibility,
+            })
+            .await?
+        {
+            SomadResponse::Comment { comment } => Ok(comment),
+            other => Err(unexpected("comment", &other)),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_issue(
+        &self,
+        command_id: CommandId,
+        issue_id: IssueId,
+        base_revision: u64,
+        title: Option<String>,
+        description: Option<String>,
+        priority: Option<IssuePriority>,
+        add_labels: Vec<String>,
+        remove_labels: Vec<String>,
+    ) -> Result<IssueRecord, ClientError> {
+        match self
+            .request(SomadRequest::UpdateIssue {
+                command_id,
+                issue_id,
+                base_revision,
+                title,
+                description,
+                priority,
+                add_labels,
+                remove_labels,
+                human_assignees: None,
+                bot_assignee: None,
+                clear_bot_assignee: false,
+                parent_id: None,
+                blocked_by: None,
+            })
+            .await?
+        {
+            SomadResponse::Issue { issue } => Ok(issue),
+            other => Err(unexpected("issue", &other)),
+        }
+    }
+
+    pub async fn sync_project(
+        &self,
+        command_id: CommandId,
+        project_id: ProjectId,
+    ) -> Result<(ProjectId, u64, synapse::tracker::TrackerHealth), ClientError> {
+        match self
+            .request(SomadRequest::SyncProject {
+                command_id,
+                project_id,
+            })
+            .await?
+        {
+            SomadResponse::ProjectSynced {
+                project_id,
+                applied_events,
+                tracker_health,
+            } => Ok((project_id, applied_events, tracker_health)),
+            other => Err(unexpected("project_synced", &other)),
+        }
+    }
+
+    pub async fn list_create_intents(
+        &self,
+        project_id: ProjectId,
+    ) -> Result<Vec<synapse::tracker::ExternalCreateIntentSummary>, ClientError> {
+        match self
+            .request(SomadRequest::ListCreateIntents { project_id })
+            .await?
+        {
+            SomadResponse::CreateIntents { create_intents } => Ok(create_intents),
+            other => Err(unexpected("create_intents", &other)),
+        }
+    }
+
+    pub async fn resolve_create_intent(
+        &self,
+        command_id: CommandId,
+        intent_id: uuid::Uuid,
+        resolution: synapse::tracker::CreateIntentResolution,
+    ) -> Result<
+        (
+            uuid::Uuid,
+            synapse::tracker::ExternalCreateIntentState,
+            Option<IssueId>,
+            Option<uuid::Uuid>,
+        ),
+        ClientError,
+    > {
+        match self
+            .request(SomadRequest::ResolveCreateIntent {
+                command_id,
+                intent_id,
+                resolution,
+            })
+            .await?
+        {
+            SomadResponse::CreateIntentResolved {
+                intent_id,
+                state,
+                issue_id,
+                successor_intent_id,
+            } => Ok((intent_id, state, issue_id, successor_intent_id)),
+            other => Err(unexpected("create_intent_resolved", &other)),
         }
     }
 

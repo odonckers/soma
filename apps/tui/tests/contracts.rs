@@ -105,6 +105,8 @@ fn seeded_app() -> (
         saved_views: vec![],
         lead_thread_id: None,
         private_chat: None,
+        tracker_binding: None,
+        tracker_health: None,
         revision: 1,
     };
     let workflow = WorkflowDefinition {
@@ -153,6 +155,12 @@ fn seeded_app() -> (
         stage: None,
         blocked_by: vec![],
         properties: std::collections::BTreeMap::default(),
+        external_ref: None,
+        human_assignees: vec![],
+        bot_assignee: None,
+        labels: vec![],
+        sync_state: synapse::tracker::IssueSyncState::Native,
+        source_integrity: synapse::engram::authz::IntegrityTier::T1VerifiedHuman,
         revision: 1,
         updated_at: ts("2026-12-29T20:00:00Z"),
     };
@@ -168,6 +176,12 @@ fn seeded_app() -> (
         stage: Some(1),
         blocked_by: vec![],
         properties: std::collections::BTreeMap::default(),
+        external_ref: None,
+        human_assignees: vec![],
+        bot_assignee: None,
+        labels: vec![],
+        sync_state: synapse::tracker::IssueSyncState::Native,
+        source_integrity: synapse::engram::authz::IntegrityTier::T1VerifiedHuman,
         revision: 2,
         updated_at: ts("2026-12-29T20:05:00Z"),
     };
