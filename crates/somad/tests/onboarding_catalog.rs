@@ -757,3 +757,286 @@ async fn create_invite_deduplicates_command_id_and_rejects_mismatch() {
     assert_eq!(err.code, ErrorCode::CommandIdTaken);
     let _ = fs::remove_dir_all(&tmp);
 }
+
+async fn create_invite_helper(node: &Arc<SomadNode>, ctx: &ConnectionContext, req_id: u64) -> Uuid {
+    let (r, _) = node
+        .handle_request(
+            ctx,
+            RequestId(req_id),
+            SomadRequest::CreateInvite {
+                command_id: CommandId::new_v4(),
+                alias_hint: None,
+                endpoint: "100.64.0.40:7444".to_owned(),
+                preapproved_circles: vec![],
+                preapproved_grants: AuthorizedGrantSummary {
+                    target_bots: vec!["hearth".to_owned()],
+                    allowed_actions: ["message"].into_iter().map(str::to_owned).collect(),
+                    max_tier: EffectiveBotTierWire::Chat,
+                    max_hops: 1,
+                    vault_ceiling: BTreeMap::new(),
+                    expires_at: None,
+                },
+                default_space_hint: None,
+                expires_at: None,
+                bound_invitee: None,
+            },
+        )
+        .await
+        .expect("CreateInvite");
+    match r {
+        SomadResponse::InviteCreated { invite_id, .. } => invite_id,
+        other => panic!("unexpected: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn revoke_invite_replay_never_rolls_back_policy_generation() {
+    let tmp = std::env::temp_dir().join(format!("soma-revoke-replay-{}", Uuid::now_v7()));
+    fs::create_dir_all(&tmp).unwrap();
+    let node = test_node(&tmp);
+    let ctx = owner_ctx(&node);
+    let id_a = create_invite_helper(&node, &ctx, 1).await;
+    let id_b = create_invite_helper(&node, &ctx, 2).await;
+    let cmd_a = CommandId::new_v4();
+    let cmd_b = CommandId::new_v4();
+
+    let (ra, _) = node
+        .handle_request(
+            &ctx,
+            RequestId(3),
+            SomadRequest::RevokeInvite {
+                command_id: cmd_a,
+                invite_id: id_a,
+            },
+        )
+        .await
+        .expect("revoke A");
+    let gen_a = match ra {
+        SomadResponse::InviteRevoked {
+            policy_generation, ..
+        } => policy_generation,
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    let (rb, _) = node
+        .handle_request(
+            &ctx,
+            RequestId(4),
+            SomadRequest::RevokeInvite {
+                command_id: cmd_b,
+                invite_id: id_b,
+            },
+        )
+        .await
+        .expect("revoke B");
+    let gen_b = match rb {
+        SomadResponse::InviteRevoked {
+            policy_generation, ..
+        } => policy_generation,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert!(gen_b > gen_a, "expected {gen_b} > {gen_a}");
+
+    // Replay revoke A with cmd_a: returns cached gen_a without rolling back live policy.
+    let (ra_replay, _) = node
+        .handle_request(
+            &ctx,
+            RequestId(5),
+            SomadRequest::RevokeInvite {
+                command_id: cmd_a,
+                invite_id: id_a,
+            },
+        )
+        .await
+        .expect("replay revoke A");
+    let gen_a_replay = match ra_replay {
+        SomadResponse::InviteRevoked {
+            policy_generation, ..
+        } => policy_generation,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert_eq!(gen_a_replay, gen_a);
+
+    let (cat, _) = node
+        .handle_request(
+            &ctx,
+            RequestId(6),
+            SomadRequest::GetCatalog {
+                profile_id: None,
+                workspaces_by_host: BTreeMap::new(),
+                include_offline: true,
+            },
+        )
+        .await
+        .expect("GetCatalog");
+    match cat {
+        SomadResponse::Catalog { hosts, .. } => assert_eq!(
+            hosts[0].policy_generation, gen_b,
+            "replaying completed revoke must not roll back live policy_generation"
+        ),
+        other => panic!("unexpected: {other:?}"),
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn revoke_invite_disabled_engram_emits_visibility_revoked_once() {
+    let tmp = std::env::temp_dir().join(format!("soma-revoke-resync-{}", Uuid::now_v7()));
+    fs::create_dir_all(&tmp).unwrap();
+    let node = test_node(&tmp);
+    let ctx = owner_ctx(&node);
+    let mut rx = node.resync_tx.subscribe();
+    let (r, _) = node
+        .handle_request(
+            &ctx,
+            RequestId(1),
+            SomadRequest::CreateInvite {
+                command_id: CommandId::new_v4(),
+                alias_hint: None,
+                endpoint: "100.64.0.40:7444".to_owned(),
+                preapproved_circles: vec![],
+                preapproved_grants: AuthorizedGrantSummary {
+                    target_bots: vec!["hearth".to_owned()],
+                    allowed_actions: ["message"].into_iter().map(str::to_owned).collect(),
+                    max_tier: EffectiveBotTierWire::Chat,
+                    max_hops: 1,
+                    vault_ceiling: BTreeMap::new(),
+                    expires_at: None,
+                },
+                default_space_hint: None,
+                expires_at: None,
+                bound_invitee: None,
+            },
+        )
+        .await
+        .expect("CreateInvite");
+    let invite_id = match r {
+        SomadResponse::InviteCreated { invite_id, .. } => invite_id,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let cmd = CommandId::new_v4();
+    node.handle_request(
+        &ctx,
+        RequestId(2),
+        SomadRequest::RevokeInvite {
+            command_id: cmd,
+            invite_id,
+        },
+    )
+    .await
+    .expect("RevokeInvite");
+    let (ev_id, reason) = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+        .await
+        .expect("VisibilityRevoked must be emitted when engram is disabled")
+        .expect("recv");
+    assert_eq!(ev_id, invite_id);
+    assert_eq!(reason, synapse::replay::ResyncReason::VisibilityRevoked);
+
+    // Replay must not emit a duplicate resync frame.
+    node.handle_request(
+        &ctx,
+        RequestId(3),
+        SomadRequest::RevokeInvite {
+            command_id: cmd,
+            invite_id,
+        },
+    )
+    .await
+    .expect("RevokeInvite replay");
+    assert!(
+        rx.try_recv().is_err(),
+        "replaying completed RevokeInvite must not emit a second VisibilityRevoked"
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn concurrent_revoke_and_move_share_command_id_single_winner() {
+    let tmp = std::env::temp_dir().join(format!("soma-race-cmd-{}", Uuid::now_v7()));
+    fs::create_dir_all(&tmp).unwrap();
+    let node = test_node(&tmp);
+    let ctx = owner_ctx(&node);
+    let bot_id = BotId::from_uuid(
+        node.policy
+            .read()
+            .await
+            .bots_by_slug
+            .get("hearth")
+            .expect("hearth")
+            .id,
+    );
+    for i in 0..20u64 {
+        let (r, _) = node
+            .handle_request(
+                &ctx,
+                RequestId(100 + i),
+                SomadRequest::CreateInvite {
+                    command_id: CommandId::new_v4(),
+                    alias_hint: None,
+                    endpoint: "100.64.0.40:7444".to_owned(),
+                    preapproved_circles: vec![],
+                    preapproved_grants: AuthorizedGrantSummary {
+                        target_bots: vec!["hearth".to_owned()],
+                        allowed_actions: ["message"].into_iter().map(str::to_owned).collect(),
+                        max_tier: EffectiveBotTierWire::Chat,
+                        max_hops: 1,
+                        vault_ceiling: BTreeMap::new(),
+                        expires_at: None,
+                    },
+                    default_space_hint: None,
+                    expires_at: None,
+                    bound_invitee: None,
+                },
+            )
+            .await
+            .expect("CreateInvite");
+        let invite_id = match r {
+            SomadResponse::InviteCreated { invite_id, .. } => invite_id,
+            other => panic!("unexpected: {other:?}"),
+        };
+        let shared_cmd = CommandId::new_v4();
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let n1 = Arc::clone(&node);
+        let c1 = ctx.clone();
+        let b1 = Arc::clone(&barrier);
+        let revoke_task = tokio::spawn(async move {
+            b1.wait().await;
+            n1.handle_request(
+                &c1,
+                RequestId(1000 + i),
+                SomadRequest::RevokeInvite {
+                    command_id: shared_cmd,
+                    invite_id,
+                },
+            )
+            .await
+        });
+        let n2 = Arc::clone(&node);
+        let c2 = ctx.clone();
+        let b2 = Arc::clone(&barrier);
+        let move_task = tokio::spawn(async move {
+            b2.wait().await;
+            n2.handle_request(
+                &c2,
+                RequestId(2000 + i),
+                SomadRequest::MoveSquadMember {
+                    command_id: shared_cmd,
+                    bot_id,
+                    from_squad_id: None,
+                    to_squad_id: None,
+                },
+            )
+            .await
+        });
+        let (r1, r2) = tokio::join!(revoke_task, move_task);
+        let r1 = r1.expect("revoke join");
+        let r2 = r2.expect("move join");
+        assert!(
+            r1.is_ok() ^ r2.is_ok(),
+            "iter {i}: expected strictly one winner for shared command_id, got revoke={r1:?} move={r2:?}"
+        );
+        let err = r1.err().or_else(|| r2.err()).expect("one error");
+        assert_eq!(err.code, ErrorCode::CommandIdTaken);
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}
