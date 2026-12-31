@@ -475,7 +475,7 @@ Opening any bot enters **Bot View**, governed by Synapse capability `"profiles_s
      1. **`Waiting`** — tasks awaiting input, dependencies, or human **Approvals** (count matches the bot row's `△` waiting chip).
      2. **`In progress`** — actively running tasks (count matches the bot row's `[n]` in-progress chip).
      3. **`Up next`** — queued tasks waiting for an available concurrency slot.
-   - Selecting any assigned task **switches the primary Main pane** to that task's live **activity log / run stream**, including **queued `Up next` / `Waiting` tasks with no run yet** (rendered with an explicit `No active run yet — queued / waiting` header and task activity history). Each `task_id` maps directly to `issue_id`; if `somad` starts a run or retries with a new `run_id`, `BotInspector` emits `active_run_id` and the client **automatically attaches** the new live log stream keyed by `(run_id, sequence)` without reselecting, discarding buffered lines from any superseded `run_id`.
+   - Selecting any assigned task **switches the primary Main pane** to that task's live **activity log / run stream**, including **queued `Up next` / `Waiting` tasks with no run yet** (rendered with an explicit `No active run yet — queued / waiting` header and task activity history). Each `task_id` maps directly to `issue_id`; if `somad` starts a run or retries with a new `run_id`, `BotInspector` emits `active_run_id` and the client **automatically attaches** the new live log stream keyed by dense **`(run_id, run_seq)`** (keeping the sparse event-envelope replay cursor `sequence` separate so contiguous envelope numbers never mask missing `run_seq` lines) without reselecting, discarding buffered lines from any superseded `run_id`.
    - **Selection never starts work.** Selecting `Main chat` (click, `Return`, or `⌥⌘M` / `g o`) switches the primary pane back to the standing orchestrator thread, preserving the previously selected task's scroll and `follow` state.
    - **Ordinary Issue Detail navigation stays separate:** Opening an issue from Board, List, Inbox, or `⌘K` / `:` continues to use standard Issue Detail navigation (§6.5 above); inside Bot View's task takeover view, an explicit `Open full issue` action links to Issue Detail without conflating the two views.
 3. **Context-aware Auxiliary Panel Inspector (scoped to the active thread or task):**
@@ -835,7 +835,7 @@ Step 1: Fresh open (Main chat)
 +-----------------------+---+----------------------------------------+---+----------------------------------+
 | [o o o] [◧]  [Inbox2] |   | Main chat · clara [lead]  [⚙]  [⌥⌘B]   |   | Auxiliary Panel (360 pt)         |
 | Fav: [clara][eggbot]  |   | Main Pane (420 pt)                     |   |----------------------------------|
-|-----------------------|   |----------------------------------------|   | >* Main chat (pinned)            |
+|-----------------------|   |----------------------------------------|   |  * Main chat (pinned)            |
 | soma-local (Panel)    |   | clara: Ready to coordinate OOS.        |   |----------------------------------|
 |   ▾ Soma Core ⌄       |   | You:   Check OOS-4 progress.           |   | Assigned tasks                   |
 |     ☆ clara △1  [1]   |   |                                        |   |   Waiting (1/5): Approval, 4[+]  |
@@ -873,7 +873,7 @@ Step 3: Press ⌥⌘M (or click pinned Main chat) → returns to Step 1
 ```text
 Work / oos   [Inbox:2]| Main chat > clara [lead]  [C:cfg] [g o:main] [BROWSE]| Auxiliary: clara                    [AUX]
 ----------------------+------------------------------------------------------+------------------------------------------
-Fav: clara@local      | clara: Ready to coordinate OOS.                      | >*Main chat (pinned orchestrator)
+Fav: clara@local      | clara: Ready to coordinate OOS.                      |  *Main chat (pinned orchestrator)
      eggbot@acme-nas  | You:   Check OOS-4 progress.                         | -----------------------------------------
 ----------------------|                                                      | Assigned tasks
 soma-local (Panel)    | [Switch to OOS-4 -> live run stream in this pane]    |   Waiting (1/5): Approval, 4 [+]
@@ -910,7 +910,7 @@ clara [lead]  Main chat  [C:cfg] [i:aux]           [COMPACT]
 ------------------------------------------------------------
 Chat -> OOS-4 (stream) -> g o:Main chat
 Cost: unreported | Wait 1/5 | Prog 1/3 | UpNext 1
->*Main chat  (Return/g o)   OOS-4 [RUN]   OOS-40 [QUEUED]
+ *Main chat  (Return/g o)   OOS-4 [RUN]   OOS-40 [QUEUED]
 Can talk to: kit,vex,eggbot | By: Owen (OBO) | Sched: 1
 ------------------------------------------------------------
 :cmd g o:main i:aux C:cfg Esc:back ?:help            [60x16]
