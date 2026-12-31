@@ -37,8 +37,8 @@ use uuid::Uuid;
 
 use crate::authz::{
     EffectiveScope, PolicyGenerationStore, RecordAudience, RecordStatus, WritebackDecision,
-    admit_record, evaluate_writeback_gate, intersect_vault_scope, invalidate_policy_generation,
-    record_issuer_heartbeat,
+    admit_record, evaluate_writeback_gate, intersect_vault_list_scope, intersect_vault_scope,
+    invalidate_policy_generation, record_issuer_heartbeat,
 };
 use crate::config::{
     EngramConfig, EngramMode, OwnerIdentity, load_or_create_owner_identity, sha256_hex,
@@ -65,6 +65,8 @@ enum BroadcastItem {
 pub struct EngramCore {
     pub config: EngramConfig,
     pub state_dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub cache_dir: PathBuf,
     pub instance_id: String,
     pub owner: Option<OwnerIdentity>,
     pub gen_store: PolicyGenerationStore,
@@ -84,8 +86,13 @@ pub struct EngramHandle {
 }
 
 impl EngramCore {
-    /// Opens an `engramd` state directory, acquires `store.lock`, and loads durable stores.
-    pub fn open(config: EngramConfig, state_dir: PathBuf) -> Result<Self, StoreError> {
+    /// Opens an `engramd` state directory with split XDG `(state_dir, data_dir, cache_dir)`.
+    pub fn open_split(
+        config: EngramConfig,
+        state_dir: PathBuf,
+        data_dir: PathBuf,
+        cache_dir: PathBuf,
+    ) -> Result<Self, StoreError> {
         let lock = StoreLock::acquire(&state_dir)?;
         let owner = if config.mode == EngramMode::Personal {
             Some(
@@ -100,12 +107,14 @@ impl EngramCore {
         let ledger = CommandLedger::load(&state_dir)?;
         let event_log = EventLog::load(&state_dir)?;
         let doc_store = DocStore::load(&state_dir)?;
-        let mind_store = MindStore::load(&state_dir)?;
+        let mind_store = MindStore::load_split(&state_dir, &data_dir)?;
         let (events_tx, _) = broadcast::channel(1024);
 
         Ok(Self {
             config,
             state_dir,
+            data_dir,
+            cache_dir,
             instance_id: Uuid::now_v7().to_string(),
             owner,
             gen_store,
@@ -119,12 +128,20 @@ impl EngramCore {
         })
     }
 
+    /// Opens an `engramd` state directory, acquires `store.lock`, and loads durable stores.
+    pub fn open(config: EngramConfig, state_dir: PathBuf) -> Result<Self, StoreError> {
+        let data_dir = state_dir.clone();
+        let cache_dir = state_dir.join("cache");
+        Self::open_split(config, state_dir, data_dir, cache_dir)
+    }
+
     /// Rebuilds all disposable `.idx` caches from on-disk Markdown files.
     pub fn reindex_all(&mut self) -> usize {
         let vault_ids: Vec<VaultId> = self.config.vaults.values().map(|v| v.id).collect();
         for vid in &vault_ids {
             let recs: Vec<&StoredMemory> = self.mind_store.vault_memories(*vid);
-            self.index_mgr.rebuild_vault(&self.state_dir, *vid, &recs);
+            self.index_mgr
+                .rebuild_vault_split(&self.data_dir, &self.cache_dir, *vid, &recs);
         }
         vault_ids.len()
     }
@@ -735,6 +752,49 @@ impl EngramCore {
                 let allowed = self.allowed_mounts_for(scope);
                 let mounts = self.doc_store.list_mounts(&self.config, Some(&allowed));
                 Ok(EngramResponse::Mounts { mounts })
+            }
+
+            EngramRequest::VaultList => {
+                let mut vaults = Vec::new();
+                for (slug, vcfg) in &self.config.vaults {
+                    let effective_perms = if scope.is_local_owner {
+                        let all = BTreeSet::from([
+                            VaultPerm::Read,
+                            VaultPerm::Prime,
+                            VaultPerm::Write,
+                            VaultPerm::Admin,
+                        ]);
+                        synapse::engram::normalize_vault_perms(&all, vcfg.read_only)
+                    } else {
+                        scope.perms_for(vcfg.id)
+                    };
+                    if effective_perms.is_empty() {
+                        continue;
+                    }
+                    let mount_id = (vcfg.kind == VaultKind::MountedDir)
+                        .then(|| MountId::from_uuid(vcfg.id.as_uuid()));
+                    let write_policy = match vcfg.write_policy {
+                        crate::config::WritePolicy::AutoWithinAudience => "auto_within_audience",
+                        crate::config::WritePolicy::RequireApproval => "require_approval",
+                    };
+                    vaults.push(synapse::engram::EngramVaultSummary {
+                        vault_id: vcfg.id,
+                        slug: slug.clone(),
+                        display_name: slug.clone(),
+                        vault_kind: vcfg.kind,
+                        mount_id,
+                        workspace_id: vcfg.workspace_id,
+                        read_only: vcfg.read_only,
+                        indexed: vcfg.indexed,
+                        effective_perms,
+                        max_classification: vcfg.max_classification,
+                        write_policy: write_policy.to_owned(),
+                    });
+                }
+                Ok(EngramResponse::Vaults {
+                    server_id: self.config.server.id,
+                    vaults,
+                })
             }
 
             EngramRequest::DocList { query } => {
@@ -1720,9 +1780,12 @@ impl EngramCore {
                         .iter()
                         .filter(|m| m.meta.vault_id == vid)
                         .collect();
-                    let idx =
-                        self.index_mgr
-                            .ensure_vault_index(&self.state_dir, vid, &full_vault_recs);
+                    let idx = self.index_mgr.ensure_vault_index_split(
+                        &self.data_dir,
+                        &self.cache_dir,
+                        vid,
+                        &full_vault_recs,
+                    );
                     let scored = idx.score_admitted(&query, &admitted_ids);
                     for (id, (rel, cues)) in scored {
                         if let Some(rec) = admitted_map.get(&id) {
@@ -2451,14 +2514,20 @@ impl EngramCore {
     }
 }
 
-/// Starts `engramd` on the configured Unix socket (and optional TLS 1.3 TCP listeners)
-/// until `shutdown` transitions to `true`.
-pub async fn serve(
+/// Starts `engramd` with split XDG `(state_dir, data_dir, cache_dir)` directories.
+pub async fn serve_split(
     config: EngramConfig,
     state_dir: PathBuf,
+    data_dir: PathBuf,
+    cache_dir: PathBuf,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), StoreError> {
-    let core = Arc::new(Mutex::new(EngramCore::open(config.clone(), state_dir)?));
+    let core = Arc::new(Mutex::new(EngramCore::open_split(
+        config.clone(),
+        state_dir,
+        data_dir,
+        cache_dir,
+    )?));
     let mut handles = Vec::new();
 
     if let Some(unix_path) = config.server.listen_unix.clone() {
@@ -2535,15 +2604,41 @@ pub async fn serve(
     Ok(())
 }
 
-/// Runs a single framed Synapse connection over stdin/stdout (`engram stdio`).
-pub async fn serve_stdio(config: EngramConfig, state_dir: PathBuf) -> Result<(), StoreError> {
-    let core = Arc::new(Mutex::new(EngramCore::open(config, state_dir)?));
+/// Starts `engramd` on the configured Unix socket (and optional TLS 1.3 TCP listeners)
+/// until `shutdown` transitions to `true`.
+pub async fn serve(
+    config: EngramConfig,
+    state_dir: PathBuf,
+    shutdown: watch::Receiver<bool>,
+) -> Result<(), StoreError> {
+    let data_dir = state_dir.clone();
+    let cache_dir = state_dir.join("cache");
+    serve_split(config, state_dir, data_dir, cache_dir, shutdown).await
+}
+
+/// Runs a single framed Synapse connection over stdin/stdout with split XDG directories.
+pub async fn serve_stdio_split(
+    config: EngramConfig,
+    state_dir: PathBuf,
+    data_dir: PathBuf,
+    cache_dir: PathBuf,
+) -> Result<(), StoreError> {
+    let core = Arc::new(Mutex::new(EngramCore::open_split(
+        config, state_dir, data_dir, cache_dir,
+    )?));
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
     let stream = StdioStream { stdin, stdout };
     handle_connection(core, stream, true)
         .await
         .map_err(|e| StoreError::new(ErrorCode::Internal, e))
+}
+
+/// Runs a single framed Synapse connection over stdin/stdout (`engram stdio`).
+pub async fn serve_stdio(config: EngramConfig, state_dir: PathBuf) -> Result<(), StoreError> {
+    let data_dir = state_dir.clone();
+    let cache_dir = state_dir.join("cache");
+    serve_stdio_split(config, state_dir, data_dir, cache_dir).await
 }
 
 struct StdioStream {
@@ -3020,12 +3115,22 @@ async fn handle_client_frame<W: AsyncWrite + Unpin>(
         } => {
             let result = {
                 let mut guard = core.lock().await;
-                match intersect_vault_scope(
-                    &guard.config,
-                    &assertion,
-                    &guard.gen_store,
-                    now_unix_secs(),
-                ) {
+                let scope_res = if matches!(&*body, EngramRequest::VaultList) {
+                    intersect_vault_list_scope(
+                        &guard.config,
+                        &assertion,
+                        &guard.gen_store,
+                        now_unix_secs(),
+                    )
+                } else {
+                    intersect_vault_scope(
+                        &guard.config,
+                        &assertion,
+                        &guard.gen_store,
+                        now_unix_secs(),
+                    )
+                };
+                match scope_res {
                     Ok(scoped) => guard.dispatch(&scoped, *body),
                     Err(e) => Err((e.code, e.message)),
                 }
