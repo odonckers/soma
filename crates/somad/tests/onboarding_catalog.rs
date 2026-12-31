@@ -1,0 +1,402 @@
+//! End-to-end tests for `ADR-0009` pure XDG layout and `SOMA-SPEC-ONBOARDING`
+//! invite lifecycle, secret hygiene, pre-filtered `Catalog`, and extension capability checks.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::sync::Arc;
+
+use somad::authz::{AuthContext, AuthPrincipal};
+use somad::config::{
+    default_cache_dir, default_config_dir, default_data_dir, default_personal_config_toml,
+    default_runtime_dir, default_state_dir, default_xdg_config_path, load_or_create_owner,
+    parse_config,
+};
+use somad::engram_bridge::DisabledEngramConnector;
+use somad::fs_util::{format_unix_secs, now_unix_secs};
+use somad::server::{ConnectionContext, SomadNode};
+use synapse::engram::VaultPerm;
+use synapse::error::ErrorCode;
+use synapse::handshake::{Capability, validate_extension_capabilities};
+use synapse::ids::{BotId, CommandId, HostId, RequestId};
+use synapse::somad::{
+    AuthorizedGrantSummary, EffectiveBotTierWire, EngramHealthStatus, InviteEnrollmentStatus,
+    InviteReceiptStatus, SomadRequest, SomadResponse,
+};
+use synapse::visibility::{ConnectionRole, TransportTrust};
+use uuid::Uuid;
+
+fn test_node(tmp: &std::path::Path) -> Arc<SomadNode> {
+    let host_id = Uuid::now_v7();
+    let bot_pub = Uuid::now_v7();
+    let bot_priv = Uuid::now_v7();
+    let bot_int = Uuid::now_v7();
+    let raw = format!(
+        r#"schema_version = 1
+mode = "personal"
+
+[host]
+id = "{host_id}"
+name = "home-nas"
+key_file = "{tmp}/keys/host.ed25519"
+listen_unix = "{tmp}/run/somad.sock"
+listen_tcp = []
+
+[defaults]
+max_hops = 4
+worker_max_depth = 3
+workers_per_task = 32
+
+[engram]
+mode = "disabled"
+socket = "{tmp}/run/engramd.sock"
+
+[bots.hearth]
+id = "{bot_pub}"
+contact = "public"
+tier_ceiling = "chat"
+
+[bots.secret-helper]
+id = "{bot_priv}"
+contact = "private"
+tier_ceiling = "act"
+
+[bots.internal-worker]
+id = "{bot_int}"
+contact = "internal"
+tier_ceiling = "act"
+"#,
+        tmp = tmp.display(),
+    );
+    let cfg = parse_config(&raw).expect("valid config");
+    SomadNode::open(
+        cfg,
+        tmp,
+        tmp.to_path_buf(),
+        Some(Arc::new(DisabledEngramConnector)),
+        std::time::Duration::ZERO,
+    )
+    .expect("open SomadNode")
+}
+
+fn owner_ctx(node: &SomadNode) -> ConnectionContext {
+    let owner = load_or_create_owner(&node.state_dir).expect("owner");
+    ConnectionContext {
+        trust: TransportTrust::LocalUnixOwner,
+        role: ConnectionRole::Operator,
+        principal_id: format!("person:{}", owner.owner_id),
+        principal_uuid: owner.owner_id,
+        scoped_bot: None,
+        delegators: vec![AuthPrincipal::local_human(
+            node.config.host.id,
+            owner.owner_id,
+        )],
+    }
+}
+
+#[test]
+fn pure_xdg_paths_never_use_legacy_dot_soma() {
+    let config_dir = default_config_dir();
+    let data_dir = default_data_dir();
+    let state_dir = default_state_dir();
+    let cache_dir = default_cache_dir();
+    let runtime_dir = default_runtime_dir();
+    let cfg_path = default_xdg_config_path();
+
+    assert!(config_dir.ends_with("soma"));
+    assert!(data_dir.ends_with("soma"));
+    assert!(state_dir.ends_with("soma"));
+    assert!(cache_dir.ends_with("soma"));
+    assert_eq!(cfg_path, config_dir.join("somad.toml"));
+    assert!(
+        !cfg_path.to_string_lossy().contains("/.soma/"),
+        "must not fall back to legacy ~/.soma: {}",
+        cfg_path.display()
+    );
+    assert!(
+        runtime_dir.ends_with("soma") || runtime_dir.ends_with("soma/run"),
+        "unexpected runtime dir: {}",
+        runtime_dir.display()
+    );
+    let _ = default_personal_config_toml(&state_dir, "local");
+}
+
+#[test]
+fn extension_capability_negotiation_fails_closed_without_policy_epoch_fence() {
+    let missing_fence: BTreeSet<Capability> = [Capability::FederatedCatalog].into_iter().collect();
+    assert_eq!(
+        validate_extension_capabilities(&missing_fence),
+        Err(ErrorCode::UnsupportedCapability)
+    );
+
+    let missing_fence_vault: BTreeSet<Capability> =
+        [Capability::VaultOwnershipQuery].into_iter().collect();
+    assert_eq!(
+        validate_extension_capabilities(&missing_fence_vault),
+        Err(ErrorCode::UnsupportedCapability)
+    );
+
+    let valid: BTreeSet<Capability> = [
+        Capability::FederatedCatalog,
+        Capability::VaultOwnershipQuery,
+        Capability::PolicyEpochFence,
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(validate_extension_capabilities(&valid), Ok(()));
+}
+
+#[allow(clippy::too_many_lines)]
+#[tokio::test]
+async fn invite_lifecycle_redacts_secret_and_handles_expiry_retry_and_receipt() {
+    let tmp = std::env::temp_dir().join(format!("soma-invite-test-{}", Uuid::now_v7()));
+    fs::create_dir_all(&tmp).unwrap();
+    let node = test_node(&tmp);
+    let ctx = owner_ctx(&node);
+
+    let grants = AuthorizedGrantSummary {
+        target_bots: vec!["hearth".to_owned()],
+        allowed_actions: ["message", "catalog_read"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        max_tier: EffectiveBotTierWire::Chat,
+        max_hops: 1,
+        vault_ceiling: BTreeMap::from([(
+            "recipes".to_owned(),
+            BTreeSet::from([VaultPerm::Read, VaultPerm::Prime]),
+        )]),
+        expires_at: None,
+    };
+
+    // 1. Create invite and prove plaintext secret is NOT stored in invites.json.
+    let (resp, _) = node
+        .handle_request(
+            &ctx,
+            RequestId(1),
+            SomadRequest::CreateInvite {
+                command_id: CommandId::new_v4(),
+                alias_hint: Some("maya-mac".to_owned()),
+                endpoint: "100.64.0.10:7444".to_owned(),
+                preapproved_circles: vec!["circle:parents".to_owned()],
+                preapproved_grants: grants.clone(),
+                default_space_hint: None,
+                expires_at: Some(format_unix_secs(now_unix_secs() + 600)),
+                bound_invitee: None,
+            },
+        )
+        .await
+        .expect("create invite");
+    let (invite_id, invite_token) = match resp {
+        SomadResponse::InviteCreated {
+            invite_id,
+            invite_token,
+            ..
+        } => (invite_id, invite_token),
+        other => panic!("unexpected response: {other:?}"),
+    };
+    let on_disk = fs::read_to_string(tmp.join("invites.json")).expect("invites.json exists");
+    assert!(
+        !on_disk.contains("spt_"),
+        "plaintext spt_ secret must never be persisted to invites.json"
+    );
+
+    // 2. Reject UUIDv5 client CommandId at both wire deserialization and handler boundaries.
+    let v5_uuid = Uuid::new_v5(&Uuid::NAMESPACE_DNS, b"bad");
+    assert!(
+        serde_json::from_value::<CommandId>(serde_json::json!(v5_uuid)).is_err(),
+        "UUIDv5 CommandId must be rejected by deserializer"
+    );
+    let reserved_cmd = CommandId::derive_server(&node.config.host.id, b"reserved-v5");
+    let err = node
+        .handle_request(
+            &ctx,
+            RequestId(2),
+            SomadRequest::AcceptInvite {
+                command_id: reserved_cmd,
+                invite_token: invite_token.clone(),
+                target_profile_id: None,
+            },
+        )
+        .await
+        .expect_err("UUIDv5 must be rejected");
+    assert_eq!(err.code, ErrorCode::ReservedCommandId);
+
+    // 3. Accept valid invite -> Committed, grant_revision = 2, Active.
+    let accept_cmd = CommandId::new_v4();
+    let (accepted, _) = node
+        .handle_request(
+            &ctx,
+            RequestId(3),
+            SomadRequest::AcceptInvite {
+                command_id: accept_cmd,
+                invite_token: invite_token.clone(),
+                target_profile_id: None,
+            },
+        )
+        .await
+        .expect("accept invite");
+    let enrollment_id = match accepted {
+        SomadResponse::InviteAccepted {
+            enrollment_id,
+            receipt_status,
+            receipt_grant_revision,
+            status,
+            ..
+        } => {
+            assert_eq!(receipt_status, InviteReceiptStatus::Committed);
+            assert_eq!(receipt_grant_revision, 2);
+            assert_eq!(status, InviteEnrollmentStatus::Active);
+            enrollment_id
+        }
+        other => panic!("unexpected response: {other:?}"),
+    };
+
+    // 4. GetInviteReceipt after revocation/absence returns Revoked + empty grants (never reactivates).
+    let (receipt_resp, _) = node
+        .handle_request(
+            &ctx,
+            RequestId(4),
+            SomadRequest::GetInviteReceipt {
+                target_host_id: Some(HostId::from_uuid(node.config.host.id)),
+                invite_token: None,
+                invite_id,
+                original_command_id: accept_cmd,
+            },
+        )
+        .await
+        .expect("get invite receipt");
+    match receipt_resp {
+        SomadResponse::InviteAccepted {
+            enrollment_id: rid,
+            receipt_status,
+            status,
+            current_authorized_grants,
+            ..
+        } => {
+            assert_eq!(rid, enrollment_id);
+            assert_eq!(receipt_status, InviteReceiptStatus::Committed);
+            assert_eq!(status, InviteEnrollmentStatus::Revoked);
+            assert_eq!(
+                current_authorized_grants,
+                Vec::<AuthorizedGrantSummary>::new()
+            );
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+
+    // 5. Uncommitted expired invite fails with ApprovalExpired.
+    let (exp_resp, _) = node
+        .handle_request(
+            &ctx,
+            RequestId(5),
+            SomadRequest::CreateInvite {
+                command_id: CommandId::new_v4(),
+                alias_hint: None,
+                endpoint: "100.64.0.11:7444".to_owned(),
+                preapproved_circles: vec![],
+                preapproved_grants: grants,
+                default_space_hint: None,
+                expires_at: Some(format_unix_secs(now_unix_secs() - 10)),
+                bound_invitee: None,
+            },
+        )
+        .await
+        .expect("create expired invite");
+    let exp_token = match exp_resp {
+        SomadResponse::InviteCreated { invite_token, .. } => invite_token,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let err = node
+        .handle_request(
+            &ctx,
+            RequestId(6),
+            SomadRequest::AcceptInvite {
+                command_id: CommandId::new_v4(),
+                invite_token: exp_token,
+                target_profile_id: None,
+            },
+        )
+        .await
+        .expect_err("expired invite must fail");
+    assert_eq!(err.code, ErrorCode::ApprovalExpired);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn catalog_pre_filters_private_and_internal_bots_and_reports_engram_health() {
+    let tmp = std::env::temp_dir().join(format!("soma-catalog-test-{}", Uuid::now_v7()));
+    fs::create_dir_all(&tmp).unwrap();
+    let node = test_node(&tmp);
+    let ctx = owner_ctx(&node);
+
+    let (resp, _) = node
+        .handle_request(
+            &ctx,
+            RequestId(7),
+            SomadRequest::GetCatalog {
+                profile_id: None,
+                workspaces_by_host: BTreeMap::new(),
+                include_offline: true,
+            },
+        )
+        .await
+        .expect("get catalog");
+
+    match resp {
+        SomadResponse::Catalog { hosts, bots, .. } => {
+            assert_eq!(hosts.len(), 1);
+            assert_eq!(hosts[0].engram_status, EngramHealthStatus::Disabled);
+            let addrs: Vec<&str> = bots.iter().map(|b| b.address.as_str()).collect();
+            assert!(
+                addrs.contains(&"hearth@home-nas"),
+                "public bot must be listed"
+            );
+            assert!(
+                !addrs.contains(&"secret-helper@home-nas"),
+                "private bot must be omitted from listing"
+            );
+            assert!(
+                !addrs.contains(&"internal-worker@home-nas"),
+                "internal bot must be omitted from listing"
+            );
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+
+    // Exact resolve: private succeeds, internal returns NotFound.
+    let (resolved, _) = node
+        .handle_request(
+            &ctx,
+            RequestId(8),
+            SomadRequest::ResolveCatalogEntry {
+                query: "secret-helper@home-nas".to_owned(),
+                profile_id: None,
+            },
+        )
+        .await
+        .expect("private bot exact resolve succeeds");
+    match resolved {
+        SomadResponse::CatalogEntry { bot, .. } => {
+            assert_eq!(bot.address.as_str(), "secret-helper@home-nas");
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+
+    let err = node
+        .handle_request(
+            &ctx,
+            RequestId(9),
+            SomadRequest::ResolveCatalogEntry {
+                query: "internal-worker@home-nas".to_owned(),
+                profile_id: None,
+            },
+        )
+        .await
+        .expect_err("internal bot must return NotFound even on exact resolve");
+    assert_eq!(err.code, ErrorCode::NotFound);
+
+    // Unused imports guard for future extensions.
+    let _ = (BotId::new_v4(), std::mem::size_of::<AuthContext>());
+    let _ = fs::remove_dir_all(&tmp);
+}

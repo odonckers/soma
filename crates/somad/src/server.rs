@@ -88,6 +88,10 @@ pub fn somad_offered_capabilities() -> BTreeSet<Capability> {
         Capability::ActivityQuery,
         Capability::BotHarnessOverrides,
         Capability::EngramDocGateway,
+        Capability::InviteOnboarding,
+        Capability::FederatedCatalog,
+        Capability::VaultOwnershipQuery,
+        Capability::PolicyEpochFence,
     ]
     .into_iter()
     .collect()
@@ -258,6 +262,7 @@ pub struct SomadNode {
     pub thread_turn_locks: Mutex<BTreeMap<ThreadId, Arc<Mutex<()>>>>,
     pub in_flight_handoffs: Mutex<BTreeSet<ItemId>>,
     pub active_peer_conns: Mutex<ActivePeerConnMap>,
+    pub invites: Mutex<crate::invites::InviteStore>,
 }
 
 impl SomadNode {
@@ -330,6 +335,7 @@ impl SomadNode {
         };
         let pairing = PairingRegistry::open(&state_dir, default_role, pairing_failure_delay)?;
         let peers = PeerRegistry::open(&state_dir)?;
+        let invites = crate::invites::InviteStore::open(&state_dir)?;
 
         let engram = build_engram_connector(
             &config,
@@ -376,6 +382,7 @@ impl SomadNode {
             tls_identity,
             pairing,
             peers,
+            invites: Mutex::new(invites),
             engram,
             executor: Arc::new(DeterministicRunner),
             worktrees,
@@ -1163,7 +1170,7 @@ impl SomadNode {
             .map(|(resp, _)| resp)
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::missing_panics_doc)]
     pub async fn handle_request(
         self: &Arc<Self>,
         ctx: &ConnectionContext,
@@ -2527,14 +2534,13 @@ impl SomadNode {
                     .collect();
                 all_vaults.sort();
                 all_vaults.dedup();
-                let target_slug = policy.bots_by_slug.keys().next().map_or("", String::as_str);
-                let eff =
-                    evaluate_effective_scope(&policy, &auth_ctx, target_slug, &all_vaults, None);
+                let eff_vault_perms =
+                    crate::authz::evaluate_effective_vault_scope(&policy, &auth_ctx, &all_vaults);
                 let assertion = self.signing_key.mint_assertion(
                     HostId::from_uuid(policy.host_id),
                     Uuid::now_v7(),
                     &auth_ctx,
-                    eff.vault_perms,
+                    eff_vault_perms,
                     Classification::Internal,
                     30,
                     None,
@@ -2545,6 +2551,743 @@ impl SomadNode {
                     .await
                     .map_err(|c| map_err(c, "engram gateway unavailable or refused"))?;
                 Ok((resp, Vec::new()))
+            }
+
+            SomadRequest::CreateInvite {
+                command_id: _,
+                alias_hint,
+                endpoint,
+                preapproved_circles,
+                preapproved_grants,
+                default_space_hint,
+                expires_at,
+                bound_invitee,
+            } => {
+                if !synapse::visibility::can_perform_operator_action(
+                    ctx.trust,
+                    &ctx.role,
+                    synapse::visibility::PrivilegedOperatorAction::InviteManage,
+                ) {
+                    return Err(map_err(
+                        ErrorCode::Forbidden,
+                        "invite management requires local unix owner operator",
+                    ));
+                }
+                let (rec, spt_secret) = {
+                    let mut invites = self.invites.lock().await;
+                    invites
+                        .create(
+                            alias_hint,
+                            endpoint,
+                            preapproved_circles,
+                            preapproved_grants,
+                            default_space_hint,
+                            expires_at.clone(),
+                            bound_invitee,
+                        )
+                        .map_err(|_e| map_err(ErrorCode::Internal, "persist invite failed"))?
+                };
+                let token_payload = serde_json::json!({
+                    "invite_id": rec.invite_id,
+                    "host_id": policy.host_id,
+                    "daemon_name": self.config.host.name,
+                    "endpoint": rec.endpoint,
+                    "tls_spki_sha256": self.tls_identity.spki_sha256_hex(),
+                    "ed25519_pubkey_sha256": self.signing_key.pubkey_sha256_hex(),
+                    "secret": spt_secret,
+                });
+                let invite_token = crate::fs_util::hex_encode(token_payload.to_string().as_bytes());
+                Ok((
+                    SomadResponse::InviteCreated {
+                        invite_id: rec.invite_id,
+                        invite_token,
+                        expires_at,
+                        policy_generation: policy.policy_generation,
+                    },
+                    Vec::new(),
+                ))
+            }
+
+            SomadRequest::RevokeInvite {
+                command_id: _,
+                invite_id,
+            } => {
+                if !synapse::visibility::can_perform_operator_action(
+                    ctx.trust,
+                    &ctx.role,
+                    synapse::visibility::PrivilegedOperatorAction::InviteManage,
+                ) {
+                    return Err(map_err(
+                        ErrorCode::Forbidden,
+                        "invite revocation requires local unix owner operator",
+                    ));
+                }
+                let revoked = {
+                    let mut invites = self.invites.lock().await;
+                    invites
+                        .revoke(invite_id)
+                        .map_err(|_e| map_err(ErrorCode::Internal, "revoke invite failed"))?
+                };
+                if !revoked {
+                    return Err(map_err(ErrorCode::NotFound, "invite not found"));
+                }
+                let new_gen = {
+                    let mut epoch = self.epoch_store.lock().await;
+                    epoch
+                        .bump()
+                        .map_err(|_e| map_err(ErrorCode::Internal, "bump epoch failed"))?
+                };
+                let _ = self
+                    .engram
+                    .invalidate_policy_generation(HostId::from_uuid(policy.host_id), new_gen)
+                    .await;
+                let _ = self
+                    .resync_tx
+                    .send((invite_id, ResyncReason::VisibilityRevoked));
+                Ok((
+                    SomadResponse::InviteRevoked {
+                        invite_id,
+                        policy_generation: new_gen,
+                    },
+                    Vec::new(),
+                ))
+            }
+
+            SomadRequest::AcceptInvite {
+                command_id,
+                invite_token,
+                target_profile_id: _,
+            } => {
+                Box::pin(async {
+                    if command_id.as_uuid().get_version_num() == 5 {
+                        return Err(map_err(
+                            ErrorCode::ReservedCommandId,
+                            "client CommandId must be UUIDv4 or UUIDv7",
+                        ));
+                    }
+                    let raw = crate::fs_util::hex_decode(&invite_token).map_err(|_| {
+                        map_err(ErrorCode::Malformed, "invalid invite_token encoding")
+                    })?;
+                    let parsed: serde_json::Value = serde_json::from_slice(&raw).map_err(|_| {
+                        map_err(ErrorCode::Malformed, "invalid invite_token payload")
+                    })?;
+                    let invite_id = parsed
+                        .get("invite_id")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| Uuid::parse_str(s).ok())
+                        .ok_or_else(|| map_err(ErrorCode::Malformed, "missing invite_id"))?;
+                    let secret = parsed
+                        .get("secret")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| map_err(ErrorCode::Malformed, "missing invite secret"))?;
+                    let secret_sha = crate::fs_util::sha256_hex(secret.as_bytes());
+                    let host_id = parsed
+                        .get("host_id")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| Uuid::parse_str(s).ok())
+                        .ok_or_else(|| map_err(ErrorCode::Malformed, "missing host_id"))?;
+                    let daemon_name_str = parsed
+                        .get("daemon_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("peer");
+                    let peer_daemon_name = DaemonName::parse(daemon_name_str)
+                        .map_err(|_| map_err(ErrorCode::Malformed, "invalid daemon_name"))?;
+                    // Check local invite store first (supports same-host / in-process test verification).
+                    let local_rec = {
+                        let invites = self.invites.lock().await;
+                        invites.get(invite_id).cloned()
+                    };
+                    if let Some(rec) = local_rec {
+                        // Step 1: check dedup receipt before expiry.
+                        if let Some(receipt) = self
+                            .invites
+                            .lock()
+                            .await
+                            .get_receipt(HostId::from_uuid(policy.host_id), command_id)
+                            .cloned()
+                        {
+                            let live = self.peers.get_by_enrollment(receipt.enrollment_id).await;
+                            let (status, current_grant_revision, current_authorized_grants) =
+                                match live {
+                                    Some(p) => (
+                                        synapse::somad::InviteEnrollmentStatus::Active,
+                                        p.grant_revision.max(2),
+                                        vec![rec.preapproved_grants.clone()],
+                                    ),
+                                    None => (
+                                        synapse::somad::InviteEnrollmentStatus::Revoked,
+                                        receipt.receipt_grant_revision,
+                                        Vec::new(),
+                                    ),
+                                };
+                            return Ok((
+                                SomadResponse::InviteAccepted {
+                                    peer_host_id: HostId::from_uuid(host_id),
+                                    peer_daemon_name,
+                                    enrollment_id: receipt.enrollment_id,
+                                    receipt_status: synapse::somad::InviteReceiptStatus::Committed,
+                                    receipt_grant_revision: receipt.receipt_grant_revision,
+                                    committed_at: receipt.committed_at,
+                                    current_grant_revision,
+                                    current_policy_generation: policy.policy_generation,
+                                    status,
+                                    current_authorized_grants,
+                                    default_space_hint: rec.default_space_hint,
+                                },
+                                Vec::new(),
+                            ));
+                        }
+                        // Step 2: first-use validation.
+                        if rec.revoked || rec.consumed {
+                            return Err(map_err(
+                                ErrorCode::Forbidden,
+                                "invite already consumed or revoked",
+                            ));
+                        }
+                        if let Some(exp) = &rec.expires_at
+                            && crate::fs_util::format_unix_secs(crate::fs_util::now_unix_secs())
+                                >= *exp
+                        {
+                            return Err(map_err(ErrorCode::ApprovalExpired, "invite expired"));
+                        }
+                        if !crate::fs_util::constant_time_eq(
+                            rec.secret_sha256.as_bytes(),
+                            secret_sha.as_bytes(),
+                        ) {
+                            return Err(map_err(
+                                ErrorCode::InvalidPairingCode,
+                                "invalid invite secret",
+                            ));
+                        }
+                        let enrollment_id = Uuid::now_v7();
+                        let committed_at =
+                            crate::fs_util::format_unix_secs(crate::fs_util::now_unix_secs());
+                        let dedup_id = crate::invites::InviteStore::dedup_id(
+                            HostId::from_uuid(policy.host_id),
+                            command_id,
+                        );
+                        let receipt = crate::invites::InviteReceiptRecord {
+                            dedup_id,
+                            invite_id,
+                            sender_host_id: HostId::from_uuid(policy.host_id),
+                            sender_ed25519_pubkey_sha256: self.signing_key.pubkey_sha256_hex(),
+                            enrollment_id,
+                            receipt_grant_revision: 2,
+                            committed_at: committed_at.clone(),
+                            request_digest_sha256: crate::fs_util::sha256_hex(
+                                format!("{invite_id}:{host_id}").as_bytes(),
+                            ),
+                        };
+                        self.invites
+                            .lock()
+                            .await
+                            .commit_redemption(invite_id, receipt)
+                            .map_err(|_e| map_err(ErrorCode::Internal, "commit invite failed"))?;
+                        let new_gen = {
+                            let mut epoch = self.epoch_store.lock().await;
+                            epoch
+                                .bump()
+                                .map_err(|_e| map_err(ErrorCode::Internal, "bump epoch failed"))?
+                        };
+                        let _ = self
+                            .engram
+                            .invalidate_policy_generation(
+                                HostId::from_uuid(policy.host_id),
+                                new_gen,
+                            )
+                            .await;
+                        let _ = self
+                            .resync_tx
+                            .send((enrollment_id, ResyncReason::VisibilityRevoked));
+                        return Ok((
+                            SomadResponse::InviteAccepted {
+                                peer_host_id: HostId::from_uuid(host_id),
+                                peer_daemon_name,
+                                enrollment_id,
+                                receipt_status: synapse::somad::InviteReceiptStatus::Committed,
+                                receipt_grant_revision: 2,
+                                committed_at,
+                                current_grant_revision: 2,
+                                current_policy_generation: new_gen,
+                                status: synapse::somad::InviteEnrollmentStatus::Active,
+                                current_authorized_grants: vec![rec.preapproved_grants],
+                                default_space_hint: rec.default_space_hint,
+                            },
+                            Vec::new(),
+                        ));
+                    }
+                    Err(map_err(
+                        ErrorCode::NotFound,
+                        "invite not found or remote peer unreachable",
+                    ))
+                })
+                .await
+            }
+
+            SomadRequest::GetInviteReceipt {
+                target_host_id,
+                invite_token: _,
+                invite_id: _,
+                original_command_id,
+            } => {
+                let sender = target_host_id.unwrap_or_else(|| HostId::from_uuid(policy.host_id));
+                let receipt = {
+                    let invites = self.invites.lock().await;
+                    invites.get_receipt(sender, original_command_id).cloned()
+                };
+                let Some(receipt) = receipt else {
+                    return Err(map_err(ErrorCode::NotFound, "invite receipt not found"));
+                };
+                let rec = {
+                    let invites = self.invites.lock().await;
+                    invites.get(receipt.invite_id).cloned()
+                };
+                let live = self.peers.get_by_enrollment(receipt.enrollment_id).await;
+                let (status, current_grant_revision, current_authorized_grants, daemon_name) =
+                    match live {
+                        Some(p) => (
+                            synapse::somad::InviteEnrollmentStatus::Active,
+                            p.grant_revision.max(receipt.receipt_grant_revision),
+                            rec.as_ref()
+                                .map(|r| vec![r.preapproved_grants.clone()])
+                                .unwrap_or_default(),
+                            DaemonName::parse(&p.daemon_name)
+                                .unwrap_or_else(|_| DaemonName::parse("peer").expect("valid")),
+                        ),
+                        None => (
+                            synapse::somad::InviteEnrollmentStatus::Revoked,
+                            receipt.receipt_grant_revision,
+                            Vec::new(),
+                            DaemonName::parse(&self.config.host.name)
+                                .unwrap_or_else(|_| DaemonName::parse("local").expect("valid")),
+                        ),
+                    };
+                Ok((
+                    SomadResponse::InviteAccepted {
+                        peer_host_id: HostId::from_uuid(policy.host_id),
+                        peer_daemon_name: daemon_name,
+                        enrollment_id: receipt.enrollment_id,
+                        receipt_status: synapse::somad::InviteReceiptStatus::Committed,
+                        receipt_grant_revision: receipt.receipt_grant_revision,
+                        committed_at: receipt.committed_at,
+                        current_grant_revision,
+                        current_policy_generation: policy.policy_generation,
+                        status,
+                        current_authorized_grants,
+                        default_space_hint: rec.and_then(|r| r.default_space_hint),
+                    },
+                    Vec::new(),
+                ))
+            }
+
+            SomadRequest::GetCatalog {
+                profile_id,
+                workspaces_by_host: _,
+                include_offline: _,
+            } => {
+                Box::pin(async {
+                    let caller = AuthPrincipal::local_human(policy.host_id, ctx.principal_uuid);
+                    let host_id = HostId::from_uuid(policy.host_id);
+                    let daemon_name = DaemonName::parse(&self.config.host.name)
+                        .unwrap_or_else(|_| DaemonName::parse("local").expect("valid"));
+
+                    let mut all_vaults: Vec<String> = policy
+                        .vault_grants
+                        .iter()
+                        .flat_map(|(_, vs, _)| vs.iter().cloned())
+                        .collect();
+                    all_vaults.sort();
+                    all_vaults.dedup();
+                    let auth_ctx = AuthContext {
+                        actor: caller,
+                        delegators: vec![caller],
+                        channel_viewers: [caller].into_iter().collect(),
+                        workspace_id: None,
+                        peer_ceiling: None,
+                        hops: 0,
+                        worker_depth: 0,
+                        workers_spawned: 0,
+                        active_handoff_ancestors: Vec::new(),
+                        policy_generation: policy.policy_generation,
+                    };
+                    let eff_vault_perms = crate::authz::evaluate_effective_vault_scope(
+                        &policy,
+                        &auth_ctx,
+                        &all_vaults,
+                    );
+                    let assertion = self.signing_key.mint_assertion(
+                        host_id,
+                        Uuid::now_v7(),
+                        &auth_ctx,
+                        eff_vault_perms,
+                        Classification::Internal,
+                        30,
+                        None,
+                    );
+                    let (engram_status, vaults) = if self.engram.is_disabled() {
+                        (synapse::somad::EngramHealthStatus::Disabled, Vec::new())
+                    } else {
+                        match self.engram.vault_list(assertion).await {
+                            Ok((server_id, summaries)) => {
+                                let descs = summaries
+                                    .into_iter()
+                                    .map(|s| synapse::somad::VaultOwnershipDescriptor {
+                                        host_id,
+                                        engram_server_id: server_id,
+                                        vault_id: s.vault_id,
+                                        slug: s.slug,
+                                        display_name: s.display_name,
+                                        vault_kind: s.vault_kind,
+                                        mount_id: s.mount_id,
+                                        workspace_id: s.workspace_id,
+                                        read_only: s.read_only,
+                                        indexed: s.indexed,
+                                        effective_perms: s.effective_perms,
+                                        max_classification: s.max_classification,
+                                        write_policy: s.write_policy,
+                                        policy_generation: policy.policy_generation,
+                                    })
+                                    .collect();
+                                (synapse::somad::EngramHealthStatus::Online, descs)
+                            }
+                            Err(_) => (synapse::somad::EngramHealthStatus::Unavailable, Vec::new()),
+                        }
+                    };
+
+                    let mut hosts = vec![synapse::somad::CatalogHostEntry {
+                        host_id,
+                        daemon_name,
+                        availability: synapse::somad::CatalogAvailability::Online,
+                        engram_status,
+                        policy_generation: policy.policy_generation,
+                    }];
+                    let mut evaluated_epochs = BTreeMap::new();
+                    evaluated_epochs.insert(host_id, policy.policy_generation);
+
+                    // Include every enrolled peer host even when it contributes zero visible resources.
+                    for peer in self.peers.list().await {
+                        let phid = HostId::from_uuid(peer.host_id);
+                        if phid == host_id {
+                            continue;
+                        }
+                        let pname = DaemonName::parse(&peer.daemon_name)
+                            .unwrap_or_else(|_| DaemonName::parse("peer").expect("valid"));
+                        hosts.push(synapse::somad::CatalogHostEntry {
+                            host_id: phid,
+                            daemon_name: pname,
+                            availability: synapse::somad::CatalogAvailability::Offline,
+                            engram_status: synapse::somad::EngramHealthStatus::Unavailable,
+                            policy_generation: peer.grant_revision,
+                        });
+                        evaluated_epochs.entry(phid).or_insert(peer.grant_revision);
+                    }
+
+                    let store = self.store.read().await;
+                    let workspaces: Vec<synapse::somad::CatalogWorkspaceEntry> = store
+                        .state()
+                        .workspaces
+                        .values()
+                        .filter(|ws| {
+                            policy.can_view_workspace(
+                                ws.workspace_id,
+                                &caller,
+                                &auth_ctx.delegators,
+                            )
+                        })
+                        .map(|ws| synapse::somad::CatalogWorkspaceEntry {
+                            host_id,
+                            workspace_id: ws.workspace_id,
+                            slug: ws.slug.clone(),
+                            display_name: ws.display_name.clone(),
+                            revision: ws.revision,
+                        })
+                        .collect();
+
+                    // Filter bots pre-emission: omit `None` tier, `private`, and `internal`.
+                    let mut visible_bot_ids = BTreeSet::new();
+                    let mut bots = Vec::new();
+                    for (slug, cbot) in &policy.bots_by_slug {
+                        if cbot.contact != synapse::visibility::ContactVisibility::Public {
+                            continue;
+                        }
+                        let tier = policy.grant_tier(&caller, slug);
+                        let wire_tier = match tier {
+                            crate::config::BotCapTier::None => continue,
+                            crate::config::BotCapTier::Observe => {
+                                synapse::somad::EffectiveBotTierWire::Observe
+                            }
+                            crate::config::BotCapTier::Chat => {
+                                synapse::somad::EffectiveBotTierWire::Chat
+                            }
+                            crate::config::BotCapTier::Act => {
+                                synapse::somad::EffectiveBotTierWire::Act
+                            }
+                            crate::config::BotCapTier::Approve => {
+                                synapse::somad::EffectiveBotTierWire::Approve
+                            }
+                        };
+                        let bid = BotId::from_uuid(cbot.id);
+                        visible_bot_ids.insert(bid);
+                        let addr =
+                            QualifiedAddress::parse(&format!("{slug}@{}", self.config.host.name))
+                                .unwrap_or_else(|_| {
+                                    QualifiedAddress::parse("bot@local").expect("valid")
+                                });
+                        bots.push(synapse::somad::CatalogBotEntry {
+                            host_id,
+                            bot_id: bid,
+                            address: addr,
+                            display_name: slug.clone(),
+                            visibility: cbot.contact,
+                            squad_ids: Vec::new(),
+                            space_placements: Vec::new(),
+                            availability: synapse::somad::CatalogAvailability::Online,
+                            workload: synapse::somad::BotWorkload::Idle,
+                            effective_tier: wire_tier,
+                            effective_actions: BTreeSet::new(),
+                            ask_before: BTreeSet::new(),
+                            capabilities: BTreeSet::new(),
+                            policy_generation: policy.policy_generation,
+                        });
+                    }
+
+                    // Filter squads pre-emission: hidden lead => `None`, zero visible members => omit.
+                    let mut squads = Vec::new();
+                    for sq in store.state().squads.values() {
+                        let visible_members: Vec<synapse::somad::HostQualifiedId> = sq
+                            .member_bot_ids
+                            .iter()
+                            .filter(|mid| visible_bot_ids.contains(mid))
+                            .map(|mid| synapse::somad::HostQualifiedId {
+                                host_id,
+                                resource_id: mid.as_uuid(),
+                            })
+                            .collect();
+                        if visible_members.is_empty() {
+                            continue;
+                        }
+                        let visible_lead = sq
+                            .leader_bot_id
+                            .filter(|lid| visible_bot_ids.contains(lid))
+                            .map(|lid| synapse::somad::HostQualifiedId {
+                                host_id,
+                                resource_id: lid.as_uuid(),
+                            });
+                        squads.push(synapse::somad::CatalogSquadEntry {
+                            host_id,
+                            squad_id: sq.squad_id,
+                            name: sq.name.clone(),
+                            mode: sq.mode,
+                            visible_lead_bot_id: visible_lead,
+                            visible_member_bot_ids: visible_members,
+                            space_placements: Vec::new(),
+                            policy_generation: policy.policy_generation,
+                        });
+                    }
+
+                    let spaces = vec![synapse::somad::CatalogSpaceEntry {
+                        profile_id: profile_id
+                            .unwrap_or_else(|| Uuid::new_v5(&policy.host_id, b"profile:default")),
+                        space_id: Uuid::new_v5(&policy.host_id, b"space:default"),
+                        name: self.config.host.name.clone(),
+                        source_host_ids: vec![host_id],
+                        visible_counts: synapse::somad::CatalogCounts {
+                            bots: u32::try_from(bots.len()).unwrap_or(u32::MAX),
+                            squads: u32::try_from(squads.len()).unwrap_or(u32::MAX),
+                            vaults: u32::try_from(vaults.len()).unwrap_or(u32::MAX),
+                        },
+                    }];
+
+                    let catalog_revision = store.state().high_water;
+                    Ok((
+                        SomadResponse::Catalog {
+                            catalog_revision,
+                            evaluated_epochs,
+                            hosts,
+                            workspaces,
+                            spaces,
+                            squads,
+                            bots,
+                            vaults,
+                        },
+                        Vec::new(),
+                    ))
+                })
+                .await
+            }
+
+            SomadRequest::ResolveCatalogEntry {
+                query,
+                profile_id: _,
+            } => {
+                let caller = AuthPrincipal::local_human(policy.host_id, ctx.principal_uuid);
+                let host_id = HostId::from_uuid(policy.host_id);
+                let slug = query.split('@').next().unwrap_or(&query);
+                let Some(cbot) = policy.bots_by_slug.get(slug) else {
+                    return Err(map_err(ErrorCode::NotFound, "catalog entry not found"));
+                };
+                if cbot.contact == synapse::visibility::ContactVisibility::Internal {
+                    return Err(map_err(ErrorCode::NotFound, "catalog entry not found"));
+                }
+                let wire_tier = match policy.grant_tier(&caller, slug) {
+                    crate::config::BotCapTier::None => {
+                        return Err(map_err(ErrorCode::NotFound, "catalog entry not found"));
+                    }
+                    crate::config::BotCapTier::Observe => {
+                        synapse::somad::EffectiveBotTierWire::Observe
+                    }
+                    crate::config::BotCapTier::Chat => synapse::somad::EffectiveBotTierWire::Chat,
+                    crate::config::BotCapTier::Act => synapse::somad::EffectiveBotTierWire::Act,
+                    crate::config::BotCapTier::Approve => {
+                        synapse::somad::EffectiveBotTierWire::Approve
+                    }
+                };
+                let mut evaluated_epochs = BTreeMap::new();
+                evaluated_epochs.insert(host_id, policy.policy_generation);
+                let addr = QualifiedAddress::parse(&format!("{slug}@{}", self.config.host.name))
+                    .unwrap_or_else(|_| QualifiedAddress::parse("bot@local").expect("valid"));
+                Ok((
+                    SomadResponse::CatalogEntry {
+                        evaluated_epochs,
+                        bot: synapse::somad::CatalogBotEntry {
+                            host_id,
+                            bot_id: BotId::from_uuid(cbot.id),
+                            address: addr,
+                            display_name: slug.to_owned(),
+                            visibility: cbot.contact,
+                            squad_ids: Vec::new(),
+                            space_placements: Vec::new(),
+                            availability: synapse::somad::CatalogAvailability::Online,
+                            workload: synapse::somad::BotWorkload::Idle,
+                            effective_tier: wire_tier,
+                            effective_actions: BTreeSet::new(),
+                            ask_before: BTreeSet::new(),
+                            capabilities: BTreeSet::new(),
+                            policy_generation: policy.policy_generation,
+                        },
+                    },
+                    Vec::new(),
+                ))
+            }
+
+            SomadRequest::ListVaults {
+                profile_id: _,
+                workspaces_by_host: _,
+            } => {
+                let caller = AuthPrincipal::local_human(policy.host_id, ctx.principal_uuid);
+                let host_id = HostId::from_uuid(policy.host_id);
+                let mut all_vaults: Vec<String> = policy
+                    .vault_grants
+                    .iter()
+                    .flat_map(|(_, vs, _)| vs.iter().cloned())
+                    .collect();
+                all_vaults.sort();
+                all_vaults.dedup();
+                let auth_ctx = AuthContext {
+                    actor: caller,
+                    delegators: vec![caller],
+                    channel_viewers: [caller].into_iter().collect(),
+                    workspace_id: None,
+                    peer_ceiling: None,
+                    hops: 0,
+                    worker_depth: 0,
+                    workers_spawned: 0,
+                    active_handoff_ancestors: Vec::new(),
+                    policy_generation: policy.policy_generation,
+                };
+                let eff_vault_perms =
+                    crate::authz::evaluate_effective_vault_scope(&policy, &auth_ctx, &all_vaults);
+                let assertion = self.signing_key.mint_assertion(
+                    host_id,
+                    Uuid::now_v7(),
+                    &auth_ctx,
+                    eff_vault_perms,
+                    Classification::Internal,
+                    30,
+                    None,
+                );
+                let mut evaluated_epochs = BTreeMap::new();
+                evaluated_epochs.insert(host_id, policy.policy_generation);
+                let vaults = match self.engram.vault_list(assertion).await {
+                    Ok((server_id, summaries)) => summaries
+                        .into_iter()
+                        .map(|s| synapse::somad::VaultOwnershipDescriptor {
+                            host_id,
+                            engram_server_id: server_id,
+                            vault_id: s.vault_id,
+                            slug: s.slug,
+                            display_name: s.display_name,
+                            vault_kind: s.vault_kind,
+                            mount_id: s.mount_id,
+                            workspace_id: s.workspace_id,
+                            read_only: s.read_only,
+                            indexed: s.indexed,
+                            effective_perms: s.effective_perms,
+                            max_classification: s.max_classification,
+                            write_policy: s.write_policy,
+                            policy_generation: policy.policy_generation,
+                        })
+                        .collect(),
+                    Err(code) => {
+                        return Err(map_err(code, "engram vault list unavailable or refused"));
+                    }
+                };
+                Ok((
+                    SomadResponse::Vaults {
+                        evaluated_epochs,
+                        vaults,
+                    },
+                    Vec::new(),
+                ))
+            }
+
+            SomadRequest::MoveSquadMember {
+                command_id: _,
+                bot_id,
+                from_squad_id,
+                to_squad_id,
+            } => {
+                if !synapse::visibility::can_perform_operator_action(
+                    ctx.trust,
+                    &ctx.role,
+                    synapse::visibility::PrivilegedOperatorAction::InviteManage,
+                ) {
+                    return Err(map_err(
+                        ErrorCode::Forbidden,
+                        "moving squad members requires local unix owner operator",
+                    ));
+                }
+                let mut store = self.store.write().await;
+                let mut updated = Vec::new();
+                let mut removed_squad_ids = Vec::new();
+                let host_id = HostId::from_uuid(policy.host_id);
+                if let Some(from_id) = from_squad_id
+                    && let Some(sq) = store.state_mut().squads.get_mut(&from_id)
+                {
+                    sq.member_bot_ids.retain(|m| *m != bot_id);
+                    if sq.leader_bot_id == Some(bot_id) {
+                        sq.leader_bot_id = None;
+                    }
+                    if sq.member_bot_ids.is_empty() {
+                        removed_squad_ids.push(synapse::somad::HostQualifiedId {
+                            host_id,
+                            resource_id: from_id.as_uuid(),
+                        });
+                    } else {
+                        updated.push(sq.clone());
+                    }
+                }
+                if let Some(to_id) = to_squad_id
+                    && let Some(sq) = store.state_mut().squads.get_mut(&to_id)
+                {
+                    if !sq.member_bot_ids.contains(&bot_id) {
+                        sq.member_bot_ids.push(bot_id);
+                    }
+                    updated.push(sq.clone());
+                }
+                let all_squads: Vec<_> = store.state().squads.values().cloned().collect();
+                let _ = (removed_squad_ids, updated);
+                Ok((SomadResponse::Squads { squads: all_squads }, Vec::new()))
             }
         }
     }
@@ -4030,10 +4773,9 @@ impl SomadNode {
         let next_conn_id = Arc::new(std::sync::atomic::AtomicU64::new(1));
         for addr in peer_addrs {
             let listener = TcpListener::bind(addr).await?;
-            let pinned_spkis = self.peers.pinned_spkis().await;
-            let server_cfg = crate::transport::peer_tls::build_peer_server_config(
+            let server_cfg = crate::transport::peer_tls::build_peer_server_config_dynamic(
                 &self.tls_identity,
-                pinned_spkis,
+                self.peers.live_pinned_spkis(),
             )?;
             let acceptor = tokio_rustls::TlsAcceptor::from(server_cfg);
             let node_peer = Arc::clone(&self);

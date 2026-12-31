@@ -1,0 +1,164 @@
+//! Durable single-use onboarding invite store (`<state_dir>/invites.json`, `0600`).
+//!
+//! Stores only `secret_sha256` (never plaintext `spt_` secrets) alongside committed
+//! `UUIDv5(sender_host_id, command_id)` redemption receipts for idempotent retry and
+//! post-revocation receipt-only recovery (`SOMA-SPEC-ONBOARDING` §2.3–2.4).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use rand::RngCore;
+use rand::rngs::OsRng;
+use serde::{Deserialize, Serialize};
+use synapse::ids::{CommandId, HostId, SERVER_COMMAND_NAMESPACE, Timestamp};
+use synapse::somad::AuthorizedGrantSummary;
+use uuid::Uuid;
+
+use crate::fs_util::{hex_encode, read_json_optional, sha256_hex, write_json_atomic};
+
+/// Durable invite record stored in `<state_dir>/invites.json` (`0600`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InviteRecord {
+    pub invite_id: Uuid,
+    pub alias_hint: Option<String>,
+    pub endpoint: String,
+    /// SHA-256 hex digest of the `spt_<64-hex>` one-time secret (never plaintext).
+    pub secret_sha256: String,
+    pub preapproved_circles: Vec<String>,
+    pub preapproved_grants: AuthorizedGrantSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_space_hint: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_invitee: Option<Uuid>,
+    #[serde(default)]
+    pub revoked: bool,
+    #[serde(default)]
+    pub consumed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrollment_id: Option<Uuid>,
+}
+
+/// Immutable committed redemption receipt keyed by `UUIDv5(sender_host_id, command_id)`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InviteReceiptRecord {
+    pub dedup_id: Uuid,
+    pub invite_id: Uuid,
+    pub sender_host_id: HostId,
+    pub sender_ed25519_pubkey_sha256: String,
+    pub enrollment_id: Uuid,
+    pub receipt_grant_revision: u64,
+    pub committed_at: Timestamp,
+    pub request_digest_sha256: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct InviteStoreData {
+    #[serde(default)]
+    invites: BTreeMap<Uuid, InviteRecord>,
+    #[serde(default)]
+    receipts: BTreeMap<Uuid, InviteReceiptRecord>,
+}
+
+/// Atomic file-backed invite and receipt store (`<state_dir>/invites.json`).
+#[derive(Debug, Clone)]
+pub struct InviteStore {
+    path: PathBuf,
+    data: InviteStoreData,
+}
+
+impl InviteStore {
+    /// Opens `<state_dir>/invites.json` or initializes an empty store.
+    pub fn open(state_dir: &Path) -> std::io::Result<Self> {
+        let path = state_dir.join("invites.json");
+        let data = read_json_optional(&path)?.unwrap_or_default();
+        Ok(Self { path, data })
+    }
+
+    fn persist(&self) -> std::io::Result<()> {
+        write_json_atomic(&self.path, &self.data)
+    }
+
+    /// Computes the server-scoped `UUIDv5` deduplication key for a peer's `RedeemInvite`.
+    pub fn dedup_id(sender_host_id: HostId, command_id: CommandId) -> Uuid {
+        let mut bytes = Vec::with_capacity(32);
+        bytes.extend_from_slice(sender_host_id.as_uuid().as_bytes());
+        bytes.extend_from_slice(command_id.as_uuid().as_bytes());
+        Uuid::new_v5(&SERVER_COMMAND_NAMESPACE, &bytes)
+    }
+
+    /// Creates a new invite, persisting only `secret_sha256`, and returns `(record, spt_secret)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        &mut self,
+        alias_hint: Option<String>,
+        endpoint: String,
+        preapproved_circles: Vec<String>,
+        preapproved_grants: AuthorizedGrantSummary,
+        default_space_hint: Option<Uuid>,
+        expires_at: Option<Timestamp>,
+        bound_invitee: Option<Uuid>,
+    ) -> std::io::Result<(InviteRecord, String)> {
+        let mut raw = [0u8; 32];
+        OsRng.fill_bytes(&mut raw);
+        let spt_secret = format!("spt_{}", hex_encode(&raw));
+        let secret_sha256 = sha256_hex(spt_secret.as_bytes());
+        let record = InviteRecord {
+            invite_id: Uuid::now_v7(),
+            alias_hint,
+            endpoint,
+            secret_sha256,
+            preapproved_circles,
+            preapproved_grants,
+            default_space_hint,
+            expires_at,
+            bound_invitee,
+            revoked: false,
+            consumed: false,
+            enrollment_id: None,
+        };
+        self.data.invites.insert(record.invite_id, record.clone());
+        self.persist()?;
+        Ok((record, spt_secret))
+    }
+
+    /// Marks an invite revoked and persists atomically.
+    pub fn revoke(&mut self, invite_id: Uuid) -> std::io::Result<bool> {
+        let Some(rec) = self.data.invites.get_mut(&invite_id) else {
+            return Ok(false);
+        };
+        rec.revoked = true;
+        self.persist()?;
+        Ok(true)
+    }
+
+    /// Looks up an invite by ID.
+    pub fn get(&self, invite_id: Uuid) -> Option<&InviteRecord> {
+        self.data.invites.get(&invite_id)
+    }
+
+    /// Looks up a committed receipt by `(sender_host_id, command_id)`.
+    pub fn get_receipt(
+        &self,
+        sender_host_id: HostId,
+        command_id: CommandId,
+    ) -> Option<&InviteReceiptRecord> {
+        let id = Self::dedup_id(sender_host_id, command_id);
+        self.data.receipts.get(&id)
+    }
+
+    /// Atomically marks an invite consumed and records its committed receipt.
+    pub fn commit_redemption(
+        &mut self,
+        invite_id: Uuid,
+        receipt: InviteReceiptRecord,
+    ) -> std::io::Result<()> {
+        if let Some(rec) = self.data.invites.get_mut(&invite_id) {
+            rec.consumed = true;
+            rec.enrollment_id = Some(receipt.enrollment_id);
+        }
+        self.data.receipts.insert(receipt.dedup_id, receipt);
+        self.persist()
+    }
+}

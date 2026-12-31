@@ -1296,6 +1296,94 @@ pub fn evaluate_outbound_peer_grant(
     Err(ErrorCode::Forbidden)
 }
 
+/// Evaluates bot-independent inbound peer grant attenuation for `catalog_read` and `vault_*`
+/// actions (permits `target_bots = []` Vault-only or Catalog-only peer shares).
+pub fn evaluate_bilateral_peer_action_grant(
+    policy: &CompiledPolicy,
+    peer_host_id: Uuid,
+    caller: &AuthPrincipal,
+    action: PeerAction,
+    hops: u8,
+    now_unix: i64,
+) -> Result<PeerCeiling, ErrorCode> {
+    let alias = policy
+        .peers_by_host_id
+        .get(&peer_host_id)
+        .ok_or(ErrorCode::Forbidden)?;
+    let peer = policy
+        .peers_by_alias
+        .get(alias)
+        .ok_or(ErrorCode::Forbidden)?;
+    for grant in &peer.inbound_grants {
+        if let Some(exp) = grant.expires_at_unix
+            && now_unix >= exp
+        {
+            continue;
+        }
+        if !grant.allowed_callers.contains(caller) {
+            continue;
+        }
+        if !grant.allowed_actions.contains(&action) {
+            continue;
+        }
+        if hops == 0 || hops > grant.max_hops || hops > policy.max_hops {
+            continue;
+        }
+        return Ok(PeerCeiling {
+            enrollment_id: peer.enrollment_id,
+            grant_id: grant.id,
+            grant_revision: peer.grant_revision,
+            max_tier: grant.max_tier.min(BotCapTier::Act),
+            max_hops: grant.max_hops,
+            vault_ceiling: grant.vault_ceiling.clone(),
+        });
+    }
+    Err(ErrorCode::Forbidden)
+}
+
+/// Evaluates effective Vault permissions for `ctx` independently of whether any bots are configured.
+///
+/// Intersects `ctx.actor`, every `ctx.delegators`, every `ctx.channel_viewers`, and any
+/// `ctx.peer_ceiling.vault_ceiling`.
+pub fn evaluate_effective_vault_scope(
+    policy: &CompiledPolicy,
+    ctx: &AuthContext,
+    candidate_vaults: &[String],
+) -> BTreeMap<String, BTreeSet<VaultPerm>> {
+    let mut participants: Vec<AuthPrincipal> = Vec::with_capacity(1 + ctx.delegators.len());
+    participants.push(ctx.actor);
+    participants.extend_from_slice(&ctx.delegators);
+    let viewers: Vec<AuthPrincipal> = if ctx.channel_viewers.is_empty() {
+        participants.clone()
+    } else {
+        ctx.channel_viewers.iter().copied().collect()
+    };
+
+    let mut out = BTreeMap::new();
+    for vref in candidate_vaults {
+        let mut perms: Option<BTreeSet<VaultPerm>> = None;
+        for p in participants.iter().chain(viewers.iter()) {
+            let p_perms = policy.grant_vault_perms(p, vref);
+            perms = Some(match perms {
+                None => p_perms,
+                Some(acc) => acc.intersection(&p_perms).copied().collect(),
+            });
+        }
+        let mut effective = perms.unwrap_or_default();
+        if let Some(ceiling) = &ctx.peer_ceiling {
+            if let Some(ceil_perms) = ceiling.vault_ceiling.get(vref) {
+                effective = effective.intersection(ceil_perms).copied().collect();
+            } else {
+                effective.clear();
+            }
+        }
+        if !effective.is_empty() {
+            out.insert(vref.clone(), effective);
+        }
+    }
+    out
+}
+
 /// Evaluates inbound peer grant attenuation (`INV-AUTH-09`).
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_bilateral_peer_grant(

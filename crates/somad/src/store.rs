@@ -1183,6 +1183,15 @@ impl EventStore {
             SomadSubscriptionTarget::PeerHandoffs => Ok(SomadSnapshot::PeerHandoffs {
                 handoffs: self.state.peer_handoffs.values().cloned().collect(),
             }),
+            SomadSubscriptionTarget::Catalog { .. } => Ok(SomadSnapshot::Catalog {
+                catalog_revision: self.state.high_water,
+                hosts: Vec::new(),
+                workspaces: Vec::new(),
+                spaces: Vec::new(),
+                squads: Vec::new(),
+                bots: Vec::new(),
+                vaults: Vec::new(),
+            }),
         }
     }
 

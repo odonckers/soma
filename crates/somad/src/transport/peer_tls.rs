@@ -2,7 +2,7 @@
 //! RFC 9266 `EXPORTER-Channel-Binding` Ed25519 transcript proofs, atomic `UUIDv5` deduplication,
 //! and the 6-step `revoke_enrollment` fail-closed tear-down (`INV-AUTH-09`, `INV-AUTH-10`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,6 +28,12 @@ use crate::transport::paired_tls::{HostTlsIdentity, extract_spki_sha256};
 
 /// ALPN identifier required on all `PeerTls` connections.
 pub const PEER_ALPN: &[u8] = b"synapse-peer/1";
+
+/// ALPN identifier for pre-enrollment invite bootstrap and post-revocation receipt-only recovery.
+pub const INVITE_ALPN: &[u8] = b"synapse-invite/1";
+
+/// Maximum concurrent unauthenticated connections accepted on `ALPN synapse-invite/1`.
+pub const MAX_PRE_AUTH_INVITE_CONNECTIONS: usize = 64;
 
 /// RFC 9266 TLS exporter label for channel binding.
 pub const CHANNEL_BINDING_LABEL: &[u8] = b"EXPORTER-Channel-Binding";
@@ -101,6 +107,7 @@ pub struct PeerRegistry {
     lock_path: PathBuf,
     offline_fail_closed: Arc<AtomicBool>,
     entries: Arc<Mutex<BTreeMap<String, PeerEnrollmentRecord>>>,
+    live_pinned_spkis: Arc<std::sync::RwLock<BTreeSet<String>>>,
 }
 
 impl PeerRegistry {
@@ -109,11 +116,16 @@ impl PeerRegistry {
         let lock_path = state_dir.join("peers.lock");
         let entries: BTreeMap<String, PeerEnrollmentRecord> =
             read_json_optional(&path)?.unwrap_or_default();
+        let initial_spkis = entries
+            .values()
+            .map(|r| r.tls_spki_sha256.clone())
+            .collect();
         Ok(Self {
             path,
             lock_path,
             offline_fail_closed: Arc::new(AtomicBool::new(false)),
             entries: Arc::new(Mutex::new(entries)),
+            live_pinned_spkis: Arc::new(std::sync::RwLock::new(initial_spkis)),
         })
     }
 
@@ -147,6 +159,11 @@ impl PeerRegistry {
             let _ = lock_file.unlock();
             self.mark_offline_fail_closed();
             return Err(err);
+        }
+        let updated_spkis: BTreeSet<String> =
+            latest.values().map(|r| r.tls_spki_sha256.clone()).collect();
+        if let Ok(mut live) = self.live_pinned_spkis.write() {
+            *live = updated_spkis;
         }
         *guard = latest;
         let _ = lock_file.unlock();
@@ -257,6 +274,12 @@ impl PeerRegistry {
             (removed, dirty)
         })
         .await
+    }
+
+    /// Returns a live shared handle to the pinned SPKI SHA-256 set updated atomically on
+    /// every enrollment, removal, and reload.
+    pub fn live_pinned_spkis(&self) -> Arc<std::sync::RwLock<BTreeSet<String>>> {
+        Arc::clone(&self.live_pinned_spkis)
     }
 
     pub async fn pinned_spkis(&self) -> Vec<String> {
@@ -455,6 +478,133 @@ pub fn build_peer_client_config(
     cfg.alpn_protocols = vec![PEER_ALPN.to_vec()];
     cfg.enable_early_data = false;
     Ok(Arc::new(cfg))
+}
+
+/// Builds a strict TLS 1.3 mTLS `ServerConfig` backed by a live `RwLock<BTreeSet<String>>`
+/// so enrollments and revocations take effect immediately without restarting `somad`.
+pub fn build_peer_server_config_dynamic(
+    identity: &HostTlsIdentity,
+    pinned_client_spkis: Arc<std::sync::RwLock<BTreeSet<String>>>,
+) -> std::io::Result<Arc<ServerConfig>> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let verifier = Arc::new(DynamicPinnedSpkiClientVerifier {
+        pinned_spkis: pinned_client_spkis,
+        provider: provider.clone(),
+    });
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.key_der.clone()));
+    let mut cfg = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| std::io::Error::other(format!("peer TLS 1.3 config failed: {e}")))?
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(vec![identity.cert_der.clone()], key)
+        .map_err(|e| std::io::Error::other(format!("peer TLS cert config failed: {e}")))?;
+    cfg.alpn_protocols = vec![PEER_ALPN.to_vec()];
+    cfg.max_early_data_size = 0;
+    Ok(Arc::new(cfg))
+}
+
+/// Builds a TLS 1.3 `ServerConfig` for `ALPN synapse-invite/1` (server-pinned invite bootstrap
+/// and post-revocation receipt-only recovery; no client cert required at TLS layer).
+pub fn build_invite_server_config(
+    identity: &HostTlsIdentity,
+) -> std::io::Result<Arc<ServerConfig>> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.key_der.clone()));
+    let mut cfg = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| std::io::Error::other(format!("invite TLS 1.3 config failed: {e}")))?
+        .with_no_client_auth()
+        .with_single_cert(vec![identity.cert_der.clone()], key)
+        .map_err(|e| std::io::Error::other(format!("invite TLS cert config failed: {e}")))?;
+    cfg.alpn_protocols = vec![INVITE_ALPN.to_vec()];
+    cfg.max_early_data_size = 0;
+    Ok(Arc::new(cfg))
+}
+
+/// Builds a TLS 1.3 `ClientConfig` for `ALPN synapse-invite/1` pinning the host's leaf SPKI.
+pub fn build_invite_client_config(
+    expected_server_spki_hex: String,
+) -> std::io::Result<Arc<ClientConfig>> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let verifier = Arc::new(PinnedSpkiServerVerifier {
+        expected_spki_hex: expected_server_spki_hex,
+        provider: provider.clone(),
+    });
+    let mut cfg = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| std::io::Error::other(format!("invite client TLS 1.3 config failed: {e}")))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![INVITE_ALPN.to_vec()];
+    cfg.enable_early_data = false;
+    Ok(Arc::new(cfg))
+}
+
+#[derive(Debug)]
+struct DynamicPinnedSpkiClientVerifier {
+    pinned_spkis: Arc<std::sync::RwLock<BTreeSet<String>>>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl ClientCertVerifier for DynamicPinnedSpkiClientVerifier {
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        let actual_hex = hex_encode(&extract_spki_sha256(end_entity.as_ref()));
+        let guard = self
+            .pinned_spkis
+            .read()
+            .map_err(|_| rustls::Error::General("peer SPKI lock poisoned".to_owned()))?;
+        if guard
+            .iter()
+            .any(|pin| constant_time_eq(pin.as_bytes(), actual_hex.as_bytes()))
+        {
+            Ok(ClientCertVerified::assertion())
+        } else {
+            Err(rustls::Error::General(
+                "client leaf SPKI does not match any pinned peer enrollment".to_owned(),
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General(
+            "TLS 1.2 forbidden on PeerTls".to_owned(),
+        ))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
 }
 
 #[derive(Debug)]

@@ -8,6 +8,7 @@ pub mod engram_bridge;
 pub mod executor;
 pub mod fs_util;
 pub mod harness;
+pub mod invites;
 pub mod server;
 pub mod store;
 pub mod transport;

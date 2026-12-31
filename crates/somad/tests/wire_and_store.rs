@@ -66,6 +66,7 @@ impl EngramConnector for MockEngramGateway {
             if online {
                 Ok(SomadResponse::GatewayMounts {
                     mount_ids: Vec::new(),
+                    evaluated_epochs: std::collections::BTreeMap::new(),
                 })
             } else {
                 Err(ErrorCode::EngramUnavailable)
