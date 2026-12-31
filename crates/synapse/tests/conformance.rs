@@ -735,6 +735,7 @@ fn prime_request_and_answer_round_trip() {
             text: String::new(),
             items: Vec::new(),
         },
+        terminology: synapse::engram::priming::RenderedTerminologyLayer::default(),
         left_out: synapse::engram::priming::LeftOutCounts::default(),
         token_estimate: synapse::engram::priming::TOKEN_ESTIMATE_RULE.to_owned(),
         decision_id: DecisionId::new_v4(),
@@ -1200,6 +1201,7 @@ fn engram_head_event_and_prime_response_round_trip() {
                 text: String::new(),
                 items: Vec::new(),
             },
+            terminology: synapse::engram::priming::RenderedTerminologyLayer::default(),
             left_out: synapse::engram::priming::LeftOutCounts::default(),
             token_estimate: synapse::engram::priming::TOKEN_ESTIMATE_RULE.to_owned(),
             decision_id: DecisionId::new_v4(),
@@ -1700,4 +1702,119 @@ fn private_project_chat_binding_round_trips() {
     });
     let parsed: SessionRecord = serde_json::from_value(legacy).unwrap();
     assert_eq!(parsed.kind, SessionKind::Standing { bot_id: None });
+}
+
+#[test]
+fn terminology_wire_contracts_and_priming_pack() {
+    use synapse::engram::priming::{
+        DEFAULT_TERMINOLOGY_BUDGET, MAX_PRIMED_TERMS, MAX_TERMINOLOGY_BUDGET, PrimedTermItem,
+        TERMINOLOGY_BLOCK_NOTE, context_hash_with_terminology, pack_terminology, render_term_item,
+    };
+    use synapse::engram::{
+        DataClassification, GlossaryTier, RecordAudience, TermMatchKind, TermRecord, TermStatus,
+        VaultId, terminology_upsert_payload_sha256,
+    };
+    use synapse::ids::TermId;
+
+    // Capability wire strings.
+    assert_eq!(
+        Capability::from_wire("engram_terminology"),
+        Capability::EngramTerminology
+    );
+    assert_eq!(
+        Capability::from_wire("engram_terminology_gateway"),
+        Capability::EngramTerminologyGateway
+    );
+
+    // PrimeBudget.terminology default and max enforcement.
+    let default_budget = PrimeBudget::default();
+    assert_eq!(default_budget.terminology, DEFAULT_TERMINOLOGY_BUDGET);
+    assert!(
+        serde_json::from_value::<PrimeBudget>(serde_json::json!({
+            "standing": 100,
+            "cued": 100,
+            "recent": 100,
+            "terminology": MAX_TERMINOLOGY_BUDGET + 1
+        }))
+        .is_err()
+    );
+
+    // Golden context_hash preservation when terminology is empty.
+    assert_eq!(
+        context_hash_with_terminology("", "", "", ""),
+        context_hash("", "", "")
+    );
+    assert_ne!(
+        context_hash_with_terminology("", "", "", "<terminology/>"),
+        context_hash("", "", "")
+    );
+
+    // XML escaping and MAX_PRIMED_TERMS packing.
+    let sample = PrimedTermItem {
+        id: TermId::new_v4(),
+        term: "A&B\"<1>".to_owned(),
+        vault_slug: "org-acme".to_owned(),
+        glossary_tier: GlossaryTier::CircleOrg,
+        matched_on: TermMatchKind::Term,
+        definition: "Checks x < y & y > z".to_owned(),
+        tokens: 0,
+        integrity_tier: None,
+        audience: None,
+    };
+    let rendered = render_term_item(&sample);
+    assert!(rendered.contains("key=\"A&amp;B&quot;&lt;1&gt;\""));
+    assert!(rendered.contains("Checks x &lt; y &amp; y &gt; z"));
+
+    let many: Vec<PrimedTermItem> = (0..(MAX_PRIMED_TERMS + 3))
+        .map(|i| PrimedTermItem {
+            id: TermId::new_v4(),
+            term: format!("T{i}"),
+            vault_slug: "ws".to_owned(),
+            glossary_tier: GlossaryTier::Workspace,
+            matched_on: TermMatchKind::Term,
+            definition: "ok".to_owned(),
+            tokens: 0,
+            integrity_tier: None,
+            audience: None,
+        })
+        .collect();
+    let (packed, left_out) = pack_terminology(&many, 2_000);
+    assert_eq!(packed.items.len(), MAX_PRIMED_TERMS);
+    assert_eq!(left_out, 3);
+    assert!(packed.text.contains(TERMINOLOGY_BLOCK_NOTE));
+
+    // UpsertTerm preserves explicit null vs omitted fields; TermRecord serializes markdown_body: null.
+    let vid = VaultId::new_v4();
+    let tid = TermId::new_v4();
+    let rec = TermRecord {
+        id: tid,
+        vault_id: vid,
+        term: "P0".to_owned(),
+        aliases: vec!["Sev-0".to_owned()],
+        definition: "Critical outage".to_owned(),
+        markdown_body: None,
+        examples: vec![],
+        see_also: vec![],
+        case_sensitive: false,
+        acronym: true,
+        status: TermStatus::Active,
+        classification: DataClassification::Internal,
+        audience: RecordAudience::VaultDefault,
+        revision: 1,
+        updated_at: Timestamp::parse("2026-12-30T16:00:00Z").unwrap(),
+        updated_by: "principal:dana".to_owned(),
+        provenance: None,
+    };
+    let rec_val = serde_json::to_value(&rec).unwrap();
+    assert!(rec_val.as_object().unwrap().contains_key("markdown_body"));
+    assert!(rec_val["markdown_body"].is_null());
+
+    let h1 = terminology_upsert_payload_sha256(
+        vid, None, None, "P0", None, "def", None, None, None, None, None, None, None,
+    );
+    let h2 = terminology_upsert_payload_sha256(
+        vid, None, None, "P0", None, "def2", None, None, None, None, None, None, None,
+    );
+    assert_eq!(h1.len(), 64);
+    assert_ne!(h1, h2);
 }

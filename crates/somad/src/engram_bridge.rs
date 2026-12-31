@@ -126,6 +126,33 @@ pub trait EngramConnector: Send + Sync {
         assertion: ScopeAssertion,
     ) -> Pin<Box<dyn Future<Output = Result<SomadResponse, ErrorCode>> + Send + 'a>>;
 
+    /// Stateless terminology gateway forwarding to `engramd` (returns `EngramUnavailable` when offline).
+    #[allow(clippy::too_many_lines)]
+    fn terminology_gateway<'a>(
+        &'a self,
+        _req: synapse::somad::EngramTerminologyGatewayRequest,
+        _assertion: ScopeAssertion,
+    ) -> Pin<Box<dyn Future<Output = Result<SomadResponse, ErrorCode>> + Send + 'a>> {
+        Box::pin(async { Err(ErrorCode::EngramUnavailable) })
+    }
+
+    /// Detailed variant of [`terminology_gateway`] preserving the `engramd` error message.
+    #[allow(clippy::too_many_lines, clippy::type_complexity)]
+    fn terminology_gateway_detailed<'a>(
+        &'a self,
+        req: synapse::somad::EngramTerminologyGatewayRequest,
+        assertion: ScopeAssertion,
+    ) -> Pin<Box<dyn Future<Output = Result<SomadResponse, (ErrorCode, String)>> + Send + 'a>> {
+        Box::pin(async move {
+            self.terminology_gateway(req, assertion).await.map_err(|c| {
+                (
+                    c,
+                    "engram terminology gateway unavailable or refused".to_owned(),
+                )
+            })
+        })
+    }
+
     fn invalidate_policy_generation<'a>(
         &'a self,
         issuer: HostId,
@@ -459,7 +486,7 @@ impl WireEngramConnector {
             policy_generation: local.policy_generation,
             issued_at: local.issued_at.clone(),
             expires_at: local.expires_at.clone(),
-            taint: None,
+            taint: local.taint.clone(),
             approval,
             ed25519_sig: String::new(),
         };
@@ -762,6 +789,142 @@ impl EngramConnector for WireEngramConnector {
                 ClientError::Protocol(_) => ErrorCode::Malformed,
                 _ => ErrorCode::EngramUnavailable,
             })
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn terminology_gateway<'a>(
+        &'a self,
+        req: synapse::somad::EngramTerminologyGatewayRequest,
+        assertion: ScopeAssertion,
+    ) -> Pin<Box<dyn Future<Output = Result<SomadResponse, ErrorCode>> + Send + 'a>> {
+        Box::pin(async move {
+            self.terminology_gateway_detailed(req, assertion)
+                .await
+                .map_err(|(c, _)| c)
+        })
+    }
+
+    #[allow(clippy::too_many_lines, clippy::type_complexity)]
+    fn terminology_gateway_detailed<'a>(
+        &'a self,
+        req: synapse::somad::EngramTerminologyGatewayRequest,
+        assertion: ScopeAssertion,
+    ) -> Pin<Box<dyn Future<Output = Result<SomadResponse, (ErrorCode, String)>> + Send + 'a>> {
+        Box::pin(async move {
+            let wire_assertion = self.mint_wire_assertion_from_local(&assertion);
+            let client = match self.ensure_connected(assertion.policy_generation).await {
+                Ok(c) => c,
+                Err(err) if err.is_degradable() => {
+                    return Err((ErrorCode::EngramUnavailable, err.to_string()));
+                }
+                Err(ClientError::Server(f)) => return Err((f.code, f.message)),
+                Err(e) => return Err((ErrorCode::EngramUnavailable, e.to_string())),
+            };
+            match req {
+                synapse::somad::EngramTerminologyGatewayRequest::LookupTerm {
+                    term,
+                    workspace_id,
+                    vault_id,
+                    term_id,
+                    include_shadowed,
+                } => {
+                    let (effective, shadowed) = client
+                        .lookup_term(
+                            &wire_assertion,
+                            term,
+                            workspace_id,
+                            vault_id,
+                            term_id,
+                            include_shadowed,
+                        )
+                        .await
+                        .map_err(|e| match e {
+                            ClientError::Server(f) => (f.code, f.message),
+                            e if e.is_degradable() => (ErrorCode::EngramUnavailable, e.to_string()),
+                            e => (ErrorCode::Internal, e.to_string()),
+                        })?;
+                    Ok(SomadResponse::GatewayTermLookup {
+                        effective,
+                        shadowed,
+                    })
+                }
+                synapse::somad::EngramTerminologyGatewayRequest::ListTerminology {
+                    vault_id,
+                    tier,
+                    workspace_id,
+                    query,
+                    include_candidates,
+                    cursor,
+                    limit,
+                } => {
+                    let (items, conflicts, next_cursor) = client
+                        .list_terminology(
+                            &wire_assertion,
+                            vault_id,
+                            tier,
+                            workspace_id,
+                            query,
+                            include_candidates,
+                            cursor,
+                            limit,
+                        )
+                        .await
+                        .map_err(|e| match e {
+                            ClientError::Server(f) => (f.code, f.message),
+                            e if e.is_degradable() => (ErrorCode::EngramUnavailable, e.to_string()),
+                            e => (ErrorCode::Internal, e.to_string()),
+                        })?;
+                    Ok(SomadResponse::GatewayTerminologyList {
+                        items,
+                        conflicts,
+                        next_cursor,
+                    })
+                }
+                synapse::somad::EngramTerminologyGatewayRequest::UpsertTerm {
+                    command_id,
+                    vault_id,
+                    term_id,
+                    base_revision,
+                    term,
+                    aliases,
+                    definition,
+                    markdown_body,
+                    examples,
+                    see_also,
+                    case_sensitive,
+                    acronym,
+                    classification,
+                    audience,
+                    approval_id: _,
+                } => {
+                    let (record, status) = client
+                        .upsert_term(
+                            &wire_assertion,
+                            command_id,
+                            vault_id,
+                            term_id,
+                            base_revision,
+                            term,
+                            aliases,
+                            definition,
+                            markdown_body,
+                            examples,
+                            see_also,
+                            case_sensitive,
+                            acronym,
+                            classification,
+                            audience,
+                        )
+                        .await
+                        .map_err(|e| match e {
+                            ClientError::Server(f) => (f.code, f.message),
+                            e if e.is_degradable() => (ErrorCode::EngramUnavailable, e.to_string()),
+                            e => (ErrorCode::Internal, e.to_string()),
+                        })?;
+                    Ok(SomadResponse::GatewayTermUpserted { record, status })
+                }
+            }
         })
     }
 
@@ -1072,29 +1235,39 @@ pub async fn prime_turn_context(
     connector.prime_turn(input).await
 }
 
-/// Assembles the harness prompt strictly per `Priming H2` & `H3`:
-/// non-empty `standing`, `cued`, and `recent` `<memories>` blocks, citation instruction,
+/// Assembles the harness prompt strictly per `Priming H2` & `H3` and `SOMA-SPEC-TERMINOLOGY` §4.3:
+/// non-empty `standing`, `cued`, and `recent` `<memories>` blocks, `<terminology>` reference
+/// definitions, citation instruction (only when at least one `<memories>` layer is non-empty),
 /// and the user/issue prompt **last**.
 pub fn assemble_primed_prompt(ans: &PrimeAnswer, user_prompt: &str) -> String {
     let mut sections: Vec<String> = Vec::new();
+    let mut has_memories = false;
     if let Some(ref st) = ans.standing.text
         && !st.trim().is_empty()
     {
         sections.push(st.trim().to_owned());
+        has_memories = true;
     }
     if !ans.cued.text.trim().is_empty() {
         sections.push(ans.cued.text.trim().to_owned());
+        has_memories = true;
     }
     if !ans.recent.text.trim().is_empty() {
         sections.push(ans.recent.text.trim().to_owned());
+        has_memories = true;
+    }
+    if !ans.terminology.text.trim().is_empty() {
+        sections.push(ans.terminology.text.trim().to_owned());
     }
     if sections.is_empty() {
         return user_prompt.to_owned();
     }
-    sections.push(
-        "If any memory above informed your answer, end with a single line: Memories used: <ref>, ..."
-            .to_owned(),
-    );
+    if has_memories {
+        sections.push(
+            "If any memory above informed your answer, end with a single line: Memories used: <ref>, ..."
+                .to_owned(),
+        );
+    }
     sections.push(user_prompt.to_owned());
     sections.join("\n\n")
 }
@@ -1132,6 +1305,20 @@ fn attenuate_taint_from_prime(mut base: TaintLabel, ans: &PrimeAnswer) -> TaintL
     }
     observe(&ans.cued.items);
     observe(&ans.recent.items);
+    // Primed terminology entries join integrity_tier and narrow conf_audience.
+    for term in &ans.terminology.items {
+        let tier = term
+            .integrity_tier
+            .unwrap_or(IntegrityTier::T4UntrustedExternal);
+        base.integrity_tier = base.integrity_tier.min(tier);
+        if let Some(synapse::engram::RecordAudience::Principals { ids }) = &term.audience {
+            if base.conf_audience.is_empty() {
+                base.conf_audience.clone_from(ids);
+            } else {
+                base.conf_audience = base.conf_audience.intersection(ids).cloned().collect();
+            }
+        }
+    }
     base
 }
 

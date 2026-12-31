@@ -670,6 +670,9 @@ impl DocStore {
             if file.read_to_string(&mut body).is_err() {
                 continue;
             }
+            if crate::store::terminology::is_terminology_markdown(&body) {
+                continue;
+            }
             let meta = file.metadata().ok();
             let updated_at = meta
                 .and_then(|m| m.modified().ok())

@@ -244,8 +244,10 @@
             "activity_query",
             "bot_harness_overrides",
             "engram_doc_gateway",
+            "engram_terminology_gateway",
             "engram_mounted_docs",
             "engram_workspace_docs",
+            "engram_terminology",
             "engram_memories",
             "engram_recall",
             "engram_priming",
@@ -404,6 +406,16 @@
       "description": "Idempotency key for mutating commands.\n\nClients generate `UUIDv4` or `UUIDv7` values; `UUIDv5` is reserved for server-side\ndeterministic command derivation and is rejected on wire deserialization.",
       "type": "string",
       "format": "uuid"
+    },
+    "DataClassification": {
+      "description": "Ordered data classification tiers (`Public < Internal < Confidential < Restricted`).",
+      "type": "string",
+      "enum": [
+        "public",
+        "internal",
+        "confidential",
+        "restricted"
+      ]
     },
     "DocId": {
       "description": "Identifies a Markdown document in `engramd`.",
@@ -607,10 +619,296 @@
         }
       ]
     },
+    "EngramTerminologyGatewayRequest": {
+      "description": "Stateless gateway request forwarded by `somad` to `engramd` for shared terminology.\n\n`somad` stores zero terminology records; when `engramd` is offline, `somad` returns\n`ErrorCode::EngramUnavailable` so issue/chat surfaces remain usable.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "include_shadowed": {
+              "type": "boolean",
+              "default": false
+            },
+            "op": {
+              "type": "string",
+              "const": "lookup_term"
+            },
+            "term": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "term_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TermId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "vault_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/VaultId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "workspace_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WorkspaceId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            }
+          },
+          "required": [
+            "op"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "cursor": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "include_candidates": {
+              "type": "boolean",
+              "default": false
+            },
+            "limit": {
+              "type": "integer",
+              "format": "uint32",
+              "default": 50,
+              "minimum": 0
+            },
+            "op": {
+              "type": "string",
+              "const": "list_terminology"
+            },
+            "query": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "tier": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/GlossaryTier"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "vault_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/VaultId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "workspace_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WorkspaceId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            }
+          },
+          "required": [
+            "op"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "acronym": {
+              "type": [
+                "boolean",
+                "null"
+              ],
+              "default": null
+            },
+            "aliases": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "default": null,
+              "items": {
+                "type": "string"
+              }
+            },
+            "approval_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ApprovalId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "audience": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RecordAudience"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "base_revision": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "default": null,
+              "minimum": 0
+            },
+            "case_sensitive": {
+              "type": [
+                "boolean",
+                "null"
+              ],
+              "default": null
+            },
+            "classification": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DataClassification"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "definition": {
+              "type": "string"
+            },
+            "examples": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "default": null,
+              "items": {
+                "type": "string"
+              }
+            },
+            "markdown_body": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "op": {
+              "type": "string",
+              "const": "upsert_term"
+            },
+            "see_also": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "default": null,
+              "items": {
+                "type": "string"
+              }
+            },
+            "term": {
+              "type": "string"
+            },
+            "term_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TermId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "vault_id": {
+              "$ref": "#/$defs/VaultId"
+            }
+          },
+          "required": [
+            "op",
+            "command_id",
+            "vault_id",
+            "term",
+            "definition"
+          ]
+        }
+      ]
+    },
     "FolderId": {
       "description": "Identifies a folder inside a workspace document tree.",
       "type": "string",
       "format": "uuid"
+    },
+    "GlossaryTier": {
+      "description": "Terminology precedence tier ordered narrowest (`Workspace` = 1) to broadest (`Personal` = 4).",
+      "oneOf": [
+        {
+          "description": "Workspace-specific glossary (`rank 1`, highest precedence).",
+          "type": "string",
+          "const": "workspace"
+        },
+        {
+          "description": "Organization or Circle glossary (`rank 2`).",
+          "type": "string",
+          "const": "circle_org"
+        },
+        {
+          "description": "Family or household glossary (`rank 3`).",
+          "type": "string",
+          "const": "family"
+        },
+        {
+          "description": "Personal glossary (`rank 4`, lowest precedence).",
+          "type": "string",
+          "const": "personal"
+        }
+      ]
     },
     "HandoffDirection": {
       "description": "Directional authorization class for cross-bot and cross-server handoffs.",
@@ -788,6 +1086,45 @@
     "QualifiedAddress": {
       "description": "Fully qualified federated address in `name@daemon` form.",
       "type": "string"
+    },
+    "RecordAudience": {
+      "description": "Record-level audience controlling who may read or prime a record.",
+      "oneOf": [
+        {
+          "description": "Default vault audience (readable by anyone with vault `Read`).",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "vault_default"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "Explicit set of principal IDs; every live channel viewer must be a member.",
+          "type": "object",
+          "properties": {
+            "ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true
+            },
+            "kind": {
+              "type": "string",
+              "const": "principals"
+            }
+          },
+          "required": [
+            "kind",
+            "ids"
+          ]
+        }
+      ]
     },
     "RelativeDocPath": {
       "description": "UTF-8 '/'-separated relative document path (1..=512 chars); rejects leading/trailing '/', empty segments, '.', '..', '\\', and NUL.",
@@ -1617,6 +1954,19 @@
         {
           "type": "object",
           "properties": {
+            "method": {
+              "type": "string",
+              "const": "engram_terminology_gateway"
+            }
+          },
+          "$ref": "#/$defs/EngramTerminologyGatewayRequest",
+          "required": [
+            "method"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "alias_hint": {
               "type": [
                 "string",
@@ -2110,6 +2460,11 @@
       "type": "integer",
       "format": "uint64",
       "minimum": 0
+    },
+    "TermId": {
+      "description": "Identifies a shared terminology record in `engramd`.",
+      "type": "string",
+      "format": "uuid"
     },
     "ThreadId": {
       "description": "Identifies a conversation thread.",

@@ -25,6 +25,13 @@
     "standing": {
       "$ref": "#/$defs/StandingLayer"
     },
+    "terminology": {
+      "$ref": "#/$defs/RenderedTerminologyLayer",
+      "default": {
+        "items": [],
+        "text": ""
+      }
+    },
     "token_estimate": {
       "type": "string"
     }
@@ -45,8 +52,44 @@
       "type": "string",
       "format": "uuid"
     },
+    "GlossaryTier": {
+      "description": "Terminology precedence tier ordered narrowest (`Workspace` = 1) to broadest (`Personal` = 4).",
+      "oneOf": [
+        {
+          "description": "Workspace-specific glossary (`rank 1`, highest precedence).",
+          "type": "string",
+          "const": "workspace"
+        },
+        {
+          "description": "Organization or Circle glossary (`rank 2`).",
+          "type": "string",
+          "const": "circle_org"
+        },
+        {
+          "description": "Family or household glossary (`rank 3`).",
+          "type": "string",
+          "const": "family"
+        },
+        {
+          "description": "Personal glossary (`rank 4`, lowest precedence).",
+          "type": "string",
+          "const": "personal"
+        }
+      ]
+    },
+    "IntegrityTier": {
+      "description": "Ordered integrity tiers (`T4UntrustedExternal < T3ToolOrDoc < T2Agent < T1VerifiedHuman < T0Operator`).\n\nOrdered ascending by trust so `Ord::min()` computes monotonic trust attenuation\nper `docs/architecture/authorization.md` §4.1.",
+      "type": "string",
+      "enum": [
+        "t4_untrusted_external",
+        "t3_tool_or_doc",
+        "t2_agent",
+        "t1_verified_human",
+        "t0_operator"
+      ]
+    },
     "LeftOutCounts": {
-      "description": "Counts of memories that passed read checks (M1) but did not fit the layer budget.",
+      "description": "Counts of memories and terms that passed read checks (M1) but did not fit the layer budget.",
       "type": "object",
       "properties": {
         "cued": {
@@ -62,6 +105,12 @@
         "standing": {
           "type": "integer",
           "format": "uint32",
+          "minimum": 0
+        },
+        "terminology": {
+          "type": "integer",
+          "format": "uint32",
+          "default": 0,
           "minimum": 0
         }
       },
@@ -261,6 +310,103 @@
         "written_by"
       ]
     },
+    "PrimedTermItem": {
+      "description": "Single terminology entry returned inside `PrimeAnswer.terminology`.",
+      "type": "object",
+      "properties": {
+        "audience": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RecordAudience"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "definition": {
+          "type": "string"
+        },
+        "glossary_tier": {
+          "$ref": "#/$defs/GlossaryTier"
+        },
+        "id": {
+          "$ref": "#/$defs/TermId"
+        },
+        "integrity_tier": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IntegrityTier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "matched_on": {
+          "$ref": "#/$defs/TermMatchKind"
+        },
+        "term": {
+          "type": "string"
+        },
+        "tokens": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "vault_slug": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "term",
+        "vault_slug",
+        "glossary_tier",
+        "matched_on",
+        "definition",
+        "tokens"
+      ]
+    },
+    "RecordAudience": {
+      "description": "Record-level audience controlling who may read or prime a record.",
+      "oneOf": [
+        {
+          "description": "Default vault audience (readable by anyone with vault `Read`).",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "vault_default"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "Explicit set of principal IDs; every live channel viewer must be a member.",
+          "type": "object",
+          "properties": {
+            "ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true
+            },
+            "kind": {
+              "type": "string",
+              "const": "principals"
+            }
+          },
+          "required": [
+            "kind",
+            "ids"
+          ]
+        }
+      ]
+    },
     "RenderedLayer": {
       "description": "Cued or recent layer response.",
       "type": "object",
@@ -278,6 +424,25 @@
       "required": [
         "text",
         "items"
+      ]
+    },
+    "RenderedTerminologyLayer": {
+      "description": "Rendered `<terminology>` layer returned inside `PrimeAnswer`.",
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/PrimedTermItem"
+          }
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
       ]
     },
     "StandingLayer": {
@@ -309,6 +474,19 @@
       "required": [
         "hash",
         "unchanged"
+      ]
+    },
+    "TermId": {
+      "description": "Identifies a shared terminology record in `engramd`.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "TermMatchKind": {
+      "description": "Whether a match hit the canonical `term` (`0`) or an `alias` (`1`).",
+      "type": "string",
+      "enum": [
+        "term",
+        "alias"
       ]
     },
     "Timestamp": {

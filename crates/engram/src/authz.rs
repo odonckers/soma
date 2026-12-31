@@ -16,9 +16,10 @@ use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use synapse::engram::{
     ApprovalAttestation, DataClassification, IntegrityTier, ScopeAssertion, SensitiveTag,
-    SourceRef, TaintLabel, VaultId, VaultKind, VaultPerm, normalize_vault_perms,
+    SourceRef, TaintLabel, TermStatus, VaultId, VaultKind, VaultPerm, normalize_vault_perms,
     policy_invalidation_signing_bytes,
 };
+pub use synapse::engram::{DeclassificationRecord, RecordAudience};
 use synapse::error::ErrorCode;
 use synapse::ids::{HostId, MemoryId, Timestamp, WorkspaceId};
 
@@ -30,16 +31,6 @@ use crate::time::timestamp_to_unix_secs;
 
 /// Maximum recursive depth for live `source_refs` / `derived_from` admission checks.
 pub const MAX_SOURCE_REF_DEPTH: usize = 8;
-
-/// Audience scope attached to a stored memory or document record.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum RecordAudience {
-    /// Default vault audience (readable by anyone with vault `Read`).
-    VaultDefault,
-    /// Explicit set of principal IDs; every live channel viewer must be a member.
-    Principals { ids: BTreeSet<String> },
-}
 
 /// Lifecycle status of a record checked during pre-retrieval admission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -666,14 +657,207 @@ pub enum WritebackDecision {
     },
 }
 
-/// Recorded attribution when a write passed human approval attestation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeclassificationRecord {
-    pub principal_id: String,
-    pub approval_id: uuid::Uuid,
-    pub approved_at: Timestamp,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
+/// Decision returned by [`evaluate_terminology_write_gate`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminologyWriteDecision {
+    Allow {
+        status: TermStatus,
+        declassified_by: Option<DeclassificationRecord>,
+    },
+    QuarantineCandidate,
+    Deny {
+        code: ErrorCode,
+        reason: &'static str,
+    },
+}
+
+/// **AEL verifier (`INV-TERM-02`):** Review-only admission predicate for `status == candidate`
+/// terminology entries requested via `list_terminology { include_candidates: true }`.
+///
+/// Admits a candidate **solely** when the caller is an authenticated `Person` holding
+/// `VaultPerm::Read` plus at least one of `{ VaultPerm::Write, VaultPerm::Admin }` on the
+/// Vault, and all audience, classification, and live recursive `source_refs` checks pass.
+pub fn admit_candidate_for_review<F>(
+    cfg: &EngramConfig,
+    scope: &EffectiveScope,
+    meta: &RecordAuthMeta,
+    depth: usize,
+    resolve_source: &F,
+) -> bool
+where
+    F: Fn(VaultId, MemoryId) -> Option<RecordAuthMeta>,
+{
+    if meta.status != RecordStatus::Candidate {
+        return false;
+    }
+    if !scope.is_direct_person {
+        return false;
+    }
+    if !scope.has_vault_perms(meta.vault_id, &[VaultPerm::Read]) {
+        return false;
+    }
+    let can_review = scope.has_vault_perms(meta.vault_id, &[VaultPerm::Write])
+        || scope.has_vault_perms(meta.vault_id, &[VaultPerm::Admin]);
+    if !can_review {
+        return false;
+    }
+    if depth > MAX_SOURCE_REF_DEPTH {
+        return false;
+    }
+    let Some((_, vcfg)) = cfg.vault_by_id(meta.vault_id) else {
+        return false;
+    };
+    if scope.channel_viewers.is_empty() {
+        if meta.classification != DataClassification::Public {
+            return false;
+        }
+    } else if let RecordAudience::Principals { ids } = &meta.audience
+        && !scope.channel_viewers.is_subset(ids)
+    {
+        return false;
+    }
+    let eff_max = scope.max_classification.min(vcfg.max_classification);
+    if meta.classification > eff_max {
+        return false;
+    }
+    for sref in &meta.source_refs {
+        let Some(src_meta) = resolve_source(sref.vault_id, sref.record_id) else {
+            return false;
+        };
+        if !admit_record(
+            scope,
+            &src_meta,
+            &[VaultPerm::Read],
+            vcfg.max_classification,
+            resolve_source,
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+/// **AEL verifier (`INV-TERM-05`):** Evaluates secret scanner, `MountReadOnly`, `PeerTainted`
+/// bot refusal, mandatory human `ApprovalAttestation` (including `T3ToolOrDoc` and
+/// `T4UntrustedExternal` even in `mode = "personal"`), and `T4` candidate quarantine on
+/// managed Vaults (only for creates, never demoting existing active entries).
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_terminology_write_gate(
+    cfg: &EngramConfig,
+    scope: &EffectiveScope,
+    vault_id: VaultId,
+    is_update: bool,
+    existing_status: Option<TermStatus>,
+    existing_integrity: Option<IntegrityTier>,
+    text_fields: &[&str],
+    target_audience: &RecordAudience,
+    payload_sha256: &str,
+) -> TerminologyWriteDecision {
+    // 1. Hard refusals.
+    if text_fields.iter().any(|s| contains_secret_material(s)) {
+        return TerminologyWriteDecision::Deny {
+            code: ErrorCode::Forbidden,
+            reason: "secret material detected in terminology entry",
+        };
+    }
+    let Some((_, vcfg)) = cfg.vault_by_id(vault_id) else {
+        return TerminologyWriteDecision::Deny {
+            code: ErrorCode::NotFound,
+            reason: "vault not found",
+        };
+    };
+    if vcfg.kind == VaultKind::AgentMind {
+        return TerminologyWriteDecision::Deny {
+            code: ErrorCode::Forbidden,
+            reason: "agent_mind vaults do not store shared terminology",
+        };
+    }
+    if vcfg.read_only {
+        return TerminologyWriteDecision::Deny {
+            code: ErrorCode::MountReadOnly,
+            reason: "target vault is read-only",
+        };
+    }
+    if !scope.has_vault_perms(vault_id, &[VaultPerm::Write]) {
+        return TerminologyWriteDecision::Deny {
+            code: ErrorCode::Forbidden,
+            reason: "missing write permission on target vault",
+        };
+    }
+    if !scope.is_direct_person
+        && scope
+            .taint
+            .sensitive_tags
+            .contains(&SensitiveTag::PeerTainted)
+    {
+        return TerminologyWriteDecision::Deny {
+            code: ErrorCode::Forbidden,
+            reason: "peer_tainted bot turn cannot write terminology",
+        };
+    }
+
+    let is_t4 = scope.taint.integrity_tier == IntegrityTier::T4UntrustedExternal;
+    let low_integrity = scope.taint.integrity_tier < IntegrityTier::T2Agent;
+    let widening = if scope.taint.conf_audience.is_empty() {
+        false
+    } else {
+        match target_audience {
+            RecordAudience::VaultDefault => !scope.is_direct_person,
+            RecordAudience::Principals { ids } => !ids.is_subset(&scope.taint.conf_audience),
+        }
+    };
+    let promoting_untrusted_candidate = existing_status == Some(TermStatus::Candidate)
+        && existing_integrity.is_some_and(|t| t < IntegrityTier::T2Agent)
+        && !scope.is_direct_person;
+
+    let requires_approval = low_integrity
+        || widening
+        || vcfg.write_policy == WritePolicy::RequireApproval
+        || vcfg.publish_gate.as_deref() == Some("pull_request_and_approval")
+        || promoting_untrusted_candidate;
+
+    if requires_approval {
+        if let Some(att) = scope.approval.as_ref() {
+            if let Some(declass) = verify_approval_attestation(cfg, att, payload_sha256) {
+                return TerminologyWriteDecision::Allow {
+                    status: TermStatus::Active,
+                    declassified_by: Some(declass),
+                };
+            }
+            return TerminologyWriteDecision::Deny {
+                code: ErrorCode::Forbidden,
+                reason: "invalid approval attestation for terminology write",
+            };
+        }
+        if is_t4 && !scope.is_direct_person {
+            // Mounted directories never accept unapproved T4 writes.
+            if vcfg.kind == VaultKind::MountedDir {
+                return TerminologyWriteDecision::Deny {
+                    code: ErrorCode::Forbidden,
+                    reason: "unapproved T4UntrustedExternal write forbidden on mounted_dir",
+                };
+            }
+            // Existing active entries must never be demoted/overwritten by unapproved T4 writes.
+            if is_update && existing_status == Some(TermStatus::Active) {
+                return TerminologyWriteDecision::Deny {
+                    code: ErrorCode::Forbidden,
+                    reason: "unapproved T4UntrustedExternal cannot overwrite active term",
+                };
+            }
+            if !is_update {
+                return TerminologyWriteDecision::QuarantineCandidate;
+            }
+        }
+        return TerminologyWriteDecision::Deny {
+            code: ErrorCode::Forbidden,
+            reason: "human approval attestation required for terminology write",
+        };
+    }
+
+    TerminologyWriteDecision::Allow {
+        status: TermStatus::Active,
+        declassified_by: None,
+    }
 }
 
 /// **AEL verifier (`INV-AUTH-05`):** Evaluates secret scanner, `peer_tainted` hard refusal,

@@ -97,6 +97,7 @@ impl std::fmt::Display for ClientError {
 impl std::error::Error for ClientError {}
 
 /// Live subscription item received from `engramd`.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubscriptionItem {
     Subscribed(SubscribedAck),
@@ -227,6 +228,7 @@ impl EngramClient {
                 Capability::EngramDocGateway,
                 Capability::EngramMountedDocs,
                 Capability::EngramWorkspaceDocs,
+                Capability::EngramTerminology,
                 Capability::EngramMemories,
                 Capability::EngramRecall,
                 Capability::EngramPriming,

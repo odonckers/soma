@@ -168,7 +168,11 @@ impl WorktreeManager {
     /// - Rejects any repo path inside `<state_dir>` (`TB-2`).
     /// - Under `ExecutionMode::Worktree`, guarantees two concurrent runs never share a working tree.
     /// - Under `ExecutionMode::InPlace`, serializes concurrent runs targeting the same repo.
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(
+        clippy::missing_panics_doc,
+        clippy::too_many_arguments,
+        clippy::too_many_lines
+    )]
     pub async fn acquire_execution_workspace(
         &self,
         project_id: ProjectId,
@@ -179,6 +183,28 @@ impl WorktreeManager {
         mode: ExecutionMode,
         resources: &[ProjectResource],
     ) -> Result<ExecutionWorkspace, WorktreeError> {
+        self.acquire_execution_workspace_with_cancel(
+            project_id, scope_id, bot_id, bot_slug, run_id, mode, resources, None,
+        )
+        .await
+        .map(|opt| opt.expect("uncancellable acquire always returns Some"))
+    }
+
+    /// Acquires an isolated execution workspace, interrupting sandbox and in-place mutex waits
+    /// on `cancel` while letting any started Git worktree mutation run to completion so the caller
+    /// can release it cleanly.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub async fn acquire_execution_workspace_with_cancel(
+        &self,
+        project_id: ProjectId,
+        scope_id: &str,
+        bot_id: BotId,
+        bot_slug: &str,
+        run_id: RunId,
+        mode: ExecutionMode,
+        resources: &[ProjectResource],
+        cancel: Option<&crate::harness::CancellationToken>,
+    ) -> Result<Option<ExecutionWorkspace>, WorktreeError> {
         let raw_repo = Self::resolve_project_repo_root(resources);
         let Some(raw_repo) = raw_repo else {
             if mode == ExecutionMode::Worktree {
@@ -192,8 +218,15 @@ impl WorktreeManager {
             ensure_private_dir(&self.sandboxes_root)?;
             ensure_private_dir(&sandbox)?;
             let lock = self.in_place_lock(&sandbox).await;
-            let guard = lock.lock_owned().await;
-            return Ok(ExecutionWorkspace {
+            let guard = if let Some(tok) = cancel {
+                tokio::select! {
+                    () = tok.cancelled() => return Ok(None),
+                    g = lock.lock_owned() => g,
+                }
+            } else {
+                lock.lock_owned().await
+            };
+            return Ok(Some(ExecutionWorkspace {
                 cwd: sandbox,
                 repo_root: None,
                 git_common_dir: None,
@@ -203,15 +236,22 @@ impl WorktreeManager {
                 is_worktree: false,
                 lease_key: None,
                 _in_place_guard: Some(guard),
-            });
+            }));
         };
 
         let repo_root = self.validate_repo_confinement(&raw_repo)?;
         match mode {
             ExecutionMode::InPlace => {
                 let lock = self.in_place_lock(&repo_root).await;
-                let guard = lock.lock_owned().await;
-                Ok(ExecutionWorkspace {
+                let guard = if let Some(tok) = cancel {
+                    tokio::select! {
+                        () = tok.cancelled() => return Ok(None),
+                        g = lock.lock_owned() => g,
+                    }
+                } else {
+                    lock.lock_owned().await
+                };
+                Ok(Some(ExecutionWorkspace {
                     cwd: repo_root.clone(),
                     repo_root: Some(repo_root),
                     git_common_dir: None,
@@ -221,9 +261,12 @@ impl WorktreeManager {
                     is_worktree: false,
                     lease_key: None,
                     _in_place_guard: Some(guard),
-                })
+                }))
             }
             ExecutionMode::Worktree => {
+                if cancel.is_some_and(crate::harness::CancellationToken::is_cancelled) {
+                    return Ok(None);
+                }
                 let common_dir = git_common_dir(&repo_root).await?;
                 let lease_key = (project_id, scope_id.to_owned(), bot_id);
 
@@ -240,7 +283,7 @@ impl WorktreeManager {
                         let mut active = self.active_paths.lock().await;
                         if !active.contains(&path) {
                             active.insert(path.clone());
-                            return Ok(ExecutionWorkspace {
+                            return Ok(Some(ExecutionWorkspace {
                                 cwd: path,
                                 repo_root: Some(repo_root),
                                 git_common_dir: Some(common_dir),
@@ -250,7 +293,7 @@ impl WorktreeManager {
                                 is_worktree: true,
                                 lease_key: Some(lease_key),
                                 _in_place_guard: None,
-                            });
+                            }));
                         }
                     }
                 }
@@ -271,9 +314,22 @@ impl WorktreeManager {
                 }
 
                 let meta_lock = self.meta_lock(&common_dir).await;
-                let _meta_guard = meta_lock.lock().await;
+                let _meta_guard = if let Some(tok) = cancel {
+                    tokio::select! {
+                        () = tok.cancelled() => return Ok(None),
+                        g = meta_lock.lock() => g,
+                    }
+                } else {
+                    meta_lock.lock().await
+                };
+                if cancel.is_some_and(crate::harness::CancellationToken::is_cancelled) {
+                    return Ok(None);
+                }
 
                 run_git(&repo_root, &["worktree", "prune"]).await?;
+                if cancel.is_some_and(crate::harness::CancellationToken::is_cancelled) {
+                    return Ok(None);
+                }
                 let existed_before = wt_dir.exists();
                 let wt_str = wt_dir.to_string_lossy().to_string();
                 let args = [
@@ -308,7 +364,7 @@ impl WorktreeManager {
                     });
                 }
 
-                Ok(ExecutionWorkspace {
+                Ok(Some(ExecutionWorkspace {
                     cwd: canon_wt,
                     repo_root: Some(repo_root),
                     git_common_dir: Some(common_dir),
@@ -318,7 +374,7 @@ impl WorktreeManager {
                     is_worktree: true,
                     lease_key: Some(lease_key),
                     _in_place_guard: None,
-                })
+                }))
             }
         }
     }

@@ -240,6 +240,7 @@ somad = ael.Component("somad") {
         ref.invariant("tracker_obo_monotonic_intersection"),
         ref.invariant("tracker_secret_hygiene"),
         ref.invariant("tracker_untrusted_external_taint"),
+        ref.invariant("shared_terminology_obo_and_priming_isolation"),
     ]
 }
 
@@ -284,6 +285,7 @@ engram = ael.Component("engram") {
         ref.invariant("narrowest_writeback_and_promotion_gate"),
         ref.invariant("per_audience_consolidation"),
         ref.invariant("atomic_revocation_fail_closed"),
+        ref.invariant("shared_terminology_obo_and_priming_isolation"),
     ]
 }
 
@@ -613,6 +615,20 @@ tracker_untrusted_external_taint = ael.Invariant("tracker_untrusted_external_tai
     ]
 }
 
+shared_terminology_obo_and_priming_isolation = ael.Invariant("shared_terminology_obo_and_priming_isolation") {
+    title = "Shared terminology OBO admission, precedence, write gate, and inert priming isolation"
+    statement = "engramd exclusively owns shared terminology stored as glass-box +++ TOML Markdown inside eligible Vaults (excluding agent_mind), requires ScopedRequest with Ed25519-signed ScopeAssertion and pre-resolution admit_record (plus review-only admit_candidate_for_review), resolves deterministic GlossaryTier precedence, enforces evaluate_terminology_write_gate against secrets/PeerTainted/unapproved low-integrity writes, and bounds inert XML-escaped <terminology> auto-priming under PrimeBudget.terminology and 150ms deadline (ADR-0011)."
+    category = "security"
+    aliases = ["INV-TERM-01", "INV-TERM-02", "INV-TERM-03", "INV-TERM-04", "INV-TERM-05", "INV-TERM-06"]
+    scope = [
+        ref.component("synapse"),
+        ref.component("engram"),
+        ref.component("somad"),
+        ref.interface("synapse_engram"),
+        ref.interface("synapse_somad"),
+    ]
+}
+
 # ==============================================================================
 # Decisions
 # ==============================================================================
@@ -903,5 +919,14 @@ impl.Bind(ref.invariant("per_bot_provider_override_isolation")) {
         impl.symbol("resolve_bot_harness_profile", file = "crates/somad/src/config.rs"),
         impl.symbol("authorize_bot_harness_admin", file = "crates/somad/src/server.rs"),
         impl.file("crates/somad/tests/provider_overrides.rs"),
+    ]
+}
+
+impl.Bind(ref.invariant("shared_terminology_obo_and_priming_isolation")) {
+    verified_by = [
+        impl.symbol("admit_candidate_for_review", file = "crates/engram/src/authz.rs"),
+        impl.symbol("evaluate_terminology_write_gate", file = "crates/engram/src/authz.rs"),
+        impl.symbol("norm_term_key", file = "crates/engram/src/store/terminology.rs"),
+        impl.file("crates/engram/tests/terminology.rs"),
     ]
 }

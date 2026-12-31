@@ -13,7 +13,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::engram::{DataClassification, VaultId, VaultKind, VaultPerm};
+use crate::engram::authz::{DataClassification, RecordAudience, VaultId};
+use crate::engram::terminology::{
+    DEFAULT_TERMINOLOGY_LIST_LIMIT, GlossaryTier, TermConflictDiagnostic, TermRecord, TermStatus,
+    TermSummary,
+};
+use crate::engram::{VaultKind, VaultPerm};
 use crate::envelopes::{
     EventEnvelope, PingFrame, PongFrame, RequestEnvelope, ResponseEnvelope, ResyncFrame,
     SnapshotEnvelope, SubscribedAck, UnsubscribedAck,
@@ -23,8 +28,8 @@ use crate::handshake::{Capability, ClientHello, ServerHello};
 use crate::ids::{
     AgentSlug, ApprovalId, AutopilotId, BotId, CommandId, DaemonName, DocId, FolderId, HostId,
     IssueId, IssueKey, ItemId, MountId, PersonId, ProjectId, QualifiedAddress, RelativeDocPath,
-    RequestId, RunId, Sequence, SessionId, SquadId, SubscriptionId, ThreadId, Timestamp, TurnId,
-    WorkspaceId,
+    RequestId, RunId, Sequence, SessionId, SquadId, SubscriptionId, TermId, ThreadId, Timestamp,
+    TurnId, WorkspaceId,
 };
 use crate::visibility::{ContactVisibility, DocumentScope, Origin};
 
@@ -808,6 +813,75 @@ pub enum InviteReceiptStatus {
     Committed,
 }
 
+/// Stateless gateway request forwarded by `somad` to `engramd` for shared terminology.
+///
+/// `somad` stores zero terminology records; when `engramd` is offline, `somad` returns
+/// `ErrorCode::EngramUnavailable` so issue/chat surfaces remain usable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum EngramTerminologyGatewayRequest {
+    LookupTerm {
+        #[serde(default)]
+        term: Option<String>,
+        #[serde(default)]
+        workspace_id: Option<WorkspaceId>,
+        #[serde(default)]
+        vault_id: Option<VaultId>,
+        #[serde(default)]
+        term_id: Option<TermId>,
+        #[serde(default)]
+        include_shadowed: bool,
+    },
+    ListTerminology {
+        #[serde(default)]
+        vault_id: Option<VaultId>,
+        #[serde(default)]
+        tier: Option<GlossaryTier>,
+        #[serde(default)]
+        workspace_id: Option<WorkspaceId>,
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default)]
+        include_candidates: bool,
+        #[serde(default)]
+        cursor: Option<String>,
+        #[serde(default = "default_gateway_terminology_limit")]
+        limit: u32,
+    },
+    UpsertTerm {
+        command_id: CommandId,
+        vault_id: VaultId,
+        #[serde(default)]
+        term_id: Option<TermId>,
+        #[serde(default)]
+        base_revision: Option<u64>,
+        term: String,
+        #[serde(default)]
+        aliases: Option<Vec<String>>,
+        definition: String,
+        #[serde(default)]
+        markdown_body: Option<String>,
+        #[serde(default)]
+        examples: Option<Vec<String>>,
+        #[serde(default)]
+        see_also: Option<Vec<String>>,
+        #[serde(default)]
+        case_sensitive: Option<bool>,
+        #[serde(default)]
+        acronym: Option<bool>,
+        #[serde(default)]
+        classification: Option<DataClassification>,
+        #[serde(default)]
+        audience: Option<RecordAudience>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval_id: Option<ApprovalId>,
+    },
+}
+
+fn default_gateway_terminology_limit() -> u32 {
+    DEFAULT_TERMINOLOGY_LIST_LIMIT
+}
+
 /// Wire representation of a bot's effective harness adapter kind.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
@@ -1021,6 +1095,7 @@ pub enum SomadRequest {
         provider: Option<BotProviderOverride>,
     },
     EngramDocGateway(EngramDocGatewayRequest),
+    EngramTerminologyGateway(EngramTerminologyGatewayRequest),
     CreateInvite {
         command_id: CommandId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1226,6 +1301,19 @@ pub enum SomadResponse {
         evaluated_epochs: BTreeMap<HostId, u64>,
         #[serde(default)]
         vaults: Vec<VaultOwnershipDescriptor>,
+    },
+    GatewayTermLookup {
+        effective: Option<TermRecord>,
+        shadowed: Vec<TermSummary>,
+    },
+    GatewayTerminologyList {
+        items: Vec<TermSummary>,
+        conflicts: Vec<TermConflictDiagnostic>,
+        next_cursor: Option<String>,
+    },
+    GatewayTermUpserted {
+        record: TermRecord,
+        status: TermStatus,
     },
 }
 

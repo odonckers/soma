@@ -46,6 +46,7 @@ struct WalLine {
 }
 
 /// Internal durable event union persisted in the WAL.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum StoredEvent {
     WorkspaceUpserted(WorkspaceRecord),
@@ -207,6 +208,10 @@ pub struct ApprovalMeta {
     pub required_approver_circles: Vec<String>,
     #[serde(default)]
     pub held_run: Option<HeldRun>,
+    #[serde(default)]
+    pub approved_by: Option<Uuid>,
+    #[serde(default)]
+    pub approved_at: Option<synapse::ids::Timestamp>,
 }
 
 /// Atomic cross-server deduplication receipt keyed by `UUIDv5(sender_host_id, sender_command_id)`.
@@ -2277,6 +2282,7 @@ impl EventStore {
         Ok(Some(appr))
     }
 
+    #[allow(clippy::too_many_lines)]
     pub fn decide_approval_with_command_and_run(
         &mut self,
         approval_id: ApprovalId,
@@ -2349,6 +2355,13 @@ impl EventStore {
             released = Some((run, held));
         }
         let (d_principal, d_cmd, d_digest) = decide_command;
+        if decision == ApprovalDecision::Approve
+            && let Some(mut meta) = self.state.approval_meta.get(&approval_id).cloned()
+        {
+            meta.approved_by = Some(d_principal);
+            meta.approved_at = Some(now_timestamp());
+            batch.push(StoredEvent::ApprovalMetaRecorded { approval_id, meta });
+        }
         batch.push(StoredEvent::CommandRecorded {
             principal: d_principal,
             command_id: d_cmd.as_uuid(),

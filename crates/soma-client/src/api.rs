@@ -1,17 +1,22 @@
 //! Typed RPC helper methods on [`HostConnection`] covering the full `SomadRequest` surface.
 
+use synapse::engram::authz::{DataClassification, RecordAudience, VaultId};
+use synapse::engram::terminology::{
+    GlossaryTier, TermConflictDiagnostic, TermRecord, TermStatus, TermSummary,
+};
 use synapse::ids::{
     ApprovalId, BotId, CommandId, DocId, FolderId, HostId, IssueId, ItemId, MountId, ProjectId,
-    QualifiedAddress, RelativeDocPath, RunId, Sequence, SquadId, ThreadId, Timestamp, TurnId,
-    WorkspaceId,
+    QualifiedAddress, RelativeDocPath, RunId, Sequence, SquadId, TermId, ThreadId, Timestamp,
+    TurnId, WorkspaceId,
 };
 use synapse::somad::{
     ActivityEntry, ApprovalDecision, ApprovalRecord, AutopilotRecord, BotDescriptor,
-    BotHarnessConfigView, BotProviderOverride, EngramDocGatewayRequest, GatewayDocSummary,
-    HandoffDirection, HostDescriptor, InboxItem, InboxMutation, IssueComment, IssuePriority,
-    IssueRecord, PeerHandoffRecord, ProjectChatBinding, ProjectRecord, ReplyAction, SessionRecord,
-    SomadRequest, SomadResponse, SomadSubscriptionTarget, SquadRecord, TaskRunRecord,
-    TransitionPreview, TurnRecord, WorkflowDefinition, WorkspaceRecord,
+    BotHarnessConfigView, BotProviderOverride, EngramDocGatewayRequest,
+    EngramTerminologyGatewayRequest, GatewayDocSummary, HandoffDirection, HostDescriptor,
+    InboxItem, InboxMutation, IssueComment, IssuePriority, IssueRecord, PeerHandoffRecord,
+    ProjectChatBinding, ProjectRecord, ReplyAction, SessionRecord, SomadRequest, SomadResponse,
+    SomadSubscriptionTarget, SquadRecord, TaskRunRecord, TransitionPreview, TurnRecord,
+    WorkflowDefinition, WorkspaceRecord,
 };
 
 use crate::connection::{HostConnection, SubscriptionHandle};
@@ -625,6 +630,135 @@ impl HostConnection {
         req: EngramDocGatewayRequest,
     ) -> Result<SomadResponse, ClientError> {
         self.request(SomadRequest::EngramDocGateway(req)).await
+    }
+
+    pub async fn engram_terminology_gateway(
+        &self,
+        req: EngramTerminologyGatewayRequest,
+    ) -> Result<SomadResponse, ClientError> {
+        if let Some(sh) = self.server_hello()
+            && !sh
+                .capabilities
+                .contains(&synapse::handshake::Capability::EngramTerminologyGateway)
+        {
+            return Err(ClientError::Server(synapse::error::ErrorFrame::request(
+                synapse::ids::RequestId(0),
+                synapse::error::ErrorCode::UnsupportedCapability,
+                "engram_terminology_gateway capability not negotiated",
+                false,
+            )));
+        }
+        self.request(SomadRequest::EngramTerminologyGateway(req))
+            .await
+    }
+
+    pub async fn gateway_lookup_term(
+        &self,
+        term: Option<String>,
+        workspace_id: Option<WorkspaceId>,
+        vault_id: Option<VaultId>,
+        term_id: Option<TermId>,
+        include_shadowed: bool,
+    ) -> Result<(Option<TermRecord>, Vec<TermSummary>), ClientError> {
+        match self
+            .engram_terminology_gateway(EngramTerminologyGatewayRequest::LookupTerm {
+                term,
+                workspace_id,
+                vault_id,
+                term_id,
+                include_shadowed,
+            })
+            .await?
+        {
+            SomadResponse::GatewayTermLookup {
+                effective,
+                shadowed,
+            } => Ok((effective, shadowed)),
+            other => Err(unexpected("gateway_term_lookup", &other)),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn gateway_list_terminology(
+        &self,
+        vault_id: Option<VaultId>,
+        tier: Option<GlossaryTier>,
+        workspace_id: Option<WorkspaceId>,
+        query: Option<String>,
+        include_candidates: bool,
+        cursor: Option<String>,
+        limit: u32,
+    ) -> Result<
+        (
+            Vec<TermSummary>,
+            Vec<TermConflictDiagnostic>,
+            Option<String>,
+        ),
+        ClientError,
+    > {
+        match self
+            .engram_terminology_gateway(EngramTerminologyGatewayRequest::ListTerminology {
+                vault_id,
+                tier,
+                workspace_id,
+                query,
+                include_candidates,
+                cursor,
+                limit,
+            })
+            .await?
+        {
+            SomadResponse::GatewayTerminologyList {
+                items,
+                conflicts,
+                next_cursor,
+            } => Ok((items, conflicts, next_cursor)),
+            other => Err(unexpected("gateway_terminology_list", &other)),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn gateway_upsert_term(
+        &self,
+        command_id: CommandId,
+        vault_id: VaultId,
+        term_id: Option<TermId>,
+        base_revision: Option<u64>,
+        term: String,
+        aliases: Option<Vec<String>>,
+        definition: String,
+        markdown_body: Option<String>,
+        examples: Option<Vec<String>>,
+        see_also: Option<Vec<String>>,
+        case_sensitive: Option<bool>,
+        acronym: Option<bool>,
+        classification: Option<DataClassification>,
+        audience: Option<RecordAudience>,
+        approval_id: Option<ApprovalId>,
+    ) -> Result<(TermRecord, TermStatus), ClientError> {
+        match self
+            .engram_terminology_gateway(EngramTerminologyGatewayRequest::UpsertTerm {
+                command_id,
+                vault_id,
+                term_id,
+                base_revision,
+                term,
+                aliases,
+                definition,
+                markdown_body,
+                examples,
+                see_also,
+                case_sensitive,
+                acronym,
+                classification,
+                audience,
+                approval_id,
+            })
+            .await?
+        {
+            SomadResponse::GatewayTermUpserted { record, status } => Ok((record, status)),
+            other => Err(unexpected("gateway_term_upserted", &other)),
+        }
     }
 
     pub async fn gateway_list_mounts(&self) -> Result<Vec<MountId>, ClientError> {

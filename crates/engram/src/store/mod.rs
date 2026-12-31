@@ -2,6 +2,7 @@
 
 pub mod docs;
 pub mod minds;
+pub mod terminology;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};

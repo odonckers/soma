@@ -527,6 +527,7 @@ async fn two_live_nodes_peer_handoff_allowed_and_denied_and_live_revoke() {
                 max_hops: 3,
                 vault_ceiling: std::collections::BTreeMap::new(),
                 expires_at: None,
+                max_classification: None,
             }],
             outbound_grants: Vec::new(),
         },

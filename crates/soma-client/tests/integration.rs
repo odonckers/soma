@@ -895,6 +895,11 @@ fn handle_rpc(id: RequestId, req: SomadRequest, state: &MockState) -> SomadServe
                 evaluated_epochs: std::collections::BTreeMap::new(),
             }
         }
+        SomadRequest::EngramTerminologyGateway(_) => SomadResponse::GatewayTerminologyList {
+            items: Vec::new(),
+            conflicts: Vec::new(),
+            next_cursor: None,
+        },
         SomadRequest::EngramDocGateway(
             EngramDocGatewayRequest::ListDocs { .. }
             | EngramDocGatewayRequest::SearchDocs { .. }

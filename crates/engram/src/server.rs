@@ -130,20 +130,44 @@ impl EngramCore {
 
     /// Opens an `engramd` state directory, acquires `store.lock`, and loads durable stores.
     pub fn open(config: EngramConfig, state_dir: PathBuf) -> Result<Self, StoreError> {
-        let data_dir = state_dir.clone();
-        let cache_dir = state_dir.join("cache");
+        let data_dir = if config.server.data_dir.is_some() {
+            config.effective_data_dir()
+        } else {
+            state_dir.clone()
+        };
+        let cache_dir = if config.server.cache_dir.is_some() {
+            config.effective_cache_dir()
+        } else {
+            state_dir.join("cache")
+        };
         Self::open_split(config, state_dir, data_dir, cache_dir)
     }
 
-    /// Rebuilds all disposable `.idx` caches from on-disk Markdown files.
+    /// Rebuilds all disposable `.idx` caches from on-disk Markdown files (including terminology).
     pub fn reindex_all(&mut self) -> usize {
-        let vault_ids: Vec<VaultId> = self.config.vaults.values().map(|v| v.id).collect();
-        for vid in &vault_ids {
-            let recs: Vec<&StoredMemory> = self.mind_store.vault_memories(*vid);
-            self.index_mgr
-                .rebuild_vault_split(&self.data_dir, &self.cache_dir, *vid, &recs);
+        let term_store = crate::store::terminology::TerminologyStore::new(self.data_dir.clone());
+        let entries: Vec<(String, crate::config::VaultConfig)> = self
+            .config
+            .vaults
+            .iter()
+            .map(|(s, v)| (s.clone(), v.clone()))
+            .collect();
+        for (slug, vcfg) in &entries {
+            let recs: Vec<&StoredMemory> = self.mind_store.vault_memories(vcfg.id);
+            let terms = term_store.load_vault_terms(&self.config, slug, vcfg);
+            let term_dir = vcfg.path.clone().or_else(|| {
+                crate::store::terminology::managed_terminology_dir(&self.data_dir, vcfg)
+            });
+            self.index_mgr.rebuild_vault_with_terms_in_cache(
+                &self.data_dir,
+                &self.cache_dir,
+                vcfg.id,
+                &recs,
+                &terms,
+                term_dir.as_deref(),
+            );
         }
-        vault_ids.len()
+        entries.len()
     }
 
     /// Runs per-audience dreaming consolidation across all mind vaults.
@@ -264,8 +288,10 @@ impl EngramCore {
     fn offered_capabilities() -> BTreeSet<Capability> {
         BTreeSet::from([
             Capability::EngramDocGateway,
+            Capability::EngramTerminologyGateway,
             Capability::EngramMountedDocs,
             Capability::EngramWorkspaceDocs,
+            Capability::EngramTerminology,
             Capability::EngramMemories,
             Capability::EngramRecall,
             Capability::EngramPriming,
@@ -414,6 +440,13 @@ impl EngramCore {
                 matches!(v.kind, VaultKind::AgentMind | VaultKind::SharedMind)
                     && scope.has_vault_perms(v.id, &[VaultPerm::Read])
             }),
+            EngramSubscriptionTarget::Terminology { vault_id, .. } => {
+                self.config.vaults.values().any(|v| {
+                    v.effective_glossary_tier(self.config.mode).is_some()
+                        && vault_id.is_none_or(|vid| vid == v.id)
+                        && scope.has_vault_perms(v.id, &[VaultPerm::Read])
+                })
+            }
         }
     }
 
@@ -545,6 +578,63 @@ impl EngramCore {
                 EngramSubscriptionTarget::Memories { mind },
                 EngramEvent::MemoryForgotten { mind: emind, .. },
             ) => emind == mind,
+            (
+                EngramSubscriptionTarget::Terminology {
+                    vault_id: sub_vid,
+                    workspace_id: sub_ws,
+                },
+                EngramEvent::TerminologyUpdated { vault_id, summary },
+            ) => {
+                if sub_vid.is_some_and(|v| v != *vault_id) {
+                    return false;
+                }
+                let Some((_, vcfg)) = self.config.vault_by_id(*vault_id) else {
+                    return false;
+                };
+                if let Some(ws) = sub_ws
+                    && vcfg.kind == VaultKind::WorkspaceDocs
+                    && vcfg.workspace_id != Some(*ws)
+                {
+                    return false;
+                }
+                let store = crate::store::terminology::TerminologyStore::new(
+                    self.config.effective_data_dir(),
+                );
+                let Some(entry) = store.load_term_by_id(&self.config, *vault_id, summary.id) else {
+                    return false;
+                };
+                let all_snapshot: Vec<StoredMemory> =
+                    self.mind_store.all_memories().cloned().collect();
+                let lookup_map: BTreeMap<(VaultId, MemoryId), crate::authz::RecordAuthMeta> =
+                    all_snapshot
+                        .iter()
+                        .map(|m| ((m.meta.vault_id, m.meta.id), m.auth_meta()))
+                        .collect();
+                let lookup = |vid: VaultId, mid: MemoryId| lookup_map.get(&(vid, mid)).cloned();
+                let meta = entry.auth_meta();
+                admit_record(
+                    scope,
+                    &meta,
+                    &[VaultPerm::Read],
+                    vcfg.max_classification,
+                    &lookup,
+                ) || crate::authz::admit_candidate_for_review(
+                    &self.config,
+                    scope,
+                    &meta,
+                    0,
+                    &lookup,
+                )
+            }
+            (
+                EngramSubscriptionTarget::Terminology {
+                    vault_id: sub_vid, ..
+                },
+                EngramEvent::TerminologyDeleted { vault_id, .. },
+            ) => {
+                sub_vid.is_none_or(|v| v == *vault_id)
+                    && scope.has_vault_perms(*vault_id, &[VaultPerm::Read])
+            }
             _ => false,
         }
     }
@@ -1567,6 +1657,281 @@ impl EngramCore {
                 Ok(resp)
             }
 
+            // --- Shared Terminology & Context-Aware Glossaries ---
+            EngramRequest::LookupTerm {
+                term,
+                workspace_id,
+                vault_id,
+                term_id,
+                include_shadowed,
+            } => {
+                let all_snapshot: Vec<StoredMemory> =
+                    self.mind_store.all_memories().cloned().collect();
+                let lookup_map: BTreeMap<(VaultId, MemoryId), crate::authz::RecordAuthMeta> =
+                    all_snapshot
+                        .iter()
+                        .map(|m| ((m.meta.vault_id, m.meta.id), m.auth_meta()))
+                        .collect();
+                let lookup = |vid: VaultId, mid: MemoryId| lookup_map.get(&(vid, mid)).cloned();
+                let store = crate::store::terminology::TerminologyStore::new(
+                    self.config.effective_data_dir(),
+                );
+                match (vault_id, term_id) {
+                    (Some(vid), Some(tid)) => {
+                        let rec = store
+                            .lookup_exact(&self.config, scope, vid, tid, &lookup)
+                            .map_err(|e| (e.code, e.message))?;
+                        Ok(EngramResponse::TermLookup {
+                            effective: Some(rec),
+                            shadowed: Vec::new(),
+                        })
+                    }
+                    (Some(_), None) | (None, Some(_)) => Err((
+                        ErrorCode::Malformed,
+                        "exact terminology lookup requires both vault_id and term_id".to_owned(),
+                    )),
+                    (None, None) => {
+                        let Some(q) = term.as_deref() else {
+                            return Err((
+                                ErrorCode::Malformed,
+                                "lookup_term requires term or (vault_id, term_id)".to_owned(),
+                            ));
+                        };
+                        match store.resolve_effective_term(
+                            &self.config,
+                            scope,
+                            q,
+                            workspace_id,
+                            include_shadowed,
+                            &lookup,
+                        ) {
+                            Ok(res) => Ok(EngramResponse::TermLookup {
+                                effective: Some(res.effective),
+                                shadowed: res.shadowed,
+                            }),
+                            Err(e) if e.code == ErrorCode::NotFound => {
+                                Ok(EngramResponse::TermLookup {
+                                    effective: None,
+                                    shadowed: Vec::new(),
+                                })
+                            }
+                            Err(e) => Err((e.code, e.message)),
+                        }
+                    }
+                }
+            }
+
+            EngramRequest::ListTerminology {
+                vault_id,
+                tier,
+                workspace_id,
+                query,
+                include_candidates,
+                cursor,
+                limit,
+            } => {
+                let all_snapshot: Vec<StoredMemory> =
+                    self.mind_store.all_memories().cloned().collect();
+                let lookup_map: BTreeMap<(VaultId, MemoryId), crate::authz::RecordAuthMeta> =
+                    all_snapshot
+                        .iter()
+                        .map(|m| ((m.meta.vault_id, m.meta.id), m.auth_meta()))
+                        .collect();
+                let lookup = |vid: VaultId, mid: MemoryId| lookup_map.get(&(vid, mid)).cloned();
+                let store = crate::store::terminology::TerminologyStore::new(
+                    self.config.effective_data_dir(),
+                );
+                let (items, conflicts, next_cursor) = store.list_terminology(
+                    &self.config,
+                    scope,
+                    vault_id,
+                    tier,
+                    workspace_id,
+                    query.as_deref(),
+                    include_candidates,
+                    cursor.as_deref(),
+                    limit,
+                    &lookup,
+                );
+                Ok(EngramResponse::TerminologyList {
+                    items,
+                    conflicts,
+                    next_cursor,
+                })
+            }
+
+            EngramRequest::UpsertTerm {
+                command_id,
+                vault_id,
+                term_id,
+                base_revision,
+                term,
+                aliases,
+                definition,
+                markdown_body,
+                examples,
+                see_also,
+                case_sensitive,
+                acronym,
+                classification,
+                audience,
+            } => {
+                let p_hash = CommandLedger::hash_params(
+                    "UpsertTerm",
+                    &(
+                        &vault_id,
+                        &term_id,
+                        base_revision,
+                        &term,
+                        &aliases,
+                        &definition,
+                        &markdown_body,
+                        &examples,
+                        &see_also,
+                        case_sensitive,
+                        acronym,
+                        &classification,
+                        &audience,
+                    ),
+                );
+                if let Some(cached) = self
+                    .ledger
+                    .lookup(command_id, &p_hash)
+                    .map_err(|e| (e.code, e.message))?
+                {
+                    return Ok(cached);
+                }
+                let store = crate::store::terminology::TerminologyStore::new(
+                    self.config.effective_data_dir(),
+                );
+                let existing =
+                    term_id.and_then(|tid| store.load_term_by_id(&self.config, vault_id, tid));
+                let target_audience = audience
+                    .clone()
+                    .or_else(|| existing.as_ref().map(|e| e.record.audience.clone()))
+                    .unwrap_or(synapse::engram::RecordAudience::VaultDefault);
+                let mut text_fields: Vec<&str> = vec![term.as_str(), definition.as_str()];
+                if let Some(mb) = markdown_body.as_deref() {
+                    text_fields.push(mb);
+                }
+                if let Some(list) = aliases.as_deref() {
+                    for s in list {
+                        text_fields.push(s.as_str());
+                    }
+                }
+                if let Some(list) = examples.as_deref() {
+                    for s in list {
+                        text_fields.push(s.as_str());
+                    }
+                }
+                if let Some(list) = see_also.as_deref() {
+                    for s in list {
+                        text_fields.push(s.as_str());
+                    }
+                }
+                let payload_sha256 = synapse::engram::terminology_upsert_payload_sha256(
+                    vault_id,
+                    term_id,
+                    base_revision,
+                    &term,
+                    aliases.as_deref(),
+                    &definition,
+                    markdown_body.as_deref(),
+                    examples.as_deref(),
+                    see_also.as_deref(),
+                    case_sensitive,
+                    acronym,
+                    classification,
+                    audience.as_ref(),
+                );
+                let gate = crate::authz::evaluate_terminology_write_gate(
+                    &self.config,
+                    scope,
+                    vault_id,
+                    term_id.is_some(),
+                    existing.as_ref().map(|e| e.record.status),
+                    existing.as_ref().map(|e| e.integrity_tier),
+                    &text_fields,
+                    &target_audience,
+                    &payload_sha256,
+                );
+                let (status, declassified_by) = match gate {
+                    crate::authz::TerminologyWriteDecision::Allow {
+                        status,
+                        declassified_by,
+                    } => (status, declassified_by),
+                    crate::authz::TerminologyWriteDecision::QuarantineCandidate => {
+                        (synapse::engram::TermStatus::Candidate, None)
+                    }
+                    crate::authz::TerminologyWriteDecision::Deny { code, reason } => {
+                        return Err((code, reason.to_owned()));
+                    }
+                };
+                let prev_file_path = existing.as_ref().and_then(|e| {
+                    self.config
+                        .vault_by_id(vault_id)
+                        .and_then(|(_, vc)| store.term_file_path(vc, &e.location))
+                });
+                let prev_bytes = prev_file_path.as_ref().and_then(|p| std::fs::read(p).ok());
+                let (stored, summary) = store
+                    .upsert_term(
+                        &self.config,
+                        crate::store::terminology::UpsertTermInput {
+                            vault_id,
+                            term_id,
+                            base_revision,
+                            term: &term,
+                            aliases: aliases.as_deref(),
+                            definition: &definition,
+                            markdown_body: markdown_body.as_deref(),
+                            examples: examples.as_deref(),
+                            see_also: see_also.as_deref(),
+                            case_sensitive,
+                            acronym,
+                            classification,
+                            audience: audience.as_ref(),
+                            status,
+                            integrity_tier: scope.taint.integrity_tier,
+                            written_by: &scope.principal_id,
+                            declassified_by,
+                        },
+                    )
+                    .map_err(|e| (e.code, e.message))?;
+                let written_path = self
+                    .config
+                    .vault_by_id(vault_id)
+                    .and_then(|(_, vc)| store.term_file_path(vc, &stored.location));
+                let resp = EngramResponse::TermUpserted {
+                    record: stored.record,
+                    status,
+                };
+                let ev_ckpt = self.event_log.checkpoint();
+                let emitted = match self
+                    .append_event(EngramEvent::TerminologyUpdated { vault_id, summary })
+                {
+                    Ok(ev) => ev,
+                    Err(e) => {
+                        if let Some(p) = written_path.as_deref() {
+                            store.rollback_term_file(p, prev_bytes.as_deref());
+                        }
+                        return Err((e.code, e.message));
+                    }
+                };
+                if let Err(e) =
+                    self.ledger
+                        .record(&self.state_dir, command_id, p_hash, resp.clone())
+                {
+                    let _ = self.event_log.rollback_to(ev_ckpt);
+                    if let Some(p) = written_path.as_deref() {
+                        store.rollback_term_file(p, prev_bytes.as_deref());
+                    }
+                    return Err((e.code, e.message));
+                }
+                self.index_mgr.invalidate(vault_id);
+                self.publish_events(&[emitted]);
+                Ok(resp)
+            }
+
             EngramRequest::Remember {
                 command_id,
                 kind,
@@ -2510,6 +2875,35 @@ impl EngramCore {
                     memories,
                 }
             }
+            EngramSubscriptionTarget::Terminology {
+                vault_id,
+                workspace_id,
+            } => {
+                let all_snapshot: Vec<StoredMemory> =
+                    self.mind_store.all_memories().cloned().collect();
+                let lookup_map: BTreeMap<(VaultId, MemoryId), crate::authz::RecordAuthMeta> =
+                    all_snapshot
+                        .iter()
+                        .map(|m| ((m.meta.vault_id, m.meta.id), m.auth_meta()))
+                        .collect();
+                let lookup = |vid: VaultId, mid: MemoryId| lookup_map.get(&(vid, mid)).cloned();
+                let store = crate::store::terminology::TerminologyStore::new(
+                    self.config.effective_data_dir(),
+                );
+                let (items, conflicts, _) = store.list_terminology(
+                    &self.config,
+                    scope,
+                    *vault_id,
+                    None,
+                    *workspace_id,
+                    None,
+                    scope.is_direct_person,
+                    None,
+                    200,
+                    &lookup,
+                );
+                EngramSnapshot::Terminology { items, conflicts }
+            }
         }
     }
 }
@@ -2947,6 +3341,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     };
     let _ = role;
 
+    let negotiated_caps = server_hello.capabilities.clone();
     write_frame_async(&mut writer, &EngramServerFrame::Hello(server_hello)).await?;
     decoder.set_max_len(MAX_FRAME_BYTES);
 
@@ -3046,6 +3441,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                             handle_client_frame(
                                 &core,
                                 &base_scope,
+                                &negotiated_caps,
                                 frame,
                                 &mut writer,
                                 &mut active_subs,
@@ -3066,10 +3462,20 @@ struct ActiveSub {
     last_delivered: Option<Sequence>,
 }
 
+fn is_terminology_request(req: &EngramRequest) -> bool {
+    matches!(
+        req,
+        EngramRequest::LookupTerm { .. }
+            | EngramRequest::ListTerminology { .. }
+            | EngramRequest::UpsertTerm { .. }
+    )
+}
+
 #[allow(clippy::too_many_lines, clippy::similar_names)]
 async fn handle_client_frame<W: AsyncWrite + Unpin>(
     core: &Arc<Mutex<EngramCore>>,
     base_scope: &EffectiveScope,
+    negotiated_caps: &BTreeSet<Capability>,
     frame: EngramClientFrame,
     writer: &mut W,
     active_subs: &mut BTreeMap<SubscriptionId, ActiveSub>,
@@ -3095,7 +3501,20 @@ async fn handle_client_frame<W: AsyncWrite + Unpin>(
         }
         EngramClientFrame::Pong(_) => Ok(()),
         EngramClientFrame::Request(req) => {
-            let result = {
+            let result = if is_terminology_request(&req.body) {
+                if negotiated_caps.contains(&Capability::EngramTerminology) {
+                    Err((
+                        ErrorCode::Forbidden,
+                        "terminology RPCs require ScopedRequest with verified ScopeAssertion"
+                            .to_owned(),
+                    ))
+                } else {
+                    Err((
+                        ErrorCode::UnsupportedCapability,
+                        "engram_terminology capability not negotiated".to_owned(),
+                    ))
+                }
+            } else {
                 let mut guard = core.lock().await;
                 guard.dispatch(base_scope, req.body)
             };
@@ -3113,7 +3532,14 @@ async fn handle_client_frame<W: AsyncWrite + Unpin>(
             assertion,
             body,
         } => {
-            let result = {
+            let result = if is_terminology_request(&body)
+                && !negotiated_caps.contains(&Capability::EngramTerminology)
+            {
+                Err((
+                    ErrorCode::UnsupportedCapability,
+                    "engram_terminology capability not negotiated".to_owned(),
+                ))
+            } else {
                 let mut guard = core.lock().await;
                 let scope_res = if matches!(&*body, EngramRequest::VaultList) {
                     intersect_vault_list_scope(

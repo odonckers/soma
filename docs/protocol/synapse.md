@@ -720,18 +720,37 @@ attrs      = attr "ref" attr "kind" attr "why" attr "source" attr "trust" attr "
 - **`standing.hash`**: Lowercase hex SHA-256 of the rendered standing layer UTF-8 text.
 - **`context_hash`**: Lowercase hex SHA-256 of compact JSON `{"cued":...,"recent":...,"standing":...}` (keys in that exact order, no whitespace).
 
-### 9.3 Proposed Shared Terminology Extension (`"engram_terminology"` / `"engram_terminology_gateway"`)
+### 9.3 Shared Terminology Extension (`"engram_terminology"` / `"engram_terminology_gateway"`)
 
-> *Proposed Synapse v0.1+ negotiated extension ([ADR-0011](../adr/0011-shared-terminology-and-context-aware-glossaries.md), [terminology.md](../architecture/terminology.md)). Unnegotiated callers MUST fail closed with `ErrorCode::UnsupportedCapability`.*
+> *Synapse v0.1+ negotiated extension ([ADR-0011](../adr/0011-shared-terminology-and-context-aware-glossaries.md), [terminology.md](../architecture/terminology.md)). Unnegotiated callers MUST fail closed with `ErrorCode::UnsupportedCapability`.*
 
 `engramd` (`"engram_terminology"`) and `somad`'s stateless gateway (`"engram_terminology_gateway"`) extend Vaults with `lookup_term`, `list_terminology`, and `upsert_term` (admitting both `Person` via gateway and `Bot` within `ScopeAssertion`), `EngramEvent::TerminologyUpdated` / `TerminologyDeleted` deltas, and an inert XML-escaped `<terminology>` auto-priming block budgeted independently under `PrimeBudget.terminology`.
 
-```json
+```synapse-json:engram_client
 {
-  "method": "lookup_term",
-  "term": "P0",
-  "workspace_id": "01950000-0000-7000-8000-000000000010",
-  "include_shadowed": true
+  "frame": "scoped_request",
+  "id": 15,
+  "assertion": {
+    "assertion_id": "01950000-0000-7000-8000-000000000050",
+    "issuer_host_id": "01950000-0000-7000-8000-000000000001",
+    "issuer_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+    "turn_id": "01950000-0000-7000-8000-000000000051",
+    "actor": { "subject": { "kind": "person", "id": "01950000-0000-7000-8000-000000000052" } },
+    "channel_viewers": ["person:01950000-0000-7000-8000-000000000052"],
+    "workspace_id": "01950000-0000-7000-8000-000000000010",
+    "vault_grants": {},
+    "max_classification": "confidential",
+    "policy_generation": 1,
+    "issued_at": "2026-12-30T16:00:00Z",
+    "expires_at": "2026-12-30T16:00:30Z",
+    "ed25519_sig": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "body": {
+    "method": "lookup_term",
+    "term": "P0",
+    "workspace_id": "01950000-0000-7000-8000-000000000010",
+    "include_shadowed": true
+  }
 }
 ```
 
@@ -750,7 +769,7 @@ Automated conformance suites in `crates/synapse/tests/conformance.rs` verify:
 7. Staged external tracker conformance ([ADR-0010](../adr/0010-interoperable-task-backends.md)):
    - **Stage 1 (`"external_trackers"` on `ServiceKind::Somad`):** Promote Section 8.2 JSON examples to `synapse-json:somad_client` / `synapse-json:somad_server`, verify deterministic `UUIDv5` `IssueId` stability across cache wipes and GitLab/GitHub issue moves (distinct source/destination bindings), per-intent `correlation_marker` collision freedom across principals reusing `command_id`, `list_create_intents` / `resolve_create_intent` recovery flows, mixed-author `changes` tainting (including snapshot-only `author: null` fail-closed `t4_untrusted_external`), `https://` `external_ref.url` validation, `write_through` conflict refusal before `starts_run_on_enter`, `private_notes` fail-closed `unsupported_capability` rejection, and `EffTrackerPerms` `not_found` visibility isolation.
    - **Stage 2 (`tracker-provider-frame` stdio plugin contract):** Validate `crates/synapse/schema/tracker-provider-frame.schema.json` drift, pre-allocation framing bounds (`4 KiB` pre-`describe`, `16 MiB` post-`describe`), `env_clear()` + stdin-only credential delivery, `redact_secrets` scrubbing on plugin `stderr`, and `SIGTERM -> 250 ms -> SIGKILL` process-group cleanup on timeout.
-8. Shared terminology & context-aware glossaries ([ADR-0011](../adr/0011-shared-terminology-and-context-aware-glossaries.md), [terminology.md](../architecture/terminology.md)): Proposed Synapse v0.1+ extensions `"engram_terminology"` (`ServiceKind::Engramd`) and `"engram_terminology_gateway"` (`ServiceKind::Somad`) add `lookup_term`, `list_terminology`, and `upsert_term` plus bounded `<terminology>` auto-priming. Examples remain in ```` ```json ```` fences until implemented in `crates/synapse` and MUST fail closed with `UnsupportedCapability` when unnegotiated.
+8. Shared terminology & context-aware glossaries ([ADR-0011](../adr/0011-shared-terminology-and-context-aware-glossaries.md), [terminology.md](../architecture/terminology.md)): Implemented Synapse v0.1+ negotiated extensions `"engram_terminology"` (`ServiceKind::Engramd`) and `"engram_terminology_gateway"` (`ServiceKind::Somad`) add `lookup_term`, `list_terminology`, and `upsert_term` plus bounded `<terminology>` auto-priming, failing closed with `UnsupportedCapability` when unnegotiated.
 
 ---
 

@@ -1,3 +1,4 @@
+#![allow(clippy::large_futures)]
 //! Integration tests for per-bot provider command & env overrides (OOS-28):
 //! 1. Concurrent multi-profile isolation, 3-layer layering, direct-`argv` prepending,
 //!    `0600` TOML persistence, session fingerprint isolation, and secrets redaction.
@@ -79,6 +80,7 @@ async fn owner_ctx(node: &Arc<SomadNode>) -> ConnectionContext {
         principal_uuid: puuid,
         scoped_bot: None,
         delegators: Vec::new(),
+        capabilities: somad::server::somad_offered_capabilities(),
     }
 }
 
@@ -570,6 +572,7 @@ tier = "chat"
                 principal_uuid: bot_a_id,
                 scoped_bot: Some(synapse::ids::AgentSlug::parse("bot-a").unwrap()),
                 delegators: Vec::new(),
+                capabilities: somad::server::somad_offered_capabilities(),
             },
         ),
         (
@@ -581,6 +584,7 @@ tier = "chat"
                 principal_uuid: owner_id,
                 scoped_bot: None,
                 delegators: Vec::new(),
+                capabilities: somad::server::somad_offered_capabilities(),
             },
         ),
         (
@@ -592,6 +596,7 @@ tier = "chat"
                 principal_uuid: owner_id,
                 scoped_bot: None,
                 delegators: Vec::new(),
+                capabilities: somad::server::somad_offered_capabilities(),
             },
         ),
         (
@@ -603,6 +608,7 @@ tier = "chat"
                 principal_uuid: Uuid::now_v7(),
                 scoped_bot: None,
                 delegators: Vec::new(),
+                capabilities: somad::server::somad_offered_capabilities(),
             },
         ),
         (
@@ -614,6 +620,7 @@ tier = "chat"
                 principal_uuid: leo_id,
                 scoped_bot: None,
                 delegators: Vec::new(),
+                capabilities: somad::server::somad_offered_capabilities(),
             },
         ),
     ];
@@ -661,6 +668,7 @@ tier = "chat"
         principal_uuid: owner_id,
         scoped_bot: None,
         delegators: Vec::new(),
+        capabilities: somad::server::somad_offered_capabilities(),
     };
 
     for (label, bot_id, provider, expected_gen, expected_code) in [
