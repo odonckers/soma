@@ -65,6 +65,14 @@ pub struct CreateInviteCommandRecord {
     pub policy_generation: u64,
 }
 
+/// Durable idempotency record for `RevokeInvite` stored atomically inside `invites.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevokeInviteCommandRecord {
+    pub invite_id: Uuid,
+    pub request_digest_sha256: String,
+    pub policy_generation: u64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct InviteStoreData {
     #[serde(default)]
@@ -73,6 +81,8 @@ struct InviteStoreData {
     receipts: BTreeMap<Uuid, InviteReceiptRecord>,
     #[serde(default)]
     create_commands: BTreeMap<Uuid, CreateInviteCommandRecord>,
+    #[serde(default)]
+    revoke_commands: BTreeMap<Uuid, RevokeInviteCommandRecord>,
 }
 
 /// Error returned when an atomic invite redemption commit fails.
@@ -118,6 +128,7 @@ impl InviteStore {
     }
 
     /// Looks up a previously committed `CreateInvite` command by `(principal, command_id)`.
+    /// Also rejects reuse of a `RevokeInvite` command ID with `ErrorCode::CommandIdTaken`.
     pub fn check_create_command(
         &self,
         principal: Uuid,
@@ -125,6 +136,9 @@ impl InviteStore {
         request_digest_sha256: &str,
     ) -> Result<Option<CreateInviteCommandRecord>, synapse::error::ErrorCode> {
         let key = Self::dedup_id(HostId::from_uuid(principal), command_id);
+        if self.data.revoke_commands.contains_key(&key) {
+            return Err(synapse::error::ErrorCode::CommandIdTaken);
+        }
         if let Some(existing) = self.data.create_commands.get(&key) {
             if existing.request_digest_sha256 == request_digest_sha256 {
                 return Ok(Some(existing.clone()));
@@ -132,6 +146,60 @@ impl InviteStore {
             return Err(synapse::error::ErrorCode::CommandIdTaken);
         }
         Ok(None)
+    }
+
+    /// Looks up a previously committed `RevokeInvite` command by `(principal, command_id)`.
+    /// Also rejects reuse of a `CreateInvite` command ID with `ErrorCode::CommandIdTaken`.
+    pub fn check_revoke_command(
+        &self,
+        principal: Uuid,
+        command_id: CommandId,
+        request_digest_sha256: &str,
+    ) -> Result<Option<RevokeInviteCommandRecord>, synapse::error::ErrorCode> {
+        let key = Self::dedup_id(HostId::from_uuid(principal), command_id);
+        if self.data.create_commands.contains_key(&key) {
+            return Err(synapse::error::ErrorCode::CommandIdTaken);
+        }
+        if let Some(existing) = self.data.revoke_commands.get(&key) {
+            if existing.request_digest_sha256 == request_digest_sha256 {
+                return Ok(Some(existing.clone()));
+            }
+            return Err(synapse::error::ErrorCode::CommandIdTaken);
+        }
+        Ok(None)
+    }
+
+    /// Atomically marks an invite revoked AND persists its `revoke_commands` dedup record.
+    pub fn revoke_with_command(
+        &mut self,
+        principal: Uuid,
+        command_id: CommandId,
+        request_digest_sha256: String,
+        invite_id: Uuid,
+        policy_generation: u64,
+    ) -> std::io::Result<bool> {
+        let Some(rec) = self.data.invites.get_mut(&invite_id) else {
+            return Ok(false);
+        };
+        let was_revoked = rec.revoked;
+        rec.revoked = true;
+        let key = Self::dedup_id(HostId::from_uuid(principal), command_id);
+        self.data.revoke_commands.insert(
+            key,
+            RevokeInviteCommandRecord {
+                invite_id,
+                request_digest_sha256,
+                policy_generation,
+            },
+        );
+        if let Err(err) = self.persist() {
+            if let Some(rec) = self.data.invites.get_mut(&invite_id) {
+                rec.revoked = was_revoked;
+            }
+            self.data.revoke_commands.remove(&key);
+            return Err(err);
+        }
+        Ok(true)
     }
 
     /// Creates a new invite AND persists its `create_commands` dedup record atomically in

@@ -2768,27 +2768,25 @@ impl SomadNode {
                     )
                     .as_bytes(),
                 );
-                if let Some(existing) = {
-                    let invites = self.invites.lock().await;
+                let (rec, spt_secret) = {
+                    let mut invites = self.invites.lock().await;
                     match invites.check_create_command(ctx.principal_uuid, command_id, &digest) {
-                        Ok(opt) => opt,
+                        Ok(Some(existing)) => {
+                            return Ok((
+                                SomadResponse::InviteCreated {
+                                    invite_id: existing.invite_id,
+                                    invite_token: String::new(),
+                                    expires_at: existing.expires_at,
+                                    policy_generation: existing.policy_generation,
+                                },
+                                Vec::new(),
+                            ));
+                        }
                         Err(code) => {
                             return Err(map_err(code, "command_id conflict on CreateInvite"));
                         }
+                        Ok(None) => {}
                     }
-                } {
-                    return Ok((
-                        SomadResponse::InviteCreated {
-                            invite_id: existing.invite_id,
-                            invite_token: String::new(),
-                            expires_at: existing.expires_at,
-                            policy_generation: existing.policy_generation,
-                        },
-                        Vec::new(),
-                    ));
-                }
-                let (rec, spt_secret) = {
-                    let mut invites = self.invites.lock().await;
                     invites
                         .create_with_command(
                             ctx.principal_uuid,
@@ -2840,30 +2838,43 @@ impl SomadNode {
                 }
                 let digest =
                     crate::fs_util::sha256_hex(format!("revoke_invite:{invite_id}").as_bytes());
-                if let Some(cached) = self
-                    .store
-                    .read()
-                    .await
-                    .check_command(ctx.principal_uuid, command_id, &digest)
-                    .map_err(|c| map_err(c, "command_id conflict on RevokeInvite"))?
-                {
-                    return Ok((cached, Vec::new()));
-                }
-                let revoked = {
-                    let mut invites = self.invites.lock().await;
-                    invites
-                        .revoke(invite_id)
-                        .map_err(|_e| map_err(ErrorCode::Internal, "revoke invite failed"))?
-                };
-                if !revoked {
-                    return Err(map_err(ErrorCode::NotFound, "invite not found"));
-                }
                 let _reload_guard = self.policy_reload_lock.lock().await;
                 let new_gen = {
-                    let mut epoch = self.epoch_store.lock().await;
-                    epoch
-                        .bump()
-                        .map_err(|_e| map_err(ErrorCode::Internal, "bump epoch failed"))?
+                    let mut invites = self.invites.lock().await;
+                    match invites.check_revoke_command(ctx.principal_uuid, command_id, &digest) {
+                        Ok(Some(existing)) => {
+                            return Ok((
+                                SomadResponse::InviteRevoked {
+                                    invite_id: existing.invite_id,
+                                    policy_generation: existing.policy_generation,
+                                },
+                                Vec::new(),
+                            ));
+                        }
+                        Err(code) => {
+                            return Err(map_err(code, "command_id conflict on RevokeInvite"));
+                        }
+                        Ok(None) => {}
+                    }
+                    if invites.get(invite_id).is_none() {
+                        return Err(map_err(ErrorCode::NotFound, "invite not found"));
+                    }
+                    let bumped = {
+                        let mut epoch = self.epoch_store.lock().await;
+                        epoch
+                            .bump()
+                            .map_err(|_e| map_err(ErrorCode::Internal, "bump epoch failed"))?
+                    };
+                    invites
+                        .revoke_with_command(
+                            ctx.principal_uuid,
+                            command_id,
+                            digest,
+                            invite_id,
+                            bumped,
+                        )
+                        .map_err(|_e| map_err(ErrorCode::Internal, "revoke invite failed"))?;
+                    bumped
                 };
                 {
                     let live_cfg = self.live_config.read().await.clone();
@@ -2890,11 +2901,6 @@ impl SomadNode {
                     invite_id,
                     policy_generation: new_gen,
                 };
-                self.store
-                    .write()
-                    .await
-                    .record_command(ctx.principal_uuid, command_id, digest, resp.clone())
-                    .map_err(|_| map_err(ErrorCode::Internal, "record revoke command failed"))?;
                 Ok((resp, Vec::new()))
             }
 
@@ -3647,18 +3653,12 @@ impl SomadNode {
                         "moving squad members requires local unix owner operator",
                     ));
                 }
+                if policy.bot_by_id(bot_id).is_none() {
+                    return Err(map_err(ErrorCode::NotFound, "bot not found"));
+                }
                 let digest = crate::fs_util::sha256_hex(
                     format!("move_squad:{bot_id}:{from_squad_id:?}:{to_squad_id:?}").as_bytes(),
                 );
-                if let Some(cached) = self
-                    .store
-                    .read()
-                    .await
-                    .check_command(ctx.principal_uuid, command_id, &digest)
-                    .map_err(|c| map_err(c, "command_id conflict on MoveSquadMember"))?
-                {
-                    return Ok((cached, Vec::new()));
-                }
                 let host_id = HostId::from_uuid(policy.host_id);
                 let caller = AuthPrincipal::local_human(policy.host_id, ctx.principal_uuid);
                 let visible_bot_ids: BTreeSet<BotId> = policy
@@ -3673,6 +3673,12 @@ impl SomadNode {
                     .collect();
                 let (updated_records, mut removed_squad_ids, last_seq, all_squads) = {
                     let mut store = self.store.write().await;
+                    if let Some(cached) = store
+                        .check_command(ctx.principal_uuid, command_id, &digest)
+                        .map_err(|c| map_err(c, "command_id conflict on MoveSquadMember"))?
+                    {
+                        return Ok((cached, Vec::new()));
+                    }
                     store
                         .move_squad_member(
                             host_id,

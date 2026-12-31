@@ -505,6 +505,17 @@ impl EventStore {
         }
         if from_squad_id == to_squad_id {
             let all: Vec<_> = self.state.squads.values().cloned().collect();
+            if let Some((principal, cmd_id, digest)) = command {
+                self.record_command(
+                    principal,
+                    cmd_id,
+                    digest,
+                    SomadResponse::Squads {
+                        squads: all.clone(),
+                    },
+                )
+                .map_err(|_| ErrorCode::Internal)?;
+            }
             return Ok((Vec::new(), Vec::new(), Sequence(self.state.high_water), all));
         }
         let mut updated_records = Vec::new();
