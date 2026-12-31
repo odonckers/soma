@@ -59,7 +59,7 @@ The key words **"MUST"**, **"MUST NOT"**, **"REQUIRED"**, **"SHALL"**, **"SHALL 
 **In scope:**
 - Concrete visual tokens, layout breakpoints, focus/selection rules, motion rules, and terminal fallbacks for Soma Desktop and Soma TUI.
 - Structural evaluation of [multica-carryover.md](multica-carryover.md) and its 15 reference screenshots under `docs/design/assets/multica/`.
-- Stable, citable contracts for the wireframe-aligned shell (`OOS-45` / `Soma.pdf`): platform-native chrome (top-right **Inbox** icon; **Settings** in the macOS menu bar / Windows-Linux `...` overflow menu / `⌘,`), Profile-wide cross-node **bot-only Favorites grid**, **node-grouped sidebar** opening the **Node Panel** (bots grid, Tasks + Projects + Autopilot, Documents / Vaults including Shared Terminology / Glossaries), bot workload badges (`△` waiting incl. approvals + in-progress count), fold-only `Team folder ⌄` with `☆` lead pinned first, drag-and-drop & keyboard task/project dispatch, bottom **Profile-separated Space icon rail** (`○ ☆ | △`), and right **Auxiliary Panel (`Assigned tasks`: `Waiting`, `In progress`, `Up next`)** with explicit `[ + ]` concurrency slots.
+- Stable, citable contracts for the wireframe-aligned shell (`OOS-45` / `Soma.pdf`) and the **Bot Orchestrator Thread & Auxiliary Panel Inspector** (`OOS-48`): platform-native chrome (top-right **Inbox** icon; **Settings** in the macOS menu bar / Windows-Linux `...` overflow menu / `⌘,`), Profile-wide cross-node **bot-only Favorites grid**, **node-grouped sidebar** opening the **Node Panel** (bots grid, Tasks + Projects + Autopilot, Documents / Vaults including Shared Terminology / Glossaries), bot workload badges (`△` waiting incl. approvals + in-progress count), fold-only `Team folder ⌄` with `☆` lead pinned first, drag-and-drop & keyboard task/project dispatch, bottom **Profile-separated Space icon rail** (`○ ☆ | △`), **Bot View** opening on a standing orchestrator thread (`Main chat`) pinned at the top of the right **Auxiliary Panel** (`Assigned tasks`: `Waiting`, `In progress`, `Up next` with explicit `[ + ]` concurrency slots), **task primary-panel takeover** (live activity/run stream, keeping ordinary Issue Detail navigation separate), context-aware **Auxiliary Inspector** (cost & token usage, compact live activity log, Next Up, outbound/inbound delegation & reach graph, active Autopilot schedules), and **per-bot full configuration & inspection access** (`soul.md`, memory/Vault scopes, documents/mounts/glossaries, `OOS-28` harness/provider overrides, concurrency limits, delegation permissions, active schedules).
 - Local **Soma Node** attach/lifecycle UX for Soma Desktop (`ExternalService` vs. `DesktopManaged`), external tracker projection UX (`external_ref` badge/link, `TrackerHealth` inline banner, conflict/offline draft preservation, manual `Sync now` over Synapse `"external_trackers"`), Settings → Infrastructure views (**Soma Nodes**, **Trackers**, **Circles**, **Vaults**, **Peer Grants**, **Tailscale**), and an **iOS Phase Alignment** note for `OOS-19`.
 - Shared keyboard action table (`⌘/` for Help, `⌥⌘B` for Inspector / Auxiliary Panel, `⌘,` for Settings), event-streaming semantics, reconnect reconciliation, and approval safety invariants.
 - Worked layouts for `OOS-4` across desktop and terminal viewports and a repeatable Phase 3 verification walkthrough.
@@ -211,7 +211,7 @@ Default widths in logical points with `1 pt` hairline dividers. **Never require 
 
 - **Navigation (Sidebar):** `232 pt` default (collapsible via `⌘B` / toolbar toggle).
 - **Main / Collection (Chat, Inbox, Board, List, Docs, Roster):** `420 pt` minimum.
-- **Inspector / Companion / Auxiliary Panel:** `360 pt` default when docked (toggled via `⌥⌘B`). When viewing a bot or task, hosts the right **Auxiliary Panel (`Assigned tasks`: `Waiting`, `In progress`, `Up next`)** with explicit concurrency slots (§6.5); in Project Chat-first view, hosts the Issues/Overview companion; on detail open, hosts Issue Detail, Thread, Run Log, or Outline.
+- **Inspector / Companion / Auxiliary Panel:** `360 pt` default when docked (toggled via `⌥⌘B`). When viewing a bot, hosts the right **Auxiliary Panel**: pinned **`Main chat`** standing orchestrator row at the top, **`Assigned tasks`** (`Waiting`, `In progress`, `Up next` with explicit `[ + ]` concurrency slots), and the **context-aware Inspector** (cost & token usage, compact live activity log, Next Up, delegation & reach graph, active Autopilot schedules) scoped to the active thread or task (§6.5). In Project Chat-first view, hosts the Issues/Overview companion; on detail open, hosts Issue Detail, Thread, Run Log, or Outline.
 
 Combined fit thresholds:
 - **3-pane docked (`≥ 1014 pt`):** `232 + 1 + 420 + 1 + 360 = 1014 pt`. Sidebar, Main, and Inspector/Companion all remain visible. Extra width goes to Main (up to comfortable line length) and Inspector.
@@ -221,8 +221,12 @@ Combined fit thresholds:
 ### 3.8 State Restoration
 
 Keep **view state** separate from **draft storage**:
-- **View state** (`focus target`, `scroll offset`, `active filters`, `selected IDs`): keyed by `(account_id, profile_id, local_node_id, workspace_id, object_id)`.
+- **View state** (`focus target`, `scroll offset`, `active filters`, `selected IDs`, `bot_selection` = `Main chat` | assigned task ID, log `follow` state): keyed by `(account_id, profile_id, local_node_id, workspace_id, object_id)`.
 - **Draft storage** (unsent compose text): keyed by `(account_id, profile_id, host_id, workspace_id, session_id, thread_id)`, where `host_id` records the origin/provenance host for peer work and `profile_id` isolates drafts across Profiles ([profiles-spaces.md](../architecture/profiles-spaces.md)).
+
+**Fresh bot open vs. resuming a view:**
+- **Opening a bot** (clicking a bot row or Favorite tile, pressing `Return` on a bot in the Sidebar/Node Panel, or jumping to a bot via `⌘K` / `:`) is a **fresh open**: it selects the bot's pinned **`Main chat`** standing orchestrator thread in the primary panel and focuses `Main chat` in the Auxiliary Panel.
+- **Resuming a view** (switching back via browser-style `< Back` / `Esc`, returning from a modal/overlay, resizing across `1014 / 653 / 652 pt` or `120×36 / 80×24 / 60×16`, or reconnecting after a transient socket drop with unchanged `profile_id`) restores the exact prior `bot_selection` (`Main chat` or active task), Auxiliary row focus, primary-panel scroll offset, run-log `follow` / `[PAUSED +N]` state, and unsent `Main chat` or task-reply draft.
 
 Switching accounts on the same local node and workspace never exposes or restores another account's private Lead Agent draft. Switching workspaces or reconnecting restores only the active account's exact anchor and conversation/reply draft rather than resetting to row 0.
 
@@ -289,7 +293,9 @@ Rank authorized jumps by exact scoped ID, title prefix, then recency. Show works
 | Command / Quick Find | `⌘K` | `:` | Global | Jumps to workspaces, projects, issues, Docs / Vaults, sessions, agents, settings, actions *(proposal layout)* |
 | Toggle / focus Sidebar | `⌘B` | `g` | Global / Browse | Collapses/expands Desktop sidebar; opens TUI navigation switcher (`g` chords below) |
 | Open Node Panel | Click `node` header / `Return` | `Return` on `node` header | Sidebar | Opens bots grid, Tasks + Projects + Autopilot, and Documents / Vaults (incl. glossaries) |
-| Toggle right Inspector / Auxiliary Panel | `⌥⌘B` | `i` | Global / Browse | Opens/closes `360 pt` / `42 col` pane (`Assigned tasks` slots, companion, or detail); keeps `⌘/` for Help |
+| Toggle right Inspector / Auxiliary Panel | `⌥⌘B` | `i` | Global / Browse | Opens/closes `360 pt` / `42 col` pane (`Main chat`, `Assigned tasks` slots, context-aware Inspector, companion, or detail); keeps `⌘/` for Help |
+| Return to bot `Main chat` | `⌥⌘M` (or click pinned `Main chat`) | `g o` (or `Return` on `Main chat`) | Bot View | Direct return to the bot's standing orchestrator thread from any selected task or Bot Config panel; preserves prior task scroll/follow state |
+| Open Bot Config / Inspection | Header gear button / `⌥⌘,` | `C` | Bot View | Opens full per-bot configuration (`soul.md`, memory/Vault scopes, docs/mounts/glossaries, `OOS-28` harness/provider overrides, concurrency, delegation, schedules) |
 | Open Inbox | Top-right Inbox icon / `g i` | `g i` | Global / Browse | Opens Inbox panel grouped by user choice (including Approvals) |
 | Open Settings | Menu bar / `...` / `⌘,` | `g ,` | Global | Keeps Settings out of the sidebar |
 | Switch Workspace (active Profile) | `⇧⌘W` | `g w` | Global / Browse | Updates `workspaces_by_host` without changing `profile_id` or `space_id` |
@@ -310,7 +316,7 @@ Rank authorized jumps by exact scoped ID, title prefix, then recency. Show works
 | Send / Submit compose | `⌘Return` | `Ctrl-G` | Compose | Submits reply/comment; preserves draft text on error/offline |
 | Help / Keymap | `⌘/` | `?` | Global | Displays visible, context-filtered key help overlay |
 
-**Optional `G <key>` browse chords** (mirroring Multica carry-over, disabled inside Compose/Modals): `g i` Inbox (incl. Approvals), `g a` Approvals view inside Inbox, `g c` Chat, `g d` Docs / Vaults, `g m` My Issues, `g t` All Issues, `g p` All Projects, `g s` Agents & Squads, `g u` Autopilot, `g w` Switch Workspace, `g ,` Settings.
+**Optional `G <key>` browse chords** (mirroring Multica carry-over, disabled inside Compose/Modals): `g i` Inbox (incl. Approvals), `g a` Approvals view inside Inbox, `g c` Chat, `g d` Docs / Vaults, `g m` My Issues, `g t` All Issues, `g p` All Projects, `g s` Agents & Squads, `g u` Autopilot, `g o` Bot `Main chat` (orchestrator thread), `g w` Switch Workspace, `g ,` Settings.
 
 **Keyboard access and focus return per pane:**
 
@@ -318,7 +324,7 @@ Rank authorized jumps by exact scoped ID, title prefix, then recency. Show works
 |---|---|---|
 | **Sidebar / Switcher** | `⌘B` / `Tab` (Desktop), `g` / `Tab` (TUI) | Selecting destination focuses Main; closing drawer/switcher restores invoking button or prior pane & row |
 | **Main / Collection** | `Tab` or destination select | Restores saved selected ID and scroll offset per `(account_id, profile_id, local_node_id, workspace_id, object_id)` |
-| **Inspector / Companion** | `⌥⌘B` / `Tab` / `Return` (Desktop), `i` / `Tab` / `Return` (TUI) | If Issue Detail replaced the **Issues companion** (Chat in Main), `Esc` / `< Back` restores the **Issues companion** (scroll and focused row). If opened from focused Board/List in **Main**, returns focus to the exact invoking row/card in **Main** |
+| **Inspector / Companion** | `⌥⌘B` / `Tab` / `Return` (Desktop), `i` / `Tab` / `Return` (TUI) | If Issue Detail replaced the **Issues companion** (Chat in Main), `Esc` / `< Back` restores the **Issues companion** (scroll and focused row). If opened from focused Board/List in **Main**, returns focus to the exact invoking row/card in **Main**. In **Bot View**, `< Back` or `Esc` (outside Compose/Modals) returns from a selected task or **Bot Config** to the previously active `Main chat` or task with row focus, draft, scroll, and log `follow` state intact |
 | **Composer (`COMPOSE`)** | `e` / click | `Esc` exits compose without sending and focuses the enclosing thread/session |
 | **Command Palette (`⌘K` / `:`)** | `⌘K` / `:` | `Esc` restores invoking control ID without changing selection |
 | **Approval Review Sheet** | Explicit open from badge / Inbox / `⌘K` / `g a` | Pre-submit `Esc` defers & restores prior pane/draft untouched; post-submit `Esc` hides sheet while keeping pending lock |
@@ -454,21 +460,53 @@ Create opens a sheet or full editor (`c`) with project, optional parent and stag
 | Exit / Focus return | `Esc` exits editor first, then collapses inspector / pops detail back to source row with scroll intact | `Esc` exits compose → exits log/thread → pops back to source row |
 | Loading / Empty / Denied / Offline | Shared rules; missing `engram` doc links render an inline `engram unavailable` badge without failing `somad` metadata | Shared rules |
 
-#### Right Auxiliary Panel (`Assigned tasks` & Concurrency Slots)
+#### Bot View: Standing Orchestrator Thread (`Main chat`), Task Takeover & Right Auxiliary Panel (`OOS-48`)
 
-When viewing a bot (or toggling `⌥⌘B` / `i`), the right `360 pt` Desktop pane (or `42`-col TUI pane) renders the **`Assigned tasks`** Auxiliary Panel with three ordered sections:
+Opening any bot enters **Bot View**, governed by Synapse capability `"profiles_spaces"` ([profiles-spaces.md](../architecture/profiles-spaces.md) §5):
 
-1. **`Waiting`** — tasks awaiting input, dependencies, or human **Approvals** (count matches the bot row's `△` waiting chip).
-2. **`In progress`** — actively running tasks (count matches the bot row's `[n]` in-progress chip).
-3. **`Up next`** — queued tasks waiting for an available concurrency slot.
+1. **Fresh open = pinned `Main chat` (standing orchestrator thread):**
+   - Opening a bot from the Sidebar, Favorites grid, Node Panel, or `⌘K` / `:` loads its standing **orchestrator thread** in the primary **Main** pane and pins **`Main chat`** at the **top of the Auxiliary Panel** (`360 pt` Desktop / `42`-col TUI).
+   - **Distinguish fresh open from resuming a view:** A fresh bot open always selects **`Main chat`**. Resuming a view (`< Back` / `Esc`, modal close, resize across `1014 / 653 / 652 pt` or `120×36 / 80×24 / 60×16`, or transient reconnect within the same `profile_id`) restores the exact prior `bot_selection`, Auxiliary row focus, primary-panel scroll offset, run-log `follow` / `[PAUSED +N]` state, and unsent `Main chat` or task-reply draft.
+2. **Task selection takes over the primary panel (never starts work):**
+   - Below **`Main chat`**, the Auxiliary Panel lists **`Assigned tasks`** in three ordered sections:
+     1. **`Waiting`** — tasks awaiting input, dependencies, or human **Approvals** (count matches the bot row's `△` waiting chip).
+     2. **`In progress`** — actively running tasks (count matches the bot row's `[n]` in-progress chip).
+     3. **`Up next`** — queued tasks waiting for an available concurrency slot.
+   - Selecting any assigned task **switches the primary Main pane** to that task's live **activity log / run stream**, including **queued `Up next` / `Waiting` tasks with no run yet** (rendered with an explicit `No active run yet — queued / waiting` header and task activity history).
+   - **Selection never starts work.** Selecting `Main chat` (click, `Return`, or `⌥⌘M` / `g o`) switches the primary pane back to the standing orchestrator thread, preserving the previously selected task's scroll and `follow` state.
+   - **Ordinary Issue Detail navigation stays separate:** Opening an issue from Board, List, Inbox, or `⌘K` / `:` continues to use standard Issue Detail navigation (§6.5 above); inside Bot View's task takeover view, an explicit `Open full issue` action links to Issue Detail without conflating the two views.
+3. **Context-aware Auxiliary Panel Inspector (scoped to the active thread or task):**
+   Below the pinned **`Main chat`** row and **`Assigned tasks`**, the Auxiliary Panel renders a compact, live-updating Inspector scoped strictly to the currently selected **`Main chat`** thread or **assigned task** (rejecting late/stale events stamped with a superseded selection generation):
+   - **Cost & Token Usage:** Live token and cost breakdown for the active thread or task (plus bot/session rollup as context). **Explicitly distinguish unreported cost from zero:** when a harness/provider does not emit cost, render `Cost unavailable (provider-unreported)` — **never** `$0.00` — reserving `$0.00` strictly for an authoritative zero reported by the provider.
+   - **Activity Log:** Compact, live-updating activity feed for the currently opened thread or task (event timestamp, summary, status chip; respects the `0 ms` no-animation rule).
+   - **Next Up Items:** Queued **`Up next`** tasks for the bot in deterministic order.
+   - **Delegation & Reach Graph:**
+     - **Can talk to (Outbound):** Authorized bots, squads, and federated peers this bot is permitted to message or delegate to under the active Profile/Circle policy — **intersected with viewer visibility** (never leaking private identities or hidden counts).
+     - **Delegated by (Inbound):** Visible active human and bot delegators currently delegating to this bot under active OBO authority or lead-bot hierarchy — **excluding private identities and hidden counts**.
+   - **Active Autopilot Schedules:** Preserves the `OOS-45` contract surfacing the bot's own active Autopilot schedules inline.
+   - **Revocation behavior:** On `ResyncFrame { reason: "visibility_revoked" }`, immediately hide unverified Inspector rows, delegation graph entries, and usage/activity caches, suspend sends, re-authorize under the active `profile_id` and `client_fence_epoch`, and selectively purge drafts only for confirmed-revoked targets ([profiles-spaces.md](../architecture/profiles-spaces.md) §5.2 & Trace C).
+4. **Per-Bot Full Configuration & Inspection Access:**
+   - Inside **Bot View**, a header settings/config control (gear button / `⌥⌘,` on Desktop, `C` on TUI) opens **Bot Config** cleanly in the primary pane (with `< Back` / `Esc` restoring the prior `Main chat` or task state) exposing full view and edit access for that bot:
+     - **`soul.md`:** Persona / instructions file backed by Engram/XDG over Synapse.
+     - **Memories / Vault scopes:** Read/write permissions and effective `actor ∩ delegator ∩ ProfileVaultCeiling` access under the active Profile/Circle.
+     - **Documents / mounted directories / glossaries:** Accessible `mounted_dir` roots, `workspace_docs`, and admitted `terminology` glossaries.
+     - **Remaining bot configuration:** Harness/provider overrides (`OOS-28`), concurrency limits (`max_waiting` / `max_in_progress`), delegation permissions, and active Autopilot schedules.
+   - **Security invariant:** All mutations flow over **Synapse**, enforce existing authorization boundaries (`OOS-28` Synapse §8.1 local-human gate & `env_keys`-only redaction for provider overrides; Circle/Vault OBO ceilings; owner/admin gate for concurrency limits; `profile_layout:write` grants zero execution or dispatch authority), and persist back to standard committable XDG files (`ADR-0009`).
 
-**Explicit `[ + ]` concurrency slots:**
+**Explicit `[ + ]` concurrency slots (preserved from `OOS-45`):**
 - When a bot has a finite `max_waiting` or `max_in_progress` limit (served over Synapse), render unoccupied capacity as **clickable, droppable `[ + ]` boxes** matching the remaining slots — e.g., **1 occupied slot at limit `3` leaves `2` `[ + ]` targets**.
 - Clicking an **`In progress` `[ + ]` box** opens the create/assign picker targeting a running slot; dragging a task onto it (or choosing an `In progress` slot via `m`) submits the assignment with the expected capacity revision.
 - Clicking a **`Waiting` `[ + ]` box** (or dragging/assigning a task into `Waiting` via `m`) assigns the task to that bot in **`Waiting`** (awaiting input, dependency, or approval — does **not** start execution), with `somad` authoritatively validating `max_waiting` and routing to **`Up next`** if the slot filled concurrently.
 - **Full capacity (`occupied >= limit`):** Render zero `[ + ]` boxes in that section and show a clear `Full (N/N)` indicator; dropping/assigning routes to **`Up next`** unless the server frees a slot.
 - **Unlimited capacity (`limit == null` on the wire; key omitted in TOML):** Omit empty `[ + ]` slot boxes and render one compact `+ Assign / Add` action row instead of unbounded boxes.
 - **Stale capacity / race:** Clients never assume a drop starts immediately. **The server (`somad`) authoritatively decides** whether an assigned task **starts** in `In progress`, enters **`Waiting`**, or **queues** in `Up next` (returning the updated slot counts and revision). If the slot filled concurrently, show an inline notice (`Slot filled — queued in Up next`) without losing the task or resetting focus.
+
+**Narrow-window & stacked behavior:**
+- **Desktop `≥ 1014 pt` (3-pane docked):** Sidebar (`232`) + divider (`1`) + Main (`≥ 420`: `Main chat` / task run stream / Bot Config) + divider (`1`) + Auxiliary Panel (`360`: pinned `Main chat`, `Assigned tasks`, context-aware Inspector).
+- **Desktop `653–1013 pt` (2-pane in-place):** Sidebar (`232`) + divider (`1`) + Main (`≥ 420`). Auxiliary Panel toggles in place via `⌥⌘B` (or `< Back` returns to `Main chat` / prior task), preserving focus, draft, scroll, and `follow` state.
+- **Desktop `< 653 pt` (1-pane drawer):** Sidebar collapses into an overlay drawer (`⌘B`); Main fills full width with in-place Auxiliary / task / Bot Config switching and explicit `< Back`.
+- **TUI `120×36` (3-pane wide):** Exact `22` / `54` / `42` layout with dividers at 1-based columns `23` and `78`.
+- **TUI `80×24` (1-pane stack) & `60×16` (compact):** Primary pane displays `Main chat`, selected task stream, or Bot Config; `i` toggles the stacked Auxiliary Panel (`Main chat`, `Assigned tasks`, Inspector); `g o` returns directly to `Main chat`; `Esc` pops one layer preserving focus, draft, scroll, and `follow` state.
 
 #### External Tracker Badges, Split Assignees, Conflict Drafts, and Manual Sync (`ADR-0010`)
 
@@ -604,7 +642,7 @@ Clients never reach directly into daemon storage or infer permissions locally. *
 | Docs / Vaults (`mounted_dir`, `workspace_docs`, `--base-revision`, effective access, `VisibilityRevoked`) | `engram` over `synapse` | Flag `engram unavailable` inline on doc refs; keep `somad` Issues/Chat usable; purge cache on `VisibilityRevoked` |
 | Shared Terminology (`lookup_term`, `list_terminology`, `upsert_term`, capability `"engram_terminology_gateway"`) | `engram` via `somad` gateway over `synapse` | When capability `"engram_terminology_gateway"` is absent, hide or disable the pinned **Terminology** collection cleanly; on `VisibilityRevoked`, immediately purge cached definitions and drafts |
 | Circles, Peer Grants, Tailscale reachability | `somad` over `synapse` | Show read-only/unavailable indicator if introspection endpoint is missing; peer loss leaves local node usable |
-| Favorites grid, Space rail order, Node Panel data, workload counts (`waiting`/`in_progress`), bot concurrency limits (`max_waiting`/`max_in_progress`), slot dispatch | `somad` over `synapse` (`"profiles_spaces"`) | When capability `"profiles_spaces"` is absent, fail closed (`UnsupportedCapability`) and hide Favorites/slot editing; never keep client-only Favorites or limits; purge stale tiles/counts immediately on `VisibilityRevoked` or Profile switch |
+| Favorites grid, Space rail order, Node Panel data, workload counts (`waiting`/`in_progress`), bot concurrency limits (`max_waiting`/`max_in_progress`), slot dispatch, `Main chat` orchestrator binding, task stream routing, thread/task cost & usage telemetry, compact activity log, delegation & reach graph (`can_talk_to` / `delegated_by`), and per-bot config (`soul.md`, Vault/doc/glossary scopes) | `somad` over `synapse` (`"profiles_spaces"`) & `engram` | When capability `"profiles_spaces"` is absent, fail closed (`UnsupportedCapability`) and hide Favorites/slot/inspector editing; never keep client-only Favorites, cost totals, delegation edges, or limits; distinguish unreported cost from `$0.00`; purge stale tiles, Inspector caches, delegation rows, and counts immediately on `VisibilityRevoked` or Profile switch |
 | External Trackers (`external_ref`, `bot_assignee`, `tracker_health`, `sync_project`, capability `"external_trackers"`) | `somad` over `synapse` | When capability `"external_trackers"` is absent or `tracker_binding` is `None`, render standard built-in Soma project/issue chrome with zero external badges or `Sync now` controls; never talk directly to GitHub/GitLab/Redmine from clients |
 
 ---
@@ -782,6 +820,98 @@ Wait 1/5 (4 [+]) | In prog 1/3 (2 [+]) | Up next 1
 :cmd Esc:back g:nav m:move i:aux ?:help              [60x16]
 ```
 
+### 9.6 Bot View: `Main chat` → Task → `Main chat` (`OOS-48`)
+
+All layouts below depict the exact **`OOS-48` state transition** on `clara` (`soma-local`, `Work / oos`): **(1) Fresh open** selects pinned **`Main chat`**; **(2) Select `OOS-4`** switches Main to `OOS-4`'s live run stream (or queued state for `OOS-40`, which has no run yet — **never starts work**); **(3) `⌥⌘M` / `g o` / click `Main chat`** returns to the standing orchestrator thread restoring draft, scroll, and focus.
+
+#### Desktop `1014 pt` (3-pane docked: `232 + 1 + 420 + 1 + 360`)
+
+```text
+Step 1: Fresh open (Main chat)
++-----------------------+---+----------------------------------------+---+----------------------------------+
+| [o o o] [◧]  [Inbox2] |   | Main chat · clara [lead]  [⚙]  [⌥⌘B]   |   | Auxiliary Panel (360 pt)         |
+| Fav: [clara][eggbot]  |   | Main Pane (420 pt)                     |   |----------------------------------|
+|-----------------------|   |----------------------------------------|   | >* Main chat (pinned)            |
+| soma-local (Panel)    |   | clara: Ready to coordinate OOS.        |   |----------------------------------|
+|   ▾ Soma Core ⌄       |   | You:   Check OOS-4 progress.           |   | Assigned tasks                   |
+|     ☆ clara △1  [1]   |   |                                        |   |   Waiting (1/5): Approval, 4[+]  |
+|     kit      △2  [1]  |   | [Draft: preserved across switches]     |   |   In progress (1/3): OOS-4, 2[+] |
+| acme-nas   (Panel)    |   |                                        |   |   Up next (1): OOS-40 (no run)   |
+|   dr-eggbot      [0]  |   |                                        |   |----------------------------------|
+|                       |   |                                        |   | Inspector: Main chat             |
+|                       |   |                                        |   |   Cost: unavailable (unreported) |
+|                       |   |                                        |   |   Activity: 2 thread updates     |
+|                       |   |                                        |   |   Can talk to: kit, vex, eggbot  |
+|                       |   |                                        |   |   Delegated by: Owen (OBO)       |
+|-----------------------|   |                                        |   |   Schedules: 1 (daily triage)    |
+| Spaces:  ○  ☆  |  △   |   |                                        |   |                                  |
++-----------------------+---+----------------------------------------+---+----------------------------------+
+
+Step 2: Select OOS-4 (Task takeover — Main shows run stream; Inspector re-scopes to OOS-4)
+  Main Pane (420 pt):   < Back  OOS-4 · Run stream [FOLLOW]  [Open full issue]   (selection never starts work)
+                        15:34 tool: read docs/design/soma-clients.md
+                        15:35 test: check_docs.py PASS
+  Auxiliary (360 pt):   [ Main chat (pinned) ]   >* OOS-4 (In progress 1/3)   |   Inspector: OOS-4
+                        Cost: $0.14 (18.2k in / 4.1k out) · Activity: 4 events · Next up: OOS-40
+                        Can talk to: kit, vex, eggbot · Delegated by: Owen (OBO) · Schedules: 1
+
+Step 3: Press ⌥⌘M (or click pinned Main chat) → returns to Step 1
+  Restores Main chat draft, scroll offset, and OOS-4's saved run-log follow state.
+```
+
+#### Desktop `653 pt` (2-pane in-place: `232 + 1 + 420`) & `652 pt` (1-pane drawer)
+
+- **`653 pt` (`232 + 1 + 420`):** Sidebar remains docked; Main (`420 pt`) shows **`Main chat`** on fresh open (`[⚙]` Bot Config, `[⌥⌘B]` Auxiliary Panel). Pressing `⌥⌘B` swaps the `420 pt` pane to the Auxiliary Panel (`Main chat`, `Assigned tasks`, context-aware Inspector). Selecting `OOS-4` swaps Main to `OOS-4`'s live run stream with `< Back`. Pressing `⌥⌘M` or clicking `Main chat` returns straight to Step 1, restoring focus, draft, scroll, and `follow` state.
+- **`652 pt` (drawer):** Below `653 pt`, the `232 pt` Sidebar collapses into an overlay drawer (`⌘B`). Full `652 pt` width hosts `Main chat` → `OOS-4` run stream → `Main chat`, with `⌥⌘B` opening the in-place Auxiliary Panel and `⌥⌘M` returning directly to `Main chat`.
+
+#### Soma TUI — `120 × 36` (`22 / 54 / 42`, dividers at cols `23` and `78`)
+
+```text
+Work / oos   [Inbox:2]| Main chat > clara [lead]  [C:cfg] [g o:main] [BROWSE]| Auxiliary: clara                    [AUX]
+----------------------+------------------------------------------------------+------------------------------------------
+Fav: clara@local      | clara: Ready to coordinate OOS.                      | >*Main chat (pinned orchestrator)
+     eggbot@acme-nas  | You:   Check OOS-4 progress.                         | -----------------------------------------
+----------------------|                                                      | Assigned tasks
+soma-local (Panel)    | [Switch to OOS-4 -> live run stream in this pane]    |   Waiting (1/5): Approval, 4 [+]
+v Soma Core (fold)    | [Switch to OOS-40 -> queued, no active run yet]      |   In progress (1/3): OOS-4, 2 [+]
+  ☆ clara     W:1 R:1 | [Press g o -> return to Main chat, keep draft]       |   Up next (1): OOS-40
+    kit       W:2 R:1 |                                                      | -----------------------------------------
+    vex       W:1 R:0 | [Draft: preserved across chat <-> task <-> chat]     | Inspector: Main chat
+acme-nas (Panel)      |                                                      |   Cost: unavailable (unreported)
+  dr-eggbot   W:0 R:0 |                                                      |   Talk to: kit, vex, dr-eggbot
+Spaces: o * | ^       |                                                      |   By: Owen (OBO) | Sched: 1
+:cmd  Tab:pane  g o:main  i:aux  C:cfg  m:move  A:assign  ?:help  q:quit                                [120x36 | Local]
+```
+
+*(Activating `OOS-4` in the right pane replaces the `54`-col Main pane with `OOS-4`'s live run stream (`[FOLLOW]` / `[PAUSED +N]`) and re-scopes the `42`-col Inspector to `OOS-4` (`Cost: $0.14`, compact activity feed). Activating `OOS-40` shows `No active run yet — queued` without starting work. Pressing `g o` returns to `Main chat`.)*
+
+#### Soma TUI — `80 × 24` (1-pane stack) & `60 × 16` (compact)
+
+```text
+Main chat > clara [lead] | [C:cfg] [i:aux] [g o:main]                   [BROWSE]
+--------------------------------------------------------------------------------
+View: Main chat (Step 1)  ->  i / select OOS-4 (Step 2)  ->  g o (Step 3)
+Cost: unavailable (unreported)  |  Sched: 1  |  Can talk to: kit, vex, eggbot
+Delegated by: Owen (OBO)        |  Wait 1/5 (4 [+]) | InProg 1/3 (2 [+])
+--------------------------------------------------------------------------------
+clara: Ready to coordinate OOS.
+You:   Check OOS-4 progress.
+[Draft preserved across chat <-> task <-> chat & resize]
+--------------------------------------------------------------------------------
+:cmd  g o:main  i:aux  C:cfg  Esc:back  m:move  ?:help           [80x24 | Local]
+```
+
+```text
+clara [lead]  Main chat  [C:cfg] [i:aux]           [COMPACT]
+------------------------------------------------------------
+Chat -> OOS-4 (stream) -> g o:Main chat
+Cost: unreported | Wait 1/5 | Prog 1/3 | UpNext 1
+>*Main chat  (Return/g o)   OOS-4 [RUN]   OOS-40 [QUEUED]
+Can talk to: kit,vex,eggbot | By: Owen (OBO) | Sched: 1
+------------------------------------------------------------
+:cmd g o:main i:aux C:cfg Esc:back ?:help            [60x16]
+```
+
 ---
 
 ## 10. Phase 3 Walkthrough and Verification Matrix
@@ -813,6 +943,12 @@ Wait 1/5 (4 [+]) | In prog 1/3 (2 [+]) | Up next 1
     - *Assert:* `Sync now` locks single-flight `[SYNCING]` without stealing focus or resetting scroll/drafts; `rate_limited` shows `retry_after_at` inline without modal popups; `revision_conflict` preserves the full user draft alongside refreshed upstream state; `javascript:` URL is rendered inert and never opened.
 
 12. **Wireframe shell, Node Panel, Favorites, and Auxiliary Panel slots (`OOS-45` / `OOS-40`):** Open the top-right **Inbox** icon (verify Approvals grouped inside Inbox and reflected in bot waiting `△` badges), open **Settings** via menu bar / `...` / `⌘,` (`g ,` in TUI), pin a peer bot in **Favorites** (verify `Bot` + `node` subtitle within active Profile only; switch Profile and verify zero bleed), tap a **node** header to open **Node Panel** (bots grid, Tasks + Projects + Autopilot, Documents / Vaults incl. glossaries), tap a `Team folder ⌄` (verify fold/unfold only with `☆` lead pinned first), and inspect **Assigned tasks** (`Waiting`, `In progress` with 1 occupied + 2 `[ + ]` slots at limit `3`, `Up next`). Test full capacity (no `[ + ]` boxes), unlimited capacity (single `+ Assign` action), and stale capacity race (`somad` decides per target section: `In progress` → start or queue; `Waiting` → wait or queue without starting execution, even if `In progress` slots are free — e.g., `4/5` waiting & `1/3` running yields `5/5` waiting & `1/3` running, or queues in `Up next` if the last Waiting slot filled concurrently). Verify keyboard equivalents (`m` task assign/move, `A` project assign to bot/team). *(Runtime captures belong to `OOS-40`.)*
+
+13. **Bot Orchestrator Thread (`Main chat`), Task Takeover, Context-Aware Inspector & Bot Config (`OOS-48`):**
+    - *Fresh open vs. resume:* Click `clara` (fresh open → pinned `Main chat` selected in Auxiliary Panel and rendered in Main). Type an unsent draft in `Main chat`. Select `OOS-4` (active run) → Main switches to `OOS-4`'s live run stream, Inspector re-scopes to `OOS-4`. Select `OOS-40` (queued, no run) → Main shows `No active run yet — queued`, **starting zero work**. Press `⌥⌘M` / `g o` (direct return) → returns to `Main chat` with draft intact. Resize `1014 → 653 → 652 → 1014 pt` (TUI `120×36 → 80×24 → 60×16 → 120×36`) → restores exact `bot_selection`, row focus, scroll, and `follow` state.
+    - *Delayed / late events after switch:* Switch `Main chat` → `OOS-4` while a usage/activity event for `Main chat` is in flight; confirm the late event (stale `selection_generation`) is rejected and does not overwrite `OOS-4`'s Inspector. Verify provider-unreported cost displays `Cost unavailable (provider-unreported)` rather than `$0.00`.
+    - *Profile switch & mid-stream revocation:* Switch `Work → Personal → Work` → confirm zero bleed of `Main chat` drafts, Inspector usage, or delegation edges. Emit `ResyncFrame { reason: "visibility_revoked" }` mid-stream while viewing `dr-eggbot` in `Can talk to` / `Delegated by` → confirm immediate hiding, fresh authorization under `client_fence_epoch`, removal of private/revoked identities and hidden counts, and selective draft purge only for confirmed-revoked targets.
+    - *Per-bot config:* Open Bot Config (header gear / `⌥⌘,` / `C`), inspect `soul.md`, memory/Vault scopes, documents/mounts/glossaries, `OOS-28` overrides (verify redacted `env_keys` and local-human gate), concurrency limits, delegation permissions, and active schedules; press `< Back` / `Esc` to restore the prior `Main chat` or task view. *(Runtime captures belong to `OOS-40`.)*
 
 ### 10.2 Required Future Implementation Evidence
 
