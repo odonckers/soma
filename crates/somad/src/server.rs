@@ -2768,8 +2768,30 @@ impl SomadNode {
                     )
                     .as_bytes(),
                 );
+                if self
+                    .store
+                    .read()
+                    .await
+                    .check_command(ctx.principal_uuid, command_id, &digest)
+                    .map_err(|c| map_err(c, "command_id conflict on CreateInvite"))?
+                    .is_some()
+                {
+                    return Err(map_err(
+                        ErrorCode::CommandIdTaken,
+                        "command_id already used by another command",
+                    ));
+                }
                 let (rec, spt_secret) = {
                     let mut invites = self.invites.lock().await;
+                    if invites
+                        .get_receipt(HostId::from_uuid(policy.host_id), command_id)
+                        .is_some()
+                    {
+                        return Err(map_err(
+                            ErrorCode::CommandIdTaken,
+                            "command_id already used by AcceptInvite",
+                        ));
+                    }
                     match invites.check_create_command(ctx.principal_uuid, command_id, &digest) {
                         Ok(Some(existing)) => {
                             return Ok((
@@ -2826,82 +2848,122 @@ impl SomadNode {
                 command_id,
                 invite_id,
             } => {
-                if !synapse::visibility::can_perform_operator_action(
-                    ctx.trust,
-                    &ctx.role,
-                    synapse::visibility::PrivilegedOperatorAction::InviteManage,
-                ) {
-                    return Err(map_err(
-                        ErrorCode::Forbidden,
-                        "invite revocation requires local unix owner operator",
-                    ));
-                }
-                let digest =
-                    crate::fs_util::sha256_hex(format!("revoke_invite:{invite_id}").as_bytes());
-                let _reload_guard = self.policy_reload_lock.lock().await;
-                let new_gen = {
-                    let mut invites = self.invites.lock().await;
-                    match invites.check_revoke_command(ctx.principal_uuid, command_id, &digest) {
-                        Ok(Some(existing)) => {
-                            return Ok((
-                                SomadResponse::InviteRevoked {
-                                    invite_id: existing.invite_id,
-                                    policy_generation: existing.policy_generation,
-                                },
-                                Vec::new(),
+                Box::pin(async {
+                    if !synapse::visibility::can_perform_operator_action(
+                        ctx.trust,
+                        &ctx.role,
+                        synapse::visibility::PrivilegedOperatorAction::InviteManage,
+                    ) {
+                        return Err(map_err(
+                            ErrorCode::Forbidden,
+                            "invite revocation requires local unix owner operator",
+                        ));
+                    }
+                    let digest =
+                        crate::fs_util::sha256_hex(format!("revoke_invite:{invite_id}").as_bytes());
+                    if self
+                        .store
+                        .read()
+                        .await
+                        .check_command(ctx.principal_uuid, command_id, &digest)
+                        .map_err(|c| map_err(c, "command_id conflict on RevokeInvite"))?
+                        .is_some()
+                    {
+                        return Err(map_err(
+                            ErrorCode::CommandIdTaken,
+                            "command_id already used by another command",
+                        ));
+                    }
+                    let _reload_guard = self.policy_reload_lock.lock().await;
+                    let (new_gen, needs_ack) = {
+                        let mut invites = self.invites.lock().await;
+                        if invites
+                            .get_receipt(HostId::from_uuid(policy.host_id), command_id)
+                            .is_some()
+                        {
+                            return Err(map_err(
+                                ErrorCode::CommandIdTaken,
+                                "command_id already used by AcceptInvite",
                             ));
                         }
-                        Err(code) => {
-                            return Err(map_err(code, "command_id conflict on RevokeInvite"));
+                        match invites.check_revoke_command(ctx.principal_uuid, command_id, &digest)
+                        {
+                            Ok(Some(existing)) => {
+                                (existing.policy_generation, existing.pending_engram_ack)
+                            }
+                            Err(code) => {
+                                return Err(map_err(code, "command_id conflict on RevokeInvite"));
+                            }
+                            Ok(None) => {
+                                if invites.get(invite_id).is_none() {
+                                    return Err(map_err(ErrorCode::NotFound, "invite not found"));
+                                }
+                                let bumped = {
+                                    let mut epoch = self.epoch_store.lock().await;
+                                    epoch.bump().map_err(|_e| {
+                                        map_err(ErrorCode::Internal, "bump epoch failed")
+                                    })?
+                                };
+                                let pending = !self.engram.is_disabled();
+                                invites
+                                    .revoke_with_command(
+                                        ctx.principal_uuid,
+                                        command_id,
+                                        digest,
+                                        invite_id,
+                                        bumped,
+                                        pending,
+                                    )
+                                    .map_err(|_e| {
+                                        map_err(ErrorCode::Internal, "revoke invite failed")
+                                    })?;
+                                (bumped, pending)
+                            }
                         }
-                        Ok(None) => {}
-                    }
-                    if invites.get(invite_id).is_none() {
-                        return Err(map_err(ErrorCode::NotFound, "invite not found"));
-                    }
-                    let bumped = {
-                        let mut epoch = self.epoch_store.lock().await;
-                        epoch
-                            .bump()
-                            .map_err(|_e| map_err(ErrorCode::Internal, "bump epoch failed"))?
                     };
-                    invites
-                        .revoke_with_command(
-                            ctx.principal_uuid,
-                            command_id,
-                            digest,
-                            invite_id,
-                            bumped,
-                        )
-                        .map_err(|_e| map_err(ErrorCode::Internal, "revoke invite failed"))?;
-                    bumped
-                };
-                {
-                    let live_cfg = self.live_config.read().await.clone();
-                    if let Ok(recompiled) =
-                        CompiledPolicy::compile(&live_cfg, self.owner.as_ref(), new_gen)
-                    {
-                        *self.policy.write().await = Arc::new(recompiled);
+                    if needs_ack {
+                        let live_cfg = self.live_config.read().await.clone();
+                        if let Ok(recompiled) =
+                            CompiledPolicy::compile(&live_cfg, self.owner.as_ref(), new_gen)
+                        {
+                            *self.policy.write().await = Arc::new(recompiled);
+                        }
+                        let acked = self
+                            .engram
+                            .invalidate_policy_generation(
+                                HostId::from_uuid(policy.host_id),
+                                new_gen,
+                            )
+                            .await;
+                        if !acked {
+                            return Err(map_err(
+                                ErrorCode::EngramUnavailable,
+                                "engram failed to acknowledge policy generation bump",
+                            ));
+                        }
+                        let _ = self
+                            .invites
+                            .lock()
+                            .await
+                            .mark_revoke_engram_acked(ctx.principal_uuid, command_id);
+                        let _ = self
+                            .resync_tx
+                            .send((invite_id, ResyncReason::VisibilityRevoked));
+                    } else {
+                        let live_cfg = self.live_config.read().await.clone();
+                        if let Ok(recompiled) =
+                            CompiledPolicy::compile(&live_cfg, self.owner.as_ref(), new_gen)
+                        {
+                            *self.policy.write().await = Arc::new(recompiled);
+                        }
                     }
-                }
-                let acked = self
-                    .engram
-                    .invalidate_policy_generation(HostId::from_uuid(policy.host_id), new_gen)
-                    .await;
-                if !self.engram.is_disabled() && !acked {
-                    return Err(map_err(
-                        ErrorCode::EngramUnavailable,
-                        "engram failed to acknowledge policy generation bump",
-                    ));
-                }
-                let _ = self
-                    .resync_tx
-                    .send((invite_id, ResyncReason::VisibilityRevoked));
-                let resp = SomadResponse::InviteRevoked {
-                    invite_id,
-                    policy_generation: new_gen,
-                };
-                Ok((resp, Vec::new()))
+                    let resp = SomadResponse::InviteRevoked {
+                        invite_id,
+                        policy_generation: new_gen,
+                    };
+                    Ok((resp, Vec::new()))
+                })
+                .await
             }
 
             SomadRequest::AcceptInvite {
@@ -2945,8 +3007,27 @@ impl SomadNode {
                         .map_err(|_| map_err(ErrorCode::Malformed, "invalid daemon_name"))?;
                     // Hold invite store lock across check + commit so concurrent redemptions
                     // with distinct CommandIds have strictly one winner.
+                    if self
+                        .store
+                        .read()
+                        .await
+                        .check_command(ctx.principal_uuid, command_id, "accept_invite")
+                        .map_err(|c| map_err(c, "command_id conflict on AcceptInvite"))?
+                        .is_some()
+                    {
+                        return Err(map_err(
+                            ErrorCode::CommandIdTaken,
+                            "command_id already used by another command",
+                        ));
+                    }
                     let commit_outcome = {
                         let mut invites = self.invites.lock().await;
+                        if invites.has_create_or_revoke_command(ctx.principal_uuid, command_id) {
+                            return Err(map_err(
+                                ErrorCode::CommandIdTaken,
+                                "command_id already used by CreateInvite or RevokeInvite",
+                            ));
+                        }
                         if let Some(rec) = invites.get(invite_id).cloned() {
                             // Step 1: check dedup receipt before expiry and enforce digest equality.
                             if let Some(receipt) = invites
@@ -3672,6 +3753,16 @@ impl SomadNode {
                     .map(|(_, cbot)| BotId::from_uuid(cbot.id))
                     .collect();
                 let (updated_records, mut removed_squad_ids, last_seq, all_squads) = {
+                    let invites = self.invites.lock().await;
+                    if invites.has_command_key(ctx.principal_uuid, command_id)
+                        || invites.has_command_key(policy.host_id, command_id)
+                    {
+                        return Err(map_err(
+                            ErrorCode::CommandIdTaken,
+                            "command_id already used by an invite command",
+                        ));
+                    }
+                    drop(invites);
                     let mut store = self.store.write().await;
                     if let Some(cached) = store
                         .check_command(ctx.principal_uuid, command_id, &digest)

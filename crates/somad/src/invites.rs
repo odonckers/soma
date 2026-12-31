@@ -71,6 +71,8 @@ pub struct RevokeInviteCommandRecord {
     pub invite_id: Uuid,
     pub request_digest_sha256: String,
     pub policy_generation: u64,
+    #[serde(default)]
+    pub pending_engram_ack: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -127,6 +129,37 @@ impl InviteStore {
         Uuid::new_v5(&SERVER_COMMAND_NAMESPACE, &bytes)
     }
 
+    /// Returns `true` if `(principal, command_id)` is already recorded by any invite operation
+    /// (`CreateInvite`, `RevokeInvite`, or `AcceptInvite` receipt).
+    pub fn has_command_key(&self, principal: Uuid, command_id: CommandId) -> bool {
+        let key = Self::dedup_id(HostId::from_uuid(principal), command_id);
+        self.data.create_commands.contains_key(&key)
+            || self.data.revoke_commands.contains_key(&key)
+            || self.data.receipts.contains_key(&key)
+    }
+
+    /// Returns `true` if `(principal, command_id)` is already used by `CreateInvite` or `RevokeInvite`.
+    pub fn has_create_or_revoke_command(&self, principal: Uuid, command_id: CommandId) -> bool {
+        let key = Self::dedup_id(HostId::from_uuid(principal), command_id);
+        self.data.create_commands.contains_key(&key) || self.data.revoke_commands.contains_key(&key)
+    }
+
+    /// Clears `pending_engram_ack` on a committed `RevokeInvite` command record atomically.
+    pub fn mark_revoke_engram_acked(
+        &mut self,
+        principal: Uuid,
+        command_id: CommandId,
+    ) -> std::io::Result<()> {
+        let key = Self::dedup_id(HostId::from_uuid(principal), command_id);
+        if let Some(rec) = self.data.revoke_commands.get_mut(&key)
+            && rec.pending_engram_ack
+        {
+            rec.pending_engram_ack = false;
+            self.persist()?;
+        }
+        Ok(())
+    }
+
     /// Looks up a previously committed `CreateInvite` command by `(principal, command_id)`.
     /// Also rejects reuse of a `RevokeInvite` command ID with `ErrorCode::CommandIdTaken`.
     pub fn check_create_command(
@@ -177,6 +210,7 @@ impl InviteStore {
         request_digest_sha256: String,
         invite_id: Uuid,
         policy_generation: u64,
+        pending_engram_ack: bool,
     ) -> std::io::Result<bool> {
         let Some(rec) = self.data.invites.get_mut(&invite_id) else {
             return Ok(false);
@@ -190,6 +224,7 @@ impl InviteStore {
                 invite_id,
                 request_digest_sha256,
                 policy_generation,
+                pending_engram_ack,
             },
         );
         if let Err(err) = self.persist() {
