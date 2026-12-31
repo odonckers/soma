@@ -108,6 +108,15 @@ pub struct PostTurnWritebackInput {
     pub reply_text: String,
 }
 
+/// Boxed future returned by [`EngramConnector::vault_list`].
+pub type VaultListFuture<'a> = Pin<
+    Box<
+        dyn Future<Output = Result<(Uuid, Vec<synapse::engram::EngramVaultSummary>), ErrorCode>>
+            + Send
+            + 'a,
+    >,
+>;
+
 /// Async trait abstracting the `engramd` gateway, priming, write-back, and revocation bridge.
 pub trait EngramConnector: Send + Sync {
     #[allow(clippy::too_many_lines)]
@@ -122,6 +131,16 @@ pub trait EngramConnector: Send + Sync {
         issuer: HostId,
         min_generation: u64,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
+
+    /// Queries authorized Vault metadata descriptors from `engramd` (never exposes host paths).
+    fn vault_list(&self, _assertion: ScopeAssertion) -> VaultListFuture<'_> {
+        Box::pin(async { Err(ErrorCode::EngramUnavailable) })
+    }
+
+    /// Returns whether this connector is disabled (used to distinguish `disabled` from `unavailable`).
+    fn is_disabled(&self) -> bool {
+        false
+    }
 
     /// Early-turn priming via `engram-client`. Default returns degraded so offline mocks stay concise.
     #[allow(clippy::too_many_lines)]
@@ -168,6 +187,10 @@ impl EngramConnector for DisabledEngramConnector {
         _min_generation: u64,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async { false })
+    }
+
+    fn is_disabled(&self) -> bool {
+        true
     }
 
     #[allow(clippy::too_many_lines)]
@@ -578,6 +601,7 @@ impl EngramConnector for WireEngramConnector {
                 EngramDocGatewayRequest::GetDoc {
                     doc_id,
                     workspace_id,
+                    ..
                 } => EngramRequest::DocGet {
                     doc_id,
                     active_workspace: workspace_id,
@@ -605,6 +629,7 @@ impl EngramConnector for WireEngramConnector {
                     query,
                     workspace_id,
                     limit,
+                    ..
                 } => EngramRequest::DocSearch {
                     scope: DocScopeQuery::AllAccessible { workspace_id },
                     query,
@@ -643,9 +668,13 @@ impl EngramConnector for WireEngramConnector {
                     _ => ErrorCode::EngramUnavailable,
                 })?;
 
+            let mut evaluated_epochs = BTreeMap::new();
+            evaluated_epochs.insert(assertion.issuer_host_id, assertion.policy_generation);
+            let host_id = assertion.issuer_host_id;
             match resp {
                 EngramResponse::Mounts { mounts } => Ok(SomadResponse::GatewayMounts {
                     mount_ids: mounts.into_iter().map(|m| m.mount_id).collect(),
+                    evaluated_epochs,
                 }),
                 EngramResponse::Doc { doc } => Ok(SomadResponse::GatewayDocs {
                     docs: vec![GatewayDocSummary {
@@ -654,7 +683,12 @@ impl EngramConnector for WireEngramConnector {
                         title: doc.title,
                         revision: doc.revision,
                         updated_at: doc.updated_at,
+                        host_id: Some(host_id),
+                        vault_id: None,
+                        read_only: None,
+                        effective_perms: None,
                     }],
+                    evaluated_epochs,
                 }),
                 EngramResponse::DocSummaries { docs } => Ok(SomadResponse::GatewayDocs {
                     docs: docs
@@ -665,8 +699,13 @@ impl EngramConnector for WireEngramConnector {
                             title: d.title,
                             revision: d.revision,
                             updated_at: d.updated_at,
+                            host_id: Some(host_id),
+                            vault_id: None,
+                            read_only: None,
+                            effective_perms: None,
                         })
                         .collect(),
+                    evaluated_epochs,
                 }),
                 EngramResponse::DocSearchHits { hits } => Ok(SomadResponse::GatewayDocs {
                     docs: hits
@@ -677,11 +716,52 @@ impl EngramConnector for WireEngramConnector {
                             title: h.summary.title,
                             revision: h.summary.revision,
                             updated_at: h.summary.updated_at,
+                            host_id: Some(host_id),
+                            vault_id: None,
+                            read_only: None,
+                            effective_perms: None,
                         })
                         .collect(),
+                    evaluated_epochs,
                 }),
                 _ => Err(ErrorCode::Malformed),
             }
+        })
+    }
+
+    fn vault_list(&self, assertion: ScopeAssertion) -> VaultListFuture<'_> {
+        Box::pin(async move {
+            let wire_assertion = self.mint_wire_assertion_from_local(&assertion);
+            let client = match self.ensure_connected(assertion.policy_generation).await {
+                Ok(c) => c,
+                Err(err) if err.is_degradable() => return Err(ErrorCode::EngramUnavailable),
+                Err(ClientError::Server(f)) => return Err(f.code),
+                Err(_) => return Err(ErrorCode::EngramUnavailable),
+            };
+            let resp = match client.vault_list(Some(&wire_assertion)).await {
+                Err(ClientError::Server(ref f))
+                    if matches!(
+                        f.code,
+                        ErrorCode::Unavailable | ErrorCode::EngramUnavailable
+                    ) && f.message.contains("freshness") =>
+                {
+                    let _ = self
+                        .send_heartbeat(&client, assertion.policy_generation)
+                        .await;
+                    client.vault_list(Some(&wire_assertion)).await
+                }
+                Err(ref err) if err.is_degradable() => {
+                    self.invalidate_cached_client().await;
+                    return Err(ErrorCode::EngramUnavailable);
+                }
+                other => other,
+            };
+            resp.map_err(|err| match err {
+                ClientError::Server(f) => f.code,
+                ClientError::Tls(_) => ErrorCode::Unauthenticated,
+                ClientError::Protocol(_) => ErrorCode::Malformed,
+                _ => ErrorCode::EngramUnavailable,
+            })
         })
     }
 
@@ -1152,6 +1232,22 @@ pub fn generate_managed_engram_toml_for_config(
     issuer_ed25519_pubkey_sha256: &str,
     socket_path: &Path,
 ) -> String {
+    generate_managed_engram_toml_for_config_with_state_dir(
+        cfg,
+        issuer_ed25519_pubkey_sha256,
+        socket_path,
+        None,
+    )
+}
+
+/// Expands [`generate_managed_engram_toml`] with vaults derived from `SomadConfig` and
+/// optional explicit sandbox storage isolation (`state_dir`, `data_dir`, `cache_dir`).
+pub fn generate_managed_engram_toml_for_config_with_state_dir(
+    cfg: &SomadConfig,
+    issuer_ed25519_pubkey_sha256: &str,
+    socket_path: &Path,
+    explicit_state_dir: Option<&Path>,
+) -> String {
     let mut out = generate_managed_engram_toml(
         cfg.mode,
         cfg.host.id,
@@ -1159,6 +1255,17 @@ pub fn generate_managed_engram_toml_for_config(
         issuer_ed25519_pubkey_sha256,
         socket_path,
     );
+    if let Some(dir) = explicit_state_dir {
+        let eng_state = dir.join("engram");
+        let eng_cache = eng_state.join("cache");
+        let marker = format!("listen_unix = \"{}\"\n", socket_path.display());
+        let replacement = format!(
+            "state_dir = \"{state}\"\ndata_dir = \"{state}\"\ncache_dir = \"{cache}\"\n{marker}",
+            state = eng_state.display(),
+            cache = eng_cache.display(),
+        );
+        out = out.replacen(&marker, &replacement, 1);
+    }
     let resolver = VaultIdResolver::new(cfg.host.id, cfg.engram.vault_ids.clone(), None);
     let mut emitted_ids = BTreeSet::new();
 
@@ -1176,7 +1283,7 @@ pub fn generate_managed_engram_toml_for_config(
     for (slug, ws) in &cfg.workspaces {
         let ws_id = ws
             .id
-            .unwrap_or_else(|| Uuid::new_v5(&cfg.host.id, format!("workspace:{slug}").as_bytes()));
+            .unwrap_or_else(|| Uuid::new_v5(&cfg.host.id, format!("ws:{slug}").as_bytes()));
         let vid = resolver.resolve(&format!("vault:ws-{slug}"));
         if emitted_ids.insert(vid) {
             let _ = write!(
@@ -1201,6 +1308,43 @@ pub fn generate_managed_engram_toml_for_config(
                 "\n[vaults.{slug}]\nid = \"{vid}\"\nkind = \"shared_mind\"\nmax_classification = \"internal\"\nallowed_issuers = [\"{host_id}\"]\n",
                 host_id = cfg.host.id,
             );
+        }
+    }
+    if cfg.mode == DeploymentMode::Personal {
+        let owner_vid = resolver.resolve("vault:owner-mind");
+        if emitted_ids.insert(owner_vid) {
+            let _ = write!(
+                out,
+                "\n[vaults.owner-mind]\nid = \"{owner_vid}\"\nkind = \"shared_mind\"\nmax_classification = \"confidential\"\nallowed_issuers = [\"{host_id}\"]\n",
+                host_id = cfg.host.id,
+            );
+        }
+        if cfg.workspaces.is_empty() {
+            let ws_id = Uuid::new_v5(&cfg.host.id, b"ws:default");
+            let vid = resolver.resolve("vault:ws-default");
+            if emitted_ids.insert(vid) {
+                let _ = write!(
+                    out,
+                    "\n[vaults.ws-default]\nid = \"{vid}\"\nkind = \"workspace_docs\"\nworkspace_id = \"{ws_id}\"\nmax_classification = \"internal\"\nallowed_issuers = [\"{host_id}\"]\n",
+                    host_id = cfg.host.id,
+                );
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            let notes = PathBuf::from(home).join("Notes");
+            if let Ok(meta) = std::fs::symlink_metadata(&notes)
+                && meta.file_type().is_dir()
+            {
+                let notes_vid = resolver.resolve("vault:notes");
+                if emitted_ids.insert(notes_vid) {
+                    let _ = write!(
+                        out,
+                        "\n[vaults.notes]\nid = \"{notes_vid}\"\nkind = \"mounted_dir\"\npath = \"{path}\"\nread_only = true\nmax_classification = \"internal\"\nallowed_issuers = [\"{host_id}\"]\n",
+                        path = notes.display(),
+                        host_id = cfg.host.id,
+                    );
+                }
+            }
         }
     }
     out

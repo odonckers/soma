@@ -67,6 +67,10 @@ pub enum Capability {
     EngramWorkingSelf,
     EngramActiveClock,
     EngramCursorReplay,
+    InviteOnboarding,
+    FederatedCatalog,
+    VaultOwnershipQuery,
+    PolicyEpochFence,
     /// Forward-compatible unknown capability from a newer client or server.
     Other(String),
 }
@@ -101,6 +105,10 @@ impl Capability {
         ("engram_working_self", Self::EngramWorkingSelf),
         ("engram_active_clock", Self::EngramActiveClock),
         ("engram_cursor_replay", Self::EngramCursorReplay),
+        ("invite_onboarding", Self::InviteOnboarding),
+        ("federated_catalog", Self::FederatedCatalog),
+        ("vault_ownership_query", Self::VaultOwnershipQuery),
+        ("policy_epoch_fence", Self::PolicyEpochFence),
     ];
 
     /// Returns the wire string representation.
@@ -134,6 +142,10 @@ impl Capability {
             Self::EngramWorkingSelf => "engram_working_self",
             Self::EngramActiveClock => "engram_active_clock",
             Self::EngramCursorReplay => "engram_cursor_replay",
+            Self::InviteOnboarding => "invite_onboarding",
+            Self::FederatedCatalog => "federated_catalog",
+            Self::VaultOwnershipQuery => "vault_ownership_query",
+            Self::PolicyEpochFence => "policy_epoch_fence",
             Self::Other(s) => s.as_str(),
         }
     }
@@ -236,6 +248,20 @@ pub struct ServerIdentity {
     pub server_name: DaemonName,
     /// Ephemeral process incarnation identifier.
     pub instance_id: String,
+}
+
+/// Validates that negotiated onboarding/catalog/vault extensions satisfy
+/// fail-closed pairing requirements (`SOMA-SPEC-ONBOARDING` §2.5).
+///
+/// Whenever `federated_catalog` or `vault_ownership_query` is requested,
+/// `policy_epoch_fence` MUST also be present in the negotiated capability set.
+pub fn validate_extension_capabilities(caps: &BTreeSet<Capability>) -> Result<(), ErrorCode> {
+    let needs_epoch_fence = caps.contains(&Capability::FederatedCatalog)
+        || caps.contains(&Capability::VaultOwnershipQuery);
+    if needs_epoch_fence && !caps.contains(&Capability::PolicyEpochFence) {
+        return Err(ErrorCode::UnsupportedCapability);
+    }
+    Ok(())
 }
 
 /// Summary of visibility grants issued for this connection.

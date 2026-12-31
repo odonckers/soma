@@ -232,6 +232,10 @@ pub fn default_somad_capabilities() -> BTreeSet<Capability> {
         Capability::ActivityQuery,
         Capability::BotHarnessOverrides,
         Capability::EngramDocGateway,
+        Capability::InviteOnboarding,
+        Capability::FederatedCatalog,
+        Capability::VaultOwnershipQuery,
+        Capability::PolicyEpochFence,
     ]
     .into_iter()
     .collect()

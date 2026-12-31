@@ -35,6 +35,8 @@ pub enum ClientError {
     UnknownEndpoint(String),
     /// Client or connection has been closed.
     Closed,
+    /// In-flight request was dropped by the two-layer revocation fence after `VisibilityRevoked`.
+    RevocationFenced,
 }
 
 impl fmt::Display for ClientError {
@@ -64,6 +66,9 @@ impl fmt::Display for ClientError {
             Self::UnknownHost(host_id) => write!(f, "unknown host {host_id}"),
             Self::UnknownEndpoint(key) => write!(f, "unknown endpoint '{key}'"),
             Self::Closed => f.write_str("client is closed"),
+            Self::RevocationFenced => {
+                f.write_str("request dropped by client revocation fence after visibility change")
+            }
         }
     }
 }
@@ -82,7 +87,8 @@ impl std::error::Error for ClientError {
             | Self::InvalidPairingProof
             | Self::UnknownHost(_)
             | Self::UnknownEndpoint(_)
-            | Self::Closed => None,
+            | Self::Closed
+            | Self::RevocationFenced => None,
         }
     }
 }

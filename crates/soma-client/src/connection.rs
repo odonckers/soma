@@ -239,6 +239,8 @@ struct HandshakeOutcome {
     writer: FrameWriter<tokio::io::WriteHalf<BoxedStream>>,
 }
 
+type PendingRpcEntry = (u64, oneshot::Sender<Result<SomadResponse, ClientError>>);
+
 pub(crate) struct ConnectionInner {
     endpoint: HostEndpoint,
     state_tx: watch::Sender<ConnectionState>,
@@ -246,7 +248,8 @@ pub(crate) struct ConnectionInner {
     outbox: Mutex<Option<mpsc::Sender<SomadClientFrame>>>,
     internal_outbox: Mutex<VecDeque<SomadClientFrame>>,
     internal_notify: Notify,
-    pending_rpcs: Mutex<HashMap<RequestId, oneshot::Sender<Result<SomadResponse, ClientError>>>>,
+    pending_rpcs: Mutex<HashMap<RequestId, PendingRpcEntry>>,
+    known_policy_generation: Mutex<std::collections::BTreeMap<HostId, u64>>,
     pending_subscribes: Mutex<HashMap<RequestId, PendingSubscribe>>,
     pending_unsubscribes:
         Mutex<HashMap<RequestId, oneshot::Sender<Result<UnsubscribedAck, ClientError>>>>,
@@ -258,6 +261,7 @@ pub(crate) struct ConnectionInner {
     next_local_sub_key: AtomicU64,
     next_ping_nonce: AtomicU64,
     conn_epoch: AtomicU64,
+    client_fence_epoch: AtomicU64,
     closed: AtomicBool,
     shutdown: Notify,
 }
@@ -308,7 +312,7 @@ impl ConnectionInner {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        for (_, tx) in rpcs {
+        for (_, (_, tx)) in rpcs {
             let _ = tx.send(Err(err_kind()));
         }
         let subs = std::mem::take(
@@ -354,6 +358,10 @@ impl ConnectionInner {
                 *sub.current_sub_id
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                sub.projection
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .quarantine_catalog();
             }
         }
     }
@@ -371,7 +379,123 @@ impl ConnectionInner {
             role: hello.role.clone(),
             principal: hello.visibility.principal_id.clone(),
             sequence,
+            profile_id: None,
+            workspaces_by_host: std::collections::BTreeMap::new(),
         }
+    }
+
+    fn check_and_merge_epochs(&self, body: &SomadResponse) -> bool {
+        let epochs: Option<&std::collections::BTreeMap<HostId, u64>> = match body {
+            SomadResponse::Catalog {
+                evaluated_epochs, ..
+            }
+            | SomadResponse::CatalogEntry {
+                evaluated_epochs, ..
+            }
+            | SomadResponse::Vaults {
+                evaluated_epochs, ..
+            }
+            | SomadResponse::GatewayDocs {
+                evaluated_epochs, ..
+            }
+            | SomadResponse::GatewayMounts {
+                evaluated_epochs, ..
+            } => Some(evaluated_epochs),
+            _ => None,
+        };
+        let Some(epochs) = epochs else {
+            return true;
+        };
+        let mut known = self
+            .known_policy_generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (hid, epoch_gen) in epochs {
+            if let Some(&prev) = known.get(hid)
+                && *epoch_gen < prev
+            {
+                return false;
+            }
+        }
+        for (hid, epoch_gen) in epochs {
+            let entry = known.entry(*hid).or_insert(*epoch_gen);
+            *entry = (*entry).max(*epoch_gen);
+        }
+        true
+    }
+
+    fn merge_snapshot_epochs(&self, snapshot: &SomadSnapshot) -> bool {
+        if let SomadSnapshot::Catalog { hosts, .. } = snapshot {
+            let mut known = self
+                .known_policy_generation
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for h in hosts {
+                if let Some(&prev) = known.get(&h.host_id)
+                    && h.policy_generation < prev
+                {
+                    return false;
+                }
+            }
+            for h in hosts {
+                let entry = known.entry(h.host_id).or_insert(h.policy_generation);
+                *entry = (*entry).max(h.policy_generation);
+            }
+        }
+        true
+    }
+
+    fn merge_event_epochs(&self, event: &SomadEvent) -> bool {
+        let mut known = self
+            .known_policy_generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match event {
+            SomadEvent::CatalogUpdated {
+                host_id,
+                policy_generation,
+                host,
+                ..
+            } => {
+                if let Some(&prev) = known.get(host_id)
+                    && *policy_generation < prev
+                {
+                    return false;
+                }
+                if let Some(h) = host
+                    && let Some(&prev) = known.get(&h.host_id)
+                    && h.policy_generation < prev
+                {
+                    return false;
+                }
+                let entry = known.entry(*host_id).or_insert(*policy_generation);
+                *entry = (*entry).max(*policy_generation);
+                if let Some(h) = host {
+                    let e = known.entry(h.host_id).or_insert(h.policy_generation);
+                    *e = (*e).max(h.policy_generation);
+                }
+            }
+            SomadEvent::CatalogEntryRemoved {
+                host_id,
+                policy_generation,
+                ..
+            }
+            | SomadEvent::TeamMoved {
+                host_id,
+                policy_generation,
+                ..
+            } => {
+                if let Some(&prev) = known.get(host_id)
+                    && *policy_generation < prev
+                {
+                    return false;
+                }
+                let entry = known.entry(*host_id).or_insert(*policy_generation);
+                *entry = (*entry).max(*policy_generation);
+            }
+            _ => {}
+        }
+        true
     }
 
     fn bindings_differ(
@@ -506,13 +630,18 @@ impl ConnectionInner {
                 )));
             }
             SomadServerFrame::Response(env) => {
-                if let Some(tx) = self
+                if let Some((sent_epoch, tx)) = self
                     .pending_rpcs
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&env.id)
                 {
-                    let _ = tx.send(Ok(env.body));
+                    let cur_epoch = self.client_fence_epoch.load(Ordering::Acquire);
+                    if sent_epoch < cur_epoch || !self.check_and_merge_epochs(&env.body) {
+                        let _ = tx.send(Err(ClientError::RevocationFenced));
+                    } else {
+                        let _ = tx.send(Ok(env.body));
+                    }
                 }
             }
             SomadServerFrame::Subscribed { id, ack } => {
@@ -557,7 +686,7 @@ impl ConnectionInner {
             }
             SomadServerFrame::Error(err_frame) => {
                 if let Some(req_id) = err_frame.id {
-                    if let Some(tx) = self
+                    if let Some((_sent_epoch, tx)) = self
                         .pending_rpcs
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -732,6 +861,9 @@ impl ConnectionInner {
         at_sequence: Option<Sequence>,
         snapshot: SomadSnapshot,
     ) {
+        if !self.merge_snapshot_epochs(&snapshot) {
+            return;
+        }
         let local_key = self
             .active_subs
             .lock()
@@ -841,6 +973,9 @@ impl ConnectionInner {
         sequence: Sequence,
         event: SomadEvent,
     ) {
+        if !self.merge_event_epochs(&event) {
+            return;
+        }
         let local_key = self
             .active_subs
             .lock()
@@ -950,23 +1085,40 @@ impl ConnectionInner {
         reason: ResyncReason,
         high_water: Option<Sequence>,
     ) {
-        let local_key = self
-            .active_subs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&sub_id)
-            .map(|a| a.local_key);
-        let mut resub = None;
-        if let Some(key) = local_key
-            && let Some(sub) = self
+        let mut resubs = Vec::new();
+        if reason == ResyncReason::VisibilityRevoked {
+            self.client_fence_epoch.fetch_add(1, Ordering::AcqRel);
+            let mut saved = self
                 .saved_subs
                 .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let keys: Vec<u64> = saved.keys().copied().collect();
+            for key in keys {
+                if let Some(sub) = saved.get_mut(&key)
+                    && let Some(req) = self.start_gap_resync(key, sub)
+                {
+                    resubs.push(req);
+                }
+            }
+        } else {
+            let local_key = self
+                .active_subs
+                .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get_mut(&key)
-        {
-            resub = self.start_gap_resync(key, sub);
+                .get(&sub_id)
+                .map(|a| a.local_key);
+            if let Some(key) = local_key
+                && let Some(sub) = self
+                    .saved_subs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get_mut(&key)
+                && let Some(req) = self.start_gap_resync(key, sub)
+            {
+                resubs.push(req);
+            }
         }
-        if let Some(req) = resub {
+        for req in resubs {
             self.send_internal_frame(SomadClientFrame::Subscribe(req));
         }
         let _ = self.events_tx.send(ConnectionEvent::Resync {
@@ -1011,6 +1163,7 @@ impl HostConnection {
             internal_outbox: Mutex::new(VecDeque::new()),
             internal_notify: Notify::new(),
             pending_rpcs: Mutex::new(HashMap::new()),
+            known_policy_generation: Mutex::new(std::collections::BTreeMap::new()),
             pending_subscribes: Mutex::new(HashMap::new()),
             pending_unsubscribes: Mutex::new(HashMap::new()),
             active_subs: Mutex::new(HashMap::new()),
@@ -1021,6 +1174,7 @@ impl HostConnection {
             next_local_sub_key: AtomicU64::new(1),
             next_ping_nonce: AtomicU64::new(1),
             conn_epoch: AtomicU64::new(1),
+            client_fence_epoch: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             shutdown: Notify::new(),
         });
@@ -1082,12 +1236,13 @@ impl HostConnection {
     /// Sends a typed [`SomadRequest`] and awaits its correlated [`SomadResponse`].
     pub async fn request(&self, body: SomadRequest) -> Result<SomadResponse, ClientError> {
         let req_id = self.inner.next_request_id();
+        let sent_epoch = self.inner.client_fence_epoch.load(Ordering::Acquire);
         let (tx, rx) = oneshot::channel();
         self.inner
             .pending_rpcs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(req_id, tx);
+            .insert(req_id, (sent_epoch, tx));
 
         if let Err(err) = self
             .inner
@@ -1298,6 +1453,21 @@ impl HostConnection {
     }
 
     /// Closes this connection and stops automatic reconnects.
+    /// Returns the current client revocation fence epoch.
+    pub fn client_fence_epoch(&self) -> u64 {
+        self.inner.client_fence_epoch.load(Ordering::Acquire)
+    }
+
+    /// Returns the highest observed authoritative `policy_generation` for `host_id`.
+    pub fn known_policy_generation(&self, host_id: HostId) -> Option<u64> {
+        self.inner
+            .known_policy_generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&host_id)
+            .copied()
+    }
+
     pub fn close(&self) {
         self.inner.closed.store(true, Ordering::Release);
         self.inner.shutdown.notify_waiters();

@@ -365,6 +365,40 @@ pub fn verify_issuer_ed25519(
     })
 }
 
+/// Evaluates an `EngramRequest::VaultList` metadata scope for a `ScopeAssertion`.
+///
+/// Reuses the exact same signature, issuer trust, TTL, epoch floor, and freshness checks
+/// as [`intersect_vault_scope`], and additionally permits `VaultKind::WorkspaceDocs` metadata
+/// rows explicitly present in `assertion.vault_grants` when `assertion.workspace_id.is_none()`.
+pub fn intersect_vault_list_scope(
+    cfg: &EngramConfig,
+    assertion: &ScopeAssertion,
+    gen_store: &PolicyGenerationStore,
+    now_secs: i64,
+) -> Result<EffectiveScope, AuthzError> {
+    let mut scope = intersect_vault_scope(cfg, assertion, gen_store, now_secs)?;
+    if assertion.workspace_id.is_none() {
+        for (vault_id, asserted_perms) in &assertion.vault_grants {
+            let Some((_, vcfg)) = cfg.vault_by_id(*vault_id) else {
+                continue;
+            };
+            if vcfg.kind != VaultKind::WorkspaceDocs {
+                continue;
+            }
+            if !vcfg.allowed_issuers.is_empty()
+                && !vcfg.allowed_issuers.contains(&assertion.issuer_host_id)
+            {
+                continue;
+            }
+            let norm = normalize_vault_perms(asserted_perms, vcfg.read_only);
+            if !norm.is_empty() {
+                scope.vault_perms.insert(*vault_id, norm);
+            }
+        }
+    }
+    Ok(scope)
+}
+
 /// **AEL verifier (`INV-AUTH-01`):** Verifies a `ScopeAssertion` and intersects its
 /// vault grants with local vault ceilings (`read_only`, `workspace_id`, `max_classification`,
 /// `allowed_issuers`, and `normalize_vault_perms`).

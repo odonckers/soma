@@ -220,6 +220,8 @@ async fn unix_standing_cache_degradation_and_security_propagation() {
         role: ConnectionRole::Agent,
         principal: "bot:test".to_owned(),
         sequence: synapse::ids::Sequence(5),
+        profile_id: None,
+        workspaces_by_host: std::collections::BTreeMap::new(),
     };
     assert_eq!(
         client.validate_cursor(&old_cursor),

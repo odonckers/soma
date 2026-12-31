@@ -252,6 +252,7 @@ pub type MemoryRollback = (VaultId, MemoryId, Option<StoredMemory>);
 #[derive(Debug)]
 pub struct MindStore {
     state_dir: PathBuf,
+    data_dir: PathBuf,
     memories: BTreeMap<(VaultId, MemoryId), StoredMemory>,
 }
 
@@ -348,9 +349,10 @@ impl MindStore {
         Ok(())
     }
 
-    /// Loads all Markdown memory files across `<state_dir>/minds/<vault_id>/`.
-    pub fn load(state_dir: &Path) -> Result<Self, StoreError> {
-        let minds_root = state_dir.join("minds");
+    /// Loads all Markdown memory files across `<data_dir>/minds/<vault_id>/` while storing
+    /// clocks and working-self state under `<state_dir>`.
+    pub fn load_split(state_dir: &Path, data_dir: &Path) -> Result<Self, StoreError> {
+        let minds_root = data_dir.join("minds");
         fs::create_dir_all(&minds_root)
             .map_err(|e| StoreError::new(ErrorCode::Internal, e.to_string()))?;
         fs::create_dir_all(state_dir.join("clocks"))
@@ -384,19 +386,25 @@ impl MindStore {
 
         Ok(Self {
             state_dir: state_dir.to_path_buf(),
+            data_dir: data_dir.to_path_buf(),
             memories,
         })
     }
 
+    /// Loads all Markdown memory files across `<state_dir>/minds/<vault_id>/`.
+    pub fn load(state_dir: &Path) -> Result<Self, StoreError> {
+        Self::load_split(state_dir, state_dir)
+    }
+
     fn memory_path(&self, vault_id: VaultId, memory_id: MemoryId) -> PathBuf {
-        self.state_dir
+        self.data_dir
             .join("minds")
             .join(vault_id.to_string())
             .join(format!("{memory_id}.md"))
     }
 
     fn forgotten_path(&self, vault_id: VaultId, memory_id: MemoryId) -> PathBuf {
-        self.state_dir
+        self.data_dir
             .join("minds")
             .join(vault_id.to_string())
             .join("forgotten")
@@ -487,7 +495,7 @@ impl MindStore {
         if self.find_by_id(memory_id).is_some() {
             return true;
         }
-        let minds_root = self.state_dir.join("minds");
+        let minds_root = self.data_dir.join("minds");
         let Ok(vault_dirs) = fs::read_dir(&minds_root) else {
             return false;
         };

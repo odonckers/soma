@@ -81,6 +81,19 @@ impl EngramClient {
         }
     }
 
+    /// Lists authorized Vault metadata descriptors (never exposes host paths).
+    pub async fn vault_list(
+        &self,
+        assertion: Option<&ScopeAssertion>,
+    ) -> Result<(uuid::Uuid, Vec<synapse::engram::EngramVaultSummary>), ClientError> {
+        match self.call(EngramRequest::VaultList, assertion).await? {
+            EngramResponse::Vaults { server_id, vaults } => Ok((server_id, vaults)),
+            other => Err(ClientError::Protocol(format!(
+                "unexpected vault_list reply: {other:?}"
+            ))),
+        }
+    }
+
     /// Lists documents matching `query`.
     pub async fn doc_list(
         &self,

@@ -1240,6 +1240,10 @@ fn pass10_docs_loaded_rejects_stale_epoch_and_wrong_workspace() {
             title: "PriorTitle".to_owned(),
             revision: 1,
             updated_at: ts("2026-12-29T20:00:00Z"),
+            host_id: None,
+            vault_id: None,
+            read_only: None,
+            effective_perms: None,
         };
 
         let first = [

@@ -114,11 +114,29 @@ impl Cli {
         if let Some(path) = &self.unix {
             return Ok(path.clone());
         }
-        if let Some(env_sock) = std::env::var_os("SOMA_SOCKET") {
+        if let Some(env_sock) = std::env::var_os("SOMA_SOCKET")
+            && !env_sock.is_empty()
+        {
             return Ok(PathBuf::from(env_sock));
         }
+        if let Some(xdg_runtime) = std::env::var_os("XDG_RUNTIME_DIR")
+            && !xdg_runtime.is_empty()
+        {
+            let p = PathBuf::from(xdg_runtime);
+            if p.is_absolute() {
+                return Ok(p.join("soma").join("somad.sock"));
+            }
+        }
+        if let Some(xdg_state) = std::env::var_os("XDG_STATE_HOME")
+            && !xdg_state.is_empty()
+        {
+            let p = PathBuf::from(xdg_state);
+            if p.is_absolute() {
+                return Ok(p.join("soma").join("run").join("somad.sock"));
+            }
+        }
         if let Some(home) = std::env::var_os("HOME") {
-            return Ok(PathBuf::from(home).join(".soma/run/somad.sock"));
+            return Ok(PathBuf::from(home).join(".local/state/soma/run/somad.sock"));
         }
         Err("no Unix socket specified; pass --unix <path> or --tcp <host:port>".to_owned())
     }

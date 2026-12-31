@@ -1544,6 +1544,7 @@ impl App {
             SomadSnapshot::PeerHandoffs { handoffs } => {
                 self.handoffs = handoffs.into_iter().map(|h| (h.handoff_id, h)).collect();
             }
+            SomadSnapshot::Catalog { .. } => {}
         }
     }
 
@@ -1697,7 +1698,10 @@ impl App {
                     self.autopilots.push(autopilot);
                 }
             }
-            SomadEvent::PersonMentioned { .. } => {}
+            SomadEvent::PersonMentioned { .. }
+            | SomadEvent::CatalogUpdated { .. }
+            | SomadEvent::CatalogEntryRemoved { .. }
+            | SomadEvent::TeamMoved { .. } => {}
         }
     }
 

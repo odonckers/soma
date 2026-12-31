@@ -22,10 +22,11 @@ pub use authz::{
     issuer_heartbeat_signing_bytes, normalize_vault_perms, policy_invalidation_signing_bytes,
 };
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::envelopes::{
     EventEnvelope, PingFrame, PongFrame, RequestEnvelope, ResponseEnvelope, ResyncFrame,
@@ -286,11 +287,33 @@ pub struct WorkingSelfRecord {
 
 /// Typed RPC requests accepted by `engramd`.
 #[allow(clippy::large_enum_variant)]
+/// Authorized metadata descriptor for a configured Engram Vault (`VaultList`).
+///
+/// Never exposes host filesystem paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct EngramVaultSummary {
+    pub vault_id: VaultId,
+    pub slug: String,
+    pub display_name: String,
+    pub vault_kind: VaultKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_id: Option<MountId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<WorkspaceId>,
+    pub read_only: bool,
+    pub indexed: bool,
+    pub effective_perms: BTreeSet<VaultPerm>,
+    pub max_classification: DataClassification,
+    pub write_policy: String,
+}
+
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "method", rename_all = "snake_case")]
 pub enum EngramRequest {
     // --- Dual-scope Markdown Documents ---
     MountList,
+    VaultList,
     DocList {
         query: DocScopeQuery,
     },
@@ -513,6 +536,10 @@ pub enum EngramRequest {
 pub enum EngramResponse {
     Mounts {
         mounts: Vec<MountDescriptor>,
+    },
+    Vaults {
+        server_id: Uuid,
+        vaults: Vec<EngramVaultSummary>,
     },
     DocSummaries {
         docs: Vec<DocSummary>,

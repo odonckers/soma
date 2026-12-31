@@ -136,6 +136,61 @@
       "type": "string",
       "format": "uuid"
     },
+    "AuthorizedGrantSummary": {
+      "description": "Explicit bilateral grant summary carried on invites and `InviteAccepted` responses.",
+      "type": "object",
+      "properties": {
+        "allowed_actions": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "expires_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_hops": {
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0
+        },
+        "max_tier": {
+          "$ref": "#/$defs/EffectiveBotTierWire"
+        },
+        "target_bots": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "vault_ceiling": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/VaultPerm"
+            },
+            "uniqueItems": true
+          },
+          "default": {}
+        }
+      },
+      "required": [
+        "max_tier",
+        "max_hops"
+      ]
+    },
     "BotId": {
       "description": "Identifies a bot/agent principal.",
       "type": "string",
@@ -201,7 +256,11 @@
             "engram_dream",
             "engram_working_self",
             "engram_active_clock",
-            "engram_cursor_replay"
+            "engram_cursor_replay",
+            "invite_onboarding",
+            "federated_catalog",
+            "vault_ownership_query",
+            "policy_epoch_fence"
           ]
         },
         {
@@ -351,6 +410,16 @@
       "type": "string",
       "format": "uuid"
     },
+    "EffectiveBotTierWire": {
+      "description": "Wire representation of caller's effective access tier on a bot.",
+      "type": "string",
+      "enum": [
+        "observe",
+        "chat",
+        "act",
+        "approve"
+      ]
+    },
     "EngramDocGatewayRequest": {
       "description": "Stateless gateway request forwarded by `somad` to `engramd` for document references.\n\n`somad` stores zero documents; when `engramd` is offline, `somad` returns\n`ErrorCode::EngramUnavailable` so issue/chat surfaces remain usable.",
       "oneOf": [
@@ -375,6 +444,26 @@
             "op": {
               "type": "string",
               "const": "get_doc"
+            },
+            "target_host_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HostId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "vault_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/VaultId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "workspace_id": {
               "anyOf": [
@@ -429,6 +518,26 @@
                 }
               ]
             },
+            "target_host_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HostId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "vault_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/VaultId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "workspace_id": {
               "anyOf": [
                 {
@@ -458,6 +567,26 @@
             },
             "query": {
               "type": "string"
+            },
+            "target_host_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HostId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "vault_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/VaultId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "workspace_id": {
               "anyOf": [
@@ -492,6 +621,11 @@
         "downward",
         "cross_server"
       ]
+    },
+    "HostId": {
+      "description": "Identifies a federated host running `somad` or `engramd`.",
+      "type": "string",
+      "format": "uuid"
     },
     "InboxMutation": {
       "description": "Inbox mutations supported by `somad`.",
@@ -1479,6 +1613,269 @@
           "required": [
             "method"
           ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "alias_hint": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "bound_invitee": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "uuid"
+            },
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "default_space_hint": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "uuid"
+            },
+            "endpoint": {
+              "type": "string"
+            },
+            "expires_at": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Timestamp"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "method": {
+              "type": "string",
+              "const": "create_invite"
+            },
+            "preapproved_circles": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string"
+              }
+            },
+            "preapproved_grants": {
+              "$ref": "#/$defs/AuthorizedGrantSummary"
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "endpoint",
+            "preapproved_grants"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "invite_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "method": {
+              "type": "string",
+              "const": "revoke_invite"
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "invite_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "invite_token": {
+              "type": "string"
+            },
+            "method": {
+              "type": "string",
+              "const": "accept_invite"
+            },
+            "target_profile_id": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "uuid"
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "invite_token"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "invite_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "invite_token": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "method": {
+              "type": "string",
+              "const": "get_invite_receipt"
+            },
+            "original_command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "target_host_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HostId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "invite_id",
+            "original_command_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "include_offline": {
+              "type": "boolean",
+              "default": false
+            },
+            "method": {
+              "type": "string",
+              "const": "get_catalog"
+            },
+            "profile_id": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "uuid"
+            },
+            "workspaces_by_host": {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/WorkspaceId"
+              }
+            }
+          },
+          "required": [
+            "method"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "resolve_catalog_entry"
+            },
+            "profile_id": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "uuid"
+            },
+            "query": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "query"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "list_vaults"
+            },
+            "profile_id": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "uuid"
+            },
+            "workspaces_by_host": {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/WorkspaceId"
+              }
+            }
+          },
+          "required": [
+            "method"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "bot_id": {
+              "$ref": "#/$defs/BotId"
+            },
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "from_squad_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SquadId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "method": {
+              "type": "string",
+              "const": "move_squad_member"
+            },
+            "to_squad_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SquadId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "bot_id"
+          ]
         }
       ]
     },
@@ -1674,8 +2071,39 @@
           "required": [
             "target"
           ]
+        },
+        {
+          "description": "Pre-filtered multi-host catalog of bots, squads, workspaces, Spaces, and Vaults.",
+          "type": "object",
+          "properties": {
+            "profile_id": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "uuid"
+            },
+            "target": {
+              "type": "string",
+              "const": "catalog"
+            },
+            "workspaces_by_host": {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/WorkspaceId"
+              }
+            }
+          },
+          "required": [
+            "target"
+          ]
         }
       ]
+    },
+    "SquadId": {
+      "description": "Identifies a squad of agents.",
+      "type": "string",
+      "format": "uuid"
     },
     "SubscriptionId": {
       "description": "Identifies a live subscription stream on a connection.",
@@ -1691,6 +2119,36 @@
     "Timestamp": {
       "description": "RFC 3339 UTC timestamp string (for example, `2026-12-29T20:00:00Z`).",
       "type": "string"
+    },
+    "VaultId": {
+      "description": "Identifies a configured Vault on `engramd`.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "VaultPerm": {
+      "description": "Permission granted against a Vault.",
+      "oneOf": [
+        {
+          "description": "Read, list, search, get, and export records.",
+          "type": "string",
+          "const": "read"
+        },
+        {
+          "description": "Include records in early-turn priming (`prime => read`).",
+          "type": "string",
+          "const": "prime"
+        },
+        {
+          "description": "Create, edit, update, remember, patch, supersede, forget, or import records.",
+          "type": "string",
+          "const": "write"
+        },
+        {
+          "description": "Administrative vault operations.",
+          "type": "string",
+          "const": "admin"
+        }
+      ]
     },
     "WorkspaceId": {
       "description": "Identifies a workspace.",

@@ -11,7 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
+use crate::engram::{DataClassification, VaultId, VaultKind, VaultPerm};
 use crate::envelopes::{
     EventEnvelope, PingFrame, PongFrame, RequestEnvelope, ResponseEnvelope, ResyncFrame,
     SnapshotEnvelope, SubscribedAck, UnsubscribedAck,
@@ -104,6 +106,13 @@ pub enum SomadSubscriptionTarget {
     Automation { workspace_id: WorkspaceId },
     /// Federated peer handoffs.
     PeerHandoffs,
+    /// Pre-filtered multi-host catalog of bots, squads, workspaces, Spaces, and Vaults.
+    Catalog {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        workspaces_by_host: BTreeMap<HostId, WorkspaceId>,
+    },
 }
 
 /// Client request to open a `somad` subscription.
@@ -559,17 +568,29 @@ pub enum EngramDocGatewayRequest {
     GetDoc {
         doc_id: DocId,
         workspace_id: Option<WorkspaceId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_host_id: Option<HostId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vault_id: Option<VaultId>,
     },
     ListDocs {
         workspace_id: Option<WorkspaceId>,
         mount_id: Option<MountId>,
         folder_id: Option<FolderId>,
         prefix: Option<RelativeDocPath>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_host_id: Option<HostId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vault_id: Option<VaultId>,
     },
     SearchDocs {
         query: String,
         workspace_id: Option<WorkspaceId>,
         limit: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_host_id: Option<HostId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vault_id: Option<VaultId>,
     },
 }
 
@@ -581,6 +602,210 @@ pub struct GatewayDocSummary {
     pub title: String,
     pub revision: u64,
     pub updated_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<HostId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_id: Option<VaultId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_perms: Option<BTreeSet<VaultPerm>>,
+}
+
+/// Host-qualified resource identifier preventing cross-host slug/UUID collisions.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+pub struct HostQualifiedId {
+    pub host_id: HostId,
+    pub resource_id: Uuid,
+}
+
+/// Availability status for a host or bot in the authorized `Catalog`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogAvailability {
+    Online,
+    RecentlyLost,
+    Offline,
+    Unknown,
+}
+
+/// Independent per-host Engram service health in `CatalogHostEntry`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EngramHealthStatus {
+    Online,
+    Unavailable,
+    Disabled,
+}
+
+/// Bot workload hint in the authorized `Catalog`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BotWorkload {
+    Working,
+    Queued,
+    Idle,
+}
+
+/// Wire representation of caller's effective access tier on a bot.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectiveBotTierWire {
+    Observe,
+    Chat,
+    Act,
+    Approve,
+}
+
+/// Placement kind for a bot or squad within a Space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SpacePlacementKind {
+    TeamFolder,
+    Standalone,
+}
+
+/// Server-owned Space placement hint for a bot or squad.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SpacePlacementHint {
+    pub profile_id: Uuid,
+    pub space_id: Uuid,
+    pub placement: SpacePlacementKind,
+}
+
+/// Post-filter visible item counts for a Space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct CatalogCounts {
+    pub bots: u32,
+    pub squads: u32,
+    pub vaults: u32,
+}
+
+/// Authoritative per-host row in `Catalog` (present even with zero visible resources).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CatalogHostEntry {
+    pub host_id: HostId,
+    pub daemon_name: DaemonName,
+    pub availability: CatalogAvailability,
+    pub engram_status: EngramHealthStatus,
+    pub policy_generation: u64,
+}
+
+/// Host-owned workspace summary visible to the caller in `Catalog`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CatalogWorkspaceEntry {
+    pub host_id: HostId,
+    pub workspace_id: WorkspaceId,
+    pub slug: String,
+    pub display_name: String,
+    pub revision: u64,
+}
+
+/// Pre-filtered bot row in `Catalog`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CatalogBotEntry {
+    pub host_id: HostId,
+    pub bot_id: BotId,
+    pub address: QualifiedAddress,
+    pub display_name: String,
+    pub visibility: ContactVisibility,
+    #[serde(default)]
+    pub squad_ids: Vec<HostQualifiedId>,
+    #[serde(default)]
+    pub space_placements: Vec<SpacePlacementHint>,
+    pub availability: CatalogAvailability,
+    pub workload: BotWorkload,
+    pub effective_tier: EffectiveBotTierWire,
+    #[serde(default)]
+    pub effective_actions: BTreeSet<String>,
+    #[serde(default)]
+    pub ask_before: BTreeSet<String>,
+    #[serde(default)]
+    pub capabilities: BTreeSet<Capability>,
+    pub policy_generation: u64,
+}
+
+/// Pre-filtered squad/team row in `Catalog`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CatalogSquadEntry {
+    pub host_id: HostId,
+    pub squad_id: SquadId,
+    pub name: String,
+    pub mode: SquadMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_lead_bot_id: Option<HostQualifiedId>,
+    #[serde(default)]
+    pub visible_member_bot_ids: Vec<HostQualifiedId>,
+    #[serde(default)]
+    pub space_placements: Vec<SpacePlacementHint>,
+    pub policy_generation: u64,
+}
+
+/// Pre-filtered Space summary row in `Catalog`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CatalogSpaceEntry {
+    pub profile_id: Uuid,
+    pub space_id: Uuid,
+    pub name: String,
+    #[serde(default)]
+    pub source_host_ids: Vec<HostId>,
+    pub visible_counts: CatalogCounts,
+}
+
+/// Authorized Vault ownership descriptor returned in `Catalog` and `ListVaults`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct VaultOwnershipDescriptor {
+    pub host_id: HostId,
+    pub engram_server_id: Uuid,
+    pub vault_id: VaultId,
+    pub slug: String,
+    pub display_name: String,
+    pub vault_kind: VaultKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_id: Option<MountId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<WorkspaceId>,
+    pub read_only: bool,
+    pub indexed: bool,
+    #[serde(default)]
+    pub effective_perms: BTreeSet<VaultPerm>,
+    pub max_classification: DataClassification,
+    pub write_policy: String,
+    pub policy_generation: u64,
+}
+
+/// Explicit bilateral grant summary carried on invites and `InviteAccepted` responses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AuthorizedGrantSummary {
+    #[serde(default)]
+    pub target_bots: Vec<String>,
+    #[serde(default)]
+    pub allowed_actions: BTreeSet<String>,
+    pub max_tier: EffectiveBotTierWire,
+    pub max_hops: u8,
+    #[serde(default)]
+    pub vault_ceiling: BTreeMap<String, BTreeSet<VaultPerm>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Timestamp>,
+}
+
+/// Live status of a peer enrollment associated with an invite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum InviteEnrollmentStatus {
+    Active,
+    Revoked,
+}
+
+/// Historical commit status for an invite redemption receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum InviteReceiptStatus {
+    Committed,
 }
 
 /// Wire representation of a bot's effective harness adapter kind.
@@ -796,6 +1021,66 @@ pub enum SomadRequest {
         provider: Option<BotProviderOverride>,
     },
     EngramDocGateway(EngramDocGatewayRequest),
+    CreateInvite {
+        command_id: CommandId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alias_hint: Option<String>,
+        endpoint: String,
+        #[serde(default)]
+        preapproved_circles: Vec<String>,
+        preapproved_grants: AuthorizedGrantSummary,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_space_hint: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at: Option<Timestamp>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bound_invitee: Option<Uuid>,
+    },
+    RevokeInvite {
+        command_id: CommandId,
+        invite_id: Uuid,
+    },
+    AcceptInvite {
+        command_id: CommandId,
+        invite_token: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_profile_id: Option<Uuid>,
+    },
+    GetInviteReceipt {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_host_id: Option<HostId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        invite_token: Option<String>,
+        invite_id: Uuid,
+        original_command_id: CommandId,
+    },
+    GetCatalog {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        workspaces_by_host: BTreeMap<HostId, WorkspaceId>,
+        #[serde(default)]
+        include_offline: bool,
+    },
+    ResolveCatalogEntry {
+        query: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_id: Option<Uuid>,
+    },
+    ListVaults {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        workspaces_by_host: BTreeMap<HostId, WorkspaceId>,
+    },
+    MoveSquadMember {
+        command_id: CommandId,
+        bot_id: BotId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_squad_id: Option<SquadId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_squad_id: Option<SquadId>,
+    },
 }
 
 /// Typed RPC responses returned by `somad`.
@@ -880,9 +1165,67 @@ pub enum SomadResponse {
     },
     GatewayDocs {
         docs: Vec<GatewayDocSummary>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        evaluated_epochs: BTreeMap<HostId, u64>,
     },
     GatewayMounts {
         mount_ids: Vec<MountId>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        evaluated_epochs: BTreeMap<HostId, u64>,
+    },
+    InviteCreated {
+        invite_id: Uuid,
+        invite_token: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at: Option<Timestamp>,
+        policy_generation: u64,
+    },
+    InviteRevoked {
+        invite_id: Uuid,
+        policy_generation: u64,
+    },
+    InviteAccepted {
+        peer_host_id: HostId,
+        peer_daemon_name: DaemonName,
+        enrollment_id: Uuid,
+        receipt_status: InviteReceiptStatus,
+        receipt_grant_revision: u64,
+        committed_at: Timestamp,
+        current_grant_revision: u64,
+        current_policy_generation: u64,
+        status: InviteEnrollmentStatus,
+        #[serde(default)]
+        current_authorized_grants: Vec<AuthorizedGrantSummary>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_space_hint: Option<Uuid>,
+    },
+    Catalog {
+        catalog_revision: u64,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        evaluated_epochs: BTreeMap<HostId, u64>,
+        #[serde(default)]
+        hosts: Vec<CatalogHostEntry>,
+        #[serde(default)]
+        workspaces: Vec<CatalogWorkspaceEntry>,
+        #[serde(default)]
+        spaces: Vec<CatalogSpaceEntry>,
+        #[serde(default)]
+        squads: Vec<CatalogSquadEntry>,
+        #[serde(default)]
+        bots: Vec<CatalogBotEntry>,
+        #[serde(default)]
+        vaults: Vec<VaultOwnershipDescriptor>,
+    },
+    CatalogEntry {
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        evaluated_epochs: BTreeMap<HostId, u64>,
+        bot: CatalogBotEntry,
+    },
+    Vaults {
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        evaluated_epochs: BTreeMap<HostId, u64>,
+        #[serde(default)]
+        vaults: Vec<VaultOwnershipDescriptor>,
     },
 }
 
@@ -930,6 +1273,21 @@ pub enum SomadSnapshot {
     },
     PeerHandoffs {
         handoffs: Vec<PeerHandoffRecord>,
+    },
+    Catalog {
+        catalog_revision: u64,
+        #[serde(default)]
+        hosts: Vec<CatalogHostEntry>,
+        #[serde(default)]
+        workspaces: Vec<CatalogWorkspaceEntry>,
+        #[serde(default)]
+        spaces: Vec<CatalogSpaceEntry>,
+        #[serde(default)]
+        squads: Vec<CatalogSquadEntry>,
+        #[serde(default)]
+        bots: Vec<CatalogBotEntry>,
+        #[serde(default)]
+        vaults: Vec<VaultOwnershipDescriptor>,
     },
 }
 
@@ -984,5 +1342,37 @@ pub enum SomadEvent {
         person_id: PersonId,
         issue_id: IssueId,
         sequence: Sequence,
+    },
+    CatalogUpdated {
+        host_id: HostId,
+        policy_generation: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<Box<CatalogHostEntry>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bot: Option<Box<CatalogBotEntry>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        squad: Option<Box<CatalogSquadEntry>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vault: Option<Box<VaultOwnershipDescriptor>>,
+    },
+    CatalogEntryRemoved {
+        host_id: HostId,
+        policy_generation: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bot_id: Option<BotId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        squad_id: Option<SquadId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vault_id: Option<VaultId>,
+    },
+    TeamMoved {
+        host_id: HostId,
+        policy_generation: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bot: Option<CatalogBotEntry>,
+        #[serde(default)]
+        updated_squads: Vec<CatalogSquadEntry>,
+        #[serde(default)]
+        removed_squad_ids: Vec<HostQualifiedId>,
     },
 }

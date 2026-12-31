@@ -52,6 +52,9 @@ pub enum StoredEvent {
     ProjectUpserted(ProjectRecord),
     WorkflowUpserted(WorkflowDefinition),
     SquadUpserted(SquadRecord),
+    SquadMoved {
+        squads: Vec<SquadRecord>,
+    },
     AutopilotUpserted(AutopilotRecord),
     SessionCreated(SessionRecord),
     ProjectChatSessionCreated {
@@ -263,6 +266,11 @@ impl StoreState {
             StoredEvent::SquadUpserted(squad) => {
                 self.squads.insert(squad.squad_id, squad);
             }
+            StoredEvent::SquadMoved { squads } => {
+                for squad in squads {
+                    self.squads.insert(squad.squad_id, squad);
+                }
+            }
             StoredEvent::AutopilotUpserted(auto) => {
                 self.autopilots.insert(auto.autopilot_id, auto);
             }
@@ -423,6 +431,7 @@ pub enum EventTargetHint {
     Thread(ThreadId),
     Automation(WorkspaceId),
     PeerHandoffs,
+    Catalog,
 }
 
 impl EventTargetHint {
@@ -431,7 +440,8 @@ impl EventTargetHint {
             (Self::Directory, SomadSubscriptionTarget::Directory)
             | (Self::Inbox, SomadSubscriptionTarget::Inbox)
             | (Self::Approvals, SomadSubscriptionTarget::Approvals)
-            | (Self::PeerHandoffs, SomadSubscriptionTarget::PeerHandoffs) => true,
+            | (Self::PeerHandoffs, SomadSubscriptionTarget::PeerHandoffs)
+            | (Self::Catalog, SomadSubscriptionTarget::Catalog { .. }) => true,
             (Self::Workspace(a), SomadSubscriptionTarget::Workspace { workspace_id })
             | (Self::Automation(a), SomadSubscriptionTarget::Automation { workspace_id }) => {
                 a == workspace_id
@@ -454,6 +464,14 @@ impl EventTargetHint {
     }
 }
 
+/// Return payload from [`EventStore::move_squad_member`].
+pub type SquadMoveOutcome = (
+    Vec<SquadRecord>,
+    Vec<synapse::somad::HostQualifiedId>,
+    Sequence,
+    Vec<SquadRecord>,
+);
+
 /// Single-writer durable event store backed by `snapshot.json` + `events.wal.jsonl`.
 pub struct EventStore {
     wal_path: PathBuf,
@@ -465,6 +483,98 @@ pub struct EventStore {
 }
 
 impl EventStore {
+    /// Atomically persists a bot move between squads (optionally bundled with `CommandRecorded`
+    /// in a single WAL batch line) and returns updated records, removed IDs, and sequence.
+    pub fn move_squad_member(
+        &mut self,
+        host_id: HostId,
+        bot_id: BotId,
+        from_squad_id: Option<SquadId>,
+        to_squad_id: Option<SquadId>,
+        command: Option<(Uuid, CommandId, String)>,
+    ) -> Result<SquadMoveOutcome, ErrorCode> {
+        if let Some(from_id) = from_squad_id
+            && !self.state.squads.contains_key(&from_id)
+        {
+            return Err(ErrorCode::NotFound);
+        }
+        if let Some(to_id) = to_squad_id
+            && !self.state.squads.contains_key(&to_id)
+        {
+            return Err(ErrorCode::NotFound);
+        }
+        if from_squad_id == to_squad_id {
+            let all: Vec<_> = self.state.squads.values().cloned().collect();
+            if let Some((principal, cmd_id, digest)) = command {
+                self.record_command(
+                    principal,
+                    cmd_id,
+                    digest,
+                    SomadResponse::Squads {
+                        squads: all.clone(),
+                    },
+                )
+                .map_err(|_| ErrorCode::Internal)?;
+            }
+            return Ok((Vec::new(), Vec::new(), Sequence(self.state.high_water), all));
+        }
+        let mut updated_records = Vec::new();
+        let mut wal_records = Vec::new();
+        let mut removed_squad_ids = Vec::new();
+        if let Some(from_id) = from_squad_id
+            && let Some(mut sq) = self.state.squads.get(&from_id).cloned()
+        {
+            sq.member_bot_ids.retain(|m| *m != bot_id);
+            if sq.leader_bot_id == Some(bot_id) {
+                sq.leader_bot_id = None;
+            }
+            if sq.member_bot_ids.is_empty() {
+                removed_squad_ids.push(synapse::somad::HostQualifiedId {
+                    host_id,
+                    resource_id: from_id.as_uuid(),
+                });
+            } else {
+                updated_records.push(sq.clone());
+            }
+            wal_records.push(sq);
+        }
+        if let Some(to_id) = to_squad_id
+            && let Some(mut sq) = self.state.squads.get(&to_id).cloned()
+        {
+            if !sq.member_bot_ids.contains(&bot_id) {
+                sq.member_bot_ids.push(bot_id);
+            }
+            updated_records.push(sq.clone());
+            wal_records.push(sq);
+        }
+        let mut predicted: BTreeMap<SquadId, SquadRecord> = self.state.squads.clone();
+        for sq in &wal_records {
+            predicted.insert(sq.squad_id, sq.clone());
+        }
+        let all_squads: Vec<SquadRecord> = predicted.values().cloned().collect();
+        let last_seq = if wal_records.is_empty() {
+            Sequence(self.state.high_water)
+        } else if let Some((principal, cmd_id, digest)) = command {
+            self.append_with_command(
+                StoredEvent::SquadMoved {
+                    squads: wal_records,
+                },
+                principal,
+                cmd_id,
+                digest,
+                SomadResponse::Squads {
+                    squads: all_squads.clone(),
+                },
+            )
+            .map_err(|_| ErrorCode::Internal)?
+        } else {
+            self.append(StoredEvent::SquadMoved {
+                squads: wal_records,
+            })
+            .map_err(|_| ErrorCode::Internal)?
+        };
+        Ok((updated_records, removed_squad_ids, last_seq, all_squads))
+    }
     /// Opens or initializes `<state_dir>/snapshot.json` and `<state_dir>/events.wal.jsonl`,
     /// repairing torn final WAL tails and rejecting mid-log corruption.
     pub fn open(state_dir: &Path) -> std::io::Result<Self> {
@@ -1182,6 +1292,15 @@ impl EventStore {
             }
             SomadSubscriptionTarget::PeerHandoffs => Ok(SomadSnapshot::PeerHandoffs {
                 handoffs: self.state.peer_handoffs.values().cloned().collect(),
+            }),
+            SomadSubscriptionTarget::Catalog { .. } => Ok(SomadSnapshot::Catalog {
+                catalog_revision: self.state.high_water,
+                hosts: Vec::new(),
+                workspaces: Vec::new(),
+                spaces: Vec::new(),
+                squads: Vec::new(),
+                bots: Vec::new(),
+                vaults: Vec::new(),
             }),
         }
     }
