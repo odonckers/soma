@@ -1562,3 +1562,113 @@ async fn accept_invite_completes_pending_epoch_bump_exactly_once() {
     }
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn commit_redemption_after_rename_sync_failure_preserves_receipt() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = std::env::temp_dir().join(format!("soma-sync-fail-{}", Uuid::now_v7()));
+    fs::create_dir_all(&tmp).unwrap();
+    let node = test_node(&tmp);
+    let mut ctx = owner_ctx(&node);
+    ctx.delegators.clear();
+    let (created, _) = node
+        .handle_request(
+            &ctx,
+            RequestId(1),
+            SomadRequest::CreateInvite {
+                command_id: CommandId::new_v4(),
+                alias_hint: None,
+                endpoint: "100.64.0.40:7444".to_owned(),
+                preapproved_circles: vec![],
+                preapproved_grants: AuthorizedGrantSummary {
+                    target_bots: vec!["hearth".to_owned()],
+                    allowed_actions: ["message"].into_iter().map(str::to_owned).collect(),
+                    max_tier: EffectiveBotTierWire::Chat,
+                    max_hops: 1,
+                    vault_ceiling: BTreeMap::new(),
+                    expires_at: None,
+                },
+                default_space_hint: None,
+                expires_at: None,
+                bound_invitee: None,
+            },
+        )
+        .await
+        .expect("CreateInvite");
+    let (invite_id, token) = match created {
+        SomadResponse::InviteCreated {
+            invite_id,
+            invite_token,
+            ..
+        } => (invite_id, invite_token),
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    // 0300 allows tmp create + rename(2) but denies File::open(dir) in sync_dir.
+    let orig_mode = fs::metadata(&tmp).unwrap().permissions().mode();
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o300)).unwrap();
+
+    let cmd1 = CommandId::new_v4();
+    let first = node
+        .handle_request(
+            &ctx,
+            RequestId(2),
+            SomadRequest::AcceptInvite {
+                command_id: cmd1,
+                invite_token: token.clone(),
+                target_profile_id: None,
+            },
+        )
+        .await;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(orig_mode)).unwrap();
+
+    if first.is_err() {
+        let second_err = node
+            .handle_request(
+                &ctx,
+                RequestId(3),
+                SomadRequest::AcceptInvite {
+                    command_id: CommandId::new_v4(),
+                    invite_token: token.clone(),
+                    target_profile_id: None,
+                },
+            )
+            .await
+            .expect_err("second command must not replace committed receipt after sync failure");
+        assert_eq!(second_err.code, ErrorCode::Forbidden);
+
+        let (rec, _) = node
+            .handle_request(
+                &ctx,
+                RequestId(4),
+                SomadRequest::GetInviteReceipt {
+                    target_host_id: None,
+                    invite_token: Some(token),
+                    invite_id,
+                    original_command_id: cmd1,
+                },
+            )
+            .await
+            .expect("original receipt must remain visible in memory");
+        assert!(matches!(rec, SomadResponse::InviteAccepted { .. }));
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn policy_epoch_bump_for_activation_is_idempotent() {
+    let tmp = std::env::temp_dir().join(format!("soma-epoch-idem-{}", Uuid::now_v7()));
+    fs::create_dir_all(&tmp).unwrap();
+    let mut store = somad::authz::PolicyEpochStore::open_and_bump(&tmp).unwrap();
+    let base = store.generation();
+    let act_id = Uuid::now_v7();
+    let g1 = store.bump_for_activation(act_id).unwrap();
+    let g2 = store.bump_for_activation(act_id).unwrap();
+    assert_eq!(g1, base + 1);
+    assert_eq!(g2, g1, "repeated activation bump must return recorded gen");
+    assert_eq!(store.generation(), g1);
+    let _ = fs::remove_dir_all(&tmp);
+}

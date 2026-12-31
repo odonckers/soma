@@ -1383,7 +1383,7 @@ impl SomadNode {
             let new_gen = {
                 let mut epoch = self.epoch_store.lock().await;
                 epoch
-                    .bump()
+                    .bump_for_activation(receipt.dedup_id)
                     .map_err(|_e| map_err(ErrorCode::Internal, "bump epoch failed"))?
             };
             let current_live_gen = self.policy.read().await.policy_generation;

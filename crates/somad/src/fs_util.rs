@@ -47,18 +47,37 @@ pub fn open_private_append(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-/// Atomically writes `bytes` to `path` with mode `0600` and `fsync`s both file and parent dir.
-pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// Classifies whether an atomic write failed before or after `rename(2)` replaced the target.
+#[derive(Debug)]
+pub enum AtomicWriteError {
+    /// Target path was NOT modified; callers may safely roll back in-memory state.
+    BeforeRename(io::Error),
+    /// `rename(2)` already replaced the target path before `chmod`/`fsync` failed.
+    /// Callers MUST NOT roll back in-memory state, because disk already has the new contents.
+    AfterRename(io::Error),
+}
+
+impl AtomicWriteError {
+    pub fn into_io(self) -> io::Error {
+        match self {
+            Self::BeforeRename(err) | Self::AfterRename(err) => err,
+        }
+    }
+}
+
+/// Atomically writes `bytes` to `path` with mode `0600` and `fsync`s both file and parent dir,
+/// reporting whether any error occurred before or after `rename(2)`.
+pub fn write_private_atomic_staged(path: &Path, bytes: &[u8]) -> Result<(), AtomicWriteError> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
+    fs::create_dir_all(parent).map_err(AtomicWriteError::BeforeRename)?;
 
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
     let tmp_path: PathBuf = parent.join(format!(".{file_name}.tmp-{}", Uuid::new_v4()));
 
-    let result = (|| -> io::Result<()> {
+    let write_res = (|| -> io::Result<()> {
         let mut file = OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -68,15 +87,22 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         file.sync_all()?;
         drop(file);
         fs::rename(&tmp_path, path)?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-        sync_dir(parent)?;
         Ok(())
     })();
-
-    if result.is_err() {
+    if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
+        return Err(AtomicWriteError::BeforeRename(err));
     }
-    result
+
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .map_err(AtomicWriteError::AfterRename)?;
+    sync_dir(parent).map_err(AtomicWriteError::AfterRename)?;
+    Ok(())
+}
+
+/// Atomically writes `bytes` to `path` with mode `0600` and `fsync`s both file and parent dir.
+pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_private_atomic_staged(path, bytes).map_err(AtomicWriteError::into_io)
 }
 
 /// Encodes raw bytes as lowercase hexadecimal.
@@ -185,11 +211,21 @@ pub fn read_json_optional<T: serde::de::DeserializeOwned>(path: &Path) -> io::Re
     }
 }
 
+/// Writes a value as pretty JSON atomically with mode `0600`, distinguishing
+/// failures before vs. after `rename(2)`.
+pub fn write_json_atomic_staged<T: serde::Serialize>(
+    path: &Path,
+    value: &T,
+) -> Result<(), AtomicWriteError> {
+    let bytes = serde_json::to_vec_pretty(value).map_err(|e| {
+        AtomicWriteError::BeforeRename(io::Error::new(io::ErrorKind::InvalidData, e))
+    })?;
+    write_private_atomic_staged(path, &bytes)
+}
+
 /// Writes a value as pretty JSON atomically with mode `0600`.
 pub fn write_json_atomic<T: serde::Serialize>(path: &Path, value: &T) -> io::Result<()> {
-    let bytes = serde_json::to_vec_pretty(value)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    write_private_atomic(path, &bytes)
+    write_json_atomic_staged(path, value).map_err(AtomicWriteError::into_io)
 }
 
 /// Resolves a relative path against `base_dir` (absolute paths are returned as-is).

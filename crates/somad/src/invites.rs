@@ -14,7 +14,9 @@ use synapse::ids::{CommandId, HostId, SERVER_COMMAND_NAMESPACE, Timestamp};
 use synapse::somad::AuthorizedGrantSummary;
 use uuid::Uuid;
 
-use crate::fs_util::{hex_encode, read_json_optional, sha256_hex, write_json_atomic};
+use crate::fs_util::{
+    AtomicWriteError, hex_encode, read_json_optional, sha256_hex, write_json_atomic_staged,
+};
 
 /// Durable invite record stored in `<state_dir>/invites.json` (`0600`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -119,8 +121,8 @@ impl InviteStore {
         Ok(Self { path, data })
     }
 
-    fn persist(&self) -> std::io::Result<()> {
-        write_json_atomic(&self.path, &self.data)
+    fn persist(&self) -> Result<(), AtomicWriteError> {
+        write_json_atomic_staged(&self.path, &self.data)
     }
 
     /// Computes the server-scoped `UUIDv5` deduplication key for a peer's `RedeemInvite`.
@@ -157,7 +159,14 @@ impl InviteStore {
             && rec.pending_engram_ack
         {
             rec.pending_engram_ack = false;
-            self.persist()?;
+            if let Err(err) = self.persist() {
+                if matches!(err, AtomicWriteError::BeforeRename(_))
+                    && let Some(rec) = self.data.revoke_commands.get_mut(&key)
+                {
+                    rec.pending_engram_ack = true;
+                }
+                return Err(err.into_io());
+            }
         }
         Ok(())
     }
@@ -230,11 +239,13 @@ impl InviteStore {
             },
         );
         if let Err(err) = self.persist() {
-            if let Some(rec) = self.data.invites.get_mut(&invite_id) {
-                rec.revoked = was_revoked;
+            if matches!(err, AtomicWriteError::BeforeRename(_)) {
+                if let Some(rec) = self.data.invites.get_mut(&invite_id) {
+                    rec.revoked = was_revoked;
+                }
+                self.data.revoke_commands.remove(&key);
             }
-            self.data.revoke_commands.remove(&key);
-            return Err(err);
+            return Err(err.into_io());
         }
         Ok(true)
     }
@@ -286,9 +297,11 @@ impl InviteStore {
             },
         );
         if let Err(err) = self.persist() {
-            self.data.invites.remove(&record.invite_id);
-            self.data.create_commands.remove(&key);
-            return Err(err);
+            if matches!(err, AtomicWriteError::BeforeRename(_)) {
+                self.data.invites.remove(&record.invite_id);
+                self.data.create_commands.remove(&key);
+            }
+            return Err(err.into_io());
         }
         Ok((record, spt_secret))
     }
@@ -325,8 +338,10 @@ impl InviteStore {
         };
         self.data.invites.insert(record.invite_id, record.clone());
         if let Err(err) = self.persist() {
-            self.data.invites.remove(&record.invite_id);
-            return Err(err);
+            if matches!(err, AtomicWriteError::BeforeRename(_)) {
+                self.data.invites.remove(&record.invite_id);
+            }
+            return Err(err.into_io());
         }
         Ok((record, spt_secret))
     }
@@ -339,10 +354,12 @@ impl InviteStore {
         let prev = rec.revoked;
         rec.revoked = true;
         if let Err(err) = self.persist() {
-            if let Some(rec) = self.data.invites.get_mut(&invite_id) {
+            if matches!(err, AtomicWriteError::BeforeRename(_))
+                && let Some(rec) = self.data.invites.get_mut(&invite_id)
+            {
                 rec.revoked = prev;
             }
-            return Err(err);
+            return Err(err.into_io());
         }
         Ok(true)
     }
@@ -387,12 +404,14 @@ impl InviteStore {
         rec.enrollment_id = Some(receipt.enrollment_id);
         self.data.receipts.insert(dedup_id, receipt);
         if let Err(err) = self.persist() {
-            if let Some(rec) = self.data.invites.get_mut(&invite_id) {
-                rec.consumed = prev_consumed;
-                rec.enrollment_id = prev_enrollment;
+            if matches!(err, AtomicWriteError::BeforeRename(_)) {
+                if let Some(rec) = self.data.invites.get_mut(&invite_id) {
+                    rec.consumed = prev_consumed;
+                    rec.enrollment_id = prev_enrollment;
+                }
+                self.data.receipts.remove(&dedup_id);
             }
-            self.data.receipts.remove(&dedup_id);
-            return Err(CommitRedemptionError::Io(err));
+            return Err(CommitRedemptionError::Io(err.into_io()));
         }
         Ok(())
     }
@@ -404,10 +423,12 @@ impl InviteStore {
         {
             receipt.pending_epoch_bump = false;
             if let Err(err) = self.persist() {
-                if let Some(receipt) = self.data.receipts.get_mut(&dedup_id) {
+                if matches!(err, AtomicWriteError::BeforeRename(_))
+                    && let Some(receipt) = self.data.receipts.get_mut(&dedup_id)
+                {
                     receipt.pending_epoch_bump = true;
                 }
-                return Err(err);
+                return Err(err.into_io());
             }
         }
         Ok(())
@@ -420,10 +441,12 @@ impl InviteStore {
         {
             receipt.pending_engram_ack = false;
             if let Err(err) = self.persist() {
-                if let Some(receipt) = self.data.receipts.get_mut(&dedup_id) {
+                if matches!(err, AtomicWriteError::BeforeRename(_))
+                    && let Some(receipt) = self.data.receipts.get_mut(&dedup_id)
+                {
                     receipt.pending_engram_ack = true;
                 }
-                return Err(err);
+                return Err(err.into_io());
             }
         }
         Ok(())
@@ -441,12 +464,14 @@ impl InviteStore {
         if !changed.is_empty()
             && let Err(err) = self.persist()
         {
-            for id in changed {
-                if let Some(rec) = self.data.invites.get_mut(&id) {
-                    rec.revoked = false;
+            if matches!(err, AtomicWriteError::BeforeRename(_)) {
+                for id in changed {
+                    if let Some(rec) = self.data.invites.get_mut(&id) {
+                        rec.revoked = false;
+                    }
                 }
             }
-            return Err(err);
+            return Err(err.into_io());
         }
         Ok(!changed.is_empty())
     }

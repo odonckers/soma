@@ -1621,6 +1621,8 @@ struct PolicyEpochFile {
     pending_revoked_daemons: Vec<String>,
     #[serde(default)]
     pending_revoked_by_enrollment: BTreeMap<Uuid, String>,
+    #[serde(default)]
+    applied_invite_activations: BTreeMap<Uuid, u64>,
 }
 
 impl PolicyEpochFile {
@@ -1652,6 +1654,7 @@ impl PolicyEpochStore {
                 pending_revoked_enrollments: Vec::new(),
                 pending_revoked_daemons: Vec::new(),
                 pending_revoked_by_enrollment: BTreeMap::new(),
+                applied_invite_activations: BTreeMap::new(),
             }),
         )
     }
@@ -1712,6 +1715,24 @@ impl PolicyEpochStore {
             .iter()
             .map(|(k, v)| (*k, v.clone()))
             .collect()
+    }
+
+    /// Increments `policy_generation` once per `activation_id` and persists with `fsync`.
+    /// Retries for the same `activation_id` return the already-recorded generation without bumping.
+    pub fn bump_for_activation(&mut self, activation_id: Uuid) -> std::io::Result<u64> {
+        let (state, out_gen) = Self::with_lock(&self.path, &self.lock_path, |state| {
+            if let Some(&existing) = state.applied_invite_activations.get(&activation_id) {
+                return Ok(existing);
+            }
+            state.policy_generation = state.policy_generation.saturating_add(1);
+            let new_gen = state.policy_generation;
+            state
+                .applied_invite_activations
+                .insert(activation_id, new_gen);
+            Ok(new_gen)
+        })?;
+        self.state = state;
+        Ok(out_gen)
     }
 
     /// Increments `policy_generation` and persists with `fsync`.
