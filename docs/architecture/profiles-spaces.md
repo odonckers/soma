@@ -102,10 +102,12 @@ Profile (isolation boundary + [profiles.<slug>] provider defaults)
 | Entity | Stable Identity | Owner | Mutable Label | Purpose |
 | --- | --- | --- | --- | --- |
 | `Profile` | `profile_id: Uuid` | `somad` | `slug`, `display_name`, `cue`, `accent_token` | Isolation boundary, Vault ceiling, allowed `HostId`s, and `[profiles.<slug>]` provider defaults (`OOS-28`). |
-| `Space` | `space_id: Uuid` | `somad` | `name`, `cue` (monogram/icon), `accent_token` | Switchable sidebar container scoped to exactly one `profile_id`. Grants **zero** authorization. |
-| `TeamFolder` | `(host_id: HostId, squad_id: Uuid)` | owning `somad` | `display_name`, `collapsed_default` | Sidebar folder grouping visible members of a squad inside a Space, with `lead_bot_id` pinned at index 0. |
-| `StandaloneBot` | `(host_id: HostId, bot_id: Uuid)` | owning `somad` | `display_name`, `persona` | Host-qualified placement of a bot outside any `TeamFolder` inside a Space. |
-| `HostRef` | `host_id: HostId` (UUID per `crates/synapse/src/ids.rs:169`) | `somad` | `daemon_name` (e.g., `soma-local`, `acme-nas`) | Local node or enrolled peer reached strictly via the local node ([ADR-0007](../adr/0007-apple-first-local-node-and-tailscale-networking.md)). |
+| `FavoriteBotEntry` | `(profile_id, target_host_id, bot_id)` | `somad` | `sort_order` | **Profile-wide, bot-only** Favorite tile pinned from any allowed node in the active Profile; renders `Bot` name + `node` subtitle. Never bleeds across Profiles. |
+| `Space` | `space_id: Uuid` | `somad` | `name`, `cue` (monogram/icon), `accent_token`, `sort_order` | Switchable sidebar container scoped to exactly one `profile_id`; rendered in the bottom rail (`○ ☆ \| △`) with a vertical divider separating Profiles. Grants **zero** authorization. |
+| `TeamFolder` | `(host_id: HostId, squad_id: Uuid)` | owning `somad` | `display_name`, `collapsed_default` | Sidebar folder nested under its `node` header inside a Space. Tapping **strictly folds/unfolds** it; visible `lead_bot_id` (`☆` / `[lead]`) is pinned at index 0. |
+| `StandaloneBot` | `(host_id: HostId, bot_id: Uuid)` | owning `somad` | `display_name`, `persona` | Host-qualified placement of a bot under its `node` header outside any `TeamFolder` inside a Space. |
+| `BotWorkload` | `(target_host_id, bot_id)` | owning `somad` | `waiting_count`, `in_progress_count`, `max_waiting`, `max_in_progress` | Live badge counts (`waiting_count` includes pending Approvals) and optional finite concurrency limits (`None` = unlimited) driving Auxiliary Panel `[ + ]` slots. |
+| `HostRef` | `host_id: HostId` (UUID per `crates/synapse/src/ids.rs:169`) | `somad` | `daemon_name` (e.g., `soma-local`, `acme-nas`) | Local node or enrolled peer reached strictly via the local node ([ADR-0007](../adr/0007-apple-first-local-node-and-tailscale-networking.md)). Tapping a node header opens the **Node Panel** (bots grid, Tasks + Projects + Autopilot, Documents/Vaults incl. glossaries). |
 
 1. **Host-qualified identity:** Every bot or squad reference crossing a host boundary MUST use `HostQualifiedId = (host_id: HostId, resource_id: Uuid)` per [onboarding-discovery.md](onboarding-discovery.md#32-host-qualified-identifiers--proposed-catalog-schema). Display labels (`daemon_name`, `ops-peer`) and event issuer (`issuer_host_id`) MUST remain separate from target identity (`target_host_id`).
 2. **Valid UUID `HostId`:** `HostId` is a typed UUID wrapper (`crates/synapse/src/ids.rs:169`). Human labels like `soma-local` or `acme-nas` MUST NOT be placed in `host_id` fields on the wire.
@@ -115,10 +117,11 @@ Profile (isolation boundary + [profiles.<slug>] provider defaults)
 ### 2.2 Placement vs. Membership, Ordering, and Removal Rules
 
 1. **Placement vs. Membership:** Squad membership (`squad_members`, `lead_bot_id`) is authoritative in the owning `somad`'s squad registry. A Space's `SpacePlacementHint` (`{ profile_id, space_id, target_host_id, bot_id? | squad_id?, placement: "team_folder" | "standalone", sort_order }`) controls **sidebar organization only** and MUST NOT add/remove Circle grants, Vault permissions, or squad membership.
-2. **Default Team Folder rule:** When a visible bot belongs to a squad visible inside the active Profile/Space, it MUST default to `placement: "team_folder"` inside that squad's collapsible folder.
-3. **Lead pinned first:** Inside an expanded `TeamFolder`, the squad's `lead_bot_id` (if visible to the caller) MUST render at index 0 with an explicit non-color lead indicator (`★` / `[lead]`). If the lead bot is not visible to the caller, it is omitted **without** leaking its existence or ID (`onboarding-discovery.md` §3).
-4. **Deterministic ordering:** Spaces, TeamFolders, StandaloneBots, and non-lead folder members MUST sort by `(sort_order: i32, host_id: HostId, resource_id: Uuid)` ascending.
-5. **Removal rules:**
+2. **Default Team Folder rule:** When a visible bot belongs to a squad visible inside the active Profile/Space, it MUST default to `placement: "team_folder"` inside that squad's collapsible folder under its `node` header. Tapping a `TeamFolder` row strictly folds/unfolds it.
+3. **Lead pinned first:** Inside an expanded `TeamFolder`, the squad's `lead_bot_id` (if visible to the caller) MUST render at index 0 with an explicit non-color lead indicator (`☆` / `[lead]`). If the lead bot is not visible to the caller, it is omitted **without** leaking its existence or ID (`onboarding-discovery.md` §3).
+4. **Profile-wide bot Favorites vs. Space rows:** `FavoriteBotEntry` pins **bots only** across any allowed node in the active `profile_id` and renders `Bot` name + `node` subtitle above the node-grouped Space list. Switching Spaces within the same Profile preserves Favorites; switching Profiles MUST immediately swap Favorites and clear any stale tiles or workload counts from the prior Profile.
+5. **Deterministic ordering:** Favorites, Spaces (grouped by `profile_id` in the bottom rail), `node` groups, `TeamFolder`s, `StandaloneBot`s, and non-lead folder members MUST sort by `(sort_order: i32, host_id: HostId, resource_id: Uuid)` ascending.
+6. **Removal rules:**
    - **Delete Space:** Removes the Space and its `SpacePlacementHint` rows only. Bots, squads, Vaults, and sessions are **never** deleted; affected bots remain reachable via `Agents & Squads` and default into the Profile's primary Space if requested.
    - **Remove Bot from Squad:** Emits `team_moved` (matching `onboarding-discovery.md` §3) and transitions placement to `standalone` (or removes the row from that folder).
    - **Delete last Profile:** `somad` MUST reject deletion of the last remaining Profile on a node with `ErrorCode::Malformed` / policy rejection (non-retryable) so clients always land in a valid Profile.
@@ -227,6 +230,21 @@ command = "/opt/bin/claude-work"
 args = ["--profile", "work"]
 env = { CLAUDE_CONFIG_DIR = "/Users/owner/.claude-work" }
 
+# [[profiles.work.favorites]]
+# target_host_id = "01950000-0000-7000-8000-00000000a001"
+# bot_id = "01950000-0000-7000-8000-000000000011" # clara (soma-local)
+# sort_order = 0
+#
+# [[profiles.work.favorites]]
+# target_host_id = "01950000-0000-7000-8000-00000000a002"
+# bot_id = "01950000-0000-7000-8000-000000000014" # dr-eggbot (acme-nas)
+# sort_order = 10
+#
+# Optional per-bot concurrency limits (omitted or null = unlimited):
+# [bots.clara.concurrency]
+# max_waiting = 5
+# max_in_progress = 3
+#
 # PROPOSED Space & host-qualified placement tables:
 # [[profiles.work.spaces]]
 # space_id = "01950000-0000-7000-8000-000000000201"
@@ -263,15 +281,19 @@ env = { CLAUDE_CONFIG_DIR = "/Users/owner/.claude-work" }
 | `list_profiles` / `get_profile` | **PROPOSED** | `profiles_spaces` | Returns authorized Profiles (`profile_id`, `slug`, `display_name`, `cue`, `accent_token`, `layout_revision`, allowed UUID `host_ids`). Never exposes raw provider `env`. |
 | `create_profile` / `delete_profile` | **PROPOSED** | `profiles_spaces` | Human `circle:owner` only. Rejects deleting the last Profile. Setting `harness`, `provider`, or `providers` on creation MUST additionally satisfy the full Synapse §8.1 local-human gate (`LocalUnixOwner` + `Operator` + local human); remote human owners fail closed with `forbidden`. |
 | `update_profile` | **PROPOSED** | `profiles_spaces` | **Safe display fields** (`display_name`, `cue`, `accent_token`): `profile_layout:write` on that `profile_id` (callable by authorized bots, e.g., Chief bot). **Binding/isolation fields** (`slug`, `allowed_hosts`, `allowed_vaults`, `vault_ceiling`): human `circle:owner` only. **Execution settings** (`harness`, `provider`, `providers`): full Synapse §8.1 local-human gate (`LocalUnixOwner` + `Operator` + local human + `circle:owner`); remote human owners and `profile_layout:write` bots fail closed with `forbidden`. |
-| `list_spaces` / `create_space` / `update_space` / `reorder_spaces` / `delete_space` | **PROPOSED** | `profiles_spaces` | Scoped to one `profile_id`. Requires `profile_layout:write` on that Profile. |
+| `list_spaces` / `create_space` / `update_space` / `reorder_spaces` / `delete_space` | **PROPOSED** | `profiles_spaces` | Scoped to one `profile_id`. Requires `profile_layout:write` on that Profile. Drives bottom rail ordering (`○ ☆ \| △`). |
+| `list_favorites` / `pin_favorite_bot` / `unpin_favorite_bot` / `reorder_favorites` | **PROPOSED** | `profiles_spaces` | Scoped to one `profile_id`. **Bots only** (rejects non-bot IDs and cross-Profile hosts/bots). Returns `Bot` name + `node` (`daemon_name`) subtitle. |
+| `get_node_panel` | **PROPOSED** | `profiles_spaces` | Returns authorized Node Panel data for `(profile_id, target_host_id)` via the local node: bots grid (with availability + `waiting_count` / `in_progress_count` / limits), Tasks, Projects, Autopilot schedules, and Documents / Vaults (including Shared Terminology / Glossaries). |
+| `get_bot_assigned_tasks` / `set_bot_concurrency_limits` | **PROPOSED** | `profiles_spaces` | Returns `Waiting` (incl. Approvals), `In progress`, and `Up next` lists with `max_waiting` / `max_in_progress` (`Option<u32>`) and `capacity_revision`. Limit mutations require owner/admin gate (`profile_layout:write` alone denied). |
+| `assign_task_to_slot` / `assign_project_to_bot_or_team` | **PROPOSED** | `profiles_spaces` | Backing RPCs for drag-and-drop & keyboard assignment (`m` / `A`). **Caller must hold task/project/bot dispatch permission** (`profile_layout:write` grants zero dispatch authority). **Server authoritatively decides** start (`In progress`) vs. queue (`Up next`) when capacity is full or stale. |
 | `place_bot` / `reorder_team_folder` / `update_bot_persona` | **PROPOSED** | `profiles_spaces` | Accepts host-qualified `(target_host_id: HostId, bot_id \| squad_id)`. Callable by authorized bots (e.g., Chief bot) holding `profile_layout:write`. Cannot mutate `harness`, `provider`, or `profile_id`. |
-| `get_catalog` / `Catalog` subscription | **PROPOSED** | `profiles_spaces` / `catalog_v1` | Aligned with [onboarding-discovery.md](onboarding-discovery.md#3-authorized-bot-team--space-discovery-catalog). Binds `{ profile_id, workspaces_by_host }` into `CursorBinding`. |
+| `get_catalog` / `Catalog` subscription | **PROPOSED** | `profiles_spaces` / `catalog_v1` | Aligned with [onboarding-discovery.md](onboarding-discovery.md#3-authorized-bot-team--space-discovery-catalog). Binds `{ profile_id, workspaces_by_host }` into `CursorBinding`; pushes sparse updates for Favorites, Space order, workload counts, and concurrency limits. |
 
 ### 5.2 Authorization, Audit, Concurrency, and Reconnect
 
 1. **Permission separation:**
-   - `profile_layout:write` (scoped to a single `profile_id`) allows updating **safe Profile display metadata** (`display_name`, `cue`, `accent_token` via `update_profile`), creating/renaming/reordering Spaces, toggling `collapsed_default`, placing visible host-qualified bots (`team_folder` ↔ `standalone`), reordering non-lead members, and editing non-security persona metadata (`display_name`, `avatar_cue`, `bio`).
-   - Profile binding/isolation fields (`slug`, `allowed_hosts`, `allowed_vaults`, `vault_ceiling`, `create_profile`, `delete_profile`) require human `circle:owner` and fail closed with `forbidden` for `profile_layout:write` bots.
+   - `profile_layout:write` (scoped to a single `profile_id`) allows updating **safe Profile display metadata** (`display_name`, `cue`, `accent_token` via `update_profile`), creating/renaming/reordering Spaces, pinning/reordering **bot-only Favorites** within the active Profile, toggling `collapsed_default`, placing visible host-qualified bots (`team_folder` ↔ `standalone`), reordering non-lead members, and editing non-security persona metadata (`display_name`, `avatar_cue`, `bio`). **`profile_layout:write` grants ZERO task/project dispatch, approval, or execution authority.**
+   - Profile binding/isolation fields (`slug`, `allowed_hosts`, `allowed_vaults`, `vault_ceiling`, `create_profile`, `delete_profile`) and concurrency limit overrides (`set_bot_concurrency_limits`) require human `circle:owner` (or explicit admin policy) and fail closed with `forbidden` for `profile_layout:write` bots.
    - `bot_harness_overrides` AND Profile execution-setting mutations (`harness`, `provider`, `providers`) remain **strictly separate** and require the full Synapse §8.1 local-human gate (`LocalUnixOwner` + `Operator` + authenticated local human + `circle:owner`, with direct bot `approve` applying **only** to bot-level RPCs). A bot holding `profile_layout:write` or a remote human owner MUST NOT mutate execution settings.
 2. **Optimistic concurrency & idempotency:** Every mutation carries `command_id: Uuid` and `expected_layout_revision: u64`. Stale revisions MUST return `ErrorFrame { code: "revision_conflict", retryable: false }` so callers re-read and retry cleanly. Duplicate `command_id` retries MUST return the original receipt without duplicating writes.
 3. **Audit trail:** Every successful or denied mutation MUST append a redacted entry to the hash-chained audit log recording `actor_principal`, `delegator_chain`, `profile_id`, `space_id?`, `target_host_id?`, `method`, `command_id`, `layout_revision`, `outcome` (`allowed` | `denied`), and `reason_code?`. Raw `env` values MUST NEVER be logged.
@@ -420,30 +442,25 @@ Exact client recovery sequence (aligned with `onboarding-discovery.md` §6.1):
 
 ### 6.1 Reconciled Navigation Order
 
-Both [soma-clients.md](../design/soma-clients.md#61-sidebar) and [multica-carryover.md](../design/multica-carryover.md#information-architecture--navigation-tree) place **Profile → Workspace → Space** cleanly at the top of the existing single `232 pt` Desktop sidebar (and `22`-col TUI sidebar / `g` switcher), preserving the exact canonical destination order below it:
+Both [soma-clients.md](../design/soma-clients.md#61-sidebar) and [multica-carryover.md](../design/multica-carryover.md#information-architecture--navigation-tree) adopt the wireframe-aligned `232 pt` Desktop sidebar (and `22`-col TUI sidebar / `g` switcher): platform chrome + top-right **Inbox** icon (**Settings** in menu bar / `...` overflow / `⌘,`), Profile-wide **bot-only Favorites grid**, **node-grouped rows** (tapping a node header opens the **Node Panel**), fold-only `Team folder ⌄` with `☆` lead pinned first, compact workload chips (`△` waiting incl. approvals + `[n]` in-progress), and the bottom **Profile-separated Space rail** (`○ ☆ | △`):
 
 ```text
-[Profile Switcher]           Work ▾  (soma-local · Peers: 1)
-[Workspace Switcher]         ws: oos ▾  (2 local: oos · infra)
-[Space Switcher]             [AC] Acme Core ▾  (1/2)
-[Quick Jump  ⌘K / :]         [New Issue  c]
+macOS:   [● ● ●] [◧]                   [Inbox ▾]
+Win/Lin: [◧] [...]                 [- □ ×] (right)
 ──────────────────────────────────────────────────────────
-Team & Bots (Space)          ▾ [S] Soma Core (3)
-                                 ★ clara [lead]
-                                   kit
-                                   vex
-                               ○ dr-eggbot  (acme-nas)
+Favorites  (Work Profile · any node · bots only)
+  [ clara        ] [ dr-eggbot    ] [ (empty)      ]
+  [ soma-local   ] [ acme-nas     ] [              ]
 ──────────────────────────────────────────────────────────
-Inbox            (unread)     → Tabs: Inbox · Snoozed · Archived
-Approvals        (pending)    → Neutral-focus review sheet / queue
-Chat             (unread)     → 1:1 sessions · Project context · Wakeups
-Docs / Vaults                 → Always-accessible Mounts · Workspace Docs · Only me
-Views                         → My Issues · Working · All Issues · Saved Views
-Pinned Projects               → # soma  ·  # engram  ·  …
-All Projects                  → Chat-first split (+ Board/List · Overview)
-Agents & Squads               → Agents · Squads · Skills
-Autopilot                     → Schedules & Webhooks · Issue Wakeups
-Settings                      → Account · Workspace · Infrastructure
+soma-local  (tap → Node Panel)   ws: oos ▾ (⇧⌘W / g w)
+  kit                          △2  [1]
+  ▾ [S] Soma Core ⌄                     (fold/unfold only)
+      ☆ clara [lead]
+      vex                      △1  [0]
+acme-nas    (tap → Node Panel)          [ONLINE]
+  dr-eggbot                    [0]
+──────────────────────────────────────────────────────────
+Spaces:   ○   ☆   |   △                 (| separates Profiles)
 ```
 
 ### 6.2 Workspace Switching Under a Profile
@@ -461,7 +478,10 @@ A Profile MAY access multiple workspaces on its local and peer Nodes (e.g., `oos
 | **Create Profile / Space** | Available from switcher footer (`+ New Space`, `+ New Profile`) or `⌘K` / `:`. Requires non-empty name and optional non-color cue (auto-derived 2-char monogram if omitted). Opens empty state with `Add bot or team` recovery action. |
 | **Switch Profile / Space** | Switches view state keyed by `(account_id, profile_id, local_node_id, workspace_id, object_id)` and restores drafts keyed with `profile_id`. Never flashes or carries over rows from the prior Profile. |
 | **Reorder** | Desktop drag-and-drop and keyboard (`⌥↑` / `⌥↓` or move sheet); TUI `J` / `K` inside Space/Sidebar focus. Sends `expected_layout_revision` and rolls back on `revision_conflict` with inline notice. |
-| **Collapse / Expand Team Folder** | Clicking chevron or pressing `←`/`→` (`h`/`l` in TUI) toggles expansion. Lead bot remains pinned at index 0 whenever expanded. |
+| **Collapse / Expand Team Folder** | Tapping a `Team folder ⌄` row (or pressing `←`/`→`, `h`/`l` in TUI) **strictly folds/unfolds** it. Lead bot (`☆` / `[lead]`) remains pinned at index 0 whenever expanded. |
+| **Task & Project Assignment** | Dragging a task onto a bot row or `[ + ]` slot (`m` keyboard equivalent) assigns/moves it; dragging a project onto a bot or team folder (`A` keyboard equivalent) assigns the project to that bot or team. Server enforces caller permissions and decides start vs. queue; `profile_layout:write` grants zero dispatch authority. |
+| **Auxiliary Panel Concurrency Slots** | Renders `Waiting` (incl. Approvals), `In progress`, and `Up next`. Finite limits show clickable/droppable `[ + ]` boxes for remaining slots (e.g., 1 occupied at limit `3` → `2` `[ + ]` targets). Full capacity shows `Full (N/N)` with zero `[ + ]` boxes; unlimited omits empty slot boxes; stale capacity is reconciled by `somad` (start vs. queue). |
+| **Stale Tiles & Counts Purge** | Switching Profiles or receiving `ResyncFrame { reason: "visibility_revoked" }` MUST immediately purge stale Favorite tiles, node counts, and `△`/`[n]` workload badges before displaying the refreshed snapshot. |
 | **Focus restoration** | Switching Spaces, closing overlays, or receiving `catalog_updated` restores focus to the prior focused ID. If that item was removed or revoked (`visibility_revoked`), focus moves to: next visible sibling → previous visible sibling → Space heading, with accessible announcement. |
 | **Long names** | Truncate with single ellipsis (`…` Unicode / `...` ASCII), preserving the non-color Space cue (`[AC]`) and lead badge (`★`/`[lead]`) intact. Never clip stable IDs in detail headers. |
 | **Empty states** | *No Spaces:* `No Spaces yet — Create Space`. *Empty Space:* `No bots placed — Open Agents & Squads`. *Empty TeamFolder:* Hidden from sidebar (zero existence oracle). |
@@ -475,7 +495,12 @@ A Profile MAY access multiple workspaces on its local and peer Nodes (e.g., `oos
 | Switch Workspace (under active Profile) | `⇧⌘W` | `g w` | Updates `workspaces_by_host[host_id]` without changing `profile_id` or `space_id`. |
 | Next / Previous Space | `Ctrl+Tab` / `Ctrl+Shift+Tab` | `]` / `[` (browse) | Arc-inspired fast Space cycling within active Profile. |
 | Jump to Space `1`–`9` | `⌥1`–`⌥9` | `1`–`9` (inside `g` switcher) | Direct jump within active Profile. |
-| Open Profile Switcher | `⇧⌘P` (or click header) | `g P` | Switches isolation boundary cleanly. |
+| Open Profile Switcher / Space Rail | Click bottom rail (`○ ☆ \| △`) / `⇧⌘P` | `g P` | Switches isolation boundary cleanly; clears stale Favorites/counts. |
+| Open Node Panel | Click `node` header / `Return` | `Return` on `node` header | Shows bots grid, Tasks + Projects + Autopilot, Documents / Vaults (incl. glossaries). |
+| Pin / Unpin Favorite Bot | Star / context menu | `F` | Profile-wide, bots only (`Bot` + `node` subtitle). |
+| Assign / Move Task | Drag onto bot or `[ + ]` slot / `m` | `m` | Keyboard equivalent of drag-and-drop; server decides start vs. queue. |
+| Assign Project to Bot / Team | Drag onto bot or team / `A` | `A` | Keyboard equivalent of project drag-and-drop; previews target. |
+| Open Inbox / Settings | Top-right Inbox icon / menu bar `...` `⌘,` | `g i` / `g ,` | Approvals grouped in Inbox; Settings out of sidebar. |
 | Toggle / Focus Sidebar | `⌘B` | `g` | Collapses/expands `232 pt` sidebar; opens TUI switcher when narrow. |
 | Collapse / Expand Team Folder | `←` / `→` | `h` / `l` (or `←` / `→`) | Lead stays index 0 when expanded. |
 | Reorder Focused Row | `⌥↑` / `⌥↓` | `J` / `K` | Suppressed in editors/IME; sends `expected_layout_revision`. |
@@ -486,26 +511,27 @@ All five layouts below render the **exact same state** from Section 2.3 (`Work`,
 
 #### Desktop `1014 pt` (3-pane docked)
 
-Math: `232` (sidebar) + `1` + `420` (main) + `1` + `360` (inspector) = `1014 pt`.
+Math: `232` (sidebar) + `1` + `420` (main) + `1` + `360` (auxiliary/inspector) = `1014 pt`.
 
 ```text
 +-----------------------+---+----------------------------------------+---+----------------------------------+
-| Work ▾   soma-local   |   | [AC] Acme Core  ·  Soma Core           |   | Inspector: clara [lead]          |
-| ws: oos ▾  (2 local)  |   | Main Pane (420 pt)                     |   | 360 pt                           |
-| [AC] Acme Core ▾      |   |----------------------------------------|   |----------------------------------|
-|-----------------------|   | > Thread with clara (Work / oos)       |   | Profile:   Work (profile:work)   |
-| ▾ [S] Soma Core (3)   |   |   clara: Ready to organize Acme Core.  |   | Workspace: oos (switch: ⇧⌘W)     |
-|     ★ clara [lead]    |   |   You:   Pin dr-eggbot above team.     |   | Space:     [AC] Acme Core        |
-|       kit             |   |                                        |   | Host:      soma-local (…a001)    |
-|       vex             |   | [Draft: preserved per profile_id]      |   | Peer:      acme-nas (…a002)      |
-|   ○ dr-eggbot (peer)  |   |                                        |   | Harness:   claude_code (Work)    |
-|-----------------------|   |                                        |   | Env keys:  CLAUDE_CONFIG_DIR     |
-| Inbox (2) · Approvals |   |                                        |   | (values redacted)                |
-| Chat · Docs / Vaults  |   |                                        |   |                                  |
-| Views · Projects      |   |                                        |   |                                  |
-| Agents · Auto · Set.  |   |                                        |   |                                  |
+| [o o o] [◧]  [Inbox2] |   | [AC] Acme Core · soma-local · clara    |   | Assigned tasks: clara [lead]     |
+| Fav: [clara][eggbot]  |   | Main Pane (420 pt)                     |   | Auxiliary Panel (360 pt)         |
+|      [local][acme-nas]|   |----------------------------------------|   |----------------------------------|
+|-----------------------|   | > Thread with clara (Work / oos)       |   | Waiting (1)                      |
+| soma-local (Panel)    |   |   Active schedules: 1 (daily triage)   |   |  [Approval: promote note       ] |
+|   kit        △2  [1]  |   |   clara: Ready to organize Acme Core.  |   |----------------------------------|
+|   ▾ Soma Core ⌄       |   |   You:   Pin dr-eggbot above team.     |   | In progress (1/3)                |
+|     ☆ clara [lead]    |   |                                        |   |  [OOS-4  native design spec    ] |
+|     vex      △1  [0]  |   | [Draft: preserved per profile_id]      |   |  [             +               ] |
+| acme-nas   (Panel)    |   |                                        |   |  [             +               ] |
+|   dr-eggbot      [0]  |   |                                        |   |----------------------------------|
+|-----------------------|   |                                        |   | Up next (1)                      |
+| Spaces:  ○  ☆  |  △   |   |                                        |   |  [OOS-40 desktop sidebar       ] |
 +-----------------------+---+----------------------------------------+---+----------------------------------+
 ```
+
+*(Windows/Linux puts `[◧] [...]` overflow menu on the left and `- □ ×` window controls on the right; Settings lives in the platform menu / `...` / `⌘,`. At limit `3` with `1` occupied task, `In progress` renders exactly `2` clickable/droppable `[ + ]` boxes.)*
 
 #### Desktop `653 pt` (2-pane docked)
 
@@ -513,18 +539,19 @@ Math: `232` (sidebar) + `1` + `420` (main, in-place detail) = `653 pt`.
 
 ```text
 +-----------------------+---+----------------------------------------+
-| Work ▾   soma-local   |   | < Back  [AC] Acme Core  ·  clara [lead]|
-| ws: oos ▾  (2 local)  |   | In-Place Main / Detail (420 pt)        |
-| [AC] Acme Core ▾      |   |----------------------------------------|
+| [o o o] [◧]  [Inbox2] |   | < Back  [AC] Acme Core · clara [lead]  |
+| Fav: [clara][eggbot]  |   | In-Place Main / Detail (420 pt)        |
+|      [local][acme-nas]|   |----------------------------------------|
 |-----------------------|   | Profile: Work   ws: oos (⇧⌘W switch)   |
-| ▾ [S] Soma Core (3)   |   | Host: soma-local   Peer: acme-nas      |
-|     ★ clara [lead]    |   |----------------------------------------|
-|       kit             |   | Thread (1)                             |
-|       vex             |   | clara: Ready to organize Acme Core.    |
-|   ○ dr-eggbot (peer)  |   |                                        |
+| soma-local (Panel)    |   | Active schedules: 1 (daily triage)     |
+|   kit        △2  [1]  |   |----------------------------------------|
+|   ▾ Soma Core ⌄       |   | Assigned tasks: Wait(1) InProg(1/3)    |
+|     ☆ clara [lead]    |   |   [ + ] [ + ]   Up next: OOS-40        |
+|     vex      △1  [0]  |   |----------------------------------------|
+| acme-nas   (Panel)    |   | clara: Ready to organize Acme Core.    |
+|   dr-eggbot      [0]  |   |                                        |
 |-----------------------|   |                                        |
-| Inbox (2) · Approvals |   |                                        |
-| Chat · Docs / Vaults  |   | [Composer — draft keyed w/ profile_id] |
+| Spaces:  ○  ☆  |  △   |   | [Composer — draft keyed w/ profile_id] |
 +-----------------------+---+----------------------------------------+
 ```
 
@@ -534,10 +561,11 @@ Below `653 pt` (`232 + 1 + 420`), the `232 pt` sidebar collapses into an overlay
 
 ```text
 +--------------------------------------------------------------------+
-| [☰ Sidebar]  Work / oos / [AC] Acme Core · clara [lead]    [⌘K]    |
+| [◧ Sidebar] [Inbox(2)]  Work / oos · clara [lead]           [⌘K]   |
 |--------------------------------------------------------------------|
 | Main Pane (full 652 pt; drawer overlays when ⌘B pressed)           |
 |   Profile: Work  ws: oos (⇧⌘W)  Space: [AC] Acme Core              |
+|   Assigned: Waiting(1) · In progress(1/3: 2 [ + ]) · Up next(1)    |
 |   clara: Ready to organize Acme Core.                              |
 |   [Composer — draft keyed w/ profile_id]                           |
 +--------------------------------------------------------------------+
@@ -548,39 +576,36 @@ Below `653 pt` (`232 + 1 + 420`), the `232 pt` sidebar collapses into an overlay
 Header, divider, and key bar are exact **120** display columns with dividers at columns **23** and **78** (1-based: `[22, 54, 42]`, `22 + 1 + 54 + 1 + 42 = 120`).
 
 ```text
-Work / oos / Acme Core| Soma Core > clara [lead]                    [BROWSE] | clara [lead] (local)            [INSPECT]
+Work / oos   [Inbox:2]| soma-local > clara [lead]                    [BROWSE]| Assigned tasks  clara               [AUX]
 ----------------------+------------------------------------------------------+------------------------------------------
-v [S] Soma Core (3)   | Thread: clara  (Work / oos / [AC] Acme Core)         | Profile:   Work (profile:work)
-> * clara [lead]      |                                                      | Workspace: oos (switch: g w)
-    kit               | clara: Ready to organize Acme Core.                  | Space:     [AC] Acme Core (rev 7)
-    vex               |                                                      | Squad:     Soma Core (lead pinned first)
-  o dr-eggbot (peer)  | [Peers: acme-nas ONLINE via soma-local]              | Peer:      acme-nas (via soma-local)
-----------------------|                                                      | Harness:   claude_code (Work default)
-  Inbox          (2)  |                                                      | Env keys:  CLAUDE_CONFIG_DIR (redacted)
-  Approvals      (1)  |                                                      |
-  Chat           (1)  |                                                      |
-  Docs / Vaults       |                                                      |
-  Views / Projects    |                                                      |
-  Agents & Squads     |                                                      |
-  Settings            |                                                      |
-:cmd  Tab:pane  g w:ws  []:space  g:nav  h/l:fold  J/K:move  i:insp  ?:help  q:quit                [BROWSE|Work|oos|Lcl]
+Fav: clara@local      | Thread: clara  (Work / oos / [AC] Acme Core)         | Waiting (1)
+     eggbot@acme-nas  | Active schedules: 1 (daily triage)                   |  [Approval] promote note
+----------------------|                                                      |
+soma-local (Panel)    | clara: Ready to organize Acme Core.                  | In progress (1/3)
+  kit         W:2 R:1 |                                                      |  [OOS-4] native design spec
+v Soma Core (fold)    | [Peers: acme-nas ONLINE via soma-local]              |  [ + ] Assign or drop task
+>* clara [lead]       |                                                      |  [ + ] Assign or drop task
+    vex       W:1 R:0 | Tasks / Projects / Autopilot / Docs via Node Panel   |
+acme-nas (Panel)      |                                                      | Up next (1)
+  dr-eggbot   W:0 R:0 |                                                      |  [OOS-40] Desktop & TUI sidebar
+Spaces: o * | ^       |                                                      |
+:cmd  Tab:pane  g:nav  g w:ws  g i:inbox  m:move  A:assign-proj  i:aux  ?:help  q:quit                 [BROWSE|Work|oos]
 ```
 
 #### TUI `80 × 24` (1-pane stack + switcher)
 
-Exact `80`-col width; pressing `g` opens the Profile / Workspace (`g w`) / Space / destination switcher matching the same order.
+Exact `80`-col width; pressing `g` opens the switcher (Favorites, nodes, spaces, Inbox, workspace `g w`, Settings `g ,`); `Esc` restores focus to the exact prior row.
 
 ```text
-Work / oos / [AC] Acme Core | soma-local (Peer: acme-nas)               [BROWSE]
+Work / oos / [AC] Acme Core | [Inbox:2] | soma-local                    [BROWSE]
 --------------------------------------------------------------------------------
-v [S] Soma Core (3)
->*  clara [lead]        local   - Ready to organize Acme Core.
-    kit                 local   - Builder
-    vex                 local   - Adversarial reviewer
-  o dr-eggbot           peer    - acme-nas (via soma-local)
+Fav: clara@local | eggbot@acme-nas   (Profile: Work)
+soma-local (Panel):  kit W:2 R:1 | v Soma Core (fold) -> *clara [lead], vex W:1
+>*clara [lead]  - Assigned: Wait(1) | InProg(1/3: 2 [ + ]) | Up next(1: OOS-40)
+acme-nas (Panel):    dr-eggbot W:0 R:0 [ONLINE]
 --------------------------------------------------------------------------------
-Nav: Inbox(2) Approvals(1) Chat(1) Docs Views Projects Agents Auto Settings
-:cmd  g:nav  g w:ws  []:space  h/l:fold  J/K:move  Enter:open       [80x24|Work]
+Spaces: o * | ^   (| separates Profiles)
+:cmd  g:nav  g w:ws  g i:inbox  m:move  A:assign  h/l:fold  ?:help  [80x24|Work]
 ```
 
 ---
@@ -609,4 +634,7 @@ Future implementation PRs for `"profiles_spaces"` MUST verify each requirement b
 | `PS-05` | Host-qualified bot edit → second client refresh | End-to-end test tracing `place_bot` (`target_host_id`, `bot_id`, `command_id`, `expected_layout_revision`) → sparse `EventEnvelope` (`previous`, `sequence`, `catalog_updated`) → TUI/Desktop refresh without disturbing local bot with same UUID, focus, or drafts. |
 | `PS-06` | Revocation fence, revalidate unlisted targets & selective purge | Emit the identical `ResyncFrame { reason: "visibility_revoked" }` for (a) `dr-eggbot` revoked with an authorized exact-resolved private chat open, (b) `dr-eggbot` and the private chat both revoked, and (c) `clara` revoked. Verify immediate hide + send suspension, delayed reply discard, `after: null` resnapshot, exact revalidation before purging unlisted targets (preserving the authorized private draft in (a), purging both in (b), keeping unresolved targets hidden & suspended), and focus recovery to next sibling / previous sibling / Space heading. |
 | `PS-07` | Workspace switching under Profile | Test switching `oos` → `infra` on `soma-local` via `⇧⌘W` / `g w`; verify `workspaces_by_host` updates while `profile_id` and `space_id` remain unchanged. |
-| `PS-08` | Breakpoints & non-color cues | Desktop captures at `1014`, `653`, and `652 pt` (light/dark, VoiceOver) and TUI PTY captures at `120×36` (dividers at cols 23 & 78) and `80×24` (`NO_COLOR=1`, ASCII mode). |
+| `PS-08` | Breakpoints & non-color cues | Desktop captures at `1014`, `653`, and `652 pt` (light/dark, VoiceOver) and TUI PTY captures at `120×36` (dividers at cols 23 & 78) and `80×24` (`NO_COLOR=1`, ASCII mode) — runtime captures delivered in `OOS-40`. |
+| `PS-09` | Favorites isolation & stale purge | Pin bot from peer node in `Work`; confirm tile shows `Bot` + `node`, zero bleed into `Personal`, and non-bot IDs rejected. Trigger `VisibilityRevoked` and Profile switch; verify stale Favorite tiles and `△`/`[n]` counts purge immediately. |
+| `PS-10` | Layout rights grant no dispatch authority | Attempt `assign_task_to_slot` and `assign_project_to_bot_or_team` with only `profile_layout:write`; confirm `forbidden` denial and zero unintended task/project dispatch. |
+| `PS-11` | Auxiliary Panel concurrency slots & Node Panel | Verify `get_node_panel` returns bots grid, Tasks + Projects + Autopilot, Documents/Vaults incl. glossaries (and active schedules on bot open). At limit `3` with `1` occupied, verify `2` `[ + ]` slots; test full (`0` boxes), unlimited (`None`), and stale capacity race where `somad` decides start vs. queue. |
