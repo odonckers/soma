@@ -553,3 +553,113 @@ fn sandbox_engram_toml_stays_inside_explicit_state_dir() {
     assert!(owner_vaults.contains("vault:ws-default"));
     assert!(owner_vaults.contains("vault:notes"));
 }
+
+#[tokio::test]
+async fn invite_retry_with_different_invite_returns_command_id_taken() {
+    let tmp = std::env::temp_dir().join(format!("soma-invite-digest-{}", Uuid::now_v7()));
+    fs::create_dir_all(&tmp).unwrap();
+    let node = test_node(&tmp);
+    let ctx = owner_ctx(&node);
+    let grants_chat = AuthorizedGrantSummary {
+        target_bots: vec!["hearth".to_owned()],
+        allowed_actions: ["message"].into_iter().map(str::to_owned).collect(),
+        max_tier: EffectiveBotTierWire::Chat,
+        max_hops: 1,
+        vault_ceiling: BTreeMap::new(),
+        expires_at: None,
+    };
+    let grants_obs = AuthorizedGrantSummary {
+        max_tier: EffectiveBotTierWire::Observe,
+        ..grants_chat.clone()
+    };
+    let (ra, _) = node
+        .handle_request(
+            &ctx,
+            RequestId(1),
+            SomadRequest::CreateInvite {
+                command_id: CommandId::new_v4(),
+                alias_hint: None,
+                endpoint: "100.64.0.30:7444".to_owned(),
+                preapproved_circles: vec![],
+                preapproved_grants: grants_chat,
+                default_space_hint: None,
+                expires_at: Some(format_unix_secs(now_unix_secs() + 600)),
+                bound_invitee: None,
+            },
+        )
+        .await
+        .expect("create invite A");
+    let token_a = match ra {
+        SomadResponse::InviteCreated { invite_token, .. } => invite_token,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let (rb, _) = node
+        .handle_request(
+            &ctx,
+            RequestId(2),
+            SomadRequest::CreateInvite {
+                command_id: CommandId::new_v4(),
+                alias_hint: None,
+                endpoint: "100.64.0.31:7444".to_owned(),
+                preapproved_circles: vec![],
+                preapproved_grants: grants_obs,
+                default_space_hint: None,
+                expires_at: Some(format_unix_secs(now_unix_secs() + 600)),
+                bound_invitee: None,
+            },
+        )
+        .await
+        .expect("create invite B");
+    let token_b = match rb {
+        SomadResponse::InviteCreated { invite_token, .. } => invite_token,
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    let cmd = CommandId::new_v4();
+    node.handle_request(
+        &ctx,
+        RequestId(3),
+        SomadRequest::AcceptInvite {
+            command_id: cmd,
+            invite_token: token_a,
+            target_profile_id: None,
+        },
+    )
+    .await
+    .expect("accept A succeeds");
+
+    let err = node
+        .handle_request(
+            &ctx,
+            RequestId(4),
+            SomadRequest::AcceptInvite {
+                command_id: cmd,
+                invite_token: token_b,
+                target_profile_id: None,
+            },
+        )
+        .await
+        .expect_err("reusing A command_id with B must fail");
+    assert_eq!(err.code, ErrorCode::CommandIdTaken);
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn default_workspace_id_matches_managed_engram_ws_default() {
+    let tmp = std::env::temp_dir().join(format!("soma-wsid-match-{}", Uuid::now_v7()));
+    fs::create_dir_all(&tmp).unwrap();
+    let cfg = parse_config(&default_personal_config_toml(&tmp, "ws-test")).unwrap();
+    let mut store = somad::store::EventStore::open(&tmp).unwrap();
+    store.bootstrap_from_config(&cfg).unwrap();
+    let ws_id = *store.state().workspaces.keys().next().expect("default ws");
+    let eng_toml = somad::engram_bridge::generate_managed_engram_toml_for_config(
+        &cfg,
+        &"a".repeat(64),
+        &tmp.join("run/engramd.sock"),
+    );
+    assert!(
+        eng_toml.contains(&format!("workspace_id = \"{ws_id}\"")),
+        "ws-default workspace_id must match EventStore default workspace_id {ws_id}:\n{eng_toml}"
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}

@@ -2824,11 +2824,25 @@ impl SomadNode {
                     let commit_outcome = {
                         let mut invites = self.invites.lock().await;
                         if let Some(rec) = invites.get(invite_id).cloned() {
-                            // Step 1: check dedup receipt before expiry.
+                            // Step 1: check dedup receipt before expiry and enforce digest equality.
                             if let Some(receipt) = invites
                                 .get_receipt(HostId::from_uuid(policy.host_id), command_id)
                                 .cloned()
                             {
+                                let expected_digest = crate::fs_util::sha256_hex(
+                                    format!("{invite_id}:{host_id}").as_bytes(),
+                                );
+                                if receipt.invite_id != invite_id
+                                    || !crate::fs_util::constant_time_eq(
+                                        receipt.request_digest_sha256.as_bytes(),
+                                        expected_digest.as_bytes(),
+                                    )
+                                {
+                                    return Err(map_err(
+                                        ErrorCode::CommandIdTaken,
+                                        "command_id already committed for a different invite",
+                                    ));
+                                }
                                 let (status, current_grant_revision, current_authorized_grants) =
                                     if rec.revoked {
                                         (
@@ -3430,46 +3444,55 @@ impl SomadNode {
                         "moving squad members requires local unix owner operator",
                     ));
                 }
-                let mut store = self.store.write().await;
-                if let Some(from_id) = from_squad_id
-                    && !store.state().squads.contains_key(&from_id)
-                {
-                    return Err(map_err(ErrorCode::NotFound, "source squad not found"));
-                }
-                if let Some(to_id) = to_squad_id
-                    && !store.state().squads.contains_key(&to_id)
-                {
-                    return Err(map_err(ErrorCode::NotFound, "destination squad not found"));
-                }
-                let mut updated = Vec::new();
-                let mut removed_squad_ids = Vec::new();
                 let host_id = HostId::from_uuid(policy.host_id);
-                if let Some(from_id) = from_squad_id
-                    && let Some(sq) = store.state_mut().squads.get_mut(&from_id)
-                {
-                    sq.member_bot_ids.retain(|m| *m != bot_id);
-                    if sq.leader_bot_id == Some(bot_id) {
-                        sq.leader_bot_id = None;
-                    }
-                    if sq.member_bot_ids.is_empty() {
-                        removed_squad_ids.push(synapse::somad::HostQualifiedId {
+                let (updated_records, removed_squad_ids, last_seq, all_squads) = {
+                    let mut store = self.store.write().await;
+                    let (u, r, seq) = store
+                        .move_squad_member(host_id, bot_id, from_squad_id, to_squad_id)
+                        .map_err(|c| map_err(c, "squad move failed"))?;
+                    let all: Vec<_> = store.state().squads.values().cloned().collect();
+                    (u, r, seq, all)
+                };
+                let updated_squads: Vec<synapse::somad::CatalogSquadEntry> = updated_records
+                    .into_iter()
+                    .map(|sq| {
+                        let members: Vec<synapse::somad::HostQualifiedId> = sq
+                            .member_bot_ids
+                            .iter()
+                            .map(|mid| synapse::somad::HostQualifiedId {
+                                host_id,
+                                resource_id: mid.as_uuid(),
+                            })
+                            .collect();
+                        let lead = sq.leader_bot_id.map(|lid| synapse::somad::HostQualifiedId {
                             host_id,
-                            resource_id: from_id.as_uuid(),
+                            resource_id: lid.as_uuid(),
                         });
-                    } else {
-                        updated.push(sq.clone());
-                    }
-                }
-                if let Some(to_id) = to_squad_id
-                    && let Some(sq) = store.state_mut().squads.get_mut(&to_id)
-                {
-                    if !sq.member_bot_ids.contains(&bot_id) {
-                        sq.member_bot_ids.push(bot_id);
-                    }
-                    updated.push(sq.clone());
-                }
-                let all_squads: Vec<_> = store.state().squads.values().cloned().collect();
-                let _ = (removed_squad_ids, updated);
+                        synapse::somad::CatalogSquadEntry {
+                            host_id,
+                            squad_id: sq.squad_id,
+                            name: sq.name,
+                            mode: sq.mode,
+                            visible_lead_bot_id: lead,
+                            visible_member_bot_ids: members,
+                            space_placements: Vec::new(),
+                            policy_generation: policy.policy_generation,
+                        }
+                    })
+                    .collect();
+                let _ = self.events_tx.send(BroadcastEvent {
+                    sequence: last_seq,
+                    target_hint: crate::store::EventTargetHint::Catalog,
+                    event: synapse::somad::SomadEvent::TeamMoved {
+                        host_id,
+                        policy_generation: policy.policy_generation,
+                        bot: None,
+                        updated_squads,
+                        removed_squad_ids,
+                    },
+                    peer_tainted: false,
+                    inbox_principal: None,
+                });
                 Ok((SomadResponse::Squads { squads: all_squads }, Vec::new()))
             }
         }
@@ -4846,7 +4869,16 @@ impl SomadNode {
             }
         });
 
-        let admin_sock_path = self.state_dir.join("run/somad-admin.sock");
+        let admin_sock_path = self
+            .config
+            .host
+            .listen_unix
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map_or_else(
+                || self.state_dir.join("run/somad-admin.sock"),
+                |p| p.join("somad-admin.sock"),
+            );
         let admin_listener = LocalUnixListener::bind(&admin_sock_path)?;
         let node_admin = Arc::clone(&self);
         let admin_task = tokio::spawn(async move {

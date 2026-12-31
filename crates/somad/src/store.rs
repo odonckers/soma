@@ -423,6 +423,7 @@ pub enum EventTargetHint {
     Thread(ThreadId),
     Automation(WorkspaceId),
     PeerHandoffs,
+    Catalog,
 }
 
 impl EventTargetHint {
@@ -431,7 +432,8 @@ impl EventTargetHint {
             (Self::Directory, SomadSubscriptionTarget::Directory)
             | (Self::Inbox, SomadSubscriptionTarget::Inbox)
             | (Self::Approvals, SomadSubscriptionTarget::Approvals)
-            | (Self::PeerHandoffs, SomadSubscriptionTarget::PeerHandoffs) => true,
+            | (Self::PeerHandoffs, SomadSubscriptionTarget::PeerHandoffs)
+            | (Self::Catalog, SomadSubscriptionTarget::Catalog { .. }) => true,
             (Self::Workspace(a), SomadSubscriptionTarget::Workspace { workspace_id })
             | (Self::Automation(a), SomadSubscriptionTarget::Automation { workspace_id }) => {
                 a == workspace_id
@@ -465,6 +467,66 @@ pub struct EventStore {
 }
 
 impl EventStore {
+    /// Atomically persists a bot move between squads and returns updated records + removed IDs.
+    pub fn move_squad_member(
+        &mut self,
+        host_id: HostId,
+        bot_id: BotId,
+        from_squad_id: Option<SquadId>,
+        to_squad_id: Option<SquadId>,
+    ) -> Result<
+        (
+            Vec<SquadRecord>,
+            Vec<synapse::somad::HostQualifiedId>,
+            Sequence,
+        ),
+        ErrorCode,
+    > {
+        if let Some(from_id) = from_squad_id
+            && !self.state.squads.contains_key(&from_id)
+        {
+            return Err(ErrorCode::NotFound);
+        }
+        if let Some(to_id) = to_squad_id
+            && !self.state.squads.contains_key(&to_id)
+        {
+            return Err(ErrorCode::NotFound);
+        }
+        let mut updated_records = Vec::new();
+        let mut removed_squad_ids = Vec::new();
+        let mut last_seq = Sequence(self.state.high_water);
+        if let Some(from_id) = from_squad_id
+            && let Some(mut sq) = self.state.squads.get(&from_id).cloned()
+        {
+            sq.member_bot_ids.retain(|m| *m != bot_id);
+            if sq.leader_bot_id == Some(bot_id) {
+                sq.leader_bot_id = None;
+            }
+            if sq.member_bot_ids.is_empty() {
+                removed_squad_ids.push(synapse::somad::HostQualifiedId {
+                    host_id,
+                    resource_id: from_id.as_uuid(),
+                });
+            } else {
+                updated_records.push(sq.clone());
+            }
+            last_seq = self
+                .append(StoredEvent::SquadUpserted(sq))
+                .map_err(|_| ErrorCode::Internal)?;
+        }
+        if let Some(to_id) = to_squad_id
+            && let Some(mut sq) = self.state.squads.get(&to_id).cloned()
+        {
+            if !sq.member_bot_ids.contains(&bot_id) {
+                sq.member_bot_ids.push(bot_id);
+            }
+            updated_records.push(sq.clone());
+            last_seq = self
+                .append(StoredEvent::SquadUpserted(sq))
+                .map_err(|_| ErrorCode::Internal)?;
+        }
+        Ok((updated_records, removed_squad_ids, last_seq))
+    }
     /// Opens or initializes `<state_dir>/snapshot.json` and `<state_dir>/events.wal.jsonl`,
     /// repairing torn final WAL tails and rejecting mid-log corruption.
     pub fn open(state_dir: &Path) -> std::io::Result<Self> {

@@ -420,24 +420,32 @@ impl ConnectionInner {
         true
     }
 
-    fn merge_epoch_pair(&self, host_id: HostId, epoch_gen: u64) {
+    fn merge_snapshot_epochs(&self, snapshot: &SomadSnapshot) -> bool {
+        if let SomadSnapshot::Catalog { hosts, .. } = snapshot {
+            let mut known = self
+                .known_policy_generation
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for h in hosts {
+                if let Some(&prev) = known.get(&h.host_id)
+                    && h.policy_generation < prev
+                {
+                    return false;
+                }
+            }
+            for h in hosts {
+                let entry = known.entry(h.host_id).or_insert(h.policy_generation);
+                *entry = (*entry).max(h.policy_generation);
+            }
+        }
+        true
+    }
+
+    fn merge_event_epochs(&self, event: &SomadEvent) -> bool {
         let mut known = self
             .known_policy_generation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entry = known.entry(host_id).or_insert(epoch_gen);
-        *entry = (*entry).max(epoch_gen);
-    }
-
-    fn merge_snapshot_epochs(&self, snapshot: &SomadSnapshot) {
-        if let SomadSnapshot::Catalog { hosts, .. } = snapshot {
-            for h in hosts {
-                self.merge_epoch_pair(h.host_id, h.policy_generation);
-            }
-        }
-    }
-
-    fn merge_event_epochs(&self, event: &SomadEvent) {
         match event {
             SomadEvent::CatalogUpdated {
                 host_id,
@@ -445,9 +453,22 @@ impl ConnectionInner {
                 host,
                 ..
             } => {
-                self.merge_epoch_pair(*host_id, *policy_generation);
+                if let Some(&prev) = known.get(host_id)
+                    && *policy_generation < prev
+                {
+                    return false;
+                }
+                if let Some(h) = host
+                    && let Some(&prev) = known.get(&h.host_id)
+                    && h.policy_generation < prev
+                {
+                    return false;
+                }
+                let entry = known.entry(*host_id).or_insert(*policy_generation);
+                *entry = (*entry).max(*policy_generation);
                 if let Some(h) = host {
-                    self.merge_epoch_pair(h.host_id, h.policy_generation);
+                    let e = known.entry(h.host_id).or_insert(h.policy_generation);
+                    *e = (*e).max(h.policy_generation);
                 }
             }
             SomadEvent::CatalogEntryRemoved {
@@ -460,10 +481,17 @@ impl ConnectionInner {
                 policy_generation,
                 ..
             } => {
-                self.merge_epoch_pair(*host_id, *policy_generation);
+                if let Some(&prev) = known.get(host_id)
+                    && *policy_generation < prev
+                {
+                    return false;
+                }
+                let entry = known.entry(*host_id).or_insert(*policy_generation);
+                *entry = (*entry).max(*policy_generation);
             }
             _ => {}
         }
+        true
     }
 
     fn bindings_differ(
@@ -829,7 +857,9 @@ impl ConnectionInner {
         at_sequence: Option<Sequence>,
         snapshot: SomadSnapshot,
     ) {
-        self.merge_snapshot_epochs(&snapshot);
+        if !self.merge_snapshot_epochs(&snapshot) {
+            return;
+        }
         let local_key = self
             .active_subs
             .lock()
@@ -939,7 +969,9 @@ impl ConnectionInner {
         sequence: Sequence,
         event: SomadEvent,
     ) {
-        self.merge_event_epochs(&event);
+        if !self.merge_event_epochs(&event) {
+            return;
+        }
         let local_key = self
             .active_subs
             .lock()

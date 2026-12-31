@@ -288,7 +288,13 @@ async fn serve_from_config(
             |p| resolve_path(base_dir, p),
         );
         let engram_cfg_path = raw.engram.config_path.as_deref().map_or_else(
-            || state_dir.join("engram.toml"),
+            || {
+                if explicit_state_dir {
+                    state_dir.join("engram.toml")
+                } else {
+                    default_config_dir().join("engram.toml")
+                }
+            },
             |p| resolve_path(base_dir, p),
         );
         if !engram_cfg_path.exists() {

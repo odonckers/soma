@@ -404,14 +404,19 @@ async fn main() -> ExitCode {
                             let _ = fs::remove_dir_all(&stage);
                             return Err(err);
                         }
-                        if data_dir != state_dir && stage.join("minds").is_dir() {
-                            let target_minds = data_dir.join("minds");
-                            let _ = fs::remove_dir_all(&target_minds);
+                        let minds_stage = data_dir.join(format!(".restore-minds-stage-{id}"));
+                        let minds_prev = data_dir.join(format!(".restore-minds-prev-{id}"));
+                        let target_minds = data_dir.join("minds");
+                        let split_minds = data_dir != state_dir && stage.join("minds").is_dir();
+                        if split_minds {
                             if let Some(p) = target_minds.parent() {
                                 fs::create_dir_all(p).map_err(|e| e.to_string())?;
                             }
-                            copy_dir_recursive(&stage.join("minds"), &target_minds)
-                                .map_err(|e| e.to_string())?;
+                            if let Err(e) = copy_dir_recursive(&stage.join("minds"), &minds_stage) {
+                                let _ = fs::remove_dir_all(&stage);
+                                let _ = fs::remove_dir_all(&minds_stage);
+                                return Err(format!("failed to stage restored minds: {e}"));
+                            }
                             let _ = fs::remove_dir_all(stage.join("minds"));
                         }
                         let parked = match move_dir_entries_except_lock(&state_dir, &prev) {
@@ -419,6 +424,7 @@ async fn main() -> ExitCode {
                             Err((e, partial)) => {
                                 let rb = rollback_moves(partial);
                                 let _ = fs::remove_dir_all(&stage);
+                                let _ = fs::remove_dir_all(&minds_stage);
                                 return match rb {
                                     Ok(()) => {
                                         let _ = fs::remove_dir_all(&prev);
@@ -438,6 +444,7 @@ async fn main() -> ExitCode {
                             let rb_stage = rollback_moves(partial_stage);
                             let rb_prev = rollback_moves(parked);
                             let _ = fs::remove_dir_all(&stage);
+                            let _ = fs::remove_dir_all(&minds_stage);
                             return match (rb_stage, rb_prev) {
                                 (Ok(()), Ok(())) => {
                                     let _ = fs::remove_dir_all(&prev);
@@ -448,6 +455,29 @@ async fn main() -> ExitCode {
                                     prev.display()
                                 )),
                             };
+                        }
+                        if split_minds {
+                            let had_minds = target_minds.exists();
+                            if had_minds && let Err(e) = fs::rename(&target_minds, &minds_prev) {
+                                let _ = move_dir_entries_except_lock(&state_dir, &stage);
+                                let _ = rollback_moves(parked);
+                                let _ = fs::remove_dir_all(&stage);
+                                let _ = fs::remove_dir_all(&minds_stage);
+                                let _ = fs::remove_dir_all(&prev);
+                                return Err(format!("failed to park existing minds: {e}"));
+                            }
+                            if let Err(e) = fs::rename(&minds_stage, &target_minds) {
+                                if had_minds {
+                                    let _ = fs::rename(&minds_prev, &target_minds);
+                                }
+                                let _ = move_dir_entries_except_lock(&state_dir, &stage);
+                                let _ = rollback_moves(parked);
+                                let _ = fs::remove_dir_all(&stage);
+                                let _ = fs::remove_dir_all(&minds_stage);
+                                let _ = fs::remove_dir_all(&prev);
+                                return Err(format!("failed to install restored minds: {e}"));
+                            }
+                            let _ = fs::remove_dir_all(&minds_prev);
                         }
                         let _ = fs::remove_dir_all(&stage);
                         let _ = fs::remove_dir_all(&prev);

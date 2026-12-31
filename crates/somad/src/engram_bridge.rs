@@ -1283,7 +1283,7 @@ pub fn generate_managed_engram_toml_for_config_with_state_dir(
     for (slug, ws) in &cfg.workspaces {
         let ws_id = ws
             .id
-            .unwrap_or_else(|| Uuid::new_v5(&cfg.host.id, format!("workspace:{slug}").as_bytes()));
+            .unwrap_or_else(|| Uuid::new_v5(&cfg.host.id, format!("ws:{slug}").as_bytes()));
         let vid = resolver.resolve(&format!("vault:ws-{slug}"));
         if emitted_ids.insert(vid) {
             let _ = write!(
@@ -1320,7 +1320,7 @@ pub fn generate_managed_engram_toml_for_config_with_state_dir(
             );
         }
         if cfg.workspaces.is_empty() {
-            let ws_id = Uuid::new_v5(&cfg.host.id, b"workspace:default");
+            let ws_id = Uuid::new_v5(&cfg.host.id, b"ws:default");
             let vid = resolver.resolve("vault:ws-default");
             if emitted_ids.insert(vid) {
                 let _ = write!(
