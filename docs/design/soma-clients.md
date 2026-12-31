@@ -294,7 +294,7 @@ Rank authorized jumps by exact scoped ID, title prefix, then recency. Show works
 | Open Settings | Menu bar / `...` / `⌘,` | `g ,` | Global | Keeps Settings out of the sidebar |
 | Switch Workspace (active Profile) | `⇧⌘W` | `g w` | Global / Browse | Updates `workspaces_by_host` without changing `profile_id` or `space_id` |
 | Pin / unpin Favorite bot | Star / context menu | `F` | Sidebar / Bot row | Profile-wide bot-only Favorite tile (`Bot` name + `node` subtitle) |
-| Assign / move task to bot | Drag onto bot or `[ + ]` slot / `m` | `m` | Browse-only | Keyboard equivalent of task drag-and-drop; server decides start vs. queue |
+| Move / assign task (status, bot, or slot) | `m` (or drag onto bot / `[ + ]` slot) | `m` | Browse-only | Opens unified Move / Assign picker with explicit **Workflow Status** and **Assignee (Bot / Slot)** sections; preserves run-start warning and `Esc` cancel; server decides start vs. queue |
 | Assign project to bot or team | Drag onto bot/team / `A` | `A` | Projects / Node Panel | Keyboard equivalent of project drag-and-drop; previews team/bot target |
 | Compose | `e` | `e` | Thread or session | Focuses composer and restores draft for this exact target |
 | Resume follow | `f` | `f` | Log viewer | Jumps to latest event and clears the new-event count |
@@ -304,7 +304,6 @@ Rank authorized jumps by exact scoped ID, title prefix, then recency. Show works
 | Traverse focus regions | `Tab` / `Shift-Tab` | `Tab` / `Shift-Tab` | Pane / Modal | Moves between Sidebar, Main, Inspector, and controls |
 | Dismiss one layer | `Esc` | `Esc` | Layered | Closes modal → exits compose → pops detail/companion → clears active filter |
 | Create item | `c` | `c` | Browse-only | Opens unified Create Issue sheet; suppressed inside any text editor, input, or IME composition |
-| Move issue / status | `m` | `m` | Browse-only | Opens workflow Move picker with run-start warning when applicable |
 | Switch List ↔ Board | `v` | `v` | Issues view | Applies inside Issues / List / Board view; preserves active filters and selected issue ID |
 | Sync project tracker | `⇧⌘R` | `R` | Browse-only (Project / Issues / Issue Detail) | Invokes idempotent `sync_project` for externally bound projects; single-flight per project; suppressed inside editors/IME |
 | Insert newline | `Return` | `Return` | Compose | Always inserts a newline in multi-line editors |
@@ -465,10 +464,11 @@ When viewing a bot (or toggling `⌥⌘B` / `i`), the right `360 pt` Desktop pan
 
 **Explicit `[ + ]` concurrency slots:**
 - When a bot has a finite `max_waiting` or `max_in_progress` limit (served over Synapse), render unoccupied capacity as **clickable, droppable `[ + ]` boxes** matching the remaining slots — e.g., **1 occupied slot at limit `3` leaves `2` `[ + ]` targets**.
-- Clicking a `[ + ]` box opens the create/assign picker targeting that slot; dragging a task onto a `[ + ]` box (or using `m` keyboard assign) submits the assignment with the expected capacity revision.
-- **Full capacity (`occupied >= limit`):** Render zero `[ + ]` boxes in that section and show a clear `Full (3/3)` indicator; dropping/assigning routes to **`Up next`** unless the server frees a slot.
-- **Unlimited capacity (`limit == null`):** Omit empty `[ + ]` slot boxes and render one compact `+ Assign / Add` action row instead of unbounded boxes.
-- **Stale capacity / race:** Clients never assume a drop starts immediately. **The server (`somad`) authoritatively decides** whether an assigned task **starts** in `In progress` or **queues** in `Up next` (returning the updated slot counts and revision). If the slot filled concurrently, show an inline notice (`Slot filled — queued in Up next`) without losing the task or resetting focus.
+- Clicking an **`In progress` `[ + ]` box** opens the create/assign picker targeting a running slot; dragging a task onto it (or choosing an `In progress` slot via `m`) submits the assignment with the expected capacity revision.
+- Clicking a **`Waiting` `[ + ]` box** (or dragging/assigning a task into `Waiting` via `m`) assigns the task to that bot in **`Waiting`** (awaiting input, dependency, or approval — does **not** start execution), with `somad` authoritatively validating `max_waiting` and routing to **`Up next`** if the slot filled concurrently.
+- **Full capacity (`occupied >= limit`):** Render zero `[ + ]` boxes in that section and show a clear `Full (N/N)` indicator; dropping/assigning routes to **`Up next`** unless the server frees a slot.
+- **Unlimited capacity (`limit == null` on the wire; key omitted in TOML):** Omit empty `[ + ]` slot boxes and render one compact `+ Assign / Add` action row instead of unbounded boxes.
+- **Stale capacity / race:** Clients never assume a drop starts immediately. **The server (`somad`) authoritatively decides** whether an assigned task **starts** in `In progress`, enters **`Waiting`**, or **queues** in `Up next` (returning the updated slot counts and revision). If the slot filled concurrently, show an inline notice (`Slot filled — queued in Up next`) without losing the task or resetting focus.
 
 #### External Tracker Badges, Split Assignees, Conflict Drafts, and Manual Sync (`ADR-0010`)
 
@@ -501,7 +501,7 @@ Key drafts by `(account_id, profile_id, host_id, workspace_id, session_id, threa
 | Property | Soma Desktop (GPUI) | Soma TUI (Ratatui) |
 |---|---|---|
 | Layout | Session list, live transcript (inline `html`/`mermaid` blocks, auto-folding tool steps), optional thread side/companion pane, `$skill` one-shot attachment *(no invented chat `/` commands in v1)*, **Steer vs. Queue** controls during active runs, chat wakeups strip, and multi-line compose box with audience label and persistent draft. No floating Quick Chat window (`⌘J`) in v1. | Session picker, scrollable transcript, and explicit `COMPOSE` mode (`Return` = newline, `Ctrl-G` = send) with audience label directly above the input |
-| Entry | Sidebar → `Chat`, `g c`, Project default view, or `⌘K` | Navigation → `Chat`, `g c`, Project default view, or `:chat` |
+| Entry | Bot row / active session, `g c`, Project default view, or `⌘K` | Navigation → `Chat`, `g c`, Project default view, or `:chat` |
 | Primary action | Switch session, read/reply in thread, steer/queue during active runs, send message | Pick session, enter `COMPOSE`, send with `Ctrl-G` |
 | Exit / Focus return | Switching targets saves current draft immediately and restores target's draft; `Esc` exits compose before leaving session | Same |
 | Loading / Empty / Denied / Offline | Shared rules; rejected send preserves draft for resend, while a lost acknowledgement reuses the operation ID or reconciles before resending (showing unknown delivery if non-idempotent) | Shared rules |
@@ -535,7 +535,7 @@ Enforce human-only approval (`BotCapTier::Approve`). For memory/document promoti
 
 > *Proposal — no public Multica Workspace Docs or live co-editing screenshot.* Backed by **Engram** (`engram`) over Synapse (`engram-client`).
 
-Top-level destination placed immediately below `Chat`. Pins the built-in **Terminology** typed collection (`kind = "terminology"`, [terminology.md](../architecture/terminology.md) §6) at the top—filterable by `glossary_tier` (`All Admitted`, `Workspace`, `Circle / Org`, `Family`, `Personal`) and Vault, with provenance badges, shadowed-override disclosure, and a `Candidates` review badge for human approvers—above three document roots:
+Accessed from the **Node Panel** → `Documents / Vaults` (or `g d` / `⌘K`). Pins the built-in **Terminology** typed collection (`kind = "terminology"`, [terminology.md](../architecture/terminology.md) §6) at the top—filterable by `glossary_tier` (`All Admitted`, `Workspace`, `Circle / Org`, `Family`, `Personal`) and Vault, with provenance badges, shadowed-override disclosure, and a `Candidates` review badge for human approvers—above three document roots:
 1. **Always-accessible Mounts** (`mounted_dir`) — local/shared filesystem Markdown trees mounted across workspaces (`read_only` clamped when configured).
 2. **Workspace Docs** (`workspace_docs`) — hierarchical folders and versioned Markdown documents scoped strictly to the active `workspace_id`.
 3. **Only me** — private documents and owner/agent mind views (`agent_mind` / owner-private).
@@ -669,15 +669,19 @@ The same issue (`OOS-4: Deep dive: Apple-grade native design & interaction spec 
 | Favorites (Work)  |   | Main Pane (846 pt)                        |   | Auxiliary Panel (360 pt)     |
 | [clara][dr-eggbot]|   | Bot: clara [lead]  ·  Active schedules: 1 |   | Assigned tasks               |
 | [local][acme-nas ]|   |-------------------------------------------|   |------------------------------|
-|-------------------|   | > [in_progress]  (1/3)                    |   | Waiting (1)                  |
-| soma-local (Panel)|   |   OOS-4  Apple-grade native spec    Kit   |   |  [Approval: promote note   ] |
-|   kit     △2 [1]  |   |     [selected + focus ring]               |   |------------------------------|
-|   ▾ Soma Core ⌄   |   |                                           |   | In progress (1/3)            |
-|     ☆ clara       |   | v [adversarial_review] (0)                |   |  [OOS-4  native design spec] |
-|     vex   △1 [0]  |   |   (drop or press m to move)               |   |  [          +              ] |
-| acme-nas   (Panel)|   |                                           |   |  [          +              ] |
-|   dr-eggbot  [0]  |   | v [in_review] (0)                         |   |------------------------------|
-|-------------------|   |   (drop or press m to move)               |   | Up next (1)                  |
+|-------------------|   | > [in_progress]  (1/3)                    |   | Waiting (1/5)                |
+| soma-local (Panel)|   |   OOS-4  Apple-grade native spec   clara  |   |  [Approval: promote note   ] |
+|   ▾ Soma Core ⌄   |   |     [selected + focus ring]               |   |  [          +              ] |
+|     ☆ clara       |   |                                           |   |  [          +              ] |
+|     kit   △2 [1]  |   | v [adversarial_review] (0)                |   |  [          +              ] |
+|     vex   △1 [0]  |   |   (drop or press m to move/assign)        |   |  [          +              ] |
+| acme-nas   (Panel)|   |                                           |   |------------------------------|
+|   dr-eggbot  [0]  |   | v [in_review] (0)                         |   | In progress (1/3)            |
+|                   |   |   (drop or press m to move/assign)        |   |  [OOS-4  native design spec] |
+|                   |   |                                           |   |  [          +              ] |
+|                   |   |                                           |   |  [          +              ] |
+|                   |   |                                           |   |------------------------------|
+|-------------------|   |                                           |   | Up next (1)                  |
 | Spaces: ○  ☆ | △  |   |                                           |   |  [OOS-40 desktop sidebar   ] |
 +-------------------+---+-------------------------------------------+---+------------------------------+
 Math: 232 (sidebar) + 1 (divider) + 846 (main) + 1 (divider) + 360 (auxiliary/inspector) = 1440 pt wide.
@@ -685,7 +689,7 @@ Math: 232 (sidebar) + 1 (divider) + 846 (main) + 1 (divider) + 360 (auxiliary/in
       3-pane minimum fit: 232 + 1 + 420 + 1 + 360 = 1014 pt.
 ```
 
-*(Windows/Linux replaces `[o o o]` with `[Sidebar] [...]` overflow menu on the left and window controls `- □ ×` on the right; Settings lives in the macOS menu bar / `...` overflow / `⌘,`. At limit `3` with `1` occupied task in `In progress`, exactly `2` clickable/droppable `[ + ]` boxes render.)*
+*(Windows/Linux replaces `[o o o]` with `[Sidebar] [...]` overflow menu on the left and window controls `- □ ×` on the right; Settings lives in the macOS menu bar / `...` overflow / `⌘,`. `clara` has `max_waiting = 5` (1 occupied → 4 `[ + ]` boxes) and `max_in_progress = 3` (1 occupied → 2 `[ + ]` boxes), matching `OOS-4` assigned to `clara`.)*
 
 ### 9.2 Soma Desktop — `800 × 600 pt` (2-pane in-place detail)
 
@@ -698,16 +702,16 @@ Because `800 < 1014 pt` (`232 + 1 + 420 + 1 + 360`), the docked Auxiliary Panel 
 | Favorites (Work)|   | In-Place Detail (567 pt)                       |
 | [clara][eggbot ]|   |------------------------------------------------|
 | [local][nas    ]|   | OOS-4  Apple-grade native design spec          |
-|-----------------|   | Status: in_progress   Assignee: Kit            |
+|-----------------|   | Status: in_progress   Assignee: clara          |
 | soma-local (Pnl)|   | Active schedules: 1 (daily triage)             |
-|   kit    △2 [1] |   |------------------------------------------------|
-|   ▾ Soma Core ⌄ |   | Assigned tasks: Waiting (1) · In prog (1/3)    |
-|     ☆ clara     |   |   [ + ] [ + ]   Up next: OOS-40                |
-|     vex  △1 [0] |   |------------------------------------------------|
-| acme-nas  (Pnl) |   | Activity Thread (2)  |  Run Log [FOLLOW]       |
-|   dr-eggbot [0] |   | 15:34 Clara: PASS for triage                   |
-|-----------------|   | 15:35 Kit: Verifying tokens & layouts          |
-| Spaces: ○ ☆ | △ |   |                                                |
+|   ▾ Soma Core ⌄ |   |------------------------------------------------|
+|     ☆ clara     |   | Assigned tasks:                                |
+|     kit  △2 [1] |   |   Waiting (1/5): 4 [ + ] slots                 |
+|     vex  △1 [0] |   |   In progress (1/3): OOS-4, [ + ] [ + ]        |
+| acme-nas  (Pnl) |   |   Up next (1): OOS-40                          |
+|   dr-eggbot [0] |   |------------------------------------------------|
+|-----------------|   | Activity Thread (2)  |  Run Log [FOLLOW]       |
+| Spaces: ○ ☆ | △ |   | 15:34 Clara: PASS for triage                   |
 +-----------------+---+------------------------------------------------+
 Math: 232 (sidebar) + 1 (divider) + 567 (in-place detail) = 800 pt wide.
       48 (toolbar) + 552 (content) = 600 pt tall.
@@ -723,17 +727,17 @@ Header, divider, and key bar lines are exact **120** display columns (`header` a
 ```text
 Work / oos   [Inbox:2]| soma-local > clara [lead]  v:board  m:move           | Assigned tasks  clara            [BROWSE]
 ----------------------+------------------------------------------------------+------------------------------------------
-Fav: clara@local      | in_progress (1/3)                                    | Waiting (1)
-     eggbot@acme-nas  |>*OOS-4  Apple-grade native spec               Kit    |  [Approval] promote note
-----------------------|                                                      |
-soma-local (Panel)    | adversarial_review (0)                               | In progress (1/3)
-  kit         W:2 R:1 |   (empty lane)                                       |  [OOS-4] Apple-grade native spec
-v Soma Core (fold)    |                                                      |  [ + ] Assign or drop task
->* clara [lead]       | in_review (0)                                        |  [ + ] Assign or drop task
-    vex       W:1 R:0 |   (empty lane)                                       |
-acme-nas (Panel)      |                                                      | Up next (1)
-  dr-eggbot   W:0 R:0 | Active schedules: 1 (daily triage)                   |  [OOS-40] Desktop & TUI sidebar
-Spaces: o * | ^       |                                                      |
+Fav: clara@local      | in_progress (1/3)                                    | Waiting (1/5)
+     eggbot@acme-nas  |>*OOS-4  Apple-grade native spec             clara    |  [Approval] promote note
+----------------------|                                                      |  [ + ] Assign/drop waiting task
+soma-local (Panel)    | adversarial_review (0)                               |  [ + ] Assign/drop waiting task
+v Soma Core (fold)    |   (empty lane)                                       |  [ + ] Assign/drop waiting task
+  ☆ clara [lead]      |                                                      |  [ + ] Assign/drop waiting task
+    kit       W:2 R:1 | in_review (0)                                        | In progress (1/3)
+    vex       W:1 R:0 |   (empty lane)                                       |  [OOS-4] Apple-grade native spec
+acme-nas (Panel)      |                                                      |  [ + ] Assign or drop task
+  dr-eggbot   W:0 R:0 | Active schedules: 1 (daily triage)                   |  [ + ] Assign or drop task
+Spaces: o * | ^       |                                                      | Up next (1): [OOS-40] Desktop sidebar
 :cmd  Tab:pane  g:nav  g w:ws  g i:inbox  m:move  A:assign-proj  i:aux  ?:help  q:quit                  [BROWSE | Local]
 ```
 
@@ -748,7 +752,7 @@ Work/oos | < Nodes | OOS-4 [in_progress] | clara                        [BROWSE]
 --------------------------------------------------------------------------------
 Title:    Apple-grade native design & interaction spec
 ID:       OOS-4     Node: soma-local     Active schedules: 1
-Assigned: Waiting (1) | In progress (1/3: 2 [ + ] slots) | Up next (1: OOS-40)
+Assigned: Waiting (1/5: 4 [ + ]) | In progress (1/3: 2 [ + ]) | Up next (OOS-40)
 
 Summary:
   Canonical Phase 3 contract for Soma Desktop (GPUI) and Soma TUI (Ratatui).
@@ -769,7 +773,7 @@ Divider and bar lines are exact **60** display columns. Focus (`>`) sits at col 
 Work/oos  OOS-4 [in_progress]  clara      [BROWSE | COMPACT]
 ------------------------------------------------------------
 Apple-grade native design & interaction spec
-Assigned: Waiting 1 | In prog 1/3 (2 [ + ]) | Up next 1
+Wait 1/5 (4 [+]) | In prog 1/3 (2 [+]) | Up next 1
 
 >*Thread (2)        Latest: Clara triage PASS
   Run Log [FOLLOW]  15:35 contrast PASS

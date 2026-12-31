@@ -240,7 +240,7 @@ env = { CLAUDE_CONFIG_DIR = "/Users/owner/.claude-work" }
 # bot_id = "01950000-0000-7000-8000-000000000014" # dr-eggbot (acme-nas)
 # sort_order = 10
 #
-# Optional per-bot concurrency limits (omitted or null = unlimited):
+# Optional per-bot concurrency limits (omit key = unlimited in TOML; wire uses JSON null):
 # [bots.clara.concurrency]
 # max_waiting = 5
 # max_in_progress = 3
@@ -293,7 +293,8 @@ env = { CLAUDE_CONFIG_DIR = "/Users/owner/.claude-work" }
 
 1. **Permission separation:**
    - `profile_layout:write` (scoped to a single `profile_id`) allows updating **safe Profile display metadata** (`display_name`, `cue`, `accent_token` via `update_profile`), creating/renaming/reordering Spaces, pinning/reordering **bot-only Favorites** within the active Profile, toggling `collapsed_default`, placing visible host-qualified bots (`team_folder` ↔ `standalone`), reordering non-lead members, and editing non-security persona metadata (`display_name`, `avatar_cue`, `bio`). **`profile_layout:write` grants ZERO task/project dispatch, approval, or execution authority.**
-   - Profile binding/isolation fields (`slug`, `allowed_hosts`, `allowed_vaults`, `vault_ceiling`, `create_profile`, `delete_profile`) and concurrency limit overrides (`set_bot_concurrency_limits`) require human `circle:owner` (or explicit admin policy) and fail closed with `forbidden` for `profile_layout:write` bots.
+   - Profile binding/isolation fields (`slug`, `allowed_hosts`, `allowed_vaults`, `vault_ceiling`, `create_profile`, `delete_profile`) require human `circle:owner` **only** (non-owners and `profile_layout:write` bots fail closed with `forbidden`).
+   - Concurrency limit overrides (`set_bot_concurrency_limits`) require human `circle:owner` or explicit admin policy (and fail closed with `forbidden` for `profile_layout:write` bots).
    - `bot_harness_overrides` AND Profile execution-setting mutations (`harness`, `provider`, `providers`) remain **strictly separate** and require the full Synapse §8.1 local-human gate (`LocalUnixOwner` + `Operator` + authenticated local human + `circle:owner`, with direct bot `approve` applying **only** to bot-level RPCs). A bot holding `profile_layout:write` or a remote human owner MUST NOT mutate execution settings.
 2. **Optimistic concurrency & idempotency:** Every mutation carries `command_id: Uuid` and `expected_layout_revision: u64`. Stale revisions MUST return `ErrorFrame { code: "revision_conflict", retryable: false }` so callers re-read and retry cleanly. Duplicate `command_id` retries MUST return the original receipt without duplicating writes.
 3. **Audit trail:** Every successful or denied mutation MUST append a redacted entry to the hash-chained audit log recording `actor_principal`, `delegator_chain`, `profile_id`, `space_id?`, `target_host_id?`, `method`, `command_id`, `layout_revision`, `outcome` (`allowed` | `denied`), and `reason_code?`. Raw `env` values MUST NEVER be logged.
@@ -442,7 +443,7 @@ Exact client recovery sequence (aligned with `onboarding-discovery.md` §6.1):
 
 ### 6.1 Reconciled Navigation Order
 
-Both [soma-clients.md](../design/soma-clients.md#61-sidebar) and [multica-carryover.md](../design/multica-carryover.md#information-architecture--navigation-tree) adopt the wireframe-aligned `232 pt` Desktop sidebar (and `22`-col TUI sidebar / `g` switcher): platform chrome + top-right **Inbox** icon (**Settings** in menu bar / `...` overflow / `⌘,`), Profile-wide **bot-only Favorites grid**, **node-grouped rows** (tapping a node header opens the **Node Panel**), fold-only `Team folder ⌄` with `☆` lead pinned first, compact workload chips (`△` waiting incl. approvals + `[n]` in-progress), and the bottom **Profile-separated Space rail** (`○ ☆ | △`):
+[soma-clients.md](../design/soma-clients.md#61-sidebar) and this section adopt the wireframe-aligned `232 pt` Desktop sidebar (and `22`-col TUI sidebar / `g` switcher), **superseding** the historical 10-row tree in [multica-carryover.md](../design/multica-carryover.md#information-architecture--navigation-tree): platform chrome + top-right **Inbox** icon (**Settings** in menu bar / `...` overflow / `⌘,`), Profile-wide **bot-only Favorites grid**, **node-grouped rows** (tapping a node header opens the **Node Panel**), fold-only `Team folder ⌄` with `☆` lead pinned first, compact workload chips (`△` waiting incl. approvals + `[n]` in-progress), and the bottom **Profile-separated Space rail** (`○ ☆ | △`):
 
 ```text
 macOS:   [● ● ●] [◧]                   [Inbox ▾]
@@ -453,9 +454,9 @@ Favorites  (Work Profile · any node · bots only)
   [ soma-local   ] [ acme-nas     ] [              ]
 ──────────────────────────────────────────────────────────
 soma-local  (tap → Node Panel)   ws: oos ▾ (⇧⌘W / g w)
-  kit                          △2  [1]
   ▾ [S] Soma Core ⌄                     (fold/unfold only)
       ☆ clara [lead]
+      kit                      △2  [1]
       vex                      △1  [0]
 acme-nas    (tap → Node Panel)          [ONLINE]
   dr-eggbot                    [0]
@@ -518,20 +519,24 @@ Math: `232` (sidebar) + `1` + `420` (main) + `1` + `360` (auxiliary/inspector) =
 | [o o o] [◧]  [Inbox2] |   | [AC] Acme Core · soma-local · clara    |   | Assigned tasks: clara [lead]     |
 | Fav: [clara][eggbot]  |   | Main Pane (420 pt)                     |   | Auxiliary Panel (360 pt)         |
 |      [local][acme-nas]|   |----------------------------------------|   |----------------------------------|
-|-----------------------|   | > Thread with clara (Work / oos)       |   | Waiting (1)                      |
+|-----------------------|   | > Thread with clara (Work / oos)       |   | Waiting (1/5)                    |
 | soma-local (Panel)    |   |   Active schedules: 1 (daily triage)   |   |  [Approval: promote note       ] |
-|   kit        △2  [1]  |   |   clara: Ready to organize Acme Core.  |   |----------------------------------|
-|   ▾ Soma Core ⌄       |   |   You:   Pin dr-eggbot above team.     |   | In progress (1/3)                |
-|     ☆ clara [lead]    |   |                                        |   |  [OOS-4  native design spec    ] |
+|   ▾ Soma Core ⌄       |   |   clara: Ready to organize Acme Core.  |   |  [             +               ] |
+|     ☆ clara [lead]    |   |   You:   Pin dr-eggbot above team.     |   |  [             +               ] |
+|     kit      △2  [1]  |   |                                        |   |  [             +               ] |
 |     vex      △1  [0]  |   | [Draft: preserved per profile_id]      |   |  [             +               ] |
-| acme-nas   (Panel)    |   |                                        |   |  [             +               ] |
-|   dr-eggbot      [0]  |   |                                        |   |----------------------------------|
+| acme-nas   (Panel)    |   |                                        |   |----------------------------------|
+|   dr-eggbot      [0]  |   |                                        |   | In progress (1/3)                |
+|                       |   |                                        |   |  [OOS-4  native design spec    ] |
+|                       |   |                                        |   |  [             +               ] |
+|                       |   |                                        |   |  [             +               ] |
+|                       |   |                                        |   |----------------------------------|
 |-----------------------|   |                                        |   | Up next (1)                      |
 | Spaces:  ○  ☆  |  △   |   |                                        |   |  [OOS-40 desktop sidebar       ] |
 +-----------------------+---+----------------------------------------+---+----------------------------------+
 ```
 
-*(Windows/Linux puts `[◧] [...]` overflow menu on the left and `- □ ×` window controls on the right; Settings lives in the platform menu / `...` / `⌘,`. At limit `3` with `1` occupied task, `In progress` renders exactly `2` clickable/droppable `[ + ]` boxes.)*
+*(Windows/Linux puts `[◧] [...]` overflow menu on the left and `- □ ×` window controls on the right; Settings lives in the platform menu / `...` / `⌘,`. `clara` has `max_waiting = 5` (1 occupied → 4 `[ + ]` boxes) and `max_in_progress = 3` (1 occupied → 2 `[ + ]` boxes); `kit` and `vex` remain inside `Soma Core` per §2.3.)*
 
 #### Desktop `653 pt` (2-pane docked)
 
@@ -544,13 +549,13 @@ Math: `232` (sidebar) + `1` + `420` (main, in-place detail) = `653 pt`.
 |      [local][acme-nas]|   |----------------------------------------|
 |-----------------------|   | Profile: Work   ws: oos (⇧⌘W switch)   |
 | soma-local (Panel)    |   | Active schedules: 1 (daily triage)     |
-|   kit        △2  [1]  |   |----------------------------------------|
-|   ▾ Soma Core ⌄       |   | Assigned tasks: Wait(1) InProg(1/3)    |
-|     ☆ clara [lead]    |   |   [ + ] [ + ]   Up next: OOS-40        |
-|     vex      △1  [0]  |   |----------------------------------------|
-| acme-nas   (Panel)    |   | clara: Ready to organize Acme Core.    |
-|   dr-eggbot      [0]  |   |                                        |
-|-----------------------|   |                                        |
+|   ▾ Soma Core ⌄       |   |----------------------------------------|
+|     ☆ clara [lead]    |   | Assigned tasks:                        |
+|     kit      △2  [1]  |   |   Waiting (1/5): 4 [ + ] slots         |
+|     vex      △1  [0]  |   |   In progress (1/3): OOS-4, [ + ] [ + ]|
+| acme-nas   (Panel)    |   |   Up next (1): OOS-40                  |
+|   dr-eggbot      [0]  |   |----------------------------------------|
+|-----------------------|   | clara: Ready to organize Acme Core.    |
 | Spaces:  ○  ☆  |  △   |   | [Composer — draft keyed w/ profile_id] |
 +-----------------------+---+----------------------------------------+
 ```
@@ -565,7 +570,7 @@ Below `653 pt` (`232 + 1 + 420`), the `232 pt` sidebar collapses into an overlay
 |--------------------------------------------------------------------|
 | Main Pane (full 652 pt; drawer overlays when ⌘B pressed)           |
 |   Profile: Work  ws: oos (⇧⌘W)  Space: [AC] Acme Core              |
-|   Assigned: Waiting(1) · In progress(1/3: 2 [ + ]) · Up next(1)    |
+|   Assigned: Wait(1/5: 4 [ + ]) · InProg(1/3: 2 [ + ]) · UpNext(1)  |
 |   clara: Ready to organize Acme Core.                              |
 |   [Composer — draft keyed w/ profile_id]                           |
 +--------------------------------------------------------------------+
@@ -578,17 +583,17 @@ Header, divider, and key bar are exact **120** display columns with dividers at 
 ```text
 Work / oos   [Inbox:2]| soma-local > clara [lead]                    [BROWSE]| Assigned tasks  clara               [AUX]
 ----------------------+------------------------------------------------------+------------------------------------------
-Fav: clara@local      | Thread: clara  (Work / oos / [AC] Acme Core)         | Waiting (1)
+Fav: clara@local      | Thread: clara  (Work / oos / [AC] Acme Core)         | Waiting (1/5)
      eggbot@acme-nas  | Active schedules: 1 (daily triage)                   |  [Approval] promote note
-----------------------|                                                      |
-soma-local (Panel)    | clara: Ready to organize Acme Core.                  | In progress (1/3)
-  kit         W:2 R:1 |                                                      |  [OOS-4] native design spec
-v Soma Core (fold)    | [Peers: acme-nas ONLINE via soma-local]              |  [ + ] Assign or drop task
->* clara [lead]       |                                                      |  [ + ] Assign or drop task
-    vex       W:1 R:0 | Tasks / Projects / Autopilot / Docs via Node Panel   |
-acme-nas (Panel)      |                                                      | Up next (1)
-  dr-eggbot   W:0 R:0 |                                                      |  [OOS-40] Desktop & TUI sidebar
-Spaces: o * | ^       |                                                      |
+----------------------|                                                      |  [ + ] Assign/drop waiting task
+soma-local (Panel)    | clara: Ready to organize Acme Core.                  |  [ + ] Assign/drop waiting task
+v Soma Core (fold)    |                                                      |  [ + ] Assign/drop waiting task
+>* clara [lead]       | [Peers: acme-nas ONLINE via soma-local]              |  [ + ] Assign/drop waiting task
+    kit       W:2 R:1 |                                                      | In progress (1/3)
+    vex       W:1 R:0 | Tasks / Projects / Autopilot / Docs via Node Panel   |  [OOS-4] native design spec
+acme-nas (Panel)      |                                                      |  [ + ] Assign or drop task
+  dr-eggbot   W:0 R:0 |                                                      |  [ + ] Assign or drop task
+Spaces: o * | ^       |                                                      | Up next (1): [OOS-40] Desktop sidebar
 :cmd  Tab:pane  g:nav  g w:ws  g i:inbox  m:move  A:assign-proj  i:aux  ?:help  q:quit                 [BROWSE|Work|oos]
 ```
 
@@ -600,8 +605,8 @@ Exact `80`-col width; pressing `g` opens the switcher (Favorites, nodes, spaces,
 Work / oos / [AC] Acme Core | [Inbox:2] | soma-local                    [BROWSE]
 --------------------------------------------------------------------------------
 Fav: clara@local | eggbot@acme-nas   (Profile: Work)
-soma-local (Panel):  kit W:2 R:1 | v Soma Core (fold) -> *clara [lead], vex W:1
->*clara [lead]  - Assigned: Wait(1) | InProg(1/3: 2 [ + ]) | Up next(1: OOS-40)
+soma-local (Panel):  v Soma Core (fold) -> *clara [lead], kit W:2 R:1, vex W:1
+>*clara [lead]  - Wait(1/5: 4 [ + ]) | InProg(1/3: 2 [ + ]) | Up next(1: OOS-40)
 acme-nas (Panel):    dr-eggbot W:0 R:0 [ONLINE]
 --------------------------------------------------------------------------------
 Spaces: o * | ^   (| separates Profiles)
