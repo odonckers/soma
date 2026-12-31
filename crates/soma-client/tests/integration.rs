@@ -892,6 +892,7 @@ fn handle_rpc(id: RequestId, req: SomadRequest, state: &MockState) -> SomadServe
         SomadRequest::EngramDocGateway(EngramDocGatewayRequest::ListMounts) => {
             SomadResponse::GatewayMounts {
                 mount_ids: vec![state.mount_id],
+                evaluated_epochs: std::collections::BTreeMap::new(),
             }
         }
         SomadRequest::EngramDocGateway(
@@ -909,8 +910,28 @@ fn handle_rpc(id: RequestId, req: SomadRequest, state: &MockState) -> SomadServe
                 title: "Spec".to_owned(),
                 revision: 1,
                 updated_at: ts(),
+                host_id: None,
+                vault_id: None,
+                read_only: None,
+                effective_perms: None,
             }],
+            evaluated_epochs: std::collections::BTreeMap::new(),
         },
+        SomadRequest::CreateInvite { .. }
+        | SomadRequest::RevokeInvite { .. }
+        | SomadRequest::AcceptInvite { .. }
+        | SomadRequest::GetInviteReceipt { .. }
+        | SomadRequest::GetCatalog { .. }
+        | SomadRequest::ResolveCatalogEntry { .. }
+        | SomadRequest::ListVaults { .. }
+        | SomadRequest::MoveSquadMember { .. } => {
+            return SomadServerFrame::Error(ErrorFrame::request(
+                id,
+                ErrorCode::UnsupportedCapability,
+                "not implemented in integration mock",
+                false,
+            ));
+        }
     };
     SomadServerFrame::Response(ResponseEnvelope { id, body })
 }

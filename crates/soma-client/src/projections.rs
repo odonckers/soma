@@ -364,6 +364,137 @@ impl PeerHandoffsProjection {
     }
 }
 
+/// Pre-filtered multi-host `Catalog` projection with disconnected freshness lease (`§6.3`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CatalogProjection {
+    pub catalog_revision: u64,
+    pub hosts: BTreeMap<HostId, synapse::somad::CatalogHostEntry>,
+    pub workspaces: Vec<synapse::somad::CatalogWorkspaceEntry>,
+    pub spaces: Vec<synapse::somad::CatalogSpaceEntry>,
+    pub squads: BTreeMap<(HostId, synapse::ids::SquadId), synapse::somad::CatalogSquadEntry>,
+    pub bots: BTreeMap<(HostId, BotId), synapse::somad::CatalogBotEntry>,
+    pub vaults:
+        BTreeMap<(HostId, synapse::engram::VaultId), synapse::somad::VaultOwnershipDescriptor>,
+    pub quarantined: bool,
+}
+
+impl CatalogProjection {
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_snapshot(
+        &mut self,
+        catalog_revision: u64,
+        hosts: Vec<synapse::somad::CatalogHostEntry>,
+        workspaces: Vec<synapse::somad::CatalogWorkspaceEntry>,
+        spaces: Vec<synapse::somad::CatalogSpaceEntry>,
+        squads: Vec<synapse::somad::CatalogSquadEntry>,
+        bots: Vec<synapse::somad::CatalogBotEntry>,
+        vaults: Vec<synapse::somad::VaultOwnershipDescriptor>,
+    ) {
+        self.catalog_revision = catalog_revision;
+        self.hosts = hosts.into_iter().map(|h| (h.host_id, h)).collect();
+        self.workspaces = workspaces;
+        self.spaces = spaces;
+        self.squads = squads
+            .into_iter()
+            .map(|s| ((s.host_id, s.squad_id), s))
+            .collect();
+        self.bots = bots
+            .into_iter()
+            .map(|b| ((b.host_id, b.bot_id), b))
+            .collect();
+        self.vaults = vaults
+            .into_iter()
+            .map(|v| ((v.host_id, v.vault_id), v))
+            .collect();
+        self.quarantined = false;
+    }
+
+    pub fn apply_event(&mut self, event: &SomadEvent) {
+        match event {
+            SomadEvent::CatalogUpdated {
+                host_id,
+                policy_generation,
+                host,
+                bot,
+                squad,
+                vault,
+            } => {
+                if let Some(h) = host {
+                    self.hosts.insert(*host_id, (**h).clone());
+                } else if let Some(entry) = self.hosts.get_mut(host_id) {
+                    entry.policy_generation = entry.policy_generation.max(*policy_generation);
+                }
+                if let Some(b) = bot {
+                    self.bots.insert((b.host_id, b.bot_id), (**b).clone());
+                }
+                if let Some(s) = squad {
+                    self.squads.insert((s.host_id, s.squad_id), (**s).clone());
+                }
+                if let Some(v) = vault {
+                    self.vaults.insert((v.host_id, v.vault_id), (**v).clone());
+                }
+            }
+            SomadEvent::CatalogEntryRemoved {
+                host_id,
+                policy_generation,
+                bot_id,
+                squad_id,
+                vault_id,
+            } => {
+                if let Some(entry) = self.hosts.get_mut(host_id) {
+                    entry.policy_generation = entry.policy_generation.max(*policy_generation);
+                }
+                if let Some(bid) = bot_id {
+                    self.bots.remove(&(*host_id, *bid));
+                }
+                if let Some(sid) = squad_id {
+                    self.squads.remove(&(*host_id, *sid));
+                }
+                if let Some(vid) = vault_id {
+                    self.vaults.remove(&(*host_id, *vid));
+                }
+            }
+            SomadEvent::TeamMoved {
+                host_id,
+                policy_generation,
+                bot,
+                updated_squads,
+                removed_squad_ids,
+            } => {
+                if let Some(entry) = self.hosts.get_mut(host_id) {
+                    entry.policy_generation = entry.policy_generation.max(*policy_generation);
+                }
+                if let Some(b) = bot {
+                    self.bots.insert((b.host_id, b.bot_id), b.clone());
+                }
+                for s in updated_squads {
+                    self.squads.insert((s.host_id, s.squad_id), s.clone());
+                }
+                for qid in removed_squad_ids {
+                    self.squads.remove(&(
+                        qid.host_id,
+                        synapse::ids::SquadId::from_uuid(qid.resource_id),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Quarantines cached entries upon `VisibilityRevoked` or disconnected freshness expiry.
+    pub fn quarantine(&mut self) {
+        self.quarantined = true;
+    }
+
+    /// Returns `true` when cached Vault/Catalog data is within the freshness lease window.
+    pub fn is_fresh(
+        elapsed_disconnected: std::time::Duration,
+        lease_ttl: std::time::Duration,
+    ) -> bool {
+        elapsed_disconnected <= lease_ttl
+    }
+}
+
 /// Tagged state projection covering every `SomadSubscriptionTarget`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectionState {
@@ -378,6 +509,7 @@ pub enum ProjectionState {
     Thread(ThreadProjection),
     Automation(AutomationProjection),
     PeerHandoffs(PeerHandoffsProjection),
+    Catalog(CatalogProjection),
 }
 
 impl ProjectionState {
@@ -448,6 +580,27 @@ impl ProjectionState {
                 proj.apply_snapshot(handoffs);
                 *self = Self::PeerHandoffs(proj);
             }
+            SomadSnapshot::Catalog {
+                catalog_revision,
+                hosts,
+                workspaces,
+                spaces,
+                squads,
+                bots,
+                vaults,
+            } => {
+                let mut proj = CatalogProjection::default();
+                proj.apply_snapshot(
+                    catalog_revision,
+                    hosts,
+                    workspaces,
+                    spaces,
+                    squads,
+                    bots,
+                    vaults,
+                );
+                *self = Self::Catalog(proj);
+            }
         }
     }
 
@@ -463,6 +616,7 @@ impl ProjectionState {
             }
             Self::Inbox(proj) => proj.apply_event(event),
             Self::Approvals(proj) => proj.apply_event(event),
+            Self::Catalog(proj) => proj.apply_event(event),
             Self::Thread(proj) => proj.apply_event(sequence, event),
             Self::Automation(proj) => proj.apply_event(event),
             Self::PeerHandoffs(proj) => proj.apply_event(event),

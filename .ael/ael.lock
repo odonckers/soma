@@ -6,7 +6,7 @@
           "content_hash": "cefef314908ab03aca21be171d799a9eb1002604c4fa5577d78b6672b84ac333"
         },
         "crates/somad/tests/wire_and_store.rs": {
-          "content_hash": "f295ee254d3a7c39613759090b7db28d27bfc9e9e09b346d6452bf232495a8eb"
+          "content_hash": "11ac1e0bcaac265b50ccd4db125f06e7bdab03b324ffce9dfdba39ba2a46b4f6"
         }
       },
       "verifier_symbols": {
@@ -382,7 +382,7 @@
       },
       "verifier_files": {
         "crates/synapse/tests/conformance.rs": {
-          "content_hash": "7c04e5b693652f03bd74d47bfb7a4103ad3abb1157f97e62be1afce7bbac9054"
+          "content_hash": "81785fe39f80bcf6da9a547435a81b8e12580176a479fbe428a981b901a001c6"
         }
       },
       "verifier_symbols": {

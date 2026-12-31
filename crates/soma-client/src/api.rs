@@ -1,8 +1,9 @@
 //! Typed RPC helper methods on [`HostConnection`] covering the full `SomadRequest` surface.
 
 use synapse::ids::{
-    ApprovalId, BotId, CommandId, DocId, FolderId, IssueId, ItemId, MountId, ProjectId,
-    QualifiedAddress, RelativeDocPath, RunId, Sequence, ThreadId, Timestamp, TurnId, WorkspaceId,
+    ApprovalId, BotId, CommandId, DocId, FolderId, HostId, IssueId, ItemId, MountId, ProjectId,
+    QualifiedAddress, RelativeDocPath, RunId, Sequence, SquadId, ThreadId, Timestamp, TurnId,
+    WorkspaceId,
 };
 use synapse::somad::{
     ActivityEntry, ApprovalDecision, ApprovalRecord, AutopilotRecord, BotDescriptor,
@@ -631,7 +632,7 @@ impl HostConnection {
             .engram_doc_gateway(EngramDocGatewayRequest::ListMounts)
             .await?
         {
-            SomadResponse::GatewayMounts { mount_ids } => Ok(mount_ids),
+            SomadResponse::GatewayMounts { mount_ids, .. } => Ok(mount_ids),
             other => Err(unexpected("gateway_mounts", &other)),
         }
     }
@@ -645,10 +646,12 @@ impl HostConnection {
             .engram_doc_gateway(EngramDocGatewayRequest::GetDoc {
                 doc_id,
                 workspace_id,
+                target_host_id: None,
+                vault_id: None,
             })
             .await?
         {
-            SomadResponse::GatewayDocs { docs } => Ok(docs),
+            SomadResponse::GatewayDocs { docs, .. } => Ok(docs),
             other => Err(unexpected("gateway_docs", &other)),
         }
     }
@@ -666,10 +669,12 @@ impl HostConnection {
                 mount_id,
                 folder_id,
                 prefix,
+                target_host_id: None,
+                vault_id: None,
             })
             .await?
         {
-            SomadResponse::GatewayDocs { docs } => Ok(docs),
+            SomadResponse::GatewayDocs { docs, .. } => Ok(docs),
             other => Err(unexpected("gateway_docs", &other)),
         }
     }
@@ -685,11 +690,159 @@ impl HostConnection {
                 query: query.into(),
                 workspace_id,
                 limit,
+                target_host_id: None,
+                vault_id: None,
             })
             .await?
         {
-            SomadResponse::GatewayDocs { docs } => Ok(docs),
+            SomadResponse::GatewayDocs { docs, .. } => Ok(docs),
             other => Err(unexpected("gateway_docs", &other)),
         }
+    }
+
+    /// Creates a single-use onboarding invite (local operator only).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_invite(
+        &self,
+        command_id: CommandId,
+        alias_hint: Option<String>,
+        endpoint: impl Into<String>,
+        preapproved_circles: Vec<String>,
+        preapproved_grants: synapse::somad::AuthorizedGrantSummary,
+        default_space_hint: Option<uuid::Uuid>,
+        expires_at: Option<Timestamp>,
+        bound_invitee: Option<uuid::Uuid>,
+    ) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::CreateInvite {
+            command_id,
+            alias_hint,
+            endpoint: endpoint.into(),
+            preapproved_circles,
+            preapproved_grants,
+            default_space_hint,
+            expires_at,
+            bound_invitee,
+        })
+        .await
+    }
+
+    /// Revokes an existing invite (local operator only).
+    pub async fn revoke_invite(
+        &self,
+        command_id: CommandId,
+        invite_id: uuid::Uuid,
+    ) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::RevokeInvite {
+            command_id,
+            invite_id,
+        })
+        .await
+    }
+
+    /// Accepts a signed invite token via the local Soma Node.
+    pub async fn accept_invite(
+        &self,
+        command_id: CommandId,
+        invite_token: impl Into<String>,
+        target_profile_id: Option<uuid::Uuid>,
+    ) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::AcceptInvite {
+            command_id,
+            invite_token: invite_token.into(),
+            target_profile_id,
+        })
+        .await
+    }
+
+    /// Queries the committed receipt and live enrollment status for an invite redemption.
+    pub async fn get_invite_receipt(
+        &self,
+        target_host_id: Option<HostId>,
+        invite_token: Option<String>,
+        invite_id: uuid::Uuid,
+        original_command_id: CommandId,
+    ) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::GetInviteReceipt {
+            target_host_id,
+            invite_token,
+            invite_id,
+            original_command_id,
+        })
+        .await
+    }
+
+    /// Fetches the authorized pre-filtered multi-host `Catalog`.
+    pub async fn get_catalog(
+        &self,
+        profile_id: Option<uuid::Uuid>,
+        workspaces_by_host: std::collections::BTreeMap<HostId, WorkspaceId>,
+        include_offline: bool,
+    ) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::GetCatalog {
+            profile_id,
+            workspaces_by_host,
+            include_offline,
+        })
+        .await
+    }
+
+    /// Exact-match resolves a `public` or authorized `private` bot (`internal` returns `NotFound`).
+    pub async fn resolve_catalog_entry(
+        &self,
+        query: impl Into<String>,
+        profile_id: Option<uuid::Uuid>,
+    ) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::ResolveCatalogEntry {
+            query: query.into(),
+            profile_id,
+        })
+        .await
+    }
+
+    /// Lists authorized Vault ownership descriptors.
+    pub async fn list_vaults(
+        &self,
+        profile_id: Option<uuid::Uuid>,
+        workspaces_by_host: std::collections::BTreeMap<HostId, WorkspaceId>,
+    ) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::ListVaults {
+            profile_id,
+            workspaces_by_host,
+        })
+        .await
+    }
+
+    /// Atomically moves a bot between squads (local operator only).
+    pub async fn move_squad_member(
+        &self,
+        command_id: CommandId,
+        bot_id: BotId,
+        from_squad_id: Option<SquadId>,
+        to_squad_id: Option<SquadId>,
+    ) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::MoveSquadMember {
+            command_id,
+            bot_id,
+            from_squad_id,
+            to_squad_id,
+        })
+        .await
+    }
+
+    /// Opens a live `Catalog` subscription stream.
+    pub async fn subscribe_catalog(
+        &self,
+        profile_id: Option<uuid::Uuid>,
+        workspaces_by_host: std::collections::BTreeMap<HostId, WorkspaceId>,
+    ) -> Result<SubscriptionHandle, ClientError> {
+        self.subscribe(
+            synapse::somad::SomadSubscriptionTarget::Catalog {
+                profile_id,
+                workspaces_by_host,
+            },
+            None,
+            0,
+        )
+        .await
     }
 }
