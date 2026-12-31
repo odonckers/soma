@@ -15,11 +15,18 @@
 
 pub mod authz;
 pub mod priming;
+pub mod terminology;
 
 pub use authz::{
-    ApprovalAttestation, DataClassification, IntegrityTier, MemoryCues, ScopeAssertion,
-    SensitiveTag, SourceRef, TaintLabel, VaultId, VaultKind, VaultPerm,
-    issuer_heartbeat_signing_bytes, normalize_vault_perms, policy_invalidation_signing_bytes,
+    ApprovalAttestation, DataClassification, DeclassificationRecord, IntegrityTier, MemoryCues,
+    RecordAudience, ScopeAssertion, SensitiveTag, SourceRef, TaintLabel, VaultId, VaultKind,
+    VaultPerm, issuer_heartbeat_signing_bytes, normalize_vault_perms,
+    policy_invalidation_signing_bytes,
+};
+pub use terminology::{
+    DEFAULT_GLOSSARY_PRIORITY, DEFAULT_TERMINOLOGY_LIST_LIMIT, GlossaryTier,
+    TermConflictDiagnostic, TermMatchKind, TermProvenance, TermRecord, TermStatus, TermSummary,
+    terminology_upsert_payload_sha256,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,7 +43,7 @@ use crate::error::ErrorFrame;
 use crate::handshake::{ClientHello, ServerHello};
 use crate::ids::{
     CommandId, DaemonName, DocId, FolderId, HostId, ItemId, MemoryId, MountId, RelativeDocPath,
-    RequestId, Sequence, SubscriptionId, Timestamp, WorkspaceId,
+    RequestId, Sequence, SubscriptionId, TermId, Timestamp, WorkspaceId,
 };
 use crate::visibility::{DocumentScope, MindScope, Origin, WorkspaceDocVisibility};
 
@@ -104,6 +111,13 @@ pub enum EngramSubscriptionTarget {
     Docs { scope: DocScopeQuery },
     /// Memory curation/update stream for an authorized mind.
     Memories { mind: MindScope },
+    /// Shared terminology update/delete stream for authorized Vaults.
+    Terminology {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vault_id: Option<VaultId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_id: Option<WorkspaceId>,
+    },
 }
 
 /// Request to open an `engramd` subscription.
@@ -408,6 +422,61 @@ pub enum EngramRequest {
         comment_id: ItemId,
         resolved: bool,
     },
+    // --- Shared Terminology & Context-Aware Glossaries ---
+    LookupTerm {
+        #[serde(default)]
+        term: Option<String>,
+        #[serde(default)]
+        workspace_id: Option<WorkspaceId>,
+        #[serde(default)]
+        vault_id: Option<VaultId>,
+        #[serde(default)]
+        term_id: Option<TermId>,
+        #[serde(default)]
+        include_shadowed: bool,
+    },
+    ListTerminology {
+        #[serde(default)]
+        vault_id: Option<VaultId>,
+        #[serde(default)]
+        tier: Option<GlossaryTier>,
+        #[serde(default)]
+        workspace_id: Option<WorkspaceId>,
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default)]
+        include_candidates: bool,
+        #[serde(default)]
+        cursor: Option<String>,
+        #[serde(default = "default_terminology_list_limit")]
+        limit: u32,
+    },
+    UpsertTerm {
+        command_id: CommandId,
+        vault_id: VaultId,
+        #[serde(default)]
+        term_id: Option<TermId>,
+        #[serde(default)]
+        base_revision: Option<u64>,
+        term: String,
+        #[serde(default)]
+        aliases: Option<Vec<String>>,
+        definition: String,
+        #[serde(default)]
+        markdown_body: Option<String>,
+        #[serde(default)]
+        examples: Option<Vec<String>>,
+        #[serde(default)]
+        see_also: Option<Vec<String>>,
+        #[serde(default)]
+        case_sensitive: Option<bool>,
+        #[serde(default)]
+        acronym: Option<bool>,
+        #[serde(default)]
+        classification: Option<DataClassification>,
+        #[serde(default)]
+        audience: Option<RecordAudience>,
+    },
     // --- Durable Memories, Recall, Priming, & Curation ---
     Remember {
         command_id: CommandId,
@@ -568,6 +637,19 @@ pub enum EngramResponse {
     DocComment {
         comment: DocComment,
     },
+    TermLookup {
+        effective: Option<TermRecord>,
+        shadowed: Vec<TermSummary>,
+    },
+    TerminologyList {
+        items: Vec<TermSummary>,
+        conflicts: Vec<TermConflictDiagnostic>,
+        next_cursor: Option<String>,
+    },
+    TermUpserted {
+        record: TermRecord,
+        status: TermStatus,
+    },
     Memory {
         memory: MemoryRecord,
     },
@@ -633,9 +715,14 @@ pub enum EngramSnapshot {
         mind: MindScope,
         memories: Vec<MemoryRecord>,
     },
+    Terminology {
+        items: Vec<TermSummary>,
+        conflicts: Vec<TermConflictDiagnostic>,
+    },
 }
 
 /// Durable sparse event payloads emitted by `engramd` subscriptions.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum EngramEvent {
@@ -666,4 +753,16 @@ pub enum EngramEvent {
     MountChanged {
         mount: MountDescriptor,
     },
+    TerminologyUpdated {
+        vault_id: VaultId,
+        summary: TermSummary,
+    },
+    TerminologyDeleted {
+        vault_id: VaultId,
+        term_id: TermId,
+    },
+}
+
+fn default_terminology_list_limit() -> u32 {
+    DEFAULT_TERMINOLOGY_LIST_LIMIT
 }

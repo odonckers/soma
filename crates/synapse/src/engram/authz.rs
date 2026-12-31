@@ -156,6 +156,27 @@ pub enum IntegrityTier {
     T0Operator,
 }
 
+/// Record-level audience controlling who may read or prime a record.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RecordAudience {
+    /// Default vault audience (readable by anyone with vault `Read`).
+    #[default]
+    VaultDefault,
+    /// Explicit set of principal IDs; every live channel viewer must be a member.
+    Principals { ids: BTreeSet<String> },
+}
+
+/// Audit record attached when a human approver promotes or declassifies a record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DeclassificationRecord {
+    pub principal_id: String,
+    pub approval_id: Uuid,
+    pub approved_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// Sensitive taint tags that accumulate monotonically across a turn.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,

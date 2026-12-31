@@ -184,8 +184,10 @@
             "activity_query",
             "bot_harness_overrides",
             "engram_doc_gateway",
+            "engram_terminology_gateway",
             "engram_mounted_docs",
             "engram_workspace_docs",
+            "engram_terminology",
             "engram_memories",
             "engram_recall",
             "engram_priming",
@@ -679,6 +681,46 @@
             "event",
             "mount"
           ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "type": "string",
+              "const": "terminology_updated"
+            },
+            "summary": {
+              "$ref": "#/$defs/TermSummary"
+            },
+            "vault_id": {
+              "$ref": "#/$defs/VaultId"
+            }
+          },
+          "required": [
+            "event",
+            "vault_id",
+            "summary"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "type": "string",
+              "const": "terminology_deleted"
+            },
+            "term_id": {
+              "$ref": "#/$defs/TermId"
+            },
+            "vault_id": {
+              "$ref": "#/$defs/VaultId"
+            }
+          },
+          "required": [
+            "event",
+            "vault_id",
+            "term_id"
+          ]
         }
       ]
     },
@@ -885,6 +927,87 @@
           "required": [
             "result",
             "comment"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "effective": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TermRecord"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "result": {
+              "type": "string",
+              "const": "term_lookup"
+            },
+            "shadowed": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/TermSummary"
+              }
+            }
+          },
+          "required": [
+            "result",
+            "shadowed"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "conflicts": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/TermConflictDiagnostic"
+              }
+            },
+            "items": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/TermSummary"
+              }
+            },
+            "next_cursor": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "result": {
+              "type": "string",
+              "const": "terminology_list"
+            }
+          },
+          "required": [
+            "result",
+            "items",
+            "conflicts"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "record": {
+              "$ref": "#/$defs/TermRecord"
+            },
+            "result": {
+              "type": "string",
+              "const": "term_upserted"
+            },
+            "status": {
+              "$ref": "#/$defs/TermStatus"
+            }
+          },
+          "required": [
+            "result",
+            "record",
+            "status"
           ]
         },
         {
@@ -1232,6 +1355,32 @@
             "mind",
             "memories"
           ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "conflicts": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/TermConflictDiagnostic"
+              }
+            },
+            "items": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/TermSummary"
+              }
+            },
+            "kind": {
+              "type": "string",
+              "const": "terminology"
+            }
+          },
+          "required": [
+            "kind",
+            "items",
+            "conflicts"
+          ]
         }
       ]
     },
@@ -1432,10 +1581,46 @@
         "heartbeat_ms"
       ]
     },
+    "GlossaryTier": {
+      "description": "Terminology precedence tier ordered narrowest (`Workspace` = 1) to broadest (`Personal` = 4).",
+      "oneOf": [
+        {
+          "description": "Workspace-specific glossary (`rank 1`, highest precedence).",
+          "type": "string",
+          "const": "workspace"
+        },
+        {
+          "description": "Organization or Circle glossary (`rank 2`).",
+          "type": "string",
+          "const": "circle_org"
+        },
+        {
+          "description": "Family or household glossary (`rank 3`).",
+          "type": "string",
+          "const": "family"
+        },
+        {
+          "description": "Personal glossary (`rank 4`, lowest precedence).",
+          "type": "string",
+          "const": "personal"
+        }
+      ]
+    },
     "HostId": {
       "description": "Identifies a federated host running `somad` or `engramd`.",
       "type": "string",
       "format": "uuid"
+    },
+    "IntegrityTier": {
+      "description": "Ordered integrity tiers (`T4UntrustedExternal < T3ToolOrDoc < T2Agent < T1VerifiedHuman < T0Operator`).\n\nOrdered ascending by trust so `Ord::min()` computes monotonic trust attenuation\nper `docs/architecture/authorization.md` §4.1.",
+      "type": "string",
+      "enum": [
+        "t4_untrusted_external",
+        "t3_tool_or_doc",
+        "t2_agent",
+        "t1_verified_human",
+        "t0_operator"
+      ]
     },
     "ItemId": {
       "description": "Identifies an item within a turn or timeline.",
@@ -1443,7 +1628,7 @@
       "format": "uuid"
     },
     "LeftOutCounts": {
-      "description": "Counts of memories that passed read checks (M1) but did not fit the layer budget.",
+      "description": "Counts of memories and terms that passed read checks (M1) but did not fit the layer budget.",
       "type": "object",
       "properties": {
         "cued": {
@@ -1459,6 +1644,12 @@
         "standing": {
           "type": "integer",
           "format": "uint32",
+          "minimum": 0
+        },
+        "terminology": {
+          "type": "integer",
+          "format": "uint32",
+          "default": 0,
           "minimum": 0
         }
       },
@@ -1825,6 +2016,13 @@
         "standing": {
           "$ref": "#/$defs/StandingLayer"
         },
+        "terminology": {
+          "$ref": "#/$defs/RenderedTerminologyLayer",
+          "default": {
+            "items": [],
+            "text": ""
+          }
+        },
         "token_estimate": {
           "type": "string"
         }
@@ -1948,6 +2146,64 @@
         "written_by"
       ]
     },
+    "PrimedTermItem": {
+      "description": "Single terminology entry returned inside `PrimeAnswer.terminology`.",
+      "type": "object",
+      "properties": {
+        "audience": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RecordAudience"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "definition": {
+          "type": "string"
+        },
+        "glossary_tier": {
+          "$ref": "#/$defs/GlossaryTier"
+        },
+        "id": {
+          "$ref": "#/$defs/TermId"
+        },
+        "integrity_tier": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IntegrityTier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "matched_on": {
+          "$ref": "#/$defs/TermMatchKind"
+        },
+        "term": {
+          "type": "string"
+        },
+        "tokens": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "vault_slug": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "term",
+        "vault_slug",
+        "glossary_tier",
+        "matched_on",
+        "definition",
+        "tokens"
+      ]
+    },
     "Principal": {
       "description": "Authenticated caller identity.",
       "type": "object",
@@ -2041,6 +2297,45 @@
         }
       ]
     },
+    "RecordAudience": {
+      "description": "Record-level audience controlling who may read or prime a record.",
+      "oneOf": [
+        {
+          "description": "Default vault audience (readable by anyone with vault `Read`).",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "vault_default"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "Explicit set of principal IDs; every live channel viewer must be a member.",
+          "type": "object",
+          "properties": {
+            "ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true
+            },
+            "kind": {
+              "type": "string",
+              "const": "principals"
+            }
+          },
+          "required": [
+            "kind",
+            "ids"
+          ]
+        }
+      ]
+    },
     "RelativeDocPath": {
       "description": "UTF-8 '/'-separated relative document path (1..=512 chars); rejects leading/trailing '/', empty segments, '.', '..', '\\', and NUL.",
       "type": "string",
@@ -2065,6 +2360,25 @@
       "required": [
         "text",
         "items"
+      ]
+    },
+    "RenderedTerminologyLayer": {
+      "description": "Rendered `<terminology>` layer returned inside `PrimeAnswer`.",
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/PrimedTermItem"
+          }
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
       ]
     },
     "RequestId": {
@@ -2354,6 +2668,371 @@
       "type": "integer",
       "format": "uint64",
       "minimum": 0
+    },
+    "TermConflictDiagnostic": {
+      "description": "Intra-Vault collision diagnostic reported for hand-edited mounted terminology files.",
+      "type": "object",
+      "properties": {
+        "locations": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "message": {
+          "type": "string"
+        },
+        "normalized_key": {
+          "type": "string"
+        },
+        "term_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TermId"
+          }
+        },
+        "vault_id": {
+          "$ref": "#/$defs/VaultId"
+        },
+        "vault_slug": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "vault_id",
+        "vault_slug",
+        "normalized_key",
+        "term_ids",
+        "locations",
+        "message"
+      ]
+    },
+    "TermId": {
+      "description": "Identifies a shared terminology record in `engramd`.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "TermMatchKind": {
+      "description": "Whether a match hit the canonical `term` (`0`) or an `alias` (`1`).",
+      "type": "string",
+      "enum": [
+        "term",
+        "alias"
+      ]
+    },
+    "TermProvenance": {
+      "description": "Explicit source-Vault provenance returned with every resolved terminology entry.",
+      "type": "object",
+      "properties": {
+        "classification": {
+          "$ref": "#/$defs/DataClassification"
+        },
+        "effective_perms": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/VaultPerm"
+          }
+        },
+        "glossary_priority": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "glossary_tier": {
+          "$ref": "#/$defs/GlossaryTier"
+        },
+        "location": {
+          "type": "string"
+        },
+        "matched_on": {
+          "$ref": "#/$defs/TermMatchKind"
+        },
+        "matched_surface": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "updated_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "updated_by": {
+          "type": "string"
+        },
+        "vault_id": {
+          "$ref": "#/$defs/VaultId"
+        },
+        "vault_kind": {
+          "$ref": "#/$defs/VaultKind"
+        },
+        "vault_slug": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "vault_id",
+        "vault_slug",
+        "vault_kind",
+        "glossary_tier",
+        "glossary_priority",
+        "matched_on",
+        "matched_surface",
+        "location",
+        "classification",
+        "effective_perms",
+        "revision",
+        "updated_at",
+        "updated_by"
+      ]
+    },
+    "TermRecord": {
+      "description": "Full editable terminology record returned by `lookup_term` and `upsert_term`.",
+      "type": "object",
+      "properties": {
+        "acronym": {
+          "type": "boolean",
+          "default": false
+        },
+        "aliases": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "audience": {
+          "$ref": "#/$defs/RecordAudience"
+        },
+        "case_sensitive": {
+          "type": "boolean",
+          "default": false
+        },
+        "classification": {
+          "$ref": "#/$defs/DataClassification"
+        },
+        "definition": {
+          "type": "string"
+        },
+        "examples": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "id": {
+          "$ref": "#/$defs/TermId"
+        },
+        "markdown_body": {
+          "description": "Extended Markdown body (`null` is serialized explicitly per `SOMA-SPEC-TERMINOLOGY` §5.2).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "provenance": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TermProvenance"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "revision": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "see_also": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "status": {
+          "$ref": "#/$defs/TermStatus"
+        },
+        "term": {
+          "type": "string"
+        },
+        "updated_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "updated_by": {
+          "type": "string"
+        },
+        "vault_id": {
+          "$ref": "#/$defs/VaultId"
+        }
+      },
+      "required": [
+        "id",
+        "vault_id",
+        "term",
+        "definition",
+        "status",
+        "classification",
+        "audience",
+        "revision",
+        "updated_at",
+        "updated_by"
+      ]
+    },
+    "TermStatus": {
+      "description": "Lifecycle status of a terminology entry.",
+      "oneOf": [
+        {
+          "description": "Active entry eligible for `admit_record`, `lookup_term`, and `<terminology>` auto-priming.",
+          "type": "string",
+          "const": "active"
+        },
+        {
+          "description": "Quarantined candidate visible only via review-only `admit_candidate_for_review`.",
+          "type": "string",
+          "const": "candidate"
+        },
+        {
+          "description": "Superseded entry retained on disk for auditability.",
+          "type": "string",
+          "const": "superseded"
+        },
+        {
+          "description": "Forgotten entry excluded from resolution and listing.",
+          "type": "string",
+          "const": "forgotten"
+        }
+      ]
+    },
+    "TermSummary": {
+      "description": "Concise terminology summary returned in `shadowed` lists and `list_terminology`.\n\nFor authorized human candidate review listings (`include_candidates: true`), the optional\neditable fields below are populated so reviewers can inspect and approve without calling\n`lookup_term`.",
+      "type": "object",
+      "properties": {
+        "acronym": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "aliases": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "audience": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RecordAudience"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "case_sensitive": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "classification": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DataClassification"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "definition": {
+          "type": "string"
+        },
+        "examples": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "id": {
+          "$ref": "#/$defs/TermId"
+        },
+        "markdown_body": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "provenance": {
+          "$ref": "#/$defs/TermProvenance"
+        },
+        "revision": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "see_also": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "status": {
+          "$ref": "#/$defs/TermStatus"
+        },
+        "term": {
+          "type": "string"
+        },
+        "updated_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "updated_by": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "vault_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VaultId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "term",
+        "definition",
+        "status",
+        "provenance"
+      ]
     },
     "Timestamp": {
       "description": "RFC 3339 UTC timestamp string (for example, `2026-12-29T20:00:00Z`).",

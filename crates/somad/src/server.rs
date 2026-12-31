@@ -68,6 +68,7 @@ pub struct ConnectionContext {
     pub principal_uuid: Uuid,
     pub scoped_bot: Option<AgentSlug>,
     pub delegators: Vec<AuthPrincipal>,
+    pub capabilities: BTreeSet<Capability>,
 }
 
 /// Capabilities advertised by `somad`.
@@ -92,6 +93,7 @@ pub fn somad_offered_capabilities() -> BTreeSet<Capability> {
         Capability::FederatedCatalog,
         Capability::VaultOwnershipQuery,
         Capability::PolicyEpochFence,
+        Capability::EngramTerminologyGateway,
     ]
     .into_iter()
     .collect()
@@ -120,6 +122,16 @@ pub fn build_engram_connector(
 
 type ActivePeerConnMap = BTreeMap<Uuid, Vec<(u64, tokio::sync::oneshot::Sender<()>)>>;
 type TurnDeltaBroadcast = (ThreadId, TurnId, ItemId, u32, String);
+
+/// Server-held turn context bound to a bot's active execution.
+#[derive(Debug, Clone)]
+pub struct ActiveBotTurn {
+    pub turn_id: TurnId,
+    pub viewers: BTreeSet<AuthPrincipal>,
+    pub delegators: Vec<AuthPrincipal>,
+    pub workspace_id: Option<WorkspaceId>,
+    pub taint: synapse::engram::TaintLabel,
+}
 
 /// Authorizes reading or mutating a bot's harness/provider override configuration.
 ///
@@ -260,6 +272,8 @@ pub struct SomadNode {
         >,
     >,
     pub thread_turn_locks: Mutex<BTreeMap<ThreadId, Arc<Mutex<()>>>>,
+    pub bot_turn_locks: Mutex<BTreeMap<Uuid, Arc<Mutex<()>>>>,
+    pub active_bot_turns: Mutex<BTreeMap<Uuid, Vec<ActiveBotTurn>>>,
     pub in_flight_handoffs: Mutex<BTreeSet<ItemId>>,
     pub active_peer_conns: Mutex<ActivePeerConnMap>,
     pub invites: Mutex<crate::invites::InviteStore>,
@@ -395,6 +409,8 @@ impl SomadNode {
             active_runs: Mutex::new(BTreeMap::new()),
             approval_waiters: Mutex::new(BTreeMap::new()),
             thread_turn_locks: Mutex::new(BTreeMap::new()),
+            bot_turn_locks: Mutex::new(BTreeMap::new()),
+            active_bot_turns: Mutex::new(BTreeMap::new()),
             in_flight_handoffs: Mutex::new(BTreeSet::new()),
             active_peer_conns: Mutex::new(BTreeMap::new()),
         }))
@@ -496,6 +512,7 @@ impl SomadNode {
                 principal_uuid: bot_uuid,
                 scoped_bot: Some(agent.clone()),
                 delegators: Vec::new(),
+                capabilities: BTreeSet::new(),
             }
         } else {
             let (pid, puuid) = self.owner_principal_identity().await;
@@ -506,11 +523,14 @@ impl SomadNode {
                 principal_uuid: puuid,
                 scoped_bot: None,
                 delegators: Vec::new(),
+                capabilities: BTreeSet::new(),
             }
         };
 
         let server_hello = self.build_server_hello(&hello, &conn_ctx, None).await;
         let negotiated_caps = server_hello.capabilities.clone();
+        let mut conn_ctx = conn_ctx;
+        conn_ctx.capabilities = server_hello.capabilities.clone();
         if write_async_frame(
             &mut stream,
             &SomadServerFrame::Hello(server_hello),
@@ -585,6 +605,10 @@ impl SomadNode {
                             principal_uuid: owner_uuid,
                             scoped_bot: None,
                             delegators: Vec::new(),
+                            capabilities: negotiate_capabilities(
+                                &hello.requested_capabilities,
+                                &somad_offered_capabilities(),
+                            ),
                         };
                         let paired = PairedDevice {
                             device_id,
@@ -629,6 +653,10 @@ impl SomadNode {
                         principal_uuid: owner_uuid,
                         scoped_bot: None,
                         delegators: Vec::new(),
+                        capabilities: negotiate_capabilities(
+                            &hello.requested_capabilities,
+                            &somad_offered_capabilities(),
+                        ),
                     },
                     None,
                 )
@@ -890,7 +918,7 @@ impl SomadNode {
                                     .await;
                                     continue;
                                 }
-                                match self.handle_request(&ctx, env.id, env.body).await {
+                                match Box::pin(self.handle_request(&ctx, env.id, env.body)).await {
                                     Ok((resp, delta_frames)) => {
                                         let _ = write_async_frame(
                                             &mut stream,
@@ -1087,17 +1115,16 @@ impl SomadNode {
                                                 ..
                                             },
                                             _,
-                                        )) = self
-                                            .handle_request(
-                                                &ctx,
-                                                RequestId(0),
-                                                SomadRequest::GetCatalog {
-                                                    profile_id: pid,
-                                                    workspaces_by_host: wbh,
-                                                    include_offline: true,
-                                                },
-                                            )
-                                            .await
+                                        )) = Box::pin(self.handle_request(
+                                            &ctx,
+                                            RequestId(0),
+                                            SomadRequest::GetCatalog {
+                                                profile_id: pid,
+                                                workspaces_by_host: wbh,
+                                                include_offline: true,
+                                            },
+                                        ))
+                                        .await
                                         {
                                             out_frames.push(SomadServerFrame::Snapshot(
                                                 SnapshotEnvelope {
@@ -1252,17 +1279,16 @@ impl SomadNode {
                     let pid = *profile_id;
                     let wbh = workspaces_by_host.clone();
                     drop(store);
-                    let (resp, _) = self
-                        .handle_request(
-                            ctx,
-                            req.id,
-                            SomadRequest::GetCatalog {
-                                profile_id: pid,
-                                workspaces_by_host: wbh,
-                                include_offline: true,
-                            },
-                        )
-                        .await?;
+                    let (resp, _) = Box::pin(self.handle_request(
+                        ctx,
+                        req.id,
+                        SomadRequest::GetCatalog {
+                            profile_id: pid,
+                            workspaces_by_host: wbh,
+                            include_offline: true,
+                        },
+                    ))
+                    .await?;
                     match resp {
                         SomadResponse::Catalog {
                             catalog_revision,
@@ -1354,7 +1380,7 @@ impl SomadNode {
         id: RequestId,
         req: SomadRequest,
     ) -> Result<SomadResponse, ErrorFrame> {
-        self.handle_request(ctx, id, req)
+        Box::pin(self.handle_request(ctx, id, req))
             .await
             .map(|(resp, _)| resp)
     }
@@ -1885,6 +1911,8 @@ impl SomadNode {
                                 command_id,
                                 request_digest: full_digest.clone(),
                             }),
+                            approved_by: None,
+                            approved_at: None,
                         };
                         let _ = store.create_approval(record, meta);
                         for evt in store.drain_broadcasts() {
@@ -2355,7 +2383,7 @@ impl SomadNode {
                     .cloned()
                     .ok_or_else(|| map_err(ErrorCode::NotFound, "approval metadata missing"))?;
                 let approver = AuthPrincipal::local_human(policy.host_id, ctx.principal_uuid);
-                decide_approval(
+                if let Err(code) = decide_approval(
                     &policy,
                     ctx.trust,
                     &ctx.role,
@@ -2365,8 +2393,21 @@ impl SomadNode {
                     &meta.payload_sha256,
                     &meta.payload_sha256,
                     meta.policy_generation,
-                )
-                .map_err(|c| map_err(c, "approval decision denied"))?;
+                ) {
+                    if code == ErrorCode::ApprovalExpired
+                        && let Ok(Some(expired)) = store.expire_approval(approval_id)
+                    {
+                        for evt in store.drain_broadcasts() {
+                            let _ = self.events_tx.send(evt);
+                        }
+                        let expired_state = expired.state;
+                        drop(store);
+                        if let Some(tx) = self.approval_waiters.lock().await.remove(&approval_id) {
+                            let _ = tx.send(expired_state);
+                        }
+                    }
+                    return Err(map_err(code, "approval decision denied"));
+                }
                 let (approval, release_run) = store
                     .decide_approval_with_command_and_run(
                         approval_id,
@@ -3943,6 +3984,246 @@ impl SomadNode {
                 }
                 Ok((resp, Vec::new()))
             }
+            SomadRequest::EngramTerminologyGateway(gw_req) => {
+                let gw_req = Box::new(gw_req);
+                if !ctx
+                    .capabilities
+                    .contains(&Capability::EngramTerminologyGateway)
+                {
+                    return Err(map_err(
+                        ErrorCode::UnsupportedCapability,
+                        "engram_terminology_gateway capability not negotiated",
+                    ));
+                }
+                let is_write = matches!(
+                    *gw_req,
+                    synapse::somad::EngramTerminologyGatewayRequest::UpsertTerm { .. }
+                );
+                if is_write && ctx.role == ConnectionRole::Observer {
+                    return Err(map_err(
+                        ErrorCode::Forbidden,
+                        "observer role cannot mutate terminology",
+                    ));
+                }
+                let req_workspace_id = match gw_req.as_ref() {
+                    synapse::somad::EngramTerminologyGatewayRequest::LookupTerm {
+                        workspace_id,
+                        ..
+                    }
+                    | synapse::somad::EngramTerminologyGatewayRequest::ListTerminology {
+                        workspace_id,
+                        ..
+                    } => *workspace_id,
+                    synapse::somad::EngramTerminologyGatewayRequest::UpsertTerm {
+                        vault_id,
+                        ..
+                    } => {
+                        let resolver = crate::engram_bridge::VaultIdResolver::new(
+                            policy.host_id,
+                            self.config.engram.vault_ids.clone(),
+                            None,
+                        );
+                        self.config
+                            .workspaces
+                            .iter()
+                            .find_map(|(slug, ws)| {
+                                let ws_vault_id = resolver.resolve(&format!("vault:ws-{slug}"));
+                                if ws_vault_id == *vault_id {
+                                    Some(WorkspaceId::from_uuid(ws.id.unwrap_or_else(|| {
+                                        Uuid::new_v5(
+                                            &policy.host_id,
+                                            format!("workspace:{slug}").as_bytes(),
+                                        )
+                                    })))
+                                } else {
+                                    None
+                                }
+                            })
+                            .or_else(|| {
+                                self.config
+                                    .engram
+                                    .vault_ids
+                                    .iter()
+                                    .find(|&(_, &vid)| vid == vault_id.as_uuid())
+                                    .and_then(|(vref, _)| {
+                                        policy.vault_workspaces.get(vref).copied()
+                                    })
+                            })
+                    }
+                };
+                let approval_att = match gw_req.as_ref() {
+                    synapse::somad::EngramTerminologyGatewayRequest::UpsertTerm {
+                        vault_id,
+                        term_id,
+                        base_revision,
+                        term,
+                        aliases,
+                        definition,
+                        markdown_body,
+                        examples,
+                        see_also,
+                        case_sensitive,
+                        acronym,
+                        classification,
+                        audience,
+                        approval_id: Some(aid),
+                        ..
+                    } => {
+                        let expected_sha = synapse::engram::terminology_upsert_payload_sha256(
+                            *vault_id,
+                            *term_id,
+                            *base_revision,
+                            term,
+                            aliases.as_deref(),
+                            definition,
+                            markdown_body.as_deref(),
+                            examples.as_deref(),
+                            see_also.as_deref(),
+                            *case_sensitive,
+                            *acronym,
+                            *classification,
+                            audience.as_ref(),
+                        );
+                        let store = self.store.read().await;
+                        let rec = store.state().approvals.get(aid);
+                        let meta = store.state().approval_meta.get(aid);
+                        match (rec, meta) {
+                            (Some(r), Some(m))
+                                if r.state == synapse::somad::ApprovalState::Approved
+                                    && m.payload_sha256 == expected_sha =>
+                            {
+                                let approver = m.approved_by.unwrap_or(ctx.principal_uuid);
+                                let approved_at =
+                                    m.approved_at.clone().unwrap_or_else(|| {
+                                        crate::fs_util::format_unix_secs(
+                                            crate::fs_util::now_unix_secs(),
+                                        )
+                                    });
+                                Some(crate::authz::ApprovalAttestation {
+                                    approval_id: aid.as_uuid(),
+                                    approver_principal_id: approver,
+                                    payload_sha256: expected_sha,
+                                    approved_at,
+                                })
+                            }
+                            _ => {
+                                return Err(map_err(
+                                    ErrorCode::Forbidden,
+                                    "approval_id missing, unapproved, or payload mismatch",
+                                ));
+                            }
+                        }
+                    }
+                    _ => None,
+                };
+                let caller = Self::caller_auth_principal(&policy, ctx);
+                let (turn_uuid, viewers, delegators, workspace_id, taint) = if ctx
+                    .scoped_bot
+                    .is_some()
+                {
+                    let active = {
+                        let guard = self.active_bot_turns.lock().await;
+                        match guard.get(&ctx.principal_uuid).map(Vec::as_slice) {
+                            Some([only]) => only.clone(),
+                            Some(many) if many.len() > 1 => {
+                                return Err(map_err(
+                                    ErrorCode::Forbidden,
+                                    "ambiguous active bot turn: multiple concurrent turns active for bot",
+                                ));
+                            }
+                            _ => {
+                                return Err(map_err(
+                                    ErrorCode::Forbidden,
+                                    "scoped bot terminology gateway requires an active turn",
+                                ));
+                            }
+                        }
+                    };
+                    let delegators = if ctx.delegators.is_empty() {
+                        active.delegators
+                    } else {
+                        ctx.delegators.clone()
+                    };
+                    (
+                        active.turn_id.as_uuid(),
+                        active.viewers,
+                        delegators,
+                        req_workspace_id.or(active.workspace_id),
+                        Some(active.taint),
+                    )
+                } else {
+                    (
+                        Uuid::now_v7(),
+                        [caller].into_iter().collect(),
+                        if ctx.delegators.is_empty() {
+                            vec![caller]
+                        } else {
+                            ctx.delegators.clone()
+                        },
+                        req_workspace_id,
+                        None,
+                    )
+                };
+                let auth_ctx = AuthContext {
+                    actor: caller,
+                    delegators,
+                    channel_viewers: viewers,
+                    workspace_id,
+                    peer_ceiling: None,
+                    hops: 0,
+                    worker_depth: 0,
+                    workers_spawned: 0,
+                    active_handoff_ancestors: Vec::new(),
+                    policy_generation: policy.policy_generation,
+                };
+                let vault_perms = crate::authz::evaluate_gateway_vault_scope(&policy, &auth_ctx);
+                let max_classification = if let Some(slug) = &ctx.scoped_bot {
+                    policy
+                        .bot_max_classification
+                        .get(slug.as_str())
+                        .copied()
+                        .unwrap_or(Classification::Restricted)
+                } else {
+                    policy
+                        .principal_max_classification
+                        .get(&ctx.principal_uuid)
+                        .copied()
+                        .unwrap_or(Classification::Restricted)
+                };
+                let assertion = self.signing_key.mint_assertion_with_taint(
+                    HostId::from_uuid(policy.host_id),
+                    turn_uuid,
+                    &auth_ctx,
+                    vault_perms,
+                    max_classification,
+                    30,
+                    taint,
+                    approval_att,
+                );
+                let resp = match self
+                    .engram
+                    .terminology_gateway_detailed((*gw_req).clone(), assertion)
+                    .await
+                {
+                    Ok(r) => r,
+                    Err((ErrorCode::Forbidden, msg))
+                        if msg.contains("approval attestation required") =>
+                    {
+                        if let Some(aid) =
+                            Box::pin(self.create_terminology_approval(id, &policy, ctx, &gw_req))
+                                .await?
+                        {
+                            return Err(map_err(
+                                ErrorCode::Forbidden,
+                                &format!("approval required: {aid}"),
+                            ));
+                        }
+                        return Err(map_err(ErrorCode::Forbidden, &msg));
+                    }
+                    Err((c, msg)) => return Err(map_err(c, &msg)),
+                };
+                Ok((resp, Vec::new()))
+            }
         }
     }
 
@@ -4081,21 +4362,71 @@ impl SomadNode {
             (issue.project_id, ws_id, mode, res, prompt, binding)
         };
 
-        // 1. Acquire isolated worktree / sandbox / in-place lease.
+        // 1. Serialize same-bot execution BEFORE acquiring the issue workspace lease,
+        //    so a cancelled queued run never holds the workspace or calls priming.
+        let bot_lock = self.bot_turn_lock(bot_id.as_uuid()).await;
+        let _bot_guard = tokio::select! {
+            () = cancel.cancelled() => {
+                self.active_runs.lock().await.remove(&run_id);
+                let mut store = self.store.write().await;
+                let run = store.finish_run_with_command(
+                    run_id,
+                    synapse::somad::RunState::Cancelled,
+                    command,
+                )?;
+                for evt in store.drain_broadcasts() {
+                    let _ = self.events_tx.send(evt);
+                }
+                return Ok(run);
+            }
+            guard = bot_lock.lock() => guard,
+        };
+        if cancel.is_cancelled() {
+            self.active_runs.lock().await.remove(&run_id);
+            let mut store = self.store.write().await;
+            let run = store.finish_run_with_command(
+                run_id,
+                synapse::somad::RunState::Cancelled,
+                command,
+            )?;
+            for evt in store.drain_broadcasts() {
+                let _ = self.events_tx.send(evt);
+            }
+            return Ok(run);
+        }
+
+        // 2. Acquire isolated worktree / sandbox / in-place lease. Mutex waits are
+        //    interruptible by cancel; once Git worktree creation starts, await it to
+        //    completion so the post-acquisition check can release any created worktree/branch.
+        let issue_id_str = issue_id.to_string();
         let ws = match self
             .worktrees
-            .acquire_execution_workspace(
+            .acquire_execution_workspace_with_cancel(
                 project_id,
-                &issue_id.to_string(),
+                &issue_id_str,
                 bot_id,
                 &bot_slug,
                 run_id,
                 exec_mode,
                 &resources,
+                Some(&cancel),
             )
             .await
         {
-            Ok(w) => w,
+            Ok(Some(w)) => w,
+            Ok(None) => {
+                self.active_runs.lock().await.remove(&run_id);
+                let mut store = self.store.write().await;
+                let run = store.finish_run_with_command(
+                    run_id,
+                    synapse::somad::RunState::Cancelled,
+                    command,
+                )?;
+                for evt in store.drain_broadcasts() {
+                    let _ = self.events_tx.send(evt);
+                }
+                return Ok(run);
+            }
             Err(err) => {
                 self.active_runs.lock().await.remove(&run_id);
                 let mut store = self.store.write().await;
@@ -4111,8 +4442,22 @@ impl SomadNode {
                 return Ok(run);
             }
         };
+        if cancel.is_cancelled() {
+            let _ = self.worktrees.release_workspace(ws, false).await;
+            self.active_runs.lock().await.remove(&run_id);
+            let mut store = self.store.write().await;
+            let run = store.finish_run_with_command(
+                run_id,
+                synapse::somad::RunState::Cancelled,
+                command,
+            )?;
+            for evt in store.drain_broadcasts() {
+                let _ = self.events_tx.send(evt);
+            }
+            return Ok(run);
+        }
 
-        // 2. Effective scope & early-turn priming via `engram-client`.
+        // 3. Evaluate effective scope & early-turn priming.
         let caller = AuthPrincipal::local_human(policy.host_id, caller_uuid);
         let viewers: BTreeSet<AuthPrincipal> = [caller].into_iter().collect();
         let viewer_strs: BTreeSet<String> =
@@ -4130,10 +4475,11 @@ impl SomadNode {
             policy_generation: policy.policy_generation,
         };
         let eff_scope = evaluate_effective_scope(&policy, &auth_ctx, &bot_slug, &[], None);
+        let turn_id = TurnId::new_v4();
         let prime_input = PrimeTurnInput {
             bot_id,
             bot_slug: bot_slug.clone(),
-            turn_id: TurnId::new_v4(),
+            turn_id,
             channel_id: Some(issue_id.to_string()),
             event_kind: synapse::engram::priming::PrimeEventKind::Message,
             event_text: base_prompt.clone(),
@@ -4142,7 +4488,21 @@ impl SomadNode {
             delegators: vec![caller],
             workspace_id,
             vault_grants: eff_scope.vault_perms.clone(),
-            max_classification: Classification::Internal,
+            max_classification: {
+                let mut mc = policy
+                    .bot_max_classification
+                    .get(&bot_slug)
+                    .copied()
+                    .unwrap_or(Classification::Restricted);
+                for p in viewers.iter().chain(std::iter::once(&caller)) {
+                    if p.kind == crate::config::PrincipalKind::Human
+                        && let Some(&pc) = policy.principal_max_classification.get(&p.id)
+                    {
+                        mc = mc.min(pc);
+                    }
+                }
+                mc
+            },
             policy_generation: policy.policy_generation,
             peer_tainted: false,
             timeout_override: None,
@@ -4320,8 +4680,20 @@ impl SomadNode {
                 .map_or_else(Vec::new, |b| b.ask_before.iter().cloned().collect()),
         });
 
+        self.register_active_bot_turn(
+            bot_id.as_uuid(),
+            ActiveBotTurn {
+                turn_id,
+                viewers: viewers.clone(),
+                delegators: vec![caller],
+                workspace_id,
+                taint: taint.clone(),
+            },
+        )
+        .await;
         let result =
             dispatch_harness_turn(adapter.as_ref(), req, ev_tx, mediator, cancel.clone()).await;
+        self.remove_active_bot_turn(bot_id.as_uuid(), turn_id).await;
         let _ = tokio::time::timeout(Duration::from_millis(500), log_task).await;
         self.active_runs.lock().await.remove(&run_id);
 
@@ -4420,7 +4792,7 @@ impl SomadNode {
                 .writeback_turn(PostTurnWritebackInput {
                     bot_id,
                     bot_slug,
-                    turn_id: TurnId::new_v4(),
+                    turn_id,
                     channel_id: Some(issue_id.to_string()),
                     workspace_id,
                     channel_viewers: viewers,
@@ -4462,6 +4834,8 @@ impl SomadNode {
                 .clone()
         };
         let _turn_guard = lock.lock().await;
+        let bot_lock = self.bot_turn_lock(bot_id.as_uuid()).await;
+        let _bot_guard = bot_lock.lock().await;
 
         let (policy, live_cfg) = {
             let p = self.policy.read().await.clone();
@@ -4490,10 +4864,11 @@ impl SomadNode {
         };
         let eff_scope = evaluate_effective_scope(&policy, &auth_ctx, &bot.slug, &[], None);
 
+        let turn_id = TurnId::new_v4();
         let prime_input = PrimeTurnInput {
             bot_id,
             bot_slug: bot.slug.clone(),
-            turn_id: TurnId::new_v4(),
+            turn_id,
             channel_id: Some(thread_id.to_string()),
             event_kind: synapse::engram::priming::PrimeEventKind::Message,
             event_text: prompt_text.clone(),
@@ -4502,7 +4877,21 @@ impl SomadNode {
             delegators: vec![caller],
             workspace_id,
             vault_grants: eff_scope.vault_perms.clone(),
-            max_classification: Classification::Internal,
+            max_classification: {
+                let mut mc = policy
+                    .bot_max_classification
+                    .get(&bot.slug)
+                    .copied()
+                    .unwrap_or(Classification::Restricted);
+                for p in viewers.iter().chain(std::iter::once(&caller)) {
+                    if p.kind == crate::config::PrincipalKind::Human
+                        && let Some(&pc) = policy.principal_max_classification.get(&p.id)
+                    {
+                        mc = mc.min(pc);
+                    }
+                }
+                mc
+            },
             policy_generation: policy.policy_generation,
             peer_tainted,
             timeout_override: None,
@@ -4510,6 +4899,15 @@ impl SomadNode {
 
         let Ok(primed) = prime_turn_context(self.engram.as_ref(), prime_input).await else {
             return;
+        };
+        let mut degraded_tags = BTreeSet::new();
+        if peer_tainted {
+            degraded_tags.insert(synapse::engram::SensitiveTag::PeerTainted);
+        }
+        let degraded_taint = synapse::engram::TaintLabel {
+            conf_audience: viewer_strs.clone(),
+            integrity_tier: synapse::engram::IntegrityTier::T1VerifiedHuman,
+            sensitive_tags: degraded_tags,
         };
         let (assembled_prompt, decision_id, allowed_refs, taint) = match primed {
             TurnPrimeOutcome::Primed(p) => (
@@ -4537,12 +4935,7 @@ impl SomadNode {
                 for evt in store.drain_broadcasts() {
                     let _ = self.events_tx.send(evt);
                 }
-                (
-                    assembled_prompt,
-                    None,
-                    BTreeMap::new(),
-                    synapse::engram::TaintLabel::default(),
-                )
+                (assembled_prompt, None, BTreeMap::new(), degraded_taint)
             }
         };
 
@@ -4572,7 +4965,6 @@ impl SomadNode {
             })
             .map(|b| b.external_session_id.clone());
 
-        let turn_id = TurnId::new_v4();
         let item_id = ItemId::new_v4();
         let (ev_tx, mut ev_rx) = tokio::sync::mpsc::channel::<HarnessEvent>(128);
         let tx_deltas = self.turn_deltas_tx.clone();
@@ -4612,6 +5004,17 @@ impl SomadNode {
             ask_before: bot.ask_before.iter().cloned().collect(),
         };
 
+        self.register_active_bot_turn(
+            bot_id.as_uuid(),
+            ActiveBotTurn {
+                turn_id,
+                viewers: viewers.clone(),
+                delegators: vec![caller],
+                workspace_id,
+                taint: taint.clone(),
+            },
+        )
+        .await;
         let result = dispatch_harness_turn(
             adapter.as_ref(),
             req,
@@ -4620,6 +5023,7 @@ impl SomadNode {
             CancellationToken::new(),
         )
         .await;
+        self.remove_active_bot_turn(bot_id.as_uuid(), turn_id).await;
         let emitted_delta = tokio::time::timeout(Duration::from_millis(500), delta_task)
             .await
             .ok()
@@ -4947,6 +5351,156 @@ impl SomadNode {
             code: None,
             dedup_id,
             receipt_hash: Some(receipt_hash),
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn create_terminology_approval(
+        &self,
+        id: RequestId,
+        policy: &CompiledPolicy,
+        ctx: &ConnectionContext,
+        gw_req: &synapse::somad::EngramTerminologyGatewayRequest,
+    ) -> Result<Option<synapse::ids::ApprovalId>, ErrorFrame> {
+        let synapse::somad::EngramTerminologyGatewayRequest::UpsertTerm {
+            vault_id,
+            term_id,
+            base_revision,
+            term,
+            aliases,
+            definition,
+            markdown_body,
+            examples,
+            see_also,
+            case_sensitive,
+            acronym,
+            classification,
+            audience,
+            approval_id: None,
+            ..
+        } = gw_req
+        else {
+            return Ok(None);
+        };
+        let payload_sha256 = synapse::engram::terminology_upsert_payload_sha256(
+            *vault_id,
+            *term_id,
+            *base_revision,
+            term,
+            aliases.as_deref(),
+            definition,
+            markdown_body.as_deref(),
+            examples.as_deref(),
+            see_also.as_deref(),
+            *case_sensitive,
+            *acronym,
+            *classification,
+            audience.as_ref(),
+        );
+        let aid = synapse::ids::ApprovalId::new_v4();
+        let requester_name = ctx.scoped_bot.as_ref().map_or("owner", AgentSlug::as_str);
+        let requester =
+            QualifiedAddress::parse(&format!("{requester_name}@{}", policy.daemon_name)).map_err(
+                |_| {
+                    ErrorFrame::request(id, ErrorCode::Internal, "invalid requester address", false)
+                },
+            )?;
+        let now_str = crate::fs_util::format_unix_secs(crate::fs_util::now_unix_secs());
+        let record = synapse::somad::ApprovalRecord {
+            approval_id: aid,
+            requester: requester.clone(),
+            host_id: HostId::from_uuid(policy.host_id),
+            requested_action: "terminology_upsert".to_owned(),
+            scope: format!("vault:{vault_id}"),
+            consequences: format!("Upsert terminology entry '{term}' in vault {vault_id}"),
+            state: synapse::somad::ApprovalState::Pending,
+            revision: 1,
+            expires_at: crate::fs_util::format_unix_secs(crate::fs_util::now_unix_secs() + 300),
+        };
+        let meta = crate::store::ApprovalMeta {
+            target_bot_slug: ctx
+                .scoped_bot
+                .as_ref()
+                .map_or_else(String::new, |s| s.as_str().to_owned()),
+            payload_sha256: payload_sha256.clone(),
+            policy_generation: policy.policy_generation,
+            required_approver_circles: Vec::new(),
+            held_run: None,
+            approved_by: None,
+            approved_at: None,
+        };
+        let mut store = self.store.write().await;
+        let stale_ids: Vec<synapse::ids::ApprovalId> = store
+            .state()
+            .approvals
+            .iter()
+            .filter_map(|(aid, rec)| {
+                if rec.state != synapse::somad::ApprovalState::Pending
+                    || rec.requested_action != "terminology_upsert"
+                    || rec.requester != requester
+                {
+                    return None;
+                }
+                let meta = store.state().approval_meta.get(aid)?;
+                if meta.payload_sha256 != payload_sha256 {
+                    return None;
+                }
+                (rec.expires_at.as_str() <= now_str.as_str()
+                    || meta.policy_generation != policy.policy_generation)
+                    .then_some(*aid)
+            })
+            .collect();
+        for stale_aid in stale_ids {
+            let _ = store.expire_approval(stale_aid);
+        }
+        if let Some(existing_aid) = store.state().approvals.iter().find_map(|(aid, rec)| {
+            (rec.state == synapse::somad::ApprovalState::Pending
+                && rec.requested_action == "terminology_upsert"
+                && rec.requester == requester
+                && rec.expires_at.as_str() > now_str.as_str()
+                && store.state().approval_meta.get(aid).is_some_and(|m| {
+                    m.payload_sha256 == payload_sha256
+                        && m.policy_generation == policy.policy_generation
+                }))
+            .then_some(*aid)
+        }) {
+            for evt in store.drain_broadcasts() {
+                let _ = self.events_tx.send(evt);
+            }
+            return Ok(Some(existing_aid));
+        }
+        store
+            .create_approval(record, meta)
+            .map_err(|c| ErrorFrame::request(id, c, "failed to persist approval", false))?;
+        for evt in store.drain_broadcasts() {
+            let _ = self.events_tx.send(evt);
+        }
+        Ok(Some(aid))
+    }
+
+    async fn bot_turn_lock(&self, bot_id: Uuid) -> Arc<Mutex<()>> {
+        let mut map = self.bot_turn_locks.lock().await;
+        map.entry(bot_id)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    async fn register_active_bot_turn(&self, bot_id: Uuid, turn: ActiveBotTurn) {
+        self.active_bot_turns
+            .lock()
+            .await
+            .entry(bot_id)
+            .or_default()
+            .push(turn);
+    }
+
+    async fn remove_active_bot_turn(&self, bot_id: Uuid, turn_id: TurnId) {
+        let mut active = self.active_bot_turns.lock().await;
+        if let Some(turns) = active.get_mut(&bot_id) {
+            turns.retain(|t| t.turn_id != turn_id);
+            if turns.is_empty() {
+                active.remove(&bot_id);
+            }
         }
     }
 
@@ -5614,6 +6168,8 @@ impl HarnessPermissionMediator for NodeApprovalMediator {
                 policy_generation: policy.policy_generation,
                 required_approver_circles: Vec::new(),
                 held_run: None,
+                approved_by: None,
+                approved_at: None,
             };
             let (tx, rx) = tokio::sync::oneshot::channel();
             self.node

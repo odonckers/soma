@@ -3,13 +3,18 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use synapse::engram::priming::{PrimeAnswer, PrimeRequest, context_hash};
+use synapse::engram::priming::{PrimeAnswer, PrimeRequest, context_hash_with_terminology};
 use synapse::engram::{
-    DocComment, DocFolder, DocRecord, DocRevisionEntry, DocScopeQuery, DocSearchHit, DocSummary,
-    EngramRequest, EngramResponse, MemoryKind, MemoryRecallHit, MountDescriptor, ScopeAssertion,
-    WorkingSelfRecord,
+    DataClassification, DocComment, DocFolder, DocRecord, DocRevisionEntry, DocScopeQuery,
+    DocSearchHit, DocSummary, EngramRequest, EngramResponse, GlossaryTier, MemoryKind,
+    MemoryRecallHit, MountDescriptor, RecordAudience, ScopeAssertion, TermConflictDiagnostic,
+    TermRecord, TermStatus, TermSummary, VaultId, WorkingSelfRecord,
 };
-use synapse::ids::{CommandId, DocId, FolderId, HostId, ItemId, MemoryId, Timestamp, WorkspaceId};
+use synapse::error::{ErrorCode, ErrorFrame};
+use synapse::handshake::Capability;
+use synapse::ids::{
+    CommandId, DocId, FolderId, HostId, ItemId, MemoryId, RequestId, TermId, Timestamp, WorkspaceId,
+};
 use synapse::visibility::{DocumentScope, MindScope, WorkspaceDocVisibility};
 
 use crate::connection::{ClientError, EngramClient};
@@ -513,7 +518,12 @@ impl EngramClient {
         if answer.standing.unchanged {
             let cached_text = self.standing_cache().lock().await.get(&cache_key).cloned();
             let valid = cached_text.as_deref().is_some_and(|st| {
-                context_hash(st, &answer.cued.text, &answer.recent.text) == answer.context_hash
+                context_hash_with_terminology(
+                    st,
+                    &answer.cued.text,
+                    &answer.recent.text,
+                    &answer.terminology.text,
+                ) == answer.context_hash
             });
             if !valid {
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -555,5 +565,152 @@ impl EngramClient {
         }
 
         Ok(answer)
+    }
+
+    fn require_terminology_capability(&self) -> Result<(), ClientError> {
+        if !self
+            .server_hello()
+            .capabilities
+            .contains(&Capability::EngramTerminology)
+        {
+            return Err(ClientError::Server(ErrorFrame::request(
+                RequestId(0),
+                ErrorCode::UnsupportedCapability,
+                "engram_terminology capability not negotiated",
+                false,
+            )));
+        }
+        Ok(())
+    }
+
+    /// Resolves a term or exact `(vault_id, term_id)` entry over `ScopedRequest`.
+    pub async fn lookup_term(
+        &self,
+        assertion: &ScopeAssertion,
+        term: Option<String>,
+        workspace_id: Option<WorkspaceId>,
+        vault_id: Option<VaultId>,
+        term_id: Option<TermId>,
+        include_shadowed: bool,
+    ) -> Result<(Option<TermRecord>, Vec<TermSummary>), ClientError> {
+        self.require_terminology_capability()?;
+        match self
+            .call(
+                EngramRequest::LookupTerm {
+                    term,
+                    workspace_id,
+                    vault_id,
+                    term_id,
+                    include_shadowed,
+                },
+                Some(assertion),
+            )
+            .await?
+        {
+            EngramResponse::TermLookup {
+                effective,
+                shadowed,
+            } => Ok((effective, shadowed)),
+            other => Err(ClientError::Protocol(format!(
+                "unexpected lookup_term reply: {other:?}"
+            ))),
+        }
+    }
+
+    /// Lists admitted terminology entries (and optional candidates for authorized human reviewers).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn list_terminology(
+        &self,
+        assertion: &ScopeAssertion,
+        vault_id: Option<VaultId>,
+        tier: Option<GlossaryTier>,
+        workspace_id: Option<WorkspaceId>,
+        query: Option<String>,
+        include_candidates: bool,
+        cursor: Option<String>,
+        limit: u32,
+    ) -> Result<
+        (
+            Vec<TermSummary>,
+            Vec<TermConflictDiagnostic>,
+            Option<String>,
+        ),
+        ClientError,
+    > {
+        self.require_terminology_capability()?;
+        match self
+            .call(
+                EngramRequest::ListTerminology {
+                    vault_id,
+                    tier,
+                    workspace_id,
+                    query,
+                    include_candidates,
+                    cursor,
+                    limit,
+                },
+                Some(assertion),
+            )
+            .await?
+        {
+            EngramResponse::TerminologyList {
+                items,
+                conflicts,
+                next_cursor,
+            } => Ok((items, conflicts, next_cursor)),
+            other => Err(ClientError::Protocol(format!(
+                "unexpected list_terminology reply: {other:?}"
+            ))),
+        }
+    }
+
+    /// Creates or updates a terminology entry over `ScopedRequest`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_term(
+        &self,
+        assertion: &ScopeAssertion,
+        command_id: CommandId,
+        vault_id: VaultId,
+        term_id: Option<TermId>,
+        base_revision: Option<u64>,
+        term: String,
+        aliases: Option<Vec<String>>,
+        definition: String,
+        markdown_body: Option<String>,
+        examples: Option<Vec<String>>,
+        see_also: Option<Vec<String>>,
+        case_sensitive: Option<bool>,
+        acronym: Option<bool>,
+        classification: Option<DataClassification>,
+        audience: Option<RecordAudience>,
+    ) -> Result<(TermRecord, TermStatus), ClientError> {
+        self.require_terminology_capability()?;
+        match self
+            .call(
+                EngramRequest::UpsertTerm {
+                    command_id,
+                    vault_id,
+                    term_id,
+                    base_revision,
+                    term,
+                    aliases,
+                    definition,
+                    markdown_body,
+                    examples,
+                    see_also,
+                    case_sensitive,
+                    acronym,
+                    classification,
+                    audience,
+                },
+                Some(assertion),
+            )
+            .await?
+        {
+            EngramResponse::TermUpserted { record, status } => Ok((record, status)),
+            other => Err(ClientError::Protocol(format!(
+                "unexpected upsert_term reply: {other:?}"
+            ))),
+        }
     }
 }

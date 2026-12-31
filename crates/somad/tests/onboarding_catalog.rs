@@ -1,3 +1,4 @@
+#![allow(clippy::large_futures)]
 //! End-to-end tests for `ADR-0009` pure XDG layout and `SOMA-SPEC-ONBOARDING`
 //! invite lifecycle, secret hygiene, pre-filtered `Catalog`, and extension capability checks.
 
@@ -90,6 +91,7 @@ fn owner_ctx(node: &SomadNode) -> ConnectionContext {
             node.config.host.id,
             owner.owner_id,
         )],
+        capabilities: somad::server::somad_offered_capabilities(),
     }
 }
 

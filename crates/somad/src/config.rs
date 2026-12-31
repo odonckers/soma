@@ -10,6 +10,7 @@ use synapse::somad::{ExecutionMode, SquadMode};
 use synapse::visibility::ContactVisibility;
 use uuid::Uuid;
 
+use crate::authz::Classification;
 use crate::fs_util::{
     current_euid, parse_rfc3339_unix_secs, read_json_optional, write_json_atomic,
 };
@@ -258,7 +259,7 @@ pub struct EngramConfig {
     pub vault_ids: BTreeMap<String, Uuid>,
 }
 
-/// Optional `[engram.prime_budget]` overrides for standing/cued/recent token budgets.
+/// Optional `[engram.prime_budget]` overrides for standing/cued/recent/terminology token budgets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PrimeBudgetConfig {
@@ -268,6 +269,8 @@ pub struct PrimeBudgetConfig {
     pub cued: u32,
     #[serde(default = "default_prime_recent")]
     pub recent: u32,
+    #[serde(default = "default_prime_terminology")]
+    pub terminology: u32,
 }
 
 fn default_prime_standing() -> u32 {
@@ -282,12 +285,17 @@ fn default_prime_recent() -> u32 {
     synapse::engram::priming::DEFAULT_RECENT_BUDGET
 }
 
+fn default_prime_terminology() -> u32 {
+    synapse::engram::priming::DEFAULT_TERMINOLOGY_BUDGET
+}
+
 impl Default for PrimeBudgetConfig {
     fn default() -> Self {
         Self {
             standing: default_prime_standing(),
             cued: default_prime_cued(),
             recent: default_prime_recent(),
+            terminology: default_prime_terminology(),
         }
     }
 }
@@ -299,6 +307,7 @@ impl PrimeBudgetConfig {
             standing: self.standing,
             cued: self.cued,
             recent: self.recent,
+            terminology: self.terminology,
         }
     }
 }
@@ -597,6 +606,8 @@ pub struct PrincipalConfig {
     pub oidc_sub: Option<String>,
     #[serde(default)]
     pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_classification: Option<Classification>,
 }
 
 /// `[circles.<slug>]` entry.
@@ -660,6 +671,8 @@ pub struct BotConfig {
     pub provider: Option<ProviderOverrideConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_classification: Option<Classification>,
 }
 
 fn default_contact_private() -> ContactVisibility {
@@ -741,6 +754,8 @@ pub struct InboundPeerGrantConfig {
     pub vault_ceiling: BTreeMap<String, Vec<VaultPerm>>,
     #[serde(default, deserialize_with = "deserialize_optional_toml_timestamp")]
     pub expires_at: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_classification: Option<Classification>,
 }
 
 /// `[[peers.<alias>.outbound_grants]]` rule.
@@ -755,6 +770,8 @@ pub struct OutboundPeerGrantConfig {
     pub max_hops: u8,
     #[serde(default, deserialize_with = "deserialize_optional_toml_timestamp")]
     pub expires_at: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_classification: Option<Classification>,
 }
 
 /// Deserializes either a native TOML datetime or an RFC 3339 string into `Option<Timestamp>`.
@@ -1119,6 +1136,7 @@ pub fn validate_and_expand(
                 oidc_issuer: None,
                 oidc_sub: None,
                 display_name: Some("Owner".to_owned()),
+                max_classification: None,
             });
         let owner_circle = cfg.circles.entry("owner".to_owned()).or_default();
         if !owner_circle.members.iter().any(|m| m == "human:owner") {
@@ -1140,7 +1158,8 @@ pub fn validate_and_expand(
             });
         }
 
-        // Collect all declared vaults referenced by bots plus personal first-run vaults for owner grants.
+        // Collect all declared vaults referenced by bots, workspaces, personal first-run vaults,
+        // and engram.vault_ids for owner grants.
         let mut all_vaults = BTreeSet::new();
         for bot in cfg.bots.values() {
             for vault_ref in bot.vaults.keys() {
@@ -1153,6 +1172,13 @@ pub fn validate_and_expand(
         all_vaults.insert("vault:notes".to_owned());
         for slug in cfg.workspaces.keys() {
             all_vaults.insert(format!("vault:ws-{slug}"));
+        }
+        for vault_ref in cfg.engram.vault_ids.keys() {
+            if vault_ref.starts_with("vault:") {
+                all_vaults.insert(vault_ref.clone());
+            } else {
+                all_vaults.insert(format!("vault:{vault_ref}"));
+            }
         }
         if !all_vaults.is_empty() {
             cfg.grants.vault.push(VaultGrantConfig {

@@ -321,7 +321,20 @@ async fn main() -> ExitCode {
         Command::Backup { config, out } => match load_config_and_state(&config) {
             Ok((cfg, state_dir)) => {
                 let data_dir = cfg.effective_data_dir();
-                if let Err(e) = check_no_overlap(&out, &state_dir, "backup destination") {
+                let overlap_err = check_no_overlap(&out, &state_dir, "backup destination")
+                    .err()
+                    .or_else(|| {
+                        if data_dir != state_dir {
+                            for sub in ["minds", "workspaces", "vaults"] {
+                                let d = data_dir.join(sub);
+                                if let Err(e) = check_no_overlap(&out, &d, "backup destination") {
+                                    return Some(e);
+                                }
+                            }
+                        }
+                        None
+                    });
+                if let Some(e) = overlap_err {
                     Err(e)
                 } else if data_dir != state_dir
                     && let Err(e) = check_no_overlap(&out, &data_dir, "backup destination")
@@ -345,6 +358,18 @@ async fn main() -> ExitCode {
                                     }
                                 })
                                 .map_err(|e| e.to_string())
+                                .and_then(|()| {
+                                    if data_dir != state_dir {
+                                        for sub in ["workspaces", "vaults"] {
+                                            let src = data_dir.join(sub);
+                                            if src.is_dir() {
+                                                copy_dir_recursive(&src, &out.join(sub))
+                                                    .map_err(|e| e.to_string())?;
+                                            }
+                                        }
+                                    }
+                                    Ok(())
+                                })
                                 .and_then(|()| write_backup_manifest(&out))
                                 .map(|()| {
                                     println!(
@@ -363,8 +388,22 @@ async fn main() -> ExitCode {
         Command::Restore { config, from } => match load_config_and_state(&config) {
             Ok((cfg, state_dir)) => {
                 let data_dir = cfg.effective_data_dir();
-                let lock = engram::store::StoreLock::acquire(&state_dir).map_err(|e| e.to_string());
-                match lock {
+                let overlap_err = if data_dir == state_dir {
+                    None
+                } else {
+                    ["minds", "workspaces", "vaults"]
+                        .into_iter()
+                        .find_map(|sub| {
+                            let d = data_dir.join(sub);
+                            check_no_overlap(&from, &d, "backup source").err()
+                        })
+                };
+                if let Some(e) = overlap_err {
+                    Err(e)
+                } else {
+                    let lock =
+                        engram::store::StoreLock::acquire(&state_dir).map_err(|e| e.to_string());
+                    match lock {
                     Ok(_guard) => validate_backup_source(&from, &state_dir).and_then(|()| {
                         let id = uuid::Uuid::now_v7();
                         let parent = state_dir.parent().unwrap_or(&state_dir);
@@ -379,9 +418,11 @@ async fn main() -> ExitCode {
                                 .map_err(|e| format!("invalid backup markdown: {e}"))?;
                             engram::store::docs::DocStore::validate_dir(&stage)
                                 .map_err(|e| format!("invalid backup doc_meta: {e}"))?;
+                            engram::store::terminology::TerminologyStore::validate_dir(&stage)
+                                .map_err(|e| format!("invalid backup terminology: {e}"))?;
                             // Validate the entire staged backup by opening it with EngramCore
                             // before touching the live state_dir.
-                            let validated = EngramCore::open(cfg, stage.clone())
+                            let validated = EngramCore::open(cfg.clone(), stage.clone())
                                 .map_err(|e| format!("invalid backup contents: {e}"))?;
                             for mem_id in validated.ledger.referenced_memory_ids() {
                                 if !validated.mind_store.has_memory_or_tombstone(mem_id) {
@@ -404,27 +445,12 @@ async fn main() -> ExitCode {
                             let _ = fs::remove_dir_all(&stage);
                             return Err(err);
                         }
-                        let minds_stage = data_dir.join(format!(".restore-minds-stage-{id}"));
-                        let minds_prev = data_dir.join(format!(".restore-minds-prev-{id}"));
-                        let target_minds = data_dir.join("minds");
-                        let split_minds = data_dir != state_dir && stage.join("minds").is_dir();
-                        if split_minds {
-                            if let Some(p) = target_minds.parent() {
-                                fs::create_dir_all(p).map_err(|e| e.to_string())?;
-                            }
-                            if let Err(e) = copy_dir_recursive(&stage.join("minds"), &minds_stage) {
-                                let _ = fs::remove_dir_all(&stage);
-                                let _ = fs::remove_dir_all(&minds_stage);
-                                return Err(format!("failed to stage restored minds: {e}"));
-                            }
-                            let _ = fs::remove_dir_all(stage.join("minds"));
-                        }
+                        // 1. Park existing state_dir FIRST before touching data_dir.
                         let parked = match move_dir_entries_except_lock(&state_dir, &prev) {
                             Ok(m) => m,
                             Err((e, partial)) => {
                                 let rb = rollback_moves(partial);
                                 let _ = fs::remove_dir_all(&stage);
-                                let _ = fs::remove_dir_all(&minds_stage);
                                 return match rb {
                                     Ok(()) => {
                                         let _ = fs::remove_dir_all(&prev);
@@ -437,54 +463,99 @@ async fn main() -> ExitCode {
                                 };
                             }
                         };
+                        // 2. When data_dir differs from state_dir, swap managed collections
+                        // (`workspaces/`, `vaults/`) while keeping `data_prev` until commit.
+                        let data_prev = parent.join(format!(".restore-data-prev-{id}"));
+                        let mut data_moves: Vec<(PathBuf, PathBuf)> = Vec::new();
+                        let mut data_created: Vec<PathBuf> = Vec::new();
+                        if data_dir != state_dir {
+                            for sub in ["minds", "workspaces", "vaults"] {
+                                let dest_sub = data_dir.join(sub);
+                                if dest_sub.exists() {
+                                    let _ = fs::create_dir_all(&data_prev);
+                                    let parked_sub = data_prev.join(sub);
+                                    if let Err(e) = fs::rename(&dest_sub, &parked_sub) {
+                                        for c in data_created.drain(..) {
+                                            let _ = fs::remove_dir_all(&c);
+                                        }
+                                        let rb_data = rollback_moves(data_moves);
+                                        let rb_prev = rollback_moves(parked);
+                                        let _ = fs::remove_dir_all(&stage);
+                                        if rb_data.is_ok() && rb_prev.is_ok() {
+                                            let _ = fs::remove_dir_all(&prev);
+                                            let _ = fs::remove_dir_all(&data_prev);
+                                            return Err(format!(
+                                                "failed to park existing data_dir/{sub}: {e}"
+                                            ));
+                                        }
+                                        return Err(format!(
+                                            "failed to park existing data_dir/{sub}: {e} (rollback data={rb_data:?}, prev={rb_prev:?}; recovery preserved at {} and {})",
+                                            prev.display(),
+                                            data_prev.display()
+                                        ));
+                                    }
+                                    data_moves.push((dest_sub.clone(), parked_sub));
+                                }
+                                let staged_sub = stage.join(sub);
+                                if staged_sub.is_dir() {
+                                    if let Err(e) = copy_dir_recursive(&staged_sub, &dest_sub) {
+                                        let _ = fs::remove_dir_all(&dest_sub);
+                                        for c in data_created.drain(..) {
+                                            let _ = fs::remove_dir_all(&c);
+                                        }
+                                        let rb_data = rollback_moves(data_moves);
+                                        let rb_prev = rollback_moves(parked);
+                                        let _ = fs::remove_dir_all(&stage);
+                                        if rb_data.is_ok() && rb_prev.is_ok() {
+                                            let _ = fs::remove_dir_all(&prev);
+                                            let _ = fs::remove_dir_all(&data_prev);
+                                            return Err(format!(
+                                                "failed to restore data_dir/{sub}: {e}"
+                                            ));
+                                        }
+                                        return Err(format!(
+                                            "failed to restore data_dir/{sub}: {e} (rollback data={rb_data:?}, prev={rb_prev:?}; recovery preserved at {} and {})",
+                                            prev.display(),
+                                            data_prev.display()
+                                        ));
+                                    }
+                                    data_created.push(dest_sub);
+                                    let _ = fs::remove_dir_all(&staged_sub);
+                                }
+                            }
+                        }
+                        // 3. Install restored state_dir; roll back both state_dir and data_dir on failure.
                         if let Err((e, partial_stage)) =
                             move_dir_entries_except_lock(&stage, &state_dir)
                         {
-                            // Reverse any staged moves first, then reverse parked moves.
                             let rb_stage = rollback_moves(partial_stage);
+                            for c in data_created {
+                                let _ = fs::remove_dir_all(&c);
+                            }
+                            let rb_data = rollback_moves(data_moves);
                             let rb_prev = rollback_moves(parked);
                             let _ = fs::remove_dir_all(&stage);
-                            let _ = fs::remove_dir_all(&minds_stage);
-                            return match (rb_stage, rb_prev) {
-                                (Ok(()), Ok(())) => {
+                            return match (rb_stage, rb_data, rb_prev) {
+                                (Ok(()), Ok(()), Ok(())) => {
                                     let _ = fs::remove_dir_all(&prev);
+                                    let _ = fs::remove_dir_all(&data_prev);
                                     Err(format!("failed to install restored state: {e}"))
                                 }
-                                (rs, rp) => Err(format!(
-                                    "failed to install restored state: {e} (rollback stage={rs:?}, prev={rp:?}; recovery preserved at {})",
-                                    prev.display()
+                                (rs, rd, rp) => Err(format!(
+                                    "failed to install restored state: {e} (rollback stage={rs:?}, data={rd:?}, prev={rp:?}; recovery preserved at {} and {})",
+                                    prev.display(),
+                                    data_prev.display()
                                 )),
                             };
                         }
-                        if split_minds {
-                            let had_minds = target_minds.exists();
-                            if had_minds && let Err(e) = fs::rename(&target_minds, &minds_prev) {
-                                let _ = move_dir_entries_except_lock(&state_dir, &stage);
-                                let _ = rollback_moves(parked);
-                                let _ = fs::remove_dir_all(&stage);
-                                let _ = fs::remove_dir_all(&minds_stage);
-                                let _ = fs::remove_dir_all(&prev);
-                                return Err(format!("failed to park existing minds: {e}"));
-                            }
-                            if let Err(e) = fs::rename(&minds_stage, &target_minds) {
-                                if had_minds {
-                                    let _ = fs::rename(&minds_prev, &target_minds);
-                                }
-                                let _ = move_dir_entries_except_lock(&state_dir, &stage);
-                                let _ = rollback_moves(parked);
-                                let _ = fs::remove_dir_all(&stage);
-                                let _ = fs::remove_dir_all(&minds_stage);
-                                let _ = fs::remove_dir_all(&prev);
-                                return Err(format!("failed to install restored minds: {e}"));
-                            }
-                            let _ = fs::remove_dir_all(&minds_prev);
-                        }
                         let _ = fs::remove_dir_all(&stage);
                         let _ = fs::remove_dir_all(&prev);
+                        let _ = fs::remove_dir_all(&data_prev);
                         println!("restored {} -> {}", from.display(), state_dir.display());
                         Ok(())
                     }),
                     Err(e) => Err(e),
+                }
                 }
             }
             Err(e) => Err(e),

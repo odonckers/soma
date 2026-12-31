@@ -154,6 +154,8 @@ async fn run_mock_engram<S: AsyncRead + AsyncWrite + Unpin>(
                                     text: String::new(),
                                     items: Vec::new(),
                                 },
+                                terminology:
+                                    synapse::engram::priming::RenderedTerminologyLayer::default(),
                                 left_out: LeftOutCounts::default(),
                                 token_estimate: TOKEN_ESTIMATE_RULE.to_owned(),
                                 decision_id: DecisionId::new_v4(),
@@ -614,6 +616,9 @@ async fn coalesced_snapshot_and_shared_prime_deadline() {
                                         text: String::new(),
                                         items: Vec::new(),
                                     },
+                                    terminology:
+                                        synapse::engram::priming::RenderedTerminologyLayer::default(
+                                        ),
                                     left_out: LeftOutCounts::default(),
                                     token_estimate: TOKEN_ESTIMATE_RULE.to_owned(),
                                     decision_id: DecisionId::new_v4(),

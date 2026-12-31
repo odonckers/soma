@@ -252,6 +252,8 @@ pub struct CompiledPolicy {
     )>,
     pub peers_by_alias: BTreeMap<String, CompiledPeer>,
     pub peers_by_host_id: BTreeMap<Uuid, String>,
+    pub principal_max_classification: BTreeMap<Uuid, Classification>,
+    pub bot_max_classification: BTreeMap<String, Classification>,
     pub peers_by_enrollment: BTreeMap<Uuid, String>,
     pub read_only_vaults: BTreeSet<String>,
     pub vault_workspaces: BTreeMap<String, WorkspaceId>,
@@ -275,8 +277,12 @@ impl CompiledPolicy {
         let host_id = cfg.host.id;
 
         let mut principals_by_slug = BTreeMap::new();
+        let mut principal_max_classification = BTreeMap::new();
         let mut humans_by_id = BTreeMap::new();
         for (slug, p) in &cfg.principals {
+            if let Some(mc) = p.max_classification {
+                principal_max_classification.insert(p.id, mc);
+            }
             let principal = AuthPrincipal {
                 issuer: host_id,
                 kind: p.kind,
@@ -417,8 +423,12 @@ impl CompiledPolicy {
 
         // Compile bots.
         let mut bots_by_slug = BTreeMap::new();
+        let mut bot_max_classification = BTreeMap::new();
         let mut bots_by_id = BTreeMap::new();
         for (slug, b) in &cfg.bots {
+            if let Some(mc) = b.max_classification {
+                bot_max_classification.insert(slug.clone(), mc);
+            }
             let mut own_vaults: BTreeMap<String, BTreeSet<VaultPerm>> = b
                 .vaults
                 .iter()
@@ -592,6 +602,8 @@ impl CompiledPolicy {
             vault_grants,
             peers_by_alias,
             peers_by_host_id,
+            principal_max_classification,
+            bot_max_classification,
             peers_by_enrollment,
             read_only_vaults: BTreeSet::new(),
             vault_workspaces: BTreeMap::new(),
@@ -917,6 +929,74 @@ pub fn normalize_vault_perms(
 
 /// Evaluates the monotonic OBO effective scope lattice (`INV-AUTH-01`).
 ///
+/// Computes effective Vault permissions directly for stateless gateway calls (`Human` or `Bot`)
+/// without requiring a target bot slug to exist in `policy.bots_by_slug`.
+///
+/// Intersects `actor ∩ delegators ∩ channel_viewers ∩ WsCeiling ∩ PeerCeiling` and includes
+/// `bot.own_vaults` when the caller is a scoped `Bot`.
+pub fn evaluate_gateway_vault_scope(
+    policy: &CompiledPolicy,
+    ctx: &AuthContext,
+) -> BTreeMap<String, BTreeSet<VaultPerm>> {
+    if ctx.channel_viewers.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut candidate_vaults: Vec<String> = policy
+        .vault_grants
+        .iter()
+        .flat_map(|(_, vs, _)| vs.iter().cloned())
+        .collect();
+    for bot in policy.bots_by_slug.values() {
+        for v in bot.own_vaults.keys() {
+            candidate_vaults.push(v.clone());
+        }
+    }
+    candidate_vaults.sort();
+    candidate_vaults.dedup();
+
+    let mut out = BTreeMap::new();
+    for vault in candidate_vaults {
+        if let Some(required_ws) = policy.vault_workspaces.get(&vault)
+            && ctx.workspace_id != Some(*required_ws)
+        {
+            continue;
+        }
+        let mut eff = policy.grant_vault_perms(&ctx.actor, &vault);
+        if eff.is_empty() {
+            continue;
+        }
+        for delegator in &ctx.delegators {
+            let d_perms = policy.grant_vault_perms(delegator, &vault);
+            eff = eff.intersection(&d_perms).copied().collect();
+            if eff.is_empty() {
+                break;
+            }
+        }
+        if eff.is_empty() {
+            continue;
+        }
+        for viewer in &ctx.channel_viewers {
+            let v_perms = policy.grant_vault_perms(viewer, &vault);
+            eff = eff.intersection(&v_perms).copied().collect();
+            if eff.is_empty() {
+                break;
+            }
+        }
+        if let Some(peer_ceil) = &ctx.peer_ceiling {
+            let p_perms = peer_ceil
+                .vault_ceiling
+                .get(&vault)
+                .cloned()
+                .unwrap_or_default();
+            eff = eff.intersection(&p_perms).copied().collect();
+        }
+        if !eff.is_empty() {
+            out.insert(vault, eff);
+        }
+    }
+    out
+}
+
 /// Computes:
 /// - `EffectiveTier(A, D, V, target) = min(A.tier_ceiling, min_{d in D} GrantTier(d, target), min_{u in V} GrantTier(u, target), PeerMaxTier)`
 /// - `EffVaultPerms(v) = Norm(Grants(A)[v] ∩ ⋂_{d in D} Grants(d)[v] ∩ ⋂_{u in V} Grants(u)[v] ∩ WsCeiling ∩ PeerCeiling)`
@@ -1464,6 +1544,8 @@ pub struct ScopeAssertion {
     pub policy_generation: u64,
     pub issued_at: Timestamp,
     pub expires_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taint: Option<synapse::engram::TaintLabel>,
     pub approval: Option<ApprovalAttestation>,
     pub ed25519_sig: String,
 }
@@ -1484,6 +1566,7 @@ impl ScopeAssertion {
             policy_generation: u64,
             issued_at: &'a Timestamp,
             expires_at: &'a Timestamp,
+            taint: &'a Option<synapse::engram::TaintLabel>,
             approval: &'a Option<ApprovalAttestation>,
         }
         serde_json::to_vec(&CanonicalPayload {
@@ -1499,6 +1582,7 @@ impl ScopeAssertion {
             policy_generation: self.policy_generation,
             issued_at: &self.issued_at,
             expires_at: &self.expires_at,
+            taint: &self.taint,
             approval: &self.approval,
         })
         .expect("canonical ScopeAssertion JSON serialization cannot fail")
@@ -1586,6 +1670,31 @@ impl HostSigningKey {
         ttl_secs: i64,
         approval: Option<ApprovalAttestation>,
     ) -> ScopeAssertion {
+        self.mint_assertion_with_taint(
+            host_id,
+            turn_id,
+            ctx,
+            vault_grants,
+            max_classification,
+            ttl_secs,
+            None,
+            approval,
+        )
+    }
+
+    /// Mints a signed `ScopeAssertion` (`TTL <= 60s`) carrying an optional turn [`synapse::engram::TaintLabel`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn mint_assertion_with_taint(
+        &self,
+        host_id: HostId,
+        turn_id: Uuid,
+        ctx: &AuthContext,
+        vault_grants: BTreeMap<String, BTreeSet<VaultPerm>>,
+        max_classification: Classification,
+        ttl_secs: i64,
+        taint: Option<synapse::engram::TaintLabel>,
+        approval: Option<ApprovalAttestation>,
+    ) -> ScopeAssertion {
         let clamped_ttl = ttl_secs.clamp(1, MAX_ASSERTION_TTL_SECS);
         let now = now_unix_secs();
         let mut assertion = ScopeAssertion {
@@ -1601,6 +1710,7 @@ impl HostSigningKey {
             policy_generation: ctx.policy_generation,
             issued_at: format_unix_secs(now),
             expires_at: format_unix_secs(now + clamped_ttl),
+            taint,
             approval,
             ed25519_sig: String::new(),
         };

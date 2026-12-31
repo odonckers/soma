@@ -6,7 +6,7 @@
           "content_hash": "cefef314908ab03aca21be171d799a9eb1002604c4fa5577d78b6672b84ac333"
         },
         "crates/somad/tests/wire_and_store.rs": {
-          "content_hash": "11ac1e0bcaac265b50ccd4db125f06e7bdab03b324ffce9dfdba39ba2a46b4f6"
+          "content_hash": "6dbb81b5604f1c4795bafcd8fa9fc71b2055e1bb64211a6c5b01a923e6d171e1"
         }
       },
       "verifier_symbols": {
@@ -39,7 +39,7 @@
     "invariant.early_turn_priming_degradation": {
       "verifier_files": {
         "crates/somad/tests/harness_worktree_priming.rs": {
-          "content_hash": "171e696abcfb9f9c0abd88da210c642fdf5b6adc3108ef53d27e8081b375e351"
+          "content_hash": "b91eb5d91fb53ce4a4a2afc219684d335a67c6e1f4af4ec927dff17bae6faf77"
         }
       },
       "verifier_symbols": {
@@ -167,7 +167,7 @@
     "invariant.per_bot_provider_override_isolation": {
       "verifier_files": {
         "crates/somad/tests/provider_overrides.rs": {
-          "content_hash": "9bd22f8f70af20a5c11e6fab809278937a01f404d96fdddc7eca4c2b436c546d"
+          "content_hash": "0f502e9dd5a978153abdf9e8c8e73213ebe77e9328ee02b05df9956c37687a98"
         }
       },
       "verifier_symbols": {
@@ -185,6 +185,30 @@
           "file": "crates/somad/src/server.rs",
           "signature_hash": "1f6cfa9e9e7f5e79cf4111bce738120c354801863e648d9a51e94e99df5d0197",
           "body_hash": "9222bb5595f32a50eadc2b34f393ee801189e4f9fdf2916b95f9d427a9d0922f"
+        }
+      }
+    },
+    "invariant.shared_terminology_obo_and_priming_isolation": {
+      "verifier_files": {
+        "crates/engram/tests/terminology.rs": {
+          "content_hash": "a8dce623028e611da6b7a374bf49efdf3bbb3019385d5bce4b1976690af5b8ca"
+        }
+      },
+      "verifier_symbols": {
+        "crates::engram::src::authz::admit_candidate_for_review": {
+          "file": "crates/engram/src/authz.rs",
+          "signature_hash": "119ac54d13769342a9edef0c04a842ad72113e4436180ce9b2271b24cd51b508",
+          "body_hash": "fc1fb9d812824e15f5d5e5de74717fbab35c3f4bb0706205b4c7565cb24e0e20"
+        },
+        "crates::engram::src::authz::evaluate_terminology_write_gate": {
+          "file": "crates/engram/src/authz.rs",
+          "signature_hash": "f22c1ba8e762bddc51214e4f5fbaef6dde3d08142ef3c6fee0023c0d1e42b585",
+          "body_hash": "54b71faf0809df7c70b621802879d0738e032eb9fca53579afdbe0f70a0b1b51"
+        },
+        "crates::engram::src::store::terminology::norm_term_key": {
+          "file": "crates/engram/src/store/terminology.rs",
+          "signature_hash": "290ad15c9ec8a34266ddce5a5261a220276f9325e1d9605e18d837ffe49c39e3",
+          "body_hash": "91acd48d3a805d2e25cf937a22b5fd6eca60a32bc728d7998db1a4773b689592"
         }
       }
     },
@@ -212,7 +236,7 @@
     "invariant.worktree_and_harness_isolation": {
       "verifier_files": {
         "crates/somad/tests/harness_worktree_priming.rs": {
-          "content_hash": "171e696abcfb9f9c0abd88da210c642fdf5b6adc3108ef53d27e8081b375e351"
+          "content_hash": "b91eb5d91fb53ce4a4a2afc219684d335a67c6e1f4af4ec927dff17bae6faf77"
         }
       },
       "verifier_symbols": {
@@ -382,7 +406,7 @@
       },
       "verifier_files": {
         "crates/synapse/tests/conformance.rs": {
-          "content_hash": "81785fe39f80bcf6da9a547435a81b8e12580176a479fbe428a981b901a001c6"
+          "content_hash": "703f11875c1c765b3330f50d0b3f21be38a5d12fca87e53c99239d5d64504995"
         }
       },
       "verifier_symbols": {
@@ -402,7 +426,7 @@
       },
       "verifier_files": {
         "crates/somad/tests/harness_worktree_priming.rs": {
-          "content_hash": "171e696abcfb9f9c0abd88da210c642fdf5b6adc3108ef53d27e8081b375e351"
+          "content_hash": "b91eb5d91fb53ce4a4a2afc219684d335a67c6e1f4af4ec927dff17bae6faf77"
         }
       }
     }

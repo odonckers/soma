@@ -202,6 +202,8 @@ uuid_id!(/// Identifies a folder inside a workspace document tree.
 FolderId);
 uuid_id!(/// Identifies a durable memory record in `engramd`.
 MemoryId);
+uuid_id!(/// Identifies a shared terminology record in `engramd`.
+TermId);
 uuid_id!(/// Identifies a priming decision record in `engramd`'s audit log.
 DecisionId);
 uuid_id!(/// Identifies a server's durable event log incarnation.

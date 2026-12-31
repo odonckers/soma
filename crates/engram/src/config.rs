@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use synapse::engram::{DataClassification, VaultId, VaultKind, VaultPerm};
+use synapse::engram::{
+    DEFAULT_GLOSSARY_PRIORITY, DataClassification, GlossaryTier, VaultId, VaultKind, VaultPerm,
+};
 use synapse::ids::{DaemonName, HostId, PersonId, Timestamp, WorkspaceId};
 use uuid::Uuid;
 
@@ -186,6 +188,37 @@ pub struct VaultConfig {
     pub repo_memory_dir: Option<String>,
     #[serde(default)]
     pub publish_gate: Option<String>,
+    #[serde(default)]
+    pub glossary_tier: Option<GlossaryTier>,
+    #[serde(default = "default_glossary_priority")]
+    pub glossary_priority: u16,
+}
+
+fn default_glossary_priority() -> u16 {
+    DEFAULT_GLOSSARY_PRIORITY
+}
+
+impl VaultConfig {
+    /// Derives the effective [`GlossaryTier`] for shared terminology resolution.
+    ///
+    /// Returns `None` for `VaultKind::AgentMind` (private bot scratch notes are excluded
+    /// from shared glossaries per `SOMA-SPEC-TERMINOLOGY` §2.1).
+    pub fn effective_glossary_tier(&self, mode: EngramMode) -> Option<GlossaryTier> {
+        if self.kind == VaultKind::AgentMind {
+            return None;
+        }
+        if let Some(tier) = self.glossary_tier {
+            return Some(tier);
+        }
+        if self.kind == VaultKind::WorkspaceDocs || self.workspace_id.is_some() {
+            return Some(GlossaryTier::Workspace);
+        }
+        match mode {
+            EngramMode::Organization => Some(GlossaryTier::CircleOrg),
+            EngramMode::Standard => Some(GlossaryTier::Family),
+            EngramMode::Personal => Some(GlossaryTier::Personal),
+        }
+    }
 }
 
 /// `[grants]` section of `engram.toml`.
@@ -328,6 +361,11 @@ impl EngramConfig {
                     }
                 }
                 VaultKind::AgentMind | VaultKind::SharedMind => {}
+            }
+            if vault.kind == VaultKind::AgentMind && vault.glossary_tier.is_some() {
+                return Err(ConfigError(format!(
+                    "vaults.{slug} (agent_mind) must not set glossary_tier"
+                )));
             }
         }
 

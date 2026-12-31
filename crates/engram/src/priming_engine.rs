@@ -6,14 +6,17 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
+use std::time::{Duration, Instant};
+
 use serde::{Deserialize, Serialize};
 use synapse::engram::priming::{
     CandidateMemory, LeftOutCounts, PrimeAnswer, PrimeItem, PrimeItemSource, PrimeLayer,
-    PrimeRequest, StandingLayer, TOKEN_ESTIMATE_RULE, context_hash, pack_layer, standing_hash,
+    PrimeRequest, PrimedTermItem, StandingLayer, TOKEN_ESTIMATE_RULE,
+    context_hash_with_terminology, pack_layer, pack_terminology, standing_hash,
 };
 use synapse::engram::{DataClassification, MemoryKind, VaultId, VaultPerm};
 use synapse::error::ErrorCode;
-use synapse::ids::{DecisionId, MemoryId};
+use synapse::ids::{DecisionId, MemoryId, TermId};
 use uuid::Uuid;
 
 use crate::authz::{EffectiveScope, admit_record};
@@ -23,7 +26,11 @@ use crate::memory_model::{
     ABSTENTION_FLOOR, ABSTENTION_MIN_CORPUS, compute_goal_bias, rank_score, retrievability,
 };
 use crate::store::minds::StoredMemory;
+use crate::store::terminology::{PrecedenceKey, TerminologyStore, managed_terminology_dir};
 use crate::time::now_timestamp;
+
+/// Shared monotonic early-turn priming deadline (`SOMA-SPEC-TERMINOLOGY` §4.3).
+pub const PRIMING_DEADLINE: Duration = Duration::from_millis(150);
 
 /// Single line appended to `<state_dir>/primings.jsonl` (hash-chained, NO `event.text`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,11 +42,16 @@ pub struct PrimingAuditEntry {
     pub standing_ids: Vec<MemoryId>,
     pub cued_ids: Vec<MemoryId>,
     pub recent_ids: Vec<MemoryId>,
+    #[serde(default)]
+    pub terminology_ids: Vec<TermId>,
+    #[serde(default)]
+    pub left_out_terminology: u32,
     pub prev_hash: String,
     pub entry_hash: String,
 }
 
 /// Appends a hash-chained audit record without persisting `event.text`.
+#[allow(clippy::too_many_arguments)]
 pub fn append_priming_audit(
     state_dir: &Path,
     decision_id: DecisionId,
@@ -48,6 +60,8 @@ pub fn append_priming_audit(
     standing_ids: Vec<MemoryId>,
     cued_ids: Vec<MemoryId>,
     recent_ids: Vec<MemoryId>,
+    terminology_ids: Vec<TermId>,
+    left_out_terminology: u32,
 ) -> std::io::Result<()> {
     fs::create_dir_all(state_dir)?;
     let path = state_dir.join("primings.jsonl");
@@ -79,6 +93,8 @@ pub fn append_priming_audit(
         standing_ids,
         cued_ids,
         recent_ids,
+        terminology_ids,
+        left_out_terminology,
         prev_hash,
         entry_hash,
     };
@@ -141,6 +157,7 @@ pub fn run_prime(
     lookup_meta: &impl Fn(VaultId, MemoryId) -> Option<crate::authz::RecordAuthMeta>,
     index_mgr: &mut IndexManager,
 ) -> Result<PrimeAnswer, (ErrorCode, String)> {
+    let deadline = Instant::now() + PRIMING_DEADLINE;
     // Priming M8: refuse direct Person principals (must act through a Bot).
     if scope.is_direct_person {
         return Err((
@@ -343,12 +360,138 @@ pub fn run_prime(
     );
 
     let s_hash = standing_hash(&standing_rendered.text);
-    let ctx_hash = context_hash(&standing_rendered.text, &cued.text, &recent.text);
+
+    // Passive <terminology> auto-priming across Vaults granting {Read, Prime}.
+    let cache_dir = cfg.effective_cache_dir();
+    let term_store = TerminologyStore::new(cfg.effective_data_dir());
+    let mut matched_by_span: BTreeMap<(usize, usize), (PrecedenceKey, PrimedTermItem)> =
+        BTreeMap::new();
+
+    if request.budget.terminology > 0 {
+        for (slug, vcfg) in &cfg.vaults {
+            if Instant::now() >= deadline {
+                break;
+            }
+            if !scope.has_vault_perms(vcfg.id, &[VaultPerm::Read, VaultPerm::Prime]) {
+                continue;
+            }
+            if vcfg.kind == synapse::engram::VaultKind::WorkspaceDocs
+                && let Some(ws) = scope.workspace_id
+                && vcfg.workspace_id != Some(ws)
+            {
+                continue;
+            }
+            let (all_terms, timed_out) =
+                term_store.load_vault_terms_before(cfg, slug, vcfg, Some(deadline));
+            if timed_out {
+                break;
+            }
+            if all_terms.is_empty() {
+                continue;
+            }
+            let mut admitted_terms = BTreeMap::new();
+            for entry in &all_terms {
+                if admit_record(
+                    scope,
+                    &entry.auth_meta(),
+                    &[VaultPerm::Read, VaultPerm::Prime],
+                    vcfg.max_classification,
+                    lookup_meta,
+                ) {
+                    admitted_terms.insert(entry.record.id, entry);
+                }
+            }
+            if admitted_terms.is_empty() {
+                continue;
+            }
+            let recs_slice: &[&StoredMemory] =
+                by_vault.get(&vcfg.id).map_or(&[][..], Vec::as_slice);
+            let term_dir = vcfg
+                .path
+                .clone()
+                .or_else(|| managed_terminology_dir(&cfg.effective_data_dir(), vcfg));
+            let idx = index_mgr.ensure_vault_index_with_terms_in_cache(
+                state_dir,
+                &cache_dir,
+                vcfg.id,
+                recs_slice,
+                &all_terms,
+                term_dir.as_deref(),
+            );
+            for phrase in &idx.terminology_phrases {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                let Some(entry) = admitted_terms.get(&phrase.term_id) else {
+                    continue;
+                };
+                let spans = crate::index::find_phrase_match_spans(&request.event.text, phrase);
+                if spans.is_empty() {
+                    continue;
+                }
+                let pkey = PrecedenceKey::from_match(entry, phrase.match_kind);
+                let item = PrimedTermItem {
+                    id: entry.record.id,
+                    term: entry.record.term.clone(),
+                    vault_slug: entry.vault_slug.clone(),
+                    glossary_tier: entry.glossary_tier,
+                    matched_on: phrase.match_kind,
+                    definition: entry.record.definition.clone(),
+                    tokens: 0,
+                    integrity_tier: Some(entry.integrity_tier),
+                    audience: Some(entry.record.audience.clone()),
+                };
+                for span in spans {
+                    let replace = match matched_by_span.get(&span) {
+                        Some((existing_key, _)) => pkey < *existing_key,
+                        None => true,
+                    };
+                    if replace {
+                        matched_by_span.insert(span, (pkey.clone(), item.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    // Deduplicate by (vault_slug, term_id) ordered by first appearance in event.text,
+    // preferring the longer matched span when two distinct phrases share a start offset.
+    let mut term_candidates_with_pos: Vec<(usize, usize, PrimedTermItem)> = matched_by_span
+        .into_iter()
+        .map(|((pos, tok_len), (_, item))| (pos, tok_len, item))
+        .collect();
+    term_candidates_with_pos.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.vault_slug.cmp(&b.2.vault_slug))
+            .then_with(|| a.2.id.cmp(&b.2.id))
+    });
+    let mut seen_term_ids = BTreeSet::new();
+    let term_candidates: Vec<PrimedTermItem> = term_candidates_with_pos
+        .into_iter()
+        .filter_map(|(_, _, item)| {
+            if seen_term_ids.insert((item.vault_slug.clone(), item.id)) {
+                Some(item)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let (terminology, term_left_out) =
+        pack_terminology(&term_candidates, request.budget.terminology);
+
+    let ctx_hash = context_hash_with_terminology(
+        &standing_rendered.text,
+        &cued.text,
+        &recent.text,
+        &terminology.text,
+    );
     let unchanged = request.standing_hash.as_deref() == Some(s_hash.as_str());
 
     let standing_ids: Vec<MemoryId> = standing_rendered.items.iter().map(|i| i.id).collect();
     let cued_ids: Vec<MemoryId> = cued.items.iter().map(|i| i.id).collect();
     let recent_ids: Vec<MemoryId> = recent.items.iter().map(|i| i.id).collect();
+    let terminology_ids: Vec<TermId> = terminology.items.iter().map(|i| i.id).collect();
 
     let decision_id = DecisionId::from_uuid(Uuid::now_v7());
     let _ = append_priming_audit(
@@ -359,6 +502,8 @@ pub fn run_prime(
         standing_ids,
         cued_ids,
         recent_ids,
+        terminology_ids,
+        term_left_out,
     );
 
     let standing = if unchanged {
@@ -381,10 +526,12 @@ pub fn run_prime(
         standing,
         cued,
         recent,
+        terminology,
         left_out: LeftOutCounts {
             standing: standing_left_out,
             cued: cued_left_out,
             recent: recent_left_out,
+            terminology: term_left_out,
         },
         token_estimate: TOKEN_ESTIMATE_RULE.to_owned(),
         decision_id,
