@@ -2635,25 +2635,23 @@ impl SomadNode {
                     ));
                 }
 
+                let invites = self.invites.lock().await;
+                if invites.has_command_key(ctx.principal_uuid, command_id)
+                    || invites.has_command_key(policy_snapshot.host_id, command_id)
                 {
-                    let invites = self.invites.lock().await;
-                    if invites.has_command_key(ctx.principal_uuid, command_id)
-                        || invites.has_command_key(policy_snapshot.host_id, command_id)
-                    {
-                        return Err(map_err(
-                            ErrorCode::CommandIdTaken,
-                            "command_id already used by an invite command",
-                        ));
-                    }
-                    if let Some(cached) = self
-                        .store
-                        .read()
-                        .await
-                        .check_command(ctx.principal_uuid, command_id, &full_digest)
-                        .map_err(|c| map_err(c, "command id check failed"))?
-                    {
-                        return Ok((cached, Vec::new()));
-                    }
+                    return Err(map_err(
+                        ErrorCode::CommandIdTaken,
+                        "command_id already used by an invite command",
+                    ));
+                }
+                if let Some(cached) = self
+                    .store
+                    .read()
+                    .await
+                    .check_command(ctx.principal_uuid, command_id, &full_digest)
+                    .map_err(|c| map_err(c, "command id check failed"))?
+                {
+                    return Ok((cached, Vec::new()));
                 }
 
                 let current_gen = policy_snapshot.policy_generation;
@@ -2734,9 +2732,7 @@ impl SomadNode {
                 let resp = SomadResponse::BotHarnessConfig {
                     config: view.clone(),
                 };
-                let (_inv, mut store) = self
-                    .lock_store_for_command(id, ctx, new_policy.host_id, command_id)
-                    .await?;
+                let mut store = self.store.write().await;
                 let origin = EventStore::local_human_origin(
                     &new_policy.daemon_name,
                     &ctx.principal_id,
@@ -2755,6 +2751,7 @@ impl SomadNode {
                     let _ = self.events_tx.send(evt);
                 }
                 drop(store);
+                drop(invites);
                 if let Some(ref mut ledger) = *self.audit.lock().await {
                     let _ = ledger.record(
                         new_gen,

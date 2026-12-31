@@ -151,7 +151,8 @@ async fn invite_lifecycle_redacts_secret_and_handles_expiry_retry_and_receipt() 
     let tmp = std::env::temp_dir().join(format!("soma-invite-test-{}", Uuid::now_v7()));
     fs::create_dir_all(&tmp).unwrap();
     let node = test_node(&tmp);
-    let ctx = owner_ctx(&node);
+    let mut ctx = owner_ctx(&node);
+    ctx.delegators.clear();
 
     let grants = AuthorizedGrantSummary {
         target_bots: vec!["hearth".to_owned()],
@@ -369,7 +370,8 @@ async fn catalog_pre_filters_private_and_internal_bots_and_reports_engram_health
     let tmp = std::env::temp_dir().join(format!("soma-catalog-test-{}", Uuid::now_v7()));
     fs::create_dir_all(&tmp).unwrap();
     let node = test_node(&tmp);
-    let ctx = owner_ctx(&node);
+    let mut ctx = owner_ctx(&node);
+    ctx.delegators.clear();
 
     let (resp, _) = node
         .handle_request(
@@ -463,7 +465,8 @@ async fn concurrent_invite_redemption_has_strictly_one_winner() {
     let tmp = std::env::temp_dir().join(format!("soma-invite-race-{}", Uuid::now_v7()));
     fs::create_dir_all(&tmp).unwrap();
     let node = test_node(&tmp);
-    let ctx = owner_ctx(&node);
+    let mut ctx = owner_ctx(&node);
+    ctx.delegators.clear();
     let grants = AuthorizedGrantSummary {
         target_bots: vec!["hearth".to_owned()],
         allowed_actions: ["message"].into_iter().map(str::to_owned).collect(),
@@ -559,7 +562,8 @@ async fn invite_retry_with_different_invite_returns_command_id_taken() {
     let tmp = std::env::temp_dir().join(format!("soma-invite-digest-{}", Uuid::now_v7()));
     fs::create_dir_all(&tmp).unwrap();
     let node = test_node(&tmp);
-    let ctx = owner_ctx(&node);
+    let mut ctx = owner_ctx(&node);
+    ctx.delegators.clear();
     let grants_chat = AuthorizedGrantSummary {
         target_bots: vec!["hearth".to_owned()],
         allowed_actions: ["message"].into_iter().map(str::to_owned).collect(),
@@ -669,7 +673,8 @@ async fn create_invite_deduplicates_command_id_and_rejects_mismatch() {
     let tmp = std::env::temp_dir().join(format!("soma-create-dedup-{}", Uuid::now_v7()));
     fs::create_dir_all(&tmp).unwrap();
     let node = test_node(&tmp);
-    let ctx = owner_ctx(&node);
+    let mut ctx = owner_ctx(&node);
+    ctx.delegators.clear();
     let cmd = CommandId::new_v4();
     let grants_chat = AuthorizedGrantSummary {
         target_bots: vec!["hearth".to_owned()],
@@ -794,7 +799,8 @@ async fn revoke_invite_replay_never_rolls_back_policy_generation() {
     let tmp = std::env::temp_dir().join(format!("soma-revoke-replay-{}", Uuid::now_v7()));
     fs::create_dir_all(&tmp).unwrap();
     let node = test_node(&tmp);
-    let ctx = owner_ctx(&node);
+    let mut ctx = owner_ctx(&node);
+    ctx.delegators.clear();
     let id_a = create_invite_helper(&node, &ctx, 1).await;
     let id_b = create_invite_helper(&node, &ctx, 2).await;
     let cmd_a = CommandId::new_v4();
@@ -884,7 +890,8 @@ async fn revoke_invite_disabled_engram_emits_visibility_revoked_once() {
     let tmp = std::env::temp_dir().join(format!("soma-revoke-resync-{}", Uuid::now_v7()));
     fs::create_dir_all(&tmp).unwrap();
     let node = test_node(&tmp);
-    let ctx = owner_ctx(&node);
+    let mut ctx = owner_ctx(&node);
+    ctx.delegators.clear();
     let mut rx = node.resync_tx.subscribe();
     let (r, _) = node
         .handle_request(
@@ -955,7 +962,8 @@ async fn concurrent_revoke_and_move_share_command_id_single_winner() {
     let tmp = std::env::temp_dir().join(format!("soma-race-cmd-{}", Uuid::now_v7()));
     fs::create_dir_all(&tmp).unwrap();
     let node = test_node(&tmp);
-    let ctx = owner_ctx(&node);
+    let mut ctx = owner_ctx(&node);
+    ctx.delegators.clear();
     let bot_id = BotId::from_uuid(
         node.policy
             .read()
@@ -1046,7 +1054,8 @@ async fn create_issue_cannot_steal_invite_command_id() {
     let tmp = std::env::temp_dir().join(format!("soma-issue-cmd-conflict-{}", Uuid::now_v7()));
     fs::create_dir_all(&tmp).unwrap();
     let node = test_node(&tmp);
-    let ctx = owner_ctx(&node);
+    let mut ctx = owner_ctx(&node);
+    ctx.delegators.clear();
     let project_id = *node
         .store
         .read()
@@ -1128,6 +1137,128 @@ async fn create_issue_cannot_steal_invite_command_id() {
             ..
         } => assert_eq!(retry_id, invite_id),
         other => panic!("unexpected: {other:?}"),
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn concurrent_set_bot_harness_config_and_create_invite_single_winner() {
+    let tmp = std::env::temp_dir().join(format!("soma-cfg-invite-race-{}", Uuid::now_v7()));
+    fs::create_dir_all(&tmp).unwrap();
+    let node = test_node(&tmp);
+    let mut ctx = owner_ctx(&node);
+    ctx.delegators.clear();
+    let bot_id = BotId::from_uuid(
+        node.policy
+            .read()
+            .await
+            .bots_by_slug
+            .get("hearth")
+            .expect("hearth")
+            .id,
+    );
+    let grants = AuthorizedGrantSummary {
+        target_bots: vec!["hearth".to_owned()],
+        allowed_actions: ["message"].into_iter().map(str::to_owned).collect(),
+        max_tier: EffectiveBotTierWire::Chat,
+        max_hops: 1,
+        vault_ceiling: BTreeMap::new(),
+        expires_at: None,
+    };
+    for i in 0..20u64 {
+        let gen_before = node.policy.read().await.policy_generation;
+        let marker = format!("--race-{i}");
+        let shared_cmd = CommandId::new_v4();
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+
+        let n1 = Arc::clone(&node);
+        let c1 = ctx.clone();
+        let b1 = Arc::clone(&barrier);
+        let m1 = marker.clone();
+        let cfg_task = tokio::spawn(async move {
+            b1.wait().await;
+            n1.handle_request(
+                &c1,
+                RequestId(1000 + i),
+                SomadRequest::SetBotHarnessConfig {
+                    command_id: shared_cmd,
+                    bot_id,
+                    expected_policy_generation: None,
+                    profile: None,
+                    clear_profile: false,
+                    harness: None,
+                    clear_harness: false,
+                    provider: Some(synapse::somad::BotProviderOverride {
+                        command: None,
+                        args: Some(vec![m1]),
+                        env: BTreeMap::new(),
+                    }),
+                },
+            )
+            .await
+        });
+
+        let n2 = Arc::clone(&node);
+        let c2 = ctx.clone();
+        let b2 = Arc::clone(&barrier);
+        let g2 = grants.clone();
+        let inv_task = tokio::spawn(async move {
+            b2.wait().await;
+            n2.handle_request(
+                &c2,
+                RequestId(2000 + i),
+                SomadRequest::CreateInvite {
+                    command_id: shared_cmd,
+                    alias_hint: None,
+                    endpoint: "100.64.0.40:7444".to_owned(),
+                    preapproved_circles: vec![],
+                    preapproved_grants: g2,
+                    default_space_hint: None,
+                    expires_at: None,
+                    bound_invitee: None,
+                },
+            )
+            .await
+        });
+
+        let (r_cfg, r_inv) = tokio::join!(cfg_task, inv_task);
+        let r_cfg = r_cfg.expect("cfg join");
+        let r_inv = r_inv.expect("inv join");
+        assert!(
+            r_cfg.is_ok() ^ r_inv.is_ok(),
+            "iter {i}: expected strictly one winner, got cfg={r_cfg:?} inv={r_inv:?}"
+        );
+        let err = r_cfg.as_ref().err().or(r_inv.as_ref().err()).unwrap();
+        assert_eq!(err.code, ErrorCode::CommandIdTaken);
+
+        let gen_after = node.policy.read().await.policy_generation;
+        let cfg_args = node
+            .live_config
+            .read()
+            .await
+            .bots
+            .get("hearth")
+            .and_then(|b| b.provider.as_ref())
+            .and_then(|p| p.args.clone())
+            .unwrap_or_default();
+        if r_inv.is_ok() {
+            assert_eq!(
+                gen_after, gen_before,
+                "iter {i}: rejected SetBotHarnessConfig must not bump policy_generation"
+            );
+            assert!(
+                !cfg_args.contains(&marker),
+                "iter {i}: rejected SetBotHarnessConfig must not mutate live_config"
+            );
+        } else {
+            assert_eq!(
+                gen_after,
+                gen_before + 1,
+                "iter {i}: winning SetBotHarnessConfig must bump policy_generation by 1"
+            );
+            assert!(cfg_args.contains(&marker));
+        }
     }
     let _ = fs::remove_dir_all(&tmp);
 }
