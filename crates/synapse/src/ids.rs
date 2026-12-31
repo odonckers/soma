@@ -15,6 +15,37 @@ pub const SERVER_COMMAND_NAMESPACE: Uuid = Uuid::from_bytes([
     0x6f, 0x96, 0x19, 0xff, 0x8b, 0x86, 0x4d, 0x01, 0xb4, 0x2d, 0x00, 0xc0, 0x4f, 0xc9, 0x64, 0xff,
 ]);
 
+/// Namespace UUID for deterministic external tracker `IssueId` and correlation markers (ADR-0010).
+pub const NAMESPACE_SOMA_TRACKER: Uuid = Uuid::from_bytes([
+    0x8b, 0x4c, 0x2e, 0x19, 0x73, 0xa5, 0x4f, 0x22, 0x9d, 0x61, 0x0e, 0x3b, 0x5f, 0xc8, 0x41, 0x7a,
+]);
+
+/// Derives the deterministic genesis [`IssueId`] for an external tracker issue.
+pub fn derive_tracker_issue_id(tracker_uuid: Uuid, external_id: &str) -> IssueId {
+    let key = format!("{tracker_uuid}:issue:{external_id}");
+    IssueId::from_uuid(Uuid::new_v5(&NAMESPACE_SOMA_TRACKER, key.as_bytes()))
+}
+
+/// Derives a unique per-intent correlation marker for two-phase `ExternalCreateIntent` recovery.
+pub fn derive_tracker_correlation_marker(
+    tracker_uuid: Uuid,
+    project_id: ProjectId,
+    principal_id: &str,
+    command_id: CommandId,
+) -> Uuid {
+    let key = format!(
+        "{tracker_uuid}:{project_id}:{principal_id}:{}",
+        command_id.as_uuid()
+    );
+    Uuid::new_v5(&NAMESPACE_SOMA_TRACKER, key.as_bytes())
+}
+
+/// Derives a deterministic `tracker_uuid` for a configured tracker alias.
+pub fn derive_tracker_uuid(host_id: HostId, tracker_alias: &str) -> Uuid {
+    let key = format!("{host_id}:tracker:{tracker_alias}");
+    Uuid::new_v5(&NAMESPACE_SOMA_TRACKER, key.as_bytes())
+}
+
 /// Errors returned when constructing validated Synapse identifier types.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IdError {

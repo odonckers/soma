@@ -262,7 +262,8 @@
             "invite_onboarding",
             "federated_catalog",
             "vault_ownership_query",
-            "policy_epoch_fence"
+            "policy_epoch_fence",
+            "external_trackers"
           ]
         },
         {
@@ -406,6 +407,59 @@
       "description": "Idempotency key for mutating commands.\n\nClients generate `UUIDv4` or `UUIDv7` values; `UUIDv5` is reserved for server-side\ndeterministic command derivation and is rejected on wire deserialization.",
       "type": "string",
       "format": "uuid"
+    },
+    "CommentVisibility": {
+      "description": "Visibility of an issue comment.",
+      "type": "string",
+      "enum": [
+        "public",
+        "internal"
+      ]
+    },
+    "CreateIntentResolution": {
+      "description": "Operator resolution for an `ExternalCreateIntent` in `unknown_outcome`.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "external_id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "attach_existing"
+            }
+          },
+          "required": [
+            "kind",
+            "external_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "confirm_not_created_and_retry"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "discard"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        }
+      ]
     },
     "DataClassification": {
       "description": "Ordered data classification tiers (`Public < Internal < Confidential < Restricted`).",
@@ -1048,6 +1102,11 @@
       "type": "string",
       "format": "uuid"
     },
+    "PersonId": {
+      "description": "Identifies a human person principal.",
+      "type": "string",
+      "format": "uuid"
+    },
     "PingFrame": {
       "description": "Client or server keepalive ping.",
       "type": "object",
@@ -1392,11 +1451,35 @@
         {
           "type": "object",
           "properties": {
+            "bot_assignee": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BotId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "command_id": {
               "$ref": "#/$defs/CommandId"
             },
             "description": {
               "type": "string"
+            },
+            "human_assignees": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/PersonId"
+              }
+            },
+            "labels": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string"
+              }
             },
             "method": {
               "type": "string",
@@ -1437,6 +1520,110 @@
             "title",
             "description",
             "priority"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "add_labels": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string"
+              }
+            },
+            "base_revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "blocked_by": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "$ref": "#/$defs/IssueId"
+              }
+            },
+            "bot_assignee": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BotId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "clear_bot_assignee": {
+              "type": "boolean",
+              "default": false
+            },
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "human_assignees": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "$ref": "#/$defs/PersonId"
+              }
+            },
+            "issue_id": {
+              "$ref": "#/$defs/IssueId"
+            },
+            "method": {
+              "type": "string",
+              "const": "update_issue"
+            },
+            "parent_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/IssueId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "priority": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/IssuePriority"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "remove_labels": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string"
+              }
+            },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "issue_id",
+            "base_revision"
           ]
         },
         {
@@ -1501,6 +1688,10 @@
                   "type": "null"
                 }
               ]
+            },
+            "visibility": {
+              "$ref": "#/$defs/CommentVisibility",
+              "default": "public"
             }
           },
           "required": [
@@ -1508,6 +1699,67 @@
             "command_id",
             "issue_id",
             "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "method": {
+              "type": "string",
+              "const": "sync_project"
+            },
+            "project_id": {
+              "$ref": "#/$defs/ProjectId"
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "project_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "list_create_intents"
+            },
+            "project_id": {
+              "$ref": "#/$defs/ProjectId"
+            }
+          },
+          "required": [
+            "method",
+            "project_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "intent_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "method": {
+              "type": "string",
+              "const": "resolve_create_intent"
+            },
+            "resolution": {
+              "$ref": "#/$defs/CreateIntentResolution"
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "intent_id",
+            "resolution"
           ]
         },
         {

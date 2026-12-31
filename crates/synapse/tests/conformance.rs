@@ -229,6 +229,9 @@ fn round_trip_and_forward_compatibility() {
             priority: IssuePriority::High,
             parent_id: None,
             stage: Some(1),
+            labels: Vec::new(),
+            human_assignees: Vec::new(),
+            bot_assignee: None,
         },
     });
     let bytes = encode_frame(&req_frame, MAX_FRAME_BYTES).unwrap();
@@ -774,9 +777,17 @@ fn checked_in_schemas_match_generators_byte_for_byte() {
             "priming-answer.schema.json",
             schema::priming_answer_schema(),
         ),
+        (
+            "tracker-provider-frame.schema.json",
+            schema::tracker_provider_frame_schema(),
+        ),
     ];
+    let update = std::env::var_os("UPDATE_SYNAPSE_SCHEMAS").is_some();
     for (name, generated) in expected {
         let path = dir.join(name);
+        if update {
+            fs::write(&path, &generated).unwrap();
+        }
         let on_disk = fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("missing schema {}: {e}", path.display()));
         assert_eq!(on_disk, generated, "schema drift detected in {name}");
@@ -823,6 +834,13 @@ fn protocol_doc_json_examples_round_trip() {
             "engram_server" => {
                 let parsed: EngramServerFrame = serde_json::from_str(&block).unwrap();
                 let re: EngramServerFrame =
+                    serde_json::from_str(&serde_json::to_string(&parsed).unwrap()).unwrap();
+                assert_eq!(parsed, re);
+            }
+            "tracker_frame" => {
+                let parsed: synapse::tracker::TrackerProviderFrame =
+                    serde_json::from_str(&block).unwrap();
+                let re: synapse::tracker::TrackerProviderFrame =
                     serde_json::from_str(&serde_json::to_string(&parsed).unwrap()).unwrap();
                 assert_eq!(parsed, re);
             }
@@ -1653,6 +1671,8 @@ fn private_project_chat_binding_round_trips() {
         saved_views: Vec::new(),
         lead_thread_id: Some(thread_id),
         private_chat: Some(binding.clone()),
+        tracker_binding: None,
+        tracker_health: None,
         revision: 2,
     };
 
@@ -1817,4 +1837,114 @@ fn terminology_wire_contracts_and_priming_pack() {
     );
     assert_eq!(h1.len(), 64);
     assert_ne!(h1, h2);
+}
+
+#[test]
+fn external_trackers_capability_defaults_and_helpers() {
+    assert_eq!(
+        Capability::from_wire("external_trackers"),
+        Capability::ExternalTrackers
+    );
+    assert_eq!(Capability::ExternalTrackers.as_str(), "external_trackers");
+
+    let host_id = HostId::from_uuid(Uuid::from_u128(0x11));
+    let tracker_uuid = synapse::ids::derive_tracker_uuid(host_id, "gh-soma");
+    let id1 = synapse::ids::derive_tracker_issue_id(tracker_uuid, "42");
+    let id2 = synapse::ids::derive_tracker_issue_id(tracker_uuid, "42");
+    assert_eq!(id1, id2);
+    assert_eq!(id1.as_uuid().get_version_num(), 5);
+
+    let proj = ProjectId::from_uuid(Uuid::from_u128(0x22));
+    let cmd = CommandId::new_v7();
+    let m1 = synapse::ids::derive_tracker_correlation_marker(tracker_uuid, proj, "person:a", cmd);
+    let m2 = synapse::ids::derive_tracker_correlation_marker(tracker_uuid, proj, "person:b", cmd);
+    assert_ne!(m1, m2);
+    assert_eq!(m1.get_version_num(), 5);
+
+    let legacy_issue = serde_json::json!({
+        "issue_id": Uuid::new_v4(),
+        "key": "OOS-1",
+        "project_id": proj,
+        "title": "Legacy",
+        "description": "Body",
+        "status": "todo",
+        "priority": "medium",
+        "revision": 1,
+        "updated_at": "2026-12-30T15:00:00Z"
+    });
+    let parsed: synapse::somad::IssueRecord = serde_json::from_value(legacy_issue).unwrap();
+    assert!(parsed.external_ref.is_none());
+    assert_eq!(parsed.human_assignees, [] as [PersonId; 0]);
+    assert!(parsed.bot_assignee.is_none());
+    assert_eq!(parsed.sync_state, synapse::tracker::IssueSyncState::Native);
+    assert_eq!(
+        parsed.source_integrity,
+        synapse::engram::authz::IntegrityTier::T1VerifiedHuman
+    );
+
+    let legacy_comment = serde_json::json!({
+        "comment_id": Uuid::new_v4(),
+        "issue_id": parsed.issue_id,
+        "origin": {
+            "author": "owen",
+            "principal": {
+                "subject": { "kind": "person", "id": Uuid::new_v4() },
+                "host": "local",
+                "display_name": "Owen"
+            },
+            "via": "soma-local",
+            "on_behalf_of": []
+        },
+        "body": "hi",
+        "created_at": "2026-12-30T15:00:00Z"
+    });
+    let parsed_c: synapse::somad::IssueComment = serde_json::from_value(legacy_comment).unwrap();
+    assert_eq!(
+        parsed_c.visibility,
+        synapse::tracker::CommentVisibility::Public
+    );
+    assert_eq!(
+        parsed_c.sync_state,
+        synapse::tracker::IssueSyncState::Native
+    );
+    assert_eq!(
+        parsed_c.source_integrity,
+        synapse::engram::authz::IntegrityTier::T1VerifiedHuman
+    );
+
+    assert_eq!(
+        synapse::tracker::validate_external_url("https://github.com/o/r/issues/1", false),
+        Some("https://github.com/o/r/issues/1".to_owned())
+    );
+    assert_eq!(
+        synapse::tracker::validate_external_url("http://127.0.0.1:8080/issues/1", false),
+        None
+    );
+    assert_eq!(
+        synapse::tracker::validate_external_url("http://127.0.0.1:8080/issues/1", true),
+        Some("http://127.0.0.1:8080/issues/1".to_owned())
+    );
+    assert_eq!(
+        synapse::tracker::validate_external_url("javascript:alert(1)", true),
+        None
+    );
+    assert_eq!(
+        synapse::tracker::validate_external_url("data:text/html,x", true),
+        None
+    );
+    assert_eq!(
+        synapse::tracker::validate_external_url("file:///etc/passwd", true),
+        None
+    );
+
+    let embedded = synapse::tracker::embed_intent_marker(Some("desc"), "abc-123");
+    assert_eq!(
+        synapse::tracker::extract_intent_marker(&embedded).as_deref(),
+        Some("abc-123")
+    );
+    let reply = synapse::tracker::format_flat_reply("99", Some("Parent line"), "My reply");
+    assert_eq!(
+        synapse::tracker::extract_parent_comment_marker(&reply).as_deref(),
+        Some("99")
+    );
 }

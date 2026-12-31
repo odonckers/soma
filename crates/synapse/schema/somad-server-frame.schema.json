@@ -506,7 +506,8 @@
             "invite_onboarding",
             "federated_catalog",
             "vault_ownership_query",
-            "policy_epoch_fence"
+            "policy_epoch_fence",
+            "external_trackers"
           ]
         },
         {
@@ -785,6 +786,19 @@
       "description": "SHA-256 TLS certificate fingerprint encoded as 64 lowercase hex characters.",
       "type": "string"
     },
+    "CommandId": {
+      "description": "Idempotency key for mutating commands.\n\nClients generate `UUIDv4` or `UUIDv7` values; `UUIDv5` is reserved for server-side\ndeterministic command derivation and is rejected on wire deserialization.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "CommentVisibility": {
+      "description": "Visibility of an issue comment.",
+      "type": "string",
+      "enum": [
+        "public",
+        "internal"
+      ]
+    },
     "ConnectionRole": {
       "anyOf": [
         {
@@ -1025,6 +1039,115 @@
       "enum": [
         "in_place",
         "worktree"
+      ]
+    },
+    "ExternalCreateIntentState": {
+      "description": "Lifecycle state of a durable two-phase `ExternalCreateIntent`.",
+      "type": "string",
+      "enum": [
+        "in_flight",
+        "unknown_outcome",
+        "committed",
+        "rejected",
+        "discarded"
+      ]
+    },
+    "ExternalCreateIntentSummary": {
+      "description": "Wire summary of an `ExternalCreateIntent` returned by `ListCreateIntents`.",
+      "type": "object",
+      "properties": {
+        "command_id": {
+          "$ref": "#/$defs/CommandId"
+        },
+        "correlation_marker": {
+          "type": "string"
+        },
+        "created_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "diagnostic": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "draft_title": {
+          "type": "string"
+        },
+        "intent_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "principal_id": {
+          "type": "string"
+        },
+        "project_id": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "resolved_issue_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IssueId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/ExternalCreateIntentState"
+        },
+        "successor_intent_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "tracker_alias": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "intent_id",
+        "command_id",
+        "principal_id",
+        "project_id",
+        "tracker_alias",
+        "correlation_marker",
+        "state",
+        "draft_title",
+        "created_at"
+      ]
+    },
+    "ExternalIssueRef": {
+      "description": "External reference metadata carried on projected `IssueRecord`s.",
+      "type": "object",
+      "properties": {
+        "display": {
+          "type": "string"
+        },
+        "external_id": {
+          "type": "string"
+        },
+        "provider": {
+          "$ref": "#/$defs/TrackerProviderKind"
+        },
+        "tracker_alias": {
+          "type": "string"
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "provider",
+        "tracker_alias",
+        "external_id",
+        "display"
       ]
     },
     "FolderId": {
@@ -1284,6 +1407,17 @@
         "latest_sequence"
       ]
     },
+    "IntegrityTier": {
+      "description": "Ordered integrity tiers (`T4UntrustedExternal < T3ToolOrDoc < T2Agent < T1VerifiedHuman < T0Operator`).\n\nOrdered ascending by trust so `Ord::min()` computes monotonic trust attenuation\nper `docs/architecture/authorization.md` §4.1.",
+      "type": "string",
+      "enum": [
+        "t4_untrusted_external",
+        "t3_tool_or_doc",
+        "t2_agent",
+        "t1_verified_human",
+        "t0_operator"
+      ]
+    },
     "InviteEnrollmentStatus": {
       "description": "Live status of a peer enrollment associated with an invite.",
       "type": "string",
@@ -1319,6 +1453,12 @@
         "created_at": {
           "$ref": "#/$defs/Timestamp"
         },
+        "external_comment_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "issue_id": {
           "$ref": "#/$defs/IssueId"
         },
@@ -1334,6 +1474,18 @@
               "type": "null"
             }
           ]
+        },
+        "source_integrity": {
+          "$ref": "#/$defs/IntegrityTier",
+          "default": "t1_verified_human"
+        },
+        "sync_state": {
+          "$ref": "#/$defs/IssueSyncState",
+          "default": "native"
+        },
+        "visibility": {
+          "$ref": "#/$defs/CommentVisibility",
+          "default": "public"
         }
       },
       "required": [
@@ -1375,14 +1527,48 @@
             "$ref": "#/$defs/IssueId"
           }
         },
+        "bot_assignee": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BotId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "description": {
           "type": "string"
+        },
+        "external_ref": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExternalIssueRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "human_assignees": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/PersonId"
+          }
         },
         "issue_id": {
           "$ref": "#/$defs/IssueId"
         },
         "key": {
           "$ref": "#/$defs/IssueKey"
+        },
+        "labels": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
         },
         "parent_id": {
           "anyOf": [
@@ -1412,6 +1598,10 @@
           "format": "uint64",
           "minimum": 0
         },
+        "source_integrity": {
+          "$ref": "#/$defs/IntegrityTier",
+          "default": "t1_verified_human"
+        },
         "stage": {
           "type": [
             "integer",
@@ -1422,6 +1612,10 @@
         },
         "status": {
           "type": "string"
+        },
+        "sync_state": {
+          "$ref": "#/$defs/IssueSyncState",
+          "default": "native"
         },
         "title": {
           "type": "string"
@@ -1440,6 +1634,16 @@
         "priority",
         "revision",
         "updated_at"
+      ]
+    },
+    "IssueSyncState": {
+      "description": "Synchronization state for projected external issues and comments.",
+      "type": "string",
+      "enum": [
+        "native",
+        "synced",
+        "pending_push",
+        "conflict"
       ]
     },
     "ItemId": {
@@ -1888,6 +2092,26 @@
             "$ref": "#/$defs/SavedView"
           }
         },
+        "tracker_binding": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectTrackerSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tracker_health": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TrackerHealth"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "workspace_id": {
           "$ref": "#/$defs/WorkspaceId"
         }
@@ -1921,6 +2145,42 @@
         "kind",
         "label",
         "locator"
+      ]
+    },
+    "ProjectTrackerSummary": {
+      "description": "Non-secret project tracker binding summary exposed on `ProjectRecord`.",
+      "type": "object",
+      "properties": {
+        "capabilities": {
+          "$ref": "#/$defs/TrackerCapabilities"
+        },
+        "display_target": {
+          "type": "string"
+        },
+        "post_run_summary_comment": {
+          "type": "boolean"
+        },
+        "provider": {
+          "$ref": "#/$defs/TrackerProviderKind"
+        },
+        "status_mode": {
+          "$ref": "#/$defs/StatusMode"
+        },
+        "tracker_alias": {
+          "type": "string"
+        },
+        "write_mode": {
+          "$ref": "#/$defs/WriteMode"
+        }
+      },
+      "required": [
+        "tracker_alias",
+        "provider",
+        "display_target",
+        "write_mode",
+        "post_run_summary_comment",
+        "status_mode",
+        "capabilities"
       ]
     },
     "ProviderOverrideSummary": {
@@ -3069,6 +3329,91 @@
         {
           "type": "object",
           "properties": {
+            "applied_events": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "project_id": {
+              "$ref": "#/$defs/ProjectId"
+            },
+            "result": {
+              "type": "string",
+              "const": "project_synced"
+            },
+            "tracker_health": {
+              "$ref": "#/$defs/TrackerHealth"
+            }
+          },
+          "required": [
+            "result",
+            "project_id",
+            "applied_events",
+            "tracker_health"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "create_intents": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ExternalCreateIntentSummary"
+              }
+            },
+            "result": {
+              "type": "string",
+              "const": "create_intents"
+            }
+          },
+          "required": [
+            "result",
+            "create_intents"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "intent_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "issue_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/IssueId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "result": {
+              "type": "string",
+              "const": "create_intent_resolved"
+            },
+            "state": {
+              "$ref": "#/$defs/ExternalCreateIntentState"
+            },
+            "successor_intent_id": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "uuid",
+              "default": null
+            }
+          },
+          "required": [
+            "result",
+            "intent_id",
+            "state"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "result": {
               "type": "string",
               "const": "run"
@@ -4076,6 +4421,16 @@
         "member_bot_ids"
       ]
     },
+    "StatusMode": {
+      "description": "How workflow columns map onto upstream status representation.",
+      "type": "string",
+      "enum": [
+        "native_fields",
+        "native_scoped_labels",
+        "emulated_labels",
+        "binary_only"
+      ]
+    },
     "SubscribedAck": {
       "description": "Acknowledgment that a subscription was established.",
       "type": "object",
@@ -4521,6 +4876,116 @@
     "Timestamp": {
       "description": "RFC 3339 UTC timestamp string (for example, `2026-12-29T20:00:00Z`).",
       "type": "string"
+    },
+    "TrackerCapabilities": {
+      "description": "Explicit capability bitset negotiated by every tracker provider during `describe`.",
+      "type": "object",
+      "properties": {
+        "blocking_relations": {
+          "type": "boolean"
+        },
+        "custom_statuses": {
+          "type": "boolean"
+        },
+        "native_threads": {
+          "type": "boolean"
+        },
+        "optimistic_lock": {
+          "type": "boolean"
+        },
+        "private_notes": {
+          "type": "boolean"
+        },
+        "scoped_labels": {
+          "type": "boolean"
+        },
+        "status_mode": {
+          "$ref": "#/$defs/StatusMode"
+        },
+        "sub_issues": {
+          "type": "boolean"
+        },
+        "webhooks": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "status_mode",
+        "native_threads",
+        "scoped_labels",
+        "custom_statuses",
+        "sub_issues",
+        "blocking_relations",
+        "private_notes",
+        "optimistic_lock",
+        "webhooks"
+      ]
+    },
+    "TrackerHealth": {
+      "description": "Redacted tracker health snapshot exposed on `ProjectRecord` and `SyncProject`.",
+      "type": "object",
+      "properties": {
+        "diagnostic": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "last_synced_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pending_outbox_count": {
+          "type": "integer",
+          "format": "uint32",
+          "default": 0,
+          "minimum": 0
+        },
+        "retry_after_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/TrackerHealthState"
+        }
+      },
+      "required": [
+        "state"
+      ]
+    },
+    "TrackerHealthState": {
+      "description": "Health state of a tracker connection.",
+      "type": "string",
+      "enum": [
+        "online",
+        "syncing",
+        "rate_limited",
+        "auth_failed",
+        "offline"
+      ]
+    },
+    "TrackerProviderKind": {
+      "description": "Identifier for a tracker provider kind.",
+      "type": "string",
+      "enum": [
+        "soma",
+        "github",
+        "gitlab",
+        "redmine",
+        "plugin"
+      ]
     },
     "TransitionPreview": {
       "description": "Preview of what entering a target status column will trigger.",
@@ -4970,6 +5435,14 @@
         "slug",
         "display_name",
         "revision"
+      ]
+    },
+    "WriteMode": {
+      "description": "Per-project outbound write consistency mode.",
+      "type": "string",
+      "enum": [
+        "write_through",
+        "offline_outbox"
       ]
     }
   }

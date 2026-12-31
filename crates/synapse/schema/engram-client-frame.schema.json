@@ -217,7 +217,8 @@
             "invite_onboarding",
             "federated_catalog",
             "vault_ownership_query",
-            "policy_epoch_fence"
+            "policy_epoch_fence",
+            "external_trackers"
           ]
         },
         {
