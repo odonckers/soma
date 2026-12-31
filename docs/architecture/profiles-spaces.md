@@ -588,7 +588,7 @@ Fav: clara@local      | Thread: clara  (Work / oos / [AC] Acme Core)         | W
 ----------------------|                                                      |  [ + ] Assign/drop waiting task
 soma-local (Panel)    | clara: Ready to organize Acme Core.                  |  [ + ] Assign/drop waiting task
 v Soma Core (fold)    |                                                      |  [ + ] Assign/drop waiting task
->*clara       W:1 R:1 | [Peers: acme-nas ONLINE via soma-local]              |  [ + ] Assign/drop waiting task
+>*clara [lead] W:1 R:1| [Peers: acme-nas ONLINE via soma-local]              |  [ + ] Assign/drop waiting task
     kit       W:2 R:1 |                                                      | In progress (1/3)
     vex       W:1 R:0 | Tasks / Projects / Autopilot / Docs via Node Panel   |  [OOS-4] native design spec
 acme-nas (Panel)      |                                                      |  [ + ] Assign or drop task
