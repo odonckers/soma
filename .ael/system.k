@@ -541,7 +541,7 @@ atomic_revocation_fail_closed = ael.Invariant("atomic_revocation_fail_closed") {
     title = "Atomic revocation and fail-closed persistence"
     statement = "Revocations monotonically increment durable policy_generation (u64) and grant_revision, persist engramd's generation floor, invalidate caches and sockets immediately, and fail closed on uncertain fsync."
     category = "safety"
-    scope = [ref.component("somad"), ref.component("engram")]
+    scope = [ref.component("somad"), ref.component("engram"), ref.component("synapse"), ref.component("soma_client")]
 }
 
 engram_pre_retrieval_filter = ael.Invariant("engram_pre_retrieval_filter") {
@@ -851,6 +851,11 @@ impl.Bind(ref.invariant("obo_monotonic_intersection")) {
         impl.file("crates/somad/tests/authorization_and_topology.rs"),
         impl.symbol("intersect_vault_scope", file = "crates/engram/src/authz.rs"),
         impl.file("crates/engram/tests/security_and_authz.rs"),
+        impl.symbol("evaluate_vault_obo_kernel", file = "crates/synapse/src/security_kernel.rs"),
+        impl.symbol("evaluate_tier_obo_kernel", file = "crates/synapse/src/security_kernel.rs"),
+        impl.file("crates/synapse/tests/proptest_kernel.rs"),
+        impl.file("crates/somad/tests/proptest_security_kernel.rs"),
+        impl.file("crates/engram/tests/proptest_authz_kernel.rs"),
     ]
 }
 
@@ -897,6 +902,9 @@ impl.Bind(ref.invariant("atomic_revocation_fail_closed")) {
         impl.file("crates/somad/tests/wire_and_store.rs"),
         impl.symbol("invalidate_policy_generation", file = "crates/engram/src/authz.rs"),
         impl.file("crates/engram/tests/security_and_authz.rs"),
+        impl.symbol("bump_revocation_fence_epoch", file = "crates/synapse/src/security_kernel.rs"),
+        impl.symbol("admit_in_flight_epoch", file = "crates/synapse/src/security_kernel.rs"),
+        impl.file("crates/soma-client/tests/proptest_revocation_fencing.rs"),
     ]
 }
 
@@ -1029,5 +1037,7 @@ impl.Bind(ref.invariant("group_chat_pairing_isolation_and_narrowing")) {
         impl.symbol("audience_hash", file = "crates/somad/src/group_room.rs"),
         impl.symbol("EventStore::commit_group_room_turn_with_events", file = "crates/somad/src/store.rs"),
         impl.file("crates/somad/tests/group_chat_pairing.rs"),
+        impl.symbol("can_resume_session_kernel", file = "crates/synapse/src/security_kernel.rs"),
+        impl.symbol("excluded_caller_vaults_mask", file = "crates/synapse/src/security_kernel.rs"),
     ]
 }
