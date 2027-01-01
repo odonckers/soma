@@ -142,6 +142,9 @@ pub fn validate_and_expand_circle_dag_u16<const N: usize>(
     if N > 16 {
         return Err(CircleDagError::TooManyCircles);
     }
+    if N == 0 {
+        return Ok(*direct_members);
+    }
     let mut expanded = *direct_members;
     let mut depth = [0usize; N];
 
@@ -724,6 +727,11 @@ mod kani_proofs {
                 true, true, turn_seq, join_seq, false, true
             ));
         }
+        // Under FromJoin, a restricted turn whose audience does not cover V_now
+        // must be denied even when turn_seq >= join_seq.
+        assert!(!is_turn_visible_with_history_mode_kernel(
+            true, true, turn_seq, join_seq, true, false
+        ));
     }
 
     #[kani::proof]

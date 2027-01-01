@@ -175,6 +175,10 @@ proptest! {
             validate_and_expand_circle_dag_u16(&[0u16; 17], &[0u16; 17]),
             Err(CircleDagError::TooManyCircles)
         );
+        prop_assert_eq!(
+            validate_and_expand_circle_dag_u16(&[0u16; 0], &[0u16; 0]),
+            Ok([0u16; 0])
+        );
     }
 
     #[test]
@@ -225,6 +229,12 @@ proptest! {
         if turn_seq < join_seq {
             prop_assert!(!is_turn_visible_with_history_mode_kernel(true, true, turn_seq, join_seq, false, true));
         }
+        // Under FromJoin, a restricted turn whose audience does not cover V_now is always denied.
+        prop_assert!(!is_turn_visible_with_history_mode_kernel(true, true, turn_seq, join_seq, true, false));
+        prop_assert_eq!(
+            is_turn_visible_with_history_mode_kernel(true, true, turn_seq, join_seq, true, true),
+            turn_seq >= join_seq
+        );
 
         let excluded = excluded_caller_vaults_mask(caller_mask, bot_mask, eff_mask);
         prop_assert_eq!(excluded & !caller_mask, 0);

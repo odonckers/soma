@@ -735,3 +735,219 @@ async fn stale_ack_after_behind_and_visibility_revoked_preserves_replacement() {
         let _ = std::fs::remove_file(&sock);
     }
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn retired_subscription_id_reused_after_reconnect_is_accepted() {
+    let sock = unique_unix_path("reconnect-reuse-id");
+    let _ = std::fs::remove_file(&sock);
+    let listener = UnixListener::bind(&sock).expect("bind unix socket");
+    let host_id = HostId::new_v4();
+    let log_id = LogId::new_v4();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+    #[allow(clippy::items_after_statements)]
+    async fn send_hello(stream: &mut tokio::net::UnixStream, host_id: HostId, log_id: LogId) {
+        let mut len_buf = [0u8; 4];
+        stream.read_exact(&mut len_buf).await.unwrap();
+        let mut buf = vec![0u8; u32::from_be_bytes(len_buf) as usize];
+        stream.read_exact(&mut buf).await.unwrap();
+        let client_hello: ClientHello = serde_json::from_slice(&buf).unwrap();
+        let offered = BTreeSet::from([Capability::SomadCore, Capability::CursorReplay]);
+        let hello = ServerHello {
+            wire_version: WIRE_MAJOR,
+            protocol_version: synapse::PROTOCOL_VERSION.to_owned(),
+            service: ServiceKind::Somad,
+            server: ServerIdentity {
+                host_id,
+                server_name: DaemonName::parse("race-host").expect("name"),
+                instance_id: "inst-1".to_owned(),
+            },
+            log_id,
+            high_water: Some(Sequence(1)),
+            role: ConnectionRole::Operator,
+            visibility: VisibilityGrantSummary {
+                principal_id: "person:owen".to_owned(),
+                mounted_docs: true,
+                allowed_minds: BTreeSet::new(),
+            },
+            capabilities: negotiate_capabilities(&client_hello.requested_capabilities, &offered),
+            limits: FrameLimits {
+                max_frame_bytes: u32::try_from(MAX_FRAME_BYTES).expect("fits u32"),
+                heartbeat_ms: 15_000,
+            },
+            paired: None,
+        };
+        stream
+            .write_all(&encode_frame(&SomadServerFrame::Hello(hello), MAX_HELLO_BYTES).unwrap())
+            .await
+            .unwrap();
+    }
+
+    let server = tokio::spawn(async move {
+        // Connection 1: ack ID 1, revoke ID 1, ack replacement ID 2, then drop the socket.
+        let (mut s1, _) = listener.accept().await.unwrap();
+        send_hello(&mut s1, host_id, log_id).await;
+        let mut len_buf = [0u8; 4];
+        s1.read_exact(&mut len_buf).await.unwrap();
+        let mut b = vec![0u8; u32::from_be_bytes(len_buf) as usize];
+        s1.read_exact(&mut b).await.unwrap();
+        let SomadClientFrame::Subscribe(req1) = serde_json::from_slice(&b).unwrap() else {
+            panic!("expected Subscribe on conn 1");
+        };
+        s1.write_all(
+            &encode_frame(
+                &SomadServerFrame::Subscribed {
+                    id: req1.id,
+                    ack: SubscribedAck {
+                        subscription_id: SubscriptionId(1),
+                        resumed: false,
+                    },
+                },
+                MAX_FRAME_BYTES,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        s1.write_all(
+            &encode_frame(
+                &SomadServerFrame::Resync(ResyncFrame {
+                    subscription_id: SubscriptionId(1),
+                    reason: synapse::replay::ResyncReason::VisibilityRevoked,
+                    high_water: Some(Sequence(2)),
+                }),
+                MAX_FRAME_BYTES,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut req2_id = None;
+        for _ in 0..4 {
+            s1.read_exact(&mut len_buf).await.unwrap();
+            let mut f = vec![0u8; u32::from_be_bytes(len_buf) as usize];
+            s1.read_exact(&mut f).await.unwrap();
+            if let SomadClientFrame::Subscribe(r) = serde_json::from_slice(&f).unwrap() {
+                req2_id = Some(r.id);
+                break;
+            }
+        }
+        s1.write_all(
+            &encode_frame(
+                &SomadServerFrame::Subscribed {
+                    id: req2_id.expect("expected replacement Subscribe"),
+                    ack: SubscribedAck {
+                        subscription_id: SubscriptionId(2),
+                        resumed: false,
+                    },
+                },
+                MAX_FRAME_BYTES,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        // Send a late snapshot for retired ID 1 on connection 1 before closing.
+        s1.write_all(
+            &encode_frame(
+                &SomadServerFrame::Snapshot(SnapshotEnvelope {
+                    subscription_id: SubscriptionId(1),
+                    at_sequence: Some(Sequence(7)),
+                    body: SomadSnapshot::Directory {
+                        hosts: vec![],
+                        bots: vec![],
+                    },
+                }),
+                MAX_FRAME_BYTES,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(s1);
+
+        // Connection 2: server restarts SubscriptionId numbering at 1.
+        let (mut s2, _) = listener.accept().await.unwrap();
+        send_hello(&mut s2, host_id, log_id).await;
+        s2.read_exact(&mut len_buf).await.unwrap();
+        let mut b2 = vec![0u8; u32::from_be_bytes(len_buf) as usize];
+        s2.read_exact(&mut b2).await.unwrap();
+        let SomadClientFrame::Subscribe(resub) = serde_json::from_slice(&b2).unwrap() else {
+            panic!("expected resubscribe on conn 2");
+        };
+        s2.write_all(
+            &encode_frame(
+                &SomadServerFrame::Subscribed {
+                    id: resub.id,
+                    ack: SubscribedAck {
+                        subscription_id: SubscriptionId(1),
+                        resumed: false,
+                    },
+                },
+                MAX_FRAME_BYTES,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        s2.write_all(
+            &encode_frame(
+                &SomadServerFrame::Snapshot(SnapshotEnvelope {
+                    subscription_id: SubscriptionId(1),
+                    at_sequence: Some(Sequence(43)),
+                    body: SomadSnapshot::Directory {
+                        hosts: vec![],
+                        bots: vec![],
+                    },
+                }),
+                MAX_FRAME_BYTES,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let _ = done_rx.await;
+    });
+
+    let mut endpoint = HostEndpoint::new(
+        "reconnect-reuse",
+        TransportConfig::Unix { path: sock.clone() },
+    );
+    endpoint.reconnect.initial_backoff = Duration::from_millis(10);
+    endpoint.reconnect.max_backoff = Duration::from_millis(20);
+    let conn = HostConnection::connect(endpoint).await.expect("connect");
+    let mut events = conn.subscribe_events();
+    let handle = conn
+        .subscribe(SomadSubscriptionTarget::Directory, None, 4)
+        .await
+        .expect("initial subscribe");
+
+    let mut saw_conn2_snap = false;
+    while !saw_conn2_snap {
+        let evt = tokio::time::timeout(Duration::from_secs(3), events.recv())
+            .await
+            .expect("timed out waiting for conn 2 snapshot on reused SubscriptionId(1)")
+            .expect("events channel closed");
+        if let ConnectionEvent::Snapshot {
+            subscription_id,
+            at_sequence,
+            ..
+        } = evt
+        {
+            assert_ne!(
+                at_sequence,
+                Some(Sequence(7)),
+                "retired snapshot from connection 1 leaked!"
+            );
+            if subscription_id == SubscriptionId(1) && at_sequence == Some(Sequence(43)) {
+                saw_conn2_snap = true;
+            }
+        }
+    }
+    assert_eq!(handle.current_subscription_id(), Some(SubscriptionId(1)));
+    let _ = done_tx.send(());
+    server.await.expect("server task panicked");
+    let _ = std::fs::remove_file(&sock);
+}

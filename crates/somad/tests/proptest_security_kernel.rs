@@ -394,8 +394,10 @@ proptest! {
             id: bob.as_uuid(),
         };
         prop_assert!(!is_turn_visible_to_member(&session, &turn, &outsider_auth, &cur_aud));
-        if turn_seq < join_seq {
+        if turn_seq < join_seq || has_extra_viewer {
             prop_assert!(!is_turn_visible_to_member(&session, &turn, &alice_auth, &cur_aud));
+        } else {
+            prop_assert!(is_turn_visible_to_member(&session, &turn, &alice_auth, &cur_aud));
         }
     }
 
@@ -454,5 +456,124 @@ proptest! {
         };
         let out = somad::engram_bridge::attenuate_taint_from_prime(base, &ans);
         prop_assert!(out.conf_audience.is_empty());
+    }
+
+    #[test]
+    fn nested_circle_dag_membership_and_edge_revocation_monotonic(
+        include_child in any::<bool>(),
+        include_alice in any::<bool>(),
+        include_bob in any::<bool>(),
+        extra_hop in any::<bool>(),
+    ) {
+        let mut child_members = Vec::new();
+        if include_alice {
+            child_members.push("\"human:alice\"");
+        }
+        if include_bob {
+            child_members.push("\"human:bob\"");
+        }
+        let parent_includes = if include_child {
+            "includes = [\"circle:child\"]"
+        } else {
+            "includes = []"
+        };
+        let toml_str = format!(
+            r#"
+schema_version = 1
+mode = "standard"
+
+[host]
+id = "019412d0-0000-7000-8000-000000000001"
+name = "prop-node"
+key_file = "keys/host.ed25519"
+listen_unix = "run/somad.sock"
+listen_tcp = []
+
+[principals.alice]
+id = "019412d0-0000-7000-8000-000000000010"
+kind = "human"
+
+[principals.bob]
+id = "019412d0-0000-7000-8000-000000000011"
+kind = "human"
+
+[circles.child]
+members = [{}]
+
+[circles.parent]
+{parent_includes}
+
+[bots.helper]
+id = "019412d0-0000-7000-8000-000000000020"
+contact = "public"
+tier_ceiling = "act"
+vaults = {{ "vault:shared" = ["read", "write"] }}
+
+[[grants.bot]]
+subjects = ["circle:parent"]
+targets = ["bot:helper"]
+tier = "act"
+
+[[grants.vault]]
+subjects = ["circle:parent"]
+vaults = ["vault:shared"]
+perms = ["read", "prime", "write"]
+"#,
+            child_members.join(", ")
+        );
+        let cfg = parse_config(&toml_str).expect("valid circle config");
+        validate_and_expand(&cfg, None).expect("valid expanded circle config");
+        let policy = CompiledPolicy::compile(&cfg, None, 1).expect("compiled circle policy");
+        let host_id = policy.host_id;
+        let alice = AuthPrincipal {
+            issuer: host_id,
+            kind: somad::config::PrincipalKind::Human,
+            id: Uuid::parse_str("019412d0-0000-7000-8000-000000000010").unwrap(),
+        };
+        let bob = AuthPrincipal {
+            issuer: host_id,
+            kind: somad::config::PrincipalKind::Human,
+            id: Uuid::parse_str("019412d0-0000-7000-8000-000000000011").unwrap(),
+        };
+        let bot = AuthPrincipal::local_bot(
+            host_id,
+            Uuid::parse_str("019412d0-0000-7000-8000-000000000020").unwrap(),
+        );
+
+        let alice_perms = policy.grant_vault_perms(&alice, "vault:shared");
+        let bob_perms = policy.grant_vault_perms(&bob, "vault:shared");
+        let expected_alice = include_child && include_alice;
+        let expected_bob = include_child && include_bob;
+        prop_assert_eq!(!alice_perms.is_empty(), expected_alice);
+        prop_assert_eq!(!bob_perms.is_empty(), expected_bob);
+
+        let ctx_one = AuthContext {
+            actor: bot,
+            delegators: vec![alice],
+            channel_viewers: BTreeSet::from([alice]),
+            workspace_id: None,
+            profile_id: None,
+            peer_ceiling: None,
+            hops: 0,
+            worker_depth: 0,
+            workers_spawned: 0,
+            active_handoff_ancestors: vec![bot.id],
+            policy_generation: 1,
+        };
+        let mut ctx_hop = ctx_one.clone();
+        if extra_hop {
+            ctx_hop.delegators.push(bob);
+            ctx_hop.hops = 1;
+        }
+        let s1 = evaluate_effective_scope(&policy, &ctx_one, "helper", &["vault:shared".to_owned()], None);
+        let s2 = evaluate_effective_scope(&policy, &ctx_hop, "helper", &["vault:shared".to_owned()], None);
+        prop_assert!(s2.tier <= s1.tier);
+        let p1 = s1.vault_perms.get("vault:shared").cloned().unwrap_or_default();
+        let p2 = s2.vault_perms.get("vault:shared").cloned().unwrap_or_default();
+        prop_assert!(p2.is_subset(&p1));
+        if extra_hop && !expected_bob {
+            prop_assert_eq!(s2.tier, BotCapTier::None);
+            prop_assert!(p2.is_empty());
+        }
     }
 }

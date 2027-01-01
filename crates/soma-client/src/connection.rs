@@ -343,6 +343,10 @@ impl ConnectionInner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
+        self.retired_subs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         self.early_frames
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
