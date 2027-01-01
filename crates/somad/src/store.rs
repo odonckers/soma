@@ -1220,12 +1220,27 @@ impl EventStore {
         let (issue, is_new) = if let Some(mut existing) =
             self.state.issues.get(&canonical_id).cloned()
         {
+            if task.moved_to_external_id.is_some()
+                && existing.project_id != project_id
+                && existing
+                    .external_ref
+                    .as_ref()
+                    .is_some_and(|r| r.external_id != task.external_id)
+            {
+                let extras = build_extras(&existing);
+                if !extras.is_empty() {
+                    self.append(StoredEvent::Batch(extras))
+                        .map_err(|_| ErrorCode::Internal)?;
+                }
+                return Ok((existing, false));
+            }
             let prev_ver = self.state.issue_upstream_versions.get(&canonical_id);
             let same_body = task
                 .body
                 .as_ref()
                 .is_none_or(|b| b == &existing.description);
             if prev_ver.is_some_and(|v| v == &task.upstream_version)
+                && existing.project_id == project_id
                 && existing.title == task.title
                 && same_body
                 && existing.status == task.status_key
@@ -1240,6 +1255,9 @@ impl EventStore {
                         .map_err(|_| ErrorCode::Internal)?;
                 }
                 return Ok((existing, false));
+            }
+            if existing.project_id != project_id && task.moved_to_external_id.is_none() {
+                existing.project_id = project_id;
             }
             existing.title.clone_from(&task.title);
             if let Some(b) = &task.body {

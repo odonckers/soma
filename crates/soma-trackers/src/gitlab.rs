@@ -401,7 +401,60 @@ impl TrackerProvider for GitLabProvider {
         if_none_match: Option<&'a str>,
     ) -> TrackerFuture<'a, TaskFetchResult> {
         Box::pin(async move {
-            let iid = self.resolve_iid(external_id)?;
+            let iid = if let Ok(i) = self.resolve_iid(external_id) {
+                i
+            } else {
+                let list_path =
+                    format!("{}/issues?scope=all&per_page=100", self.project_api_path());
+                let headers = self.auth_headers();
+                let list_resp = self
+                    .client
+                    .send(
+                        Method::GET,
+                        &list_path,
+                        &headers,
+                        None,
+                        None,
+                        PULL_TIMEOUT,
+                        &self.secrets,
+                    )
+                    .await?;
+                if !list_resp.status.is_success() {
+                    return Err(map_http_error(
+                        &list_resp,
+                        &self.secrets,
+                        "gitlab get_task resolve",
+                    ));
+                }
+                let items: Vec<Value> = list_resp.json(&self.secrets)?;
+                let mut found_iid = None;
+                for item in &items {
+                    let gid = item.get("id").and_then(|v| {
+                        v.as_u64()
+                            .map(|n| n.to_string())
+                            .or_else(|| v.as_str().map(str::to_owned))
+                    });
+                    let item_iid = item.get("iid").and_then(|v| {
+                        v.as_u64()
+                            .map(|n| n.to_string())
+                            .or_else(|| v.as_str().map(str::to_owned))
+                    });
+                    if let (Some(g), Some(i)) = (gid, item_iid) {
+                        self.register_iid(&g, &i);
+                        if g == external_id {
+                            found_iid = Some(i);
+                        }
+                    }
+                }
+                let Some(resolved) = found_iid else {
+                    return Ok(TaskFetchResult {
+                        not_modified: false,
+                        task: None,
+                        rate_limit: list_resp.rate_limit,
+                    });
+                };
+                resolved
+            };
             let issue_path = format!(
                 "{}/issues/{}",
                 self.project_api_path(),
@@ -533,6 +586,7 @@ impl TrackerProvider for GitLabProvider {
                 obj.insert("description".to_owned(), json!(b));
             }
             let mut add_labels = patch.add_labels.clone();
+            let mut remove_labels = patch.remove_labels.clone();
             if let Some(p) = &patch.priority {
                 let prefix = if self.cfg.scoped_labels {
                     "priority::"
@@ -541,17 +595,22 @@ impl TrackerProvider for GitLabProvider {
                 };
                 let pl = format!("{prefix}{p}");
                 if !add_labels.contains(&pl) {
-                    add_labels.push(pl);
+                    add_labels.push(pl.clone());
+                }
+                for pfx in ["priority::", "priority:"] {
+                    for level in ["urgent", "high", "medium", "low", "none"] {
+                        let old = format!("{pfx}{level}");
+                        if old != pl && !remove_labels.contains(&old) {
+                            remove_labels.push(old);
+                        }
+                    }
                 }
             }
             if !add_labels.is_empty() {
                 obj.insert("add_labels".to_owned(), json!(add_labels.join(",")));
             }
-            if !patch.remove_labels.is_empty() {
-                obj.insert(
-                    "remove_labels".to_owned(),
-                    json!(patch.remove_labels.join(",")),
-                );
+            if !remove_labels.is_empty() {
+                obj.insert("remove_labels".to_owned(), json!(remove_labels.join(",")));
             }
             let headers = self.auth_headers();
             let resp = self

@@ -2639,7 +2639,10 @@ impl SomadNode {
                         ));
                     };
                     let sync_lock = self.tracker_coord.sync_lock(project_id).await;
-                    let _sync_guard = sync_lock.lock().await;
+                    let (_sync_guard, coalesced) = match sync_lock.try_lock() {
+                        Ok(g) => (g, false),
+                        Err(_) => (sync_lock.lock().await, true),
+                    };
                     {
                         let s = self.store.read().await;
                         if let Some(cached) = s
@@ -2648,6 +2651,22 @@ impl SomadNode {
                         {
                             return Ok((cached, Vec::new()));
                         }
+                    }
+                    if coalesced {
+                        let health = self.tracker_coord.get_health(project_id).await;
+                        let resp = SomadResponse::ProjectSynced {
+                            project_id,
+                            applied_events: 0,
+                            tracker_health: health,
+                        };
+                        let mut store = self.store.write().await;
+                        let _ = store.append(crate::store::StoredEvent::CommandRecorded {
+                            principal: ctx.principal_uuid,
+                            command_id: command_id.as_uuid(),
+                            request_digest: full_digest,
+                            response: resp.clone(),
+                        });
+                        return Ok((resp, Vec::new()));
                     }
                     if let Some(rl) = self.tracker_coord.active_rate_limit(project_id).await {
                         return Ok((
@@ -2781,51 +2800,50 @@ impl SomadNode {
                             .collect();
                         for mut intent in pending {
                             let mut seen_ids = BTreeSet::new();
-                            let mut matched_pair: Option<(
-                                synapse::tracker::NormalizedTask,
-                                synapse::somad::IssueRecord,
-                            )> = None;
-                            for (t, iss) in &all_pulled_tasks {
-                                if t.correlation_marker.as_deref()
-                                    == Some(intent.correlation_marker.as_str())
-                                    && seen_ids.insert(t.external_id.clone())
+                            let mut matched_issue_id: Option<synapse::ids::IssueId> = None;
+                            for iss in store.state().issues.values() {
+                                if iss.project_id == project_id
+                                    && let Some(ext_ref) = &iss.external_ref
+                                    && ext_ref.tracker_alias == binding.tracker
+                                    && iss.description.contains(&intent.correlation_marker)
+                                    && seen_ids.insert(ext_ref.external_id.clone())
                                 {
-                                    matched_pair = Some((t.clone(), iss.clone()));
+                                    matched_issue_id = Some(iss.issue_id);
                                 }
                             }
                             if seen_ids.len() == 1
-                                && let Some((matched_task, _)) = matched_pair
+                                && let Some(matched_id) = matched_issue_id
+                                && !store.state().create_intents.values().any(|other| {
+                                    other.intent_id != intent.intent_id
+                                        && other.state
+                                            == synapse::tracker::ExternalCreateIntentState::Committed
+                                        && other.resolved_issue_id == Some(matched_id)
+                                })
+                                && let Some(mut issue) = store.state().issues.get(&matched_id).cloned()
                             {
-                                let overlay = Some((
-                                    intent.draft.parent_id,
-                                    intent.draft.stage,
-                                    intent.draft.human_assignees.clone(),
-                                    intent.draft.bot_assignee,
-                                ));
-                                if let Ok((issue, _)) = store.materialize_external_task_checked(
-                                    tracker_uuid,
-                                    &binding.tracker,
-                                    provider_kind,
-                                    project_id,
-                                    &matched_task,
-                                    synapse::engram::authz::IntegrityTier::T1VerifiedHuman,
-                                    overlay,
-                                ) {
-                                    intent.state =
-                                        synapse::tracker::ExternalCreateIntentState::Committed;
-                                    intent.resolved_issue_id = Some(issue.issue_id);
-                                    let _ = store.append(crate::store::StoredEvent::Batch(vec![
-                                        crate::store::StoredEvent::CreateIntentUpserted(
-                                            intent.clone(),
-                                        ),
-                                        crate::store::StoredEvent::CommandRecorded {
-                                            principal: intent.principal_uuid,
-                                            command_id: intent.command_id.as_uuid(),
-                                            request_digest: intent.request_digest,
-                                            response: SomadResponse::Issue { issue },
-                                        },
-                                    ]));
-                                }
+                                issue.parent_id = intent.draft.parent_id;
+                                issue.stage = intent.draft.stage;
+                                issue
+                                    .human_assignees
+                                    .clone_from(&intent.draft.human_assignees);
+                                issue.bot_assignee = intent.draft.bot_assignee;
+                                issue.revision = issue.revision.saturating_add(1);
+                                issue.updated_at = crate::fs_util::now_timestamp();
+                                intent.state =
+                                    synapse::tracker::ExternalCreateIntentState::Committed;
+                                intent.resolved_issue_id = Some(issue.issue_id);
+                                let _ = store.append(crate::store::StoredEvent::Batch(vec![
+                                    crate::store::StoredEvent::IssueUpdated(issue.clone()),
+                                    crate::store::StoredEvent::CreateIntentUpserted(
+                                        intent.clone(),
+                                    ),
+                                    crate::store::StoredEvent::CommandRecorded {
+                                        principal: intent.principal_uuid,
+                                        command_id: intent.command_id.as_uuid(),
+                                        request_digest: intent.request_digest,
+                                        response: SomadResponse::Issue { issue },
+                                    },
+                                ]));
                             }
                         }
                         for evt in store.drain_broadcasts() {
@@ -3001,6 +3019,28 @@ impl SomadNode {
                                 ));
                             };
                             let mut s = self.store.write().await;
+                            if let Some(cached) = s
+                                .check_command(ctx.principal_uuid, command_id, &full_digest)
+                                .map_err(|c| map_err(c, "command id check failed"))?
+                            {
+                                return Ok((cached, Vec::new()));
+                            }
+                            let Some(current_intent) =
+                                s.state().create_intents.get(&intent_id).cloned()
+                            else {
+                                return Err(map_err(
+                                    ErrorCode::NotFound,
+                                    "create intent not found",
+                                ));
+                            };
+                            if current_intent.state
+                                != synapse::tracker::ExternalCreateIntentState::UnknownOutcome
+                            {
+                                return Err(map_err(
+                                    ErrorCode::RevisionConflict,
+                                    "create intent was already resolved",
+                                ));
+                            }
                             let resolved_cid = s
                                 .lookup_external_issue_id(tracker_uuid, &remote_task.external_id)
                                 .unwrap_or_else(|| {
@@ -3247,19 +3287,40 @@ impl SomadNode {
                             {
                                 Ok(receipt) => {
                                     let mut store = self.store.write().await;
-                                    if let Ok(issue) = store.materialize_external_task(
+                                    let succ_alias = succ.tracker_alias.clone();
+                                    let succ_project_id = succ.project_id;
+                                    let overlay = Some((
+                                        succ.draft.parent_id,
+                                        succ.draft.stage,
+                                        succ.draft.human_assignees.clone(),
+                                        succ.draft.bot_assignee,
+                                    ));
+                                    let _ = store.materialize_external_task_with_extras(
                                         tracker_uuid,
-                                        &succ.tracker_alias,
+                                        &succ_alias,
                                         provider.kind(),
-                                        succ.project_id,
+                                        succ_project_id,
                                         &receipt.task,
                                         synapse::engram::authz::IntegrityTier::T1VerifiedHuman,
-                                    ) {
-                                        succ.state =
-                                            synapse::tracker::ExternalCreateIntentState::Committed;
-                                        succ.resolved_issue_id = Some(issue.issue_id);
-                                        let _ = store.upsert_create_intent(succ);
-                                    }
+                                        overlay,
+                                        |iss| {
+                                            succ.state = synapse::tracker::ExternalCreateIntentState::Committed;
+                                            succ.resolved_issue_id = Some(iss.issue_id);
+                                            vec![
+                                                crate::store::StoredEvent::CreateIntentUpserted(
+                                                    succ.clone(),
+                                                ),
+                                                crate::store::StoredEvent::CommandRecorded {
+                                                    principal: succ.principal_uuid,
+                                                    command_id: succ.command_id.as_uuid(),
+                                                    request_digest: succ.request_digest.clone(),
+                                                    response: SomadResponse::Issue {
+                                                        issue: iss.clone(),
+                                                    },
+                                                },
+                                            ]
+                                        },
+                                    );
                                     for evt in store.drain_broadcasts() {
                                         let _ = self.events_tx.send(evt);
                                     }
