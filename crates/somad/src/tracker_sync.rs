@@ -432,6 +432,15 @@ impl TrackerCoordinator {
     }
 
     pub async fn set_online(&self, project_id: ProjectId, synced_at: Timestamp) {
+        self.set_online_with_outbox(project_id, synced_at, 0).await;
+    }
+
+    pub async fn set_online_with_outbox(
+        &self,
+        project_id: ProjectId,
+        synced_at: Timestamp,
+        pending_outbox_count: u32,
+    ) {
         let mut map = self.health.lock().await;
         map.insert(
             project_id,
@@ -440,7 +449,7 @@ impl TrackerCoordinator {
                     state: TrackerHealthState::Online,
                     last_synced_at: Some(synced_at),
                     retry_after_at: None,
-                    pending_outbox_count: 0,
+                    pending_outbox_count,
                     diagnostic: None,
                 },
                 retry_after_unix: None,

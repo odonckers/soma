@@ -2760,11 +2760,15 @@ impl SomadNode {
                         synapse::tracker::NormalizedTask,
                         synapse::somad::IssueRecord,
                     )> = Vec::new();
+                    let mut all_pulled_relations: Vec<synapse::tracker::NormalizedRelation> =
+                        Vec::new();
+                    let mut flush_error: Option<(ErrorCode, String)> = None;
                     // Flush any durable `PendingPush` comments queued under `OfflineOutbox` mode.
                     {
                         let pending_comments: Vec<(
                             synapse::ids::IssueId,
                             String,
+                            Option<String>,
                             synapse::somad::IssueComment,
                         )> = {
                             let s = self.store.read().await;
@@ -2779,9 +2783,16 @@ impl SomadNode {
                                         if c.sync_state
                                             == synapse::tracker::IssueSyncState::PendingPush
                                         {
+                                            let parent_ext = c.parent_comment_id.and_then(|pid| {
+                                                comments
+                                                    .iter()
+                                                    .find(|p| p.comment_id == pid)
+                                                    .and_then(|p| p.external_comment_id.clone())
+                                            });
                                             out.push((
                                                 iss.issue_id,
                                                 ext_ref.external_id.clone(),
+                                                parent_ext,
                                                 c.clone(),
                                             ));
                                         }
@@ -2796,36 +2807,56 @@ impl SomadNode {
                             on_behalf_of_external_user_id: None,
                             effective_perms: crate::tracker_sync::perms_to_wire(&eff),
                         };
-                        for (iss_id, ext_id, mut cmt) in pending_comments {
-                            if let Ok(receipt) = provider
+                        for (iss_id, ext_id, parent_ext, mut cmt) in pending_comments {
+                            match provider
                                 .add_comment(
                                     cmt.comment_id.as_uuid(),
                                     &ext_id,
-                                    None,
+                                    parent_ext.as_deref(),
                                     &cmt.body,
                                     cmt.visibility,
                                     &obo,
                                 )
                                 .await
                             {
-                                cmt.external_comment_id =
-                                    Some(receipt.comment.external_comment_id.clone());
-                                cmt.sync_state = synapse::tracker::IssueSyncState::Synced;
-                                let mut s = self.store.write().await;
-                                let mut batch = vec![crate::store::StoredEvent::CommentAdded(cmt)];
-                                if let Some(tid) = receipt.comment.thread_id {
-                                    batch.push(
-                                        crate::store::StoredEvent::ExternalCommentThreadRecorded {
-                                            tracker_alias: binding.tracker.clone(),
-                                            external_comment_id: receipt
-                                                .comment
-                                                .external_comment_id,
-                                            thread_id: tid,
-                                        },
-                                    );
+                                Ok(receipt) => {
+                                    cmt.external_comment_id =
+                                        Some(receipt.comment.external_comment_id.clone());
+                                    cmt.sync_state = synapse::tracker::IssueSyncState::Synced;
+                                    let mut s = self.store.write().await;
+                                    let mut batch =
+                                        vec![crate::store::StoredEvent::CommentAdded(cmt)];
+                                    if let Some(tid) = receipt.comment.thread_id {
+                                        batch.push(
+                                            crate::store::StoredEvent::ExternalCommentThreadRecorded {
+                                                tracker_alias: binding.tracker.clone(),
+                                                external_comment_id: receipt
+                                                    .comment
+                                                    .external_comment_id,
+                                                thread_id: tid,
+                                            },
+                                        );
+                                    }
+                                    if s.append(crate::store::StoredEvent::Batch(batch)).is_err() {
+                                        let msg =
+                                            "failed to persist flushed comment to WAL".to_owned();
+                                        drop(s);
+                                        self.tracker_coord
+                                            .record_sync_outcome(
+                                                project_id,
+                                                Err((ErrorCode::Internal, msg.clone())),
+                                            )
+                                            .await;
+                                        return Err(map_err(ErrorCode::Internal, &msg));
+                                    }
+                                    applied_events += 1;
+                                    let _ = iss_id;
                                 }
-                                let _ = s.append(crate::store::StoredEvent::Batch(batch));
-                                let _ = iss_id;
+                                Err(e) => {
+                                    let redacted = crate::harness::redact_secrets(&e.message);
+                                    flush_error = Some((e.code, redacted));
+                                    break;
+                                }
                             }
                         }
                     }
@@ -2876,61 +2907,135 @@ impl SomadNode {
                                     }
                                     all_pulled_tasks.push((task.clone(), issue));
                                 }
-                                let humans_by_slug: BTreeMap<String, Uuid> = policy
-                                    .humans_by_id
-                                    .iter()
-                                    .map(|(uid, slug)| (slug.clone(), *uid))
-                                    .collect();
                                 for nc in &page.comments {
                                     if let Some(target_issue_id) = store.lookup_external_issue_id(
                                         tracker_uuid,
                                         &nc.task_external_id,
                                     ) {
-                                        let already_present = store
+                                        let parent_local = nc
+                                            .parent_external_comment_id
+                                            .as_deref()
+                                            .and_then(|pid| {
+                                                store
+                                                    .state()
+                                                    .comments
+                                                    .get(&target_issue_id)
+                                                    .and_then(|list| {
+                                                        list.iter()
+                                                            .find(|c| {
+                                                                c.external_comment_id.as_deref()
+                                                                    == Some(pid)
+                                                            })
+                                                            .map(|c| c.comment_id)
+                                                    })
+                                            });
+                                        let existing_opt = store
                                             .state()
                                             .comments
                                             .get(&target_issue_id)
-                                            .is_some_and(|list| {
-                                                list.iter().any(|c| {
-                                                    c.external_comment_id.as_deref()
-                                                        == Some(nc.external_comment_id.as_str())
-                                                })
+                                            .and_then(|list| {
+                                                list.iter()
+                                                    .find(|c| {
+                                                        c.external_comment_id.as_deref()
+                                                            == Some(nc.external_comment_id.as_str())
+                                                    })
+                                                    .cloned()
                                             });
-                                        if !already_present {
-                                            let origin = EventStore::local_human_origin(
-                                                &policy.daemon_name,
-                                                &nc.author.username,
-                                                ctx.principal_uuid,
-                                            );
-                                            match store.add_comment_with_command_and_meta(
-                                                target_issue_id,
-                                                None,
-                                                origin,
-                                                &nc.body,
-                                                Vec::new(),
-                                                nc.visibility,
-                                                Some(nc.external_comment_id.clone()),
-                                                synapse::tracker::IssueSyncState::Synced,
-                                                &humans_by_slug,
-                                                None,
-                                            ) {
-                                                Ok(_) => applied_events += 1,
-                                                Err(code) => {
+                                        let mapped_human = policy.external_identities.get(&(
+                                            binding.tracker.clone(),
+                                            nc.author.external_user_id.clone(),
+                                        ));
+                                        let (origin, integrity) = match mapped_human {
+                                            Some(p)
+                                                if p.kind
+                                                    == crate::config::PrincipalKind::Human =>
+                                            {
+                                                let slug = policy.humans_by_id.get(&p.id).map_or(
+                                                    nc.author.username.as_str(),
+                                                    String::as_str,
+                                                );
+                                                (
+                                                    EventStore::local_human_origin(
+                                                        &policy.daemon_name,
+                                                        slug,
+                                                        p.id,
+                                                    ),
+                                                    synapse::engram::authz::IntegrityTier::T1VerifiedHuman,
+                                                )
+                                            }
+                                            _ => {
+                                                let ext_uid = Uuid::new_v5(
+                                                    &tracker_uuid,
+                                                    nc.author.external_user_id.as_bytes(),
+                                                );
+                                                (
+                                                    EventStore::local_human_origin(
+                                                        &policy.daemon_name,
+                                                        &nc.author.username,
+                                                        ext_uid,
+                                                    ),
+                                                    synapse::engram::authz::IntegrityTier::T4UntrustedExternal,
+                                                )
+                                            }
+                                        };
+                                        let created_at =
+                                            synapse::ids::Timestamp::parse(&nc.created_at)
+                                                .unwrap_or_else(|_| {
+                                                    crate::fs_util::now_timestamp()
+                                                });
+                                        if let Some(mut existing) = existing_opt {
+                                            if existing.body != nc.body
+                                                || existing.visibility != nc.visibility
+                                                || existing.parent_comment_id != parent_local
+                                            {
+                                                existing.body.clone_from(&nc.body);
+                                                existing.visibility = nc.visibility;
+                                                existing.parent_comment_id = parent_local;
+                                                if store
+                                                    .append(
+                                                        crate::store::StoredEvent::CommentAdded(
+                                                            existing,
+                                                        ),
+                                                    )
+                                                    .is_err()
+                                                {
                                                     let msg =
-                                                        "failed to persist synced comment to WAL"
+                                                        "failed to update synced comment in WAL"
                                                             .to_owned();
                                                     drop(store);
                                                     self.tracker_coord
                                                         .record_sync_outcome(
                                                             project_id,
-                                                            Err((code.clone(), msg.clone())),
+                                                            Err((ErrorCode::Internal, msg.clone())),
                                                         )
                                                         .await;
-                                                    return Err(map_err(code, &msg));
+                                                    return Err(map_err(ErrorCode::Internal, &msg));
                                                 }
+                                                applied_events += 1;
                                             }
+                                        } else {
+                                            let comment = synapse::somad::IssueComment {
+                                                comment_id: synapse::ids::ItemId::new_v4(),
+                                                issue_id: target_issue_id,
+                                                parent_comment_id: parent_local,
+                                                origin,
+                                                body: nc.body.clone(),
+                                                actions: Vec::new(),
+                                                external_comment_id: Some(
+                                                    nc.external_comment_id.clone(),
+                                                ),
+                                                visibility: nc.visibility,
+                                                sync_state:
+                                                    synapse::tracker::IssueSyncState::Synced,
+                                                source_integrity: integrity,
+                                                created_at,
+                                            };
+                                            let mut batch =
+                                                vec![crate::store::StoredEvent::CommentAdded(
+                                                    comment,
+                                                )];
                                             if let Some(ref tid) = nc.thread_id {
-                                                let _ = store.append(
+                                                batch.push(
                                                     crate::store::StoredEvent::ExternalCommentThreadRecorded {
                                                         tracker_alias: binding.tracker.clone(),
                                                         external_comment_id: nc
@@ -2940,63 +3045,26 @@ impl SomadNode {
                                                     },
                                                 );
                                             }
+                                            if store
+                                                .append(crate::store::StoredEvent::Batch(batch))
+                                                .is_err()
+                                            {
+                                                let msg = "failed to persist synced comment to WAL"
+                                                    .to_owned();
+                                                drop(store);
+                                                self.tracker_coord
+                                                    .record_sync_outcome(
+                                                        project_id,
+                                                        Err((ErrorCode::Internal, msg.clone())),
+                                                    )
+                                                    .await;
+                                                return Err(map_err(ErrorCode::Internal, &msg));
+                                            }
+                                            applied_events += 1;
                                         }
                                     }
                                 }
-                                for rel in &page.relations {
-                                    if let (Some(src_id), Some(dst_id)) = (
-                                        store.lookup_external_issue_id(
-                                            tracker_uuid,
-                                            &rel.source_external_id,
-                                        ),
-                                        store.lookup_external_issue_id(
-                                            tracker_uuid,
-                                            &rel.target_external_id,
-                                        ),
-                                    ) {
-                                        let update_pair = match rel.kind {
-                                            synapse::tracker::NormalizedRelationKind::Blocks => {
-                                                Some((dst_id, src_id))
-                                            }
-                                            synapse::tracker::NormalizedRelationKind::BlockedBy => {
-                                                Some((src_id, dst_id))
-                                            }
-                                            synapse::tracker::NormalizedRelationKind::Parent => {
-                                                None
-                                            }
-                                        };
-                                        if let Some((blocked_id, blocker_id)) = update_pair
-                                            && let Some(mut iss) =
-                                                store.state().issues.get(&blocked_id).cloned()
-                                            && !iss.blocked_by.contains(&blocker_id)
-                                        {
-                                            iss.blocked_by.push(blocker_id);
-                                            iss.revision = iss.revision.saturating_add(1);
-                                            if let Ok(seq) = store.append(
-                                                crate::store::StoredEvent::IssueUpdated(
-                                                    iss.clone(),
-                                                ),
-                                            ) {
-                                                applied_events += 1;
-                                                store
-                                                    .record_broadcast(crate::store::BroadcastEvent {
-                                                    sequence: seq,
-                                                    target_hint:
-                                                        crate::store::EventTargetHint::Issue {
-                                                            project_id: iss.project_id,
-                                                            issue_id: iss.issue_id,
-                                                        },
-                                                    event:
-                                                        synapse::somad::SomadEvent::IssueUpdated {
-                                                            issue: iss,
-                                                        },
-                                                    peer_tainted: false,
-                                                    inbox_principal: None,
-                                                });
-                                            }
-                                        }
-                                    }
-                                }
+                                all_pulled_relations.extend(page.relations.clone());
                                 for evt in store.drain_broadcasts() {
                                     let _ = self.events_tx.send(evt);
                                 }
@@ -3139,7 +3207,154 @@ impl SomadNode {
                             let _ = self.events_tx.send(evt);
                         }
                     }
+                    // Resolve cross-page relations AFTER all pulled pages' tasks are materialized.
+                    if !all_pulled_relations.is_empty() {
+                        let mut store = self.store.write().await;
+                        for rel in &all_pulled_relations {
+                            if let (Some(src_id), Some(dst_id)) = (
+                                store.lookup_external_issue_id(
+                                    tracker_uuid,
+                                    &rel.source_external_id,
+                                ),
+                                store.lookup_external_issue_id(
+                                    tracker_uuid,
+                                    &rel.target_external_id,
+                                ),
+                            ) {
+                                match rel.kind {
+                                    synapse::tracker::NormalizedRelationKind::Blocks => {
+                                        if let Some(mut iss) =
+                                            store.state().issues.get(&dst_id).cloned()
+                                            && !iss.blocked_by.contains(&src_id)
+                                        {
+                                            iss.blocked_by.push(src_id);
+                                            iss.revision = iss.revision.saturating_add(1);
+                                            if let Ok(seq) = store.append(
+                                                crate::store::StoredEvent::IssueUpdated(
+                                                    iss.clone(),
+                                                ),
+                                            ) {
+                                                applied_events += 1;
+                                                store
+                                                    .record_broadcast(crate::store::BroadcastEvent {
+                                                    sequence: seq,
+                                                    target_hint:
+                                                        crate::store::EventTargetHint::Issue {
+                                                            project_id: iss.project_id,
+                                                            issue_id: iss.issue_id,
+                                                        },
+                                                    event:
+                                                        synapse::somad::SomadEvent::IssueUpdated {
+                                                            issue: iss,
+                                                        },
+                                                    peer_tainted: false,
+                                                    inbox_principal: None,
+                                                });
+                                            }
+                                        }
+                                    }
+                                    synapse::tracker::NormalizedRelationKind::BlockedBy => {
+                                        if let Some(mut iss) =
+                                            store.state().issues.get(&src_id).cloned()
+                                            && !iss.blocked_by.contains(&dst_id)
+                                        {
+                                            iss.blocked_by.push(dst_id);
+                                            iss.revision = iss.revision.saturating_add(1);
+                                            if let Ok(seq) = store.append(
+                                                crate::store::StoredEvent::IssueUpdated(
+                                                    iss.clone(),
+                                                ),
+                                            ) {
+                                                applied_events += 1;
+                                                store
+                                                    .record_broadcast(crate::store::BroadcastEvent {
+                                                    sequence: seq,
+                                                    target_hint:
+                                                        crate::store::EventTargetHint::Issue {
+                                                            project_id: iss.project_id,
+                                                            issue_id: iss.issue_id,
+                                                        },
+                                                    event:
+                                                        synapse::somad::SomadEvent::IssueUpdated {
+                                                            issue: iss,
+                                                        },
+                                                    peer_tainted: false,
+                                                    inbox_principal: None,
+                                                });
+                                            }
+                                        }
+                                    }
+                                    synapse::tracker::NormalizedRelationKind::Parent => {
+                                        if let Some(mut child) =
+                                            store.state().issues.get(&dst_id).cloned()
+                                            && child.parent_id != Some(src_id)
+                                        {
+                                            child.parent_id = Some(src_id);
+                                            child.revision = child.revision.saturating_add(1);
+                                            if let Ok(seq) = store.append(
+                                                crate::store::StoredEvent::IssueUpdated(
+                                                    child.clone(),
+                                                ),
+                                            ) {
+                                                applied_events += 1;
+                                                store
+                                                    .record_broadcast(crate::store::BroadcastEvent {
+                                                    sequence: seq,
+                                                    target_hint:
+                                                        crate::store::EventTargetHint::Issue {
+                                                            project_id: child.project_id,
+                                                            issue_id: child.issue_id,
+                                                        },
+                                                    event:
+                                                        synapse::somad::SomadEvent::IssueUpdated {
+                                                            issue: child,
+                                                        },
+                                                    peer_tainted: false,
+                                                    inbox_principal: None,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        for evt in store.drain_broadcasts() {
+                            let _ = self.events_tx.send(evt);
+                        }
+                    }
                     let now = crate::fs_util::now_timestamp();
+                    let pending_outbox_count: u32 = {
+                        let s = self.store.read().await;
+                        let mut cnt = 0u32;
+                        for iss in s.state().issues.values() {
+                            if iss.project_id == project_id
+                                && let Some(comments) = s.state().comments.get(&iss.issue_id)
+                            {
+                                cnt = cnt.saturating_add(
+                                    u32::try_from(
+                                        comments
+                                            .iter()
+                                            .filter(|c| {
+                                                c.sync_state
+                                                    == synapse::tracker::IssueSyncState::PendingPush
+                                            })
+                                            .count(),
+                                    )
+                                    .unwrap_or(u32::MAX),
+                                );
+                            }
+                        }
+                        cnt
+                    };
+                    if let Some((code, msg)) = flush_error {
+                        self.tracker_coord
+                            .record_sync_outcome(project_id, Err((code.clone(), msg.clone())))
+                            .await;
+                        return Err(map_err(code, &msg));
+                    }
+                    self.tracker_coord
+                        .set_online_with_outbox(project_id, now.clone(), pending_outbox_count)
+                        .await;
                     let health = self.tracker_coord.get_health(project_id).await;
                     let resp = SomadResponse::ProjectSynced {
                         project_id,
@@ -3172,10 +3387,8 @@ impl SomadNode {
                     checkpoint.etag = etag;
                     checkpoint.last_synced_at = Some(now.as_str().to_owned());
                     let _ = checkpoint.save_scoped(&self.state_dir, project_id, &binding_scope);
-                    self.tracker_coord.set_online(project_id, now).await;
-                    let online_health = self.tracker_coord.get_health(project_id).await;
                     self.tracker_coord
-                        .record_sync_outcome(project_id, Ok(online_health))
+                        .record_sync_outcome(project_id, Ok(health))
                         .await;
                     return Ok((resp, Vec::new()));
                 } else if !self

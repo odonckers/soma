@@ -372,10 +372,13 @@ impl StoreState {
                 self.issues.insert(issue.issue_id, issue);
             }
             StoredEvent::CommentAdded(comment) => {
-                self.comments
-                    .entry(comment.issue_id)
-                    .or_default()
-                    .push(comment);
+                let list = self.comments.entry(comment.issue_id).or_default();
+                if let Some(existing) = list.iter_mut().find(|c| c.comment_id == comment.comment_id)
+                {
+                    *existing = comment;
+                } else {
+                    list.push(comment);
+                }
             }
             StoredEvent::HarnessSessionBound { key, binding } => {
                 self.harness_sessions.insert(key, binding);
