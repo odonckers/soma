@@ -30,7 +30,10 @@ use somad::store::ApprovalMeta;
 use somad::transport::{pre_auth_decoder, write_async_frame};
 use synapse::envelopes::RequestEnvelope;
 use synapse::framing::{MAX_FRAME_BYTES, MAX_HELLO_BYTES};
-use synapse::handshake::{ClientHello, ClientInfo, ServiceKind, WIRE_MAJOR};
+use synapse::handshake::{
+    ClientAuth, ClientHello, ClientInfo, ServiceKind, WIRE_MAJOR, client_pairing_proof,
+    normalize_pairing_code,
+};
 use synapse::ids::{
     ApprovalId, BotId, CommandId, HostId, IssueId, ItemId, ProjectId, QualifiedAddress, RequestId,
     SquadId, ThreadId, Timestamp, WorkspaceId,
@@ -39,7 +42,8 @@ use synapse::replay::ResyncReason;
 use synapse::somad::{
     ApprovalRecord, ApprovalState, ChatDeliveryMode, HistoryVisibilityMode, IssuePriority,
     PrincipalRef, RoomPrincipalKind, RoomTriggerMode, SlotTargetSection, SomadClientFrame,
-    SomadRequest, SomadResponse, SomadServerFrame, SpacePlacementKind,
+    SomadRequest, SomadResponse, SomadServerFrame, SomadSubscribeRequest, SomadSubscriptionTarget,
+    SpacePlacementKind,
 };
 use synapse::visibility::{ConnectionRole, TransportTrust};
 use tokio::io::AsyncReadExt;
@@ -1086,7 +1090,7 @@ async fn run_smoke_checks(
     let obo_ctx = AuthContext {
         actor: clara,
         delegators: vec![owner],
-        channel_viewers: [owner].into_iter().collect(),
+        channel_viewers: [clara].into_iter().collect(),
         workspace_id: None,
         profile_id: Some(work_profile_id),
         peer_ceiling: None,
@@ -1124,7 +1128,7 @@ async fn run_smoke_checks(
         "obo_asymmetric_vault_intersection",
         obo_ok,
         format!(
-            "clara_write={clara_alone_has_write} owner_ops_write={owner_has_ops_write} obo_acme_read_only={acme_narrowed_by_delegator} ops_excluded={} personal_excluded={}",
+            "clara_no_delegator_write={clara_alone_has_write} with_owner_delegator_read_only={acme_narrowed_by_delegator} owner_ops_write={owner_has_ops_write} ops_excluded={} personal_excluded={}",
             !scoped.contains_key("vault:ops-secrets"),
             !scoped.contains_key("vault:personal-notes"),
         ),
@@ -1180,18 +1184,96 @@ async fn run_smoke_checks(
         format!("denied={shadow_denied}"),
     );
 
-    // 11. VisibilityRevoked broadcast and access loss on GroupRoom member removal
-    let maya_had_access = node
-        .handle_request(
-            &maya,
-            RequestId(999_001),
-            SomadRequest::GetRoomRoster {
-                thread_id: seed.group_room_thread_id,
-            },
+    // 11. VisibilityRevoked delivered over Maya's subscribed wire connection + access loss
+    let (maya_code, _) = node
+        .pairing
+        .create_code(
+            "maya-verify".to_owned(),
+            Some(uuid(MAYA_ID)),
+            Some(ConnectionRole::Observer),
+        )
+        .await;
+    let maya_norm =
+        normalize_pairing_code(&maya_code).map_err(|e| format!("pairing norm: {e:?}"))?;
+    let maya_proof = client_pairing_proof(&maya_norm, &node.tls_identity.cert_sha256)
+        .map_err(|e| format!("pairing proof: {e:?}"))?;
+    let loopback: std::net::IpAddr = "127.0.0.1".parse()?;
+    let (_, maya_token, _, _) = node
+        .pairing
+        .redeem_proof(
+            loopback,
+            "maya-verify",
+            &maya_proof,
+            &node.tls_identity.cert_sha256,
         )
         .await
-        .is_ok();
-    let mut resync_rx = node.resync_tx.subscribe();
+        .map_err(|e| format!("pairing redeem: {e}"))?;
+
+    let (mut maya_client, maya_server) = tokio::io::duplex(65_536);
+    let node_for_maya = Arc::clone(node);
+    let maya_task = tokio::spawn(async move {
+        node_for_maya
+            .serve_paired_tls_stream(maya_server, loopback)
+            .await;
+    });
+
+    let maya_hello = SomadClientFrame::Hello(ClientHello {
+        wire_version: WIRE_MAJOR,
+        protocol_version: synapse::PROTOCOL_VERSION.to_owned(),
+        service: ServiceKind::Somad,
+        client: ClientInfo {
+            name: "maya-verify".to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+        },
+        requested_capabilities: somad_offered_capabilities(),
+        auth: Some(ClientAuth::Bearer { token: maya_token }),
+    });
+    write_async_frame(&mut maya_client, &maya_hello, MAX_HELLO_BYTES).await?;
+    let mut maya_dec = pre_auth_decoder();
+    let mut mbuf = [0u8; 8192];
+    let _maya_srv_hello = loop {
+        if let Some(frame) = maya_dec.try_next::<SomadServerFrame>()? {
+            break frame;
+        }
+        let n = maya_client.read(&mut mbuf).await?;
+        if n == 0 {
+            return Err("maya connection closed before ServerHello".into());
+        }
+        maya_dec.push(&mbuf[..n])?;
+    };
+    maya_dec.set_max_len(MAX_FRAME_BYTES);
+
+    // Subscribe Maya to the seeded GroupRoom thread over the wire.
+    let sub_frame = SomadClientFrame::Subscribe(SomadSubscribeRequest {
+        id: RequestId(1),
+        target: SomadSubscriptionTarget::Thread {
+            thread_id: seed.group_room_thread_id,
+        },
+        after: None,
+        initial_credits: 4,
+    });
+    write_async_frame(&mut maya_client, &sub_frame, MAX_FRAME_BYTES).await?;
+    let sub_reply = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(frame) = maya_dec.try_next::<SomadServerFrame>()? {
+                return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(frame);
+            }
+            let n = maya_client.read(&mut mbuf).await?;
+            if n == 0 {
+                return Err("maya connection closed before Snapshot".into());
+            }
+            maya_dec.push(&mbuf[..n])?;
+        }
+    })
+    .await;
+    let maya_subscribed = matches!(
+        sub_reply,
+        Ok(Ok(
+            SomadServerFrame::Subscribed { .. } | SomadServerFrame::Snapshot(_)
+        ))
+    );
+
+    // Remove Maya from the GroupRoom via the owner's live Unix socket.
     let remove_resp = send_rpc(
         &mut stream,
         &mut decoder,
@@ -1210,38 +1292,67 @@ async fn run_smoke_checks(
     )
     .await?;
     let remove_ok = matches!(remove_resp, SomadResponse::RoomRoster { .. });
+
+    // Read the actual VisibilityRevoked ResyncFrame off Maya's wire stream.
     let mut revoked_seen = false;
-    while let Ok(Ok((_, reason))) =
-        tokio::time::timeout(Duration::from_millis(200), resync_rx.recv()).await
-    {
-        if reason == ResyncReason::VisibilityRevoked {
-            revoked_seen = true;
-            break;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline && !revoked_seen {
+        if let Some(frame) = maya_dec.try_next::<SomadServerFrame>()? {
+            if matches!(
+                frame,
+                SomadServerFrame::Resync(ref rf) if rf.reason == ResyncReason::VisibilityRevoked
+            ) {
+                revoked_seen = true;
+            }
+            continue;
+        }
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem, maya_client.read(&mut mbuf)).await {
+            Ok(Ok(n)) if n > 0 => maya_dec.push(&mbuf[..n])?,
+            _ => break,
         }
     }
-    let maya_after = node
-        .handle_request(
-            &maya,
-            RequestId(1000),
-            SomadRequest::GetRoomRoster {
-                thread_id: seed.group_room_thread_id,
-            },
-        )
-        .await;
-    let maya_lost_access = matches!(
-        maya_after,
-        Err(ref err)
+
+    // Verify Maya receives Forbidden/NotFound over the wire on subsequent GetRoomRoster.
+    let post_revoke_req = SomadClientFrame::Request(RequestEnvelope {
+        id: RequestId(2),
+        body: SomadRequest::GetRoomRoster {
+            thread_id: seed.group_room_thread_id,
+        },
+    });
+    write_async_frame(&mut maya_client, &post_revoke_req, MAX_FRAME_BYTES).await?;
+    let maya_denied = matches!(
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(frame) = maya_dec.try_next::<SomadServerFrame>()? {
+                    if let SomadServerFrame::Resync(_) = frame {
+                        continue;
+                    }
+                    return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(frame);
+                }
+                let n = maya_client.read(&mut mbuf).await?;
+                if n == 0 {
+                    return Err("maya connection closed before GetRoomRoster reply".into());
+                }
+                maya_dec.push(&mbuf[..n])?;
+            }
+        })
+        .await,
+        Ok(Ok(SomadServerFrame::Error(err)))
             if matches!(
                 err.code,
                 synapse::error::ErrorCode::Forbidden | synapse::error::ErrorCode::NotFound
             )
     );
+    maya_task.abort();
+    let _ = maya_task.await;
+
     record_check(
         &mut results,
         "visibility_revoked_on_member_removal",
-        maya_had_access && remove_ok && revoked_seen && maya_lost_access,
+        maya_subscribed && remove_ok && revoked_seen && maya_denied,
         format!(
-            "maya_had_access={maya_had_access} removed={remove_ok} resync_revoked={revoked_seen} maya_denied={maya_lost_access}"
+            "maya_subscribed={maya_subscribed} removed={remove_ok} wire_revoked={revoked_seen} wire_denied={maya_denied}"
         ),
     );
 
@@ -1298,6 +1409,16 @@ async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error + Send + Sync>>
         )
         .into());
     }
+    if socket_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "refusing --socket path containing '..' traversal: {}",
+            socket_path.display()
+        )
+        .into());
+    }
     if std::fs::symlink_metadata(&socket_path).is_ok() {
         return Err(format!(
             "refusing to overwrite existing path at --socket: {}",
@@ -1316,14 +1437,23 @@ async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error + Send + Sync>>
         }
     }
     ensure_private_dir(&state_dir)?;
+    let canonical_state = std::fs::canonicalize(&state_dir)?;
     if let Some(parent) = socket_path.parent() {
-        if parent.starts_with(&state_dir) {
+        if parent.exists() {
+            let canonical_parent = std::fs::canonicalize(parent)?;
+            if !canonical_parent.starts_with(&canonical_state) {
+                return Err(format!(
+                    "refusing to bind sockets in pre-existing external directory (keep --socket inside --state-dir): {}",
+                    canonical_parent.display()
+                )
+                .into());
+            }
+            ensure_private_dir(&canonical_parent)?;
+        } else if parent.starts_with(&state_dir) {
             ensure_private_dir(parent)?;
-        } else if !parent.exists() {
-            std::fs::create_dir_all(parent)?;
         } else {
             return Err(format!(
-                "refusing to bind sockets in pre-existing external directory (keep --socket inside --state-dir): {}",
+                "refusing to bind sockets outside --state-dir: {}",
                 parent.display()
             )
             .into());
