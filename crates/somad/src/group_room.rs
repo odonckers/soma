@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use crate::harness::CancellationToken;
 use sha2::{Digest, Sha256};
 use synapse::engram::authz::VaultId;
 use synapse::ids::{BotId, ThreadId, TurnId};
@@ -12,7 +13,6 @@ use synapse::somad::{
     RoomPrincipalKind, RoomRole, RoomScopeSummary, RoomTriggerMode, SessionKind, SessionRecord,
     TurnRecord,
 };
-use crate::harness::CancellationToken;
 
 use crate::authz::{
     AuthContext, AuthPrincipal, CompiledPolicy, canonical_viewer_id, evaluate_effective_scope,
@@ -166,7 +166,11 @@ pub fn room_scope_summary(
 
     let caller_readable: BTreeSet<String> = candidate_vaults
         .iter()
-        .filter(|v| policy.grant_vault_perms(caller, v).contains(&VaultPerm::Read))
+        .filter(|v| {
+            policy
+                .grant_vault_perms(caller, v)
+                .contains(&VaultPerm::Read)
+        })
         .cloned()
         .collect();
 
@@ -212,7 +216,10 @@ pub fn room_scope_summary(
 
     let to_vault_id = |slug: &str| -> VaultId {
         let key = format!("soma:vault:{slug}");
-        VaultId::from_uuid(uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, key.as_bytes()))
+        VaultId::from_uuid(uuid::Uuid::new_v5(
+            &uuid::Uuid::NAMESPACE_URL,
+            key.as_bytes(),
+        ))
     };
 
     Some(RoomScopeSummary {
@@ -315,7 +322,13 @@ pub fn build_roster_view(
     };
 
     let mut bots = bot_participants.clone();
-    recompute_bot_room_tiers(policy, *workspace_id, human_members, &mut bots, live_observers);
+    recompute_bot_room_tiers(
+        policy,
+        *workspace_id,
+        human_members,
+        &mut bots,
+        live_observers,
+    );
     let scope_summary = room_scope_summary(policy, session, caller, live_observers)?;
 
     Some(GroupRoomRosterView {
@@ -417,7 +430,10 @@ pub fn select_target_bots(
             RoomMentionKind::Human => saw_human_mention = true,
             RoomMentionKind::Bot => {
                 saw_bot_mention = true;
-                let slug = m.principal_id.strip_prefix("bot:").unwrap_or(&m.principal_id);
+                let slug = m
+                    .principal_id
+                    .strip_prefix("bot:")
+                    .unwrap_or(&m.principal_id);
                 if let Some(bot) = bot_participants
                     .iter()
                     .find(|b| b.slug == slug || b.bot_id.to_string() == m.principal_id)
@@ -515,12 +531,14 @@ impl crate::server::SomadNode {
             was_present
         };
         if removed {
-            let _ = self.room_presence_tx.send(synapse::somad::RoomPresenceFrame {
-                thread_id,
-                principal_id: canonical_id.to_owned(),
-                activity: synapse::somad::RoomPresenceActivity::Idle,
-                expires_in_ms: 0,
-            });
+            let _ = self
+                .room_presence_tx
+                .send(synapse::somad::RoomPresenceFrame {
+                    thread_id,
+                    principal_id: canonical_id.to_owned(),
+                    activity: synapse::somad::RoomPresenceActivity::Idle,
+                    expires_in_ms: 0,
+                });
         }
     }
 
@@ -799,7 +817,12 @@ pub async fn handle_request(
                 },
             };
             let roster = build_roster_view(policy, &session, &caller, &[], Vec::new(), Vec::new())
-                .ok_or_else(|| (ErrorCode::Internal, "failed to build room roster".to_owned()))?;
+                .ok_or_else(|| {
+                    (
+                        ErrorCode::Internal,
+                        "failed to build room roster".to_owned(),
+                    )
+                })?;
             let resp = SomadResponse::GroupRoom {
                 session: session.clone(),
                 roster,
@@ -924,7 +947,10 @@ pub async fn handle_request(
                     ));
                 }
                 if let Some(meta) = store.state().approval_meta.get(&aid) {
-                    if meta.bound_roster_revision.is_some_and(|r| r != roster_revision) {
+                    if meta
+                        .bound_roster_revision
+                        .is_some_and(|r| r != roster_revision)
+                    {
                         return Err((
                             ErrorCode::ApprovalExpired,
                             "widen_room_history approval roster revision drifted".to_owned(),
@@ -964,8 +990,14 @@ pub async fn handle_request(
             let live_obs = node.live_room_observers(thread_id).await;
             let live_presence = node.read_live_presence(thread_id).await;
             let queue = node.read_room_turn_queue(thread_id, policy.host_id).await;
-            let roster = build_roster_view(policy, &session, &caller, &live_obs, live_presence, queue)
-                .ok_or_else(|| (ErrorCode::Internal, "failed to build room roster".to_owned()))?;
+            let roster =
+                build_roster_view(policy, &session, &caller, &live_obs, live_presence, queue)
+                    .ok_or_else(|| {
+                        (
+                            ErrorCode::Internal,
+                            "failed to build room roster".to_owned(),
+                        )
+                    })?;
             let resp = SomadResponse::GroupRoom {
                 session: session.clone(),
                 roster,
@@ -1060,7 +1092,13 @@ pub async fn handle_request(
                     joined_at: crate::fs_util::now_timestamp(),
                 });
                 *roster_revision += 1;
-                recompute_bot_room_tiers(policy, workspace_id, human_members, bot_participants, &[]);
+                recompute_bot_room_tiers(
+                    policy,
+                    workspace_id,
+                    human_members,
+                    bot_participants,
+                    &[],
+                );
                 let v_ids: BTreeSet<String> = human_members
                     .iter()
                     .map(|m| {
@@ -1126,7 +1164,12 @@ pub async fn handle_request(
                 live_presence,
                 remaining_queue.clone(),
             )
-            .ok_or_else(|| (ErrorCode::Internal, "failed to build room roster".to_owned()))?;
+            .ok_or_else(|| {
+                (
+                    ErrorCode::Internal,
+                    "failed to build room roster".to_owned(),
+                )
+            })?;
             let resp = SomadResponse::RoomRoster { roster };
             let seq = store
                 .update_group_room_session(
@@ -1234,7 +1277,13 @@ pub async fn handle_request(
                     ));
                 }
                 *roster_revision += 1;
-                recompute_bot_room_tiers(policy, workspace_id, human_members, bot_participants, &[]);
+                recompute_bot_room_tiers(
+                    policy,
+                    workspace_id,
+                    human_members,
+                    bot_participants,
+                    &[],
+                );
                 SomadEvent::GroupRoomRosterChanged {
                     thread_id,
                     roster_revision: *roster_revision,
@@ -1247,8 +1296,14 @@ pub async fn handle_request(
             let live_obs = node.live_room_observers(thread_id).await;
             let live_presence = node.read_live_presence(thread_id).await;
             let queue = node.read_room_turn_queue(thread_id, policy.host_id).await;
-            let roster = build_roster_view(policy, &session, &caller, &live_obs, live_presence, queue)
-                .ok_or_else(|| (ErrorCode::Internal, "failed to build room roster".to_owned()))?;
+            let roster =
+                build_roster_view(policy, &session, &caller, &live_obs, live_presence, queue)
+                    .ok_or_else(|| {
+                        (
+                            ErrorCode::Internal,
+                            "failed to build room roster".to_owned(),
+                        )
+                    })?;
             let resp = SomadResponse::RoomRoster { roster };
             store
                 .update_group_room_session(
@@ -1321,7 +1376,13 @@ pub async fn handle_request(
                     ));
                 }
                 *roster_revision += 1;
-                recompute_bot_room_tiers(policy, workspace_id, human_members, bot_participants, &[]);
+                recompute_bot_room_tiers(
+                    policy,
+                    workspace_id,
+                    human_members,
+                    bot_participants,
+                    &[],
+                );
                 SomadEvent::GroupRoomRosterChanged {
                     thread_id,
                     roster_revision: *roster_revision,
@@ -1359,7 +1420,8 @@ pub async fn handle_request(
                     let _ = node.thread_resync_tx.send((thread_id, *tid));
                 }
             }
-            node.clear_room_presence(thread_id, &removed_canonical).await;
+            node.clear_room_presence(thread_id, &removed_canonical)
+                .await;
             let _ = node.resync_tx.send((
                 target_auth.id,
                 synapse::replay::ResyncReason::VisibilityRevoked,
@@ -1375,7 +1437,12 @@ pub async fn handle_request(
                 live_presence,
                 remaining_queue.clone(),
             )
-            .ok_or_else(|| (ErrorCode::Internal, "failed to build room roster".to_owned()))?;
+            .ok_or_else(|| {
+                (
+                    ErrorCode::Internal,
+                    "failed to build room roster".to_owned(),
+                )
+            })?;
             let resp = SomadResponse::RoomRoster { roster };
             let seq = store
                 .update_group_room_session(
@@ -1474,7 +1541,13 @@ pub async fn handle_request(
                 }
                 bot_participants.push(bm);
                 *roster_revision += 1;
-                recompute_bot_room_tiers(policy, workspace_id, human_members, bot_participants, &[]);
+                recompute_bot_room_tiers(
+                    policy,
+                    workspace_id,
+                    human_members,
+                    bot_participants,
+                    &[],
+                );
                 SomadEvent::GroupRoomRosterChanged {
                     thread_id,
                     roster_revision: *roster_revision,
@@ -1487,8 +1560,14 @@ pub async fn handle_request(
             let live_obs = node.live_room_observers(thread_id).await;
             let live_presence = node.read_live_presence(thread_id).await;
             let queue = node.read_room_turn_queue(thread_id, policy.host_id).await;
-            let roster = build_roster_view(policy, &session, &caller, &live_obs, live_presence, queue)
-                .ok_or_else(|| (ErrorCode::Internal, "failed to build room roster".to_owned()))?;
+            let roster =
+                build_roster_view(policy, &session, &caller, &live_obs, live_presence, queue)
+                    .ok_or_else(|| {
+                        (
+                            ErrorCode::Internal,
+                            "failed to build room roster".to_owned(),
+                        )
+                    })?;
             let resp = SomadResponse::RoomRoster { roster };
             store
                 .update_group_room_session(
@@ -1556,7 +1635,13 @@ pub async fn handle_request(
                     *trigger_mode = RoomTriggerMode::MentionOnly;
                 }
                 *roster_revision += 1;
-                recompute_bot_room_tiers(policy, workspace_id, human_members, bot_participants, &[]);
+                recompute_bot_room_tiers(
+                    policy,
+                    workspace_id,
+                    human_members,
+                    bot_participants,
+                    &[],
+                );
                 SomadEvent::GroupRoomRosterChanged {
                     thread_id,
                     roster_revision: *roster_revision,
@@ -1569,8 +1654,14 @@ pub async fn handle_request(
             let live_obs = node.live_room_observers(thread_id).await;
             let live_presence = node.read_live_presence(thread_id).await;
             let queue = node.read_room_turn_queue(thread_id, policy.host_id).await;
-            let roster = build_roster_view(policy, &session, &caller, &live_obs, live_presence, queue)
-                .ok_or_else(|| (ErrorCode::Internal, "failed to build room roster".to_owned()))?;
+            let roster =
+                build_roster_view(policy, &session, &caller, &live_obs, live_presence, queue)
+                    .ok_or_else(|| {
+                        (
+                            ErrorCode::Internal,
+                            "failed to build room roster".to_owned(),
+                        )
+                    })?;
             let resp = SomadResponse::RoomRoster { roster };
             store
                 .update_group_room_session(
@@ -1592,7 +1683,10 @@ pub async fn handle_request(
                 .get(&thread_id)
                 .cloned()
                 .ok_or_else(|| (ErrorCode::NotFound, "group room not found".to_owned()))?;
-            let SessionKind::GroupRoom { ref human_members, .. } = session.kind else {
+            let SessionKind::GroupRoom {
+                ref human_members, ..
+            } = session.kind
+            else {
                 return Err((ErrorCode::NotFound, "thread is not a group room".to_owned()));
             };
             if find_member_role(human_members, &caller).is_none() {
@@ -1602,11 +1696,20 @@ pub async fn handle_request(
             let live_obs = node.live_room_observers(thread_id).await;
             let live_presence = node.read_live_presence(thread_id).await;
             let queue = node.read_room_turn_queue(thread_id, policy.host_id).await;
-            let roster = build_roster_view(policy, &session, &caller, &live_obs, live_presence, queue)
-                .ok_or_else(|| (ErrorCode::Internal, "failed to build room roster".to_owned()))?;
+            let roster =
+                build_roster_view(policy, &session, &caller, &live_obs, live_presence, queue)
+                    .ok_or_else(|| {
+                        (
+                            ErrorCode::Internal,
+                            "failed to build room roster".to_owned(),
+                        )
+                    })?;
             Ok(SomadResponse::RoomRoster { roster })
         }
-        SomadRequest::SetRoomPresence { thread_id, activity } => {
+        SomadRequest::SetRoomPresence {
+            thread_id,
+            activity,
+        } => {
             let store = node.store.read().await;
             let session = store
                 .state()

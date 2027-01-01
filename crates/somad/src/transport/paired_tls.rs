@@ -355,7 +355,10 @@ impl PairingRegistry {
             let bearer_token = format!("sdt_{}", hex_encode(&token_bytes));
             let token_sha256 = sha256_hex(bearer_token.as_bytes());
             let device_id = Uuid::now_v7().to_string();
-            let role = code.role.clone().unwrap_or_else(|| self.default_role.clone());
+            let role = code
+                .role
+                .clone()
+                .unwrap_or_else(|| self.default_role.clone());
             let person_id = code.person_id;
             let server_proof =
                 server_pairing_proof(&code.normalized, cert_sha256).map_err(|_| "proof error")?;

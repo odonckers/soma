@@ -1015,6 +1015,8 @@ async fn engram_priming_prompt_assembly_degradation_and_live_engram_smoke() {
         policy_generation: 1,
         peer_tainted: false,
         timeout_override: Some(Duration::from_millis(150)),
+        session_or_audience_key: None,
+        force_no_standing_hash: false,
     };
     let out = prime_turn_context(&disabled, input.clone())
         .await

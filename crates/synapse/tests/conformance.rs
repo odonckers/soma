@@ -2177,10 +2177,7 @@ fn group_chat_pairing_wire_and_cursor_binding_round_trip() {
         expected_settings_revision: Some(1),
     };
     let s_json = serde_json::to_string(&send).unwrap();
-    assert_eq!(
-        serde_json::from_str::<SomadRequest>(&s_json).unwrap(),
-        send
-    );
+    assert_eq!(serde_json::from_str::<SomadRequest>(&s_json).unwrap(), send);
 
     // Backwards-compatible legacy SendChatMessage omits all group-room fields.
     let legacy_send = serde_json::json!({
@@ -2252,10 +2249,7 @@ fn group_chat_pairing_wire_and_cursor_binding_round_trip() {
         reason: RoomTurnCancelReason::ScopeNarrowedOnMemberJoin,
     };
     let c_json = serde_json::to_string(&cancel).unwrap();
-    assert_eq!(
-        serde_json::from_str::<SomadEvent>(&c_json).unwrap(),
-        cancel
-    );
+    assert_eq!(serde_json::from_str::<SomadEvent>(&c_json).unwrap(), cancel);
 
     let kind = SessionKind::GroupRoom {
         workspace_id: None,

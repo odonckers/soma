@@ -385,7 +385,8 @@ pub struct SomadNode {
     pub bot_turn_locks: Mutex<BTreeMap<Uuid, Arc<Mutex<()>>>>,
     pub active_bot_turns: Mutex<BTreeMap<Uuid, Vec<ActiveBotTurn>>>,
     /// Active and queued turns inside `SessionKind::GroupRoom` threads (`INV-PAIR-03`).
-    pub active_room_turns: Mutex<BTreeMap<ThreadId, BTreeMap<TurnId, crate::group_room::ActiveRoomTurn>>>,
+    pub active_room_turns:
+        Mutex<BTreeMap<ThreadId, BTreeMap<TurnId, crate::group_room::ActiveRoomTurn>>>,
     /// Ephemeral zero-WAL room presence (`thread_id -> canonical_principal_id -> (activity, expires_at)`).
     pub room_presence: RwLock<
         BTreeMap<
@@ -5323,8 +5324,9 @@ impl SomadNode {
                     if archived {
                         return Err(map_err(ErrorCode::Forbidden, "group room is archived"));
                     }
-                    let member_role = crate::group_room::find_member_role(&human_members, &actor)
-                        .ok_or_else(|| map_err(ErrorCode::NotFound, "thread not found"))?;
+                    let member_role =
+                        crate::group_room::find_member_role(&human_members, &actor)
+                            .ok_or_else(|| map_err(ErrorCode::NotFound, "thread not found"))?;
                     if member_role == synapse::somad::RoomRole::Observer
                         || ctx.role.effective_role() == &ConnectionRole::Observer
                     {
@@ -5378,9 +5380,7 @@ impl SomadNode {
                             let mut active = self.active_room_turns.lock().await;
                             let room_turns = active.get_mut(&thread_id);
                             let Some(target) = room_turns.and_then(|m| m.get_mut(&tid)) else {
-                                let exists_anywhere = active
-                                    .values()
-                                    .any(|m| m.contains_key(&tid));
+                                let exists_anywhere = active.values().any(|m| m.contains_key(&tid));
                                 if exists_anywhere {
                                     return Err(map_err(
                                         ErrorCode::NotFound,
@@ -5392,7 +5392,9 @@ impl SomadNode {
                                     .turns
                                     .get(&thread_id)
                                     .is_some_and(|v| v.iter().any(|t| t.turn_id == tid));
-                                if already_committed || self.failed_turns.read().await.contains(&tid) {
+                                if already_committed
+                                    || self.failed_turns.read().await.contains(&tid)
+                                {
                                     return Err(map_err(
                                         ErrorCode::RevisionConflict,
                                         "target_turn_id is already finished or cancelled",
@@ -5460,10 +5462,12 @@ impl SomadNode {
                                 ));
                             };
                             let mut active = self.active_room_turns.lock().await;
-                            let Some(target) = active.get_mut(&thread_id).and_then(|m| m.get(&tid)).cloned() else {
-                                let exists_anywhere = active
-                                    .values()
-                                    .any(|m| m.contains_key(&tid));
+                            let Some(target) = active
+                                .get_mut(&thread_id)
+                                .and_then(|m| m.get(&tid))
+                                .cloned()
+                            else {
+                                let exists_anywhere = active.values().any(|m| m.contains_key(&tid));
                                 if exists_anywhere {
                                     return Err(map_err(
                                         ErrorCode::NotFound,
@@ -5475,7 +5479,9 @@ impl SomadNode {
                                     .turns
                                     .get(&thread_id)
                                     .is_some_and(|v| v.iter().any(|t| t.turn_id == tid));
-                                if already_committed || self.failed_turns.read().await.contains(&tid) {
+                                if already_committed
+                                    || self.failed_turns.read().await.contains(&tid)
+                                {
                                     return Err(map_err(
                                         ErrorCode::RevisionConflict,
                                         "target_turn_id is already finished or cancelled",
@@ -8655,14 +8661,18 @@ impl SomadNode {
         let caller = AuthPrincipal::local_human(policy.host_id, caller_uuid);
         let room_meta = {
             let store = self.store.read().await;
-            store.state().sessions.get(&thread_id).and_then(|s| match &s.kind {
-                SessionKind::GroupRoom {
-                    roster_revision,
-                    human_members,
-                    ..
-                } => Some((*roster_revision, human_members.clone())),
-                _ => None,
-            })
+            store
+                .state()
+                .sessions
+                .get(&thread_id)
+                .and_then(|s| match &s.kind {
+                    SessionKind::GroupRoom {
+                        roster_revision,
+                        human_members,
+                        ..
+                    } => Some((*roster_revision, human_members.clone())),
+                    _ => None,
+                })
         };
         let is_group_room = room_meta.is_some();
         let viewers: BTreeSet<AuthPrincipal> = if let Some((_, ref members)) = room_meta {
@@ -8901,24 +8911,19 @@ impl SomadNode {
             },
         )
         .await;
-        let result = dispatch_harness_turn(
-            adapter.as_ref(),
-            req,
-            ev_tx,
-            mediator,
-            cancel_token.clone(),
-        )
-        .await;
+        let result =
+            dispatch_harness_turn(adapter.as_ref(), req, ev_tx, mediator, cancel_token.clone())
+                .await;
         self.remove_active_bot_turn(bot_id.as_uuid(), turn_id).await;
         let final_delegators = if is_group_room {
             let mut active = self.active_room_turns.lock().await;
-            let removed = active
-                .get_mut(&thread_id)
-                .and_then(|m| m.remove(&turn_id));
+            let removed = active.get_mut(&thread_id).and_then(|m| m.remove(&turn_id));
             if active.get(&thread_id).is_some_and(BTreeMap::is_empty) {
                 active.remove(&thread_id);
             }
-            removed.map(|t| t.delegators).unwrap_or_else(|| vec![caller])
+            removed
+                .map(|t| t.delegators)
+                .unwrap_or_else(|| vec![caller])
         } else {
             vec![caller]
         };
@@ -8983,14 +8988,19 @@ impl SomadNode {
             if cancel_token.is_cancelled() || self.failed_turns.read().await.contains(&turn_id) {
                 return;
             }
-            let commit_roster_rev = store.state().sessions.get(&thread_id).and_then(|s| match &s.kind {
-                SessionKind::GroupRoom {
-                    roster_revision,
-                    human_members,
-                    ..
-                } => Some((*roster_revision, human_members.clone())),
-                _ => None,
-            });
+            let commit_roster_rev =
+                store
+                    .state()
+                    .sessions
+                    .get(&thread_id)
+                    .and_then(|s| match &s.kind {
+                        SessionKind::GroupRoom {
+                            roster_revision,
+                            human_members,
+                            ..
+                        } => Some((*roster_revision, human_members.clone())),
+                        _ => None,
+                    });
             if let Some((rev, members)) = commit_roster_rev {
                 let current_ids: BTreeSet<String> = members
                     .iter()
@@ -9449,7 +9459,10 @@ impl SomadNode {
         }
     }
 
-    pub(crate) fn caller_auth_principal(policy: &CompiledPolicy, ctx: &ConnectionContext) -> AuthPrincipal {
+    pub(crate) fn caller_auth_principal(
+        policy: &CompiledPolicy,
+        ctx: &ConnectionContext,
+    ) -> AuthPrincipal {
         if ctx.scoped_bot.is_some() {
             AuthPrincipal::local_bot(policy.host_id, ctx.principal_uuid)
         } else {
