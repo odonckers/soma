@@ -864,20 +864,29 @@ fn handle_rpc(id: RequestId, req: SomadRequest, state: &MockState) -> SomadServe
         SomadRequest::PruneActivity {
             through_sequence, ..
         } => SomadResponse::ActivityPruned { through_sequence },
-        SomadRequest::GetBotHarnessConfig { bot_id } => SomadResponse::BotHarnessConfig {
+        SomadRequest::GetBotHarnessConfig {
+            bot_id,
+            scope,
+            profile_id,
+        } => SomadResponse::BotHarnessConfig {
             config: synapse::somad::BotHarnessConfigView {
                 bot_id,
                 slug: AgentSlug::parse("alice").unwrap(),
                 policy_generation: 1,
+                scope,
+                profile_id,
                 profile: None,
                 harness: Some("claude_code".to_owned()),
                 effective_kind: synapse::somad::HarnessKindWire::ClaudeCode,
+                effective_model: None,
                 bot_override: None,
                 effective_provider: synapse::somad::ProviderOverrideSummary::default(),
             },
         },
         SomadRequest::SetBotHarnessConfig {
             bot_id,
+            scope,
+            profile_id,
             profile,
             harness,
             provider,
@@ -887,15 +896,19 @@ fn handle_rpc(id: RequestId, req: SomadRequest, state: &MockState) -> SomadServe
                 command: ov.command,
                 args: ov.args,
                 env_keys: ov.env.into_keys().collect(),
+                model: ov.model,
             });
             SomadResponse::BotHarnessConfig {
                 config: synapse::somad::BotHarnessConfigView {
                     bot_id,
                     slug: AgentSlug::parse("alice").unwrap(),
                     policy_generation: 2,
+                    scope,
+                    profile_id,
                     profile,
                     harness,
                     effective_kind: synapse::somad::HarnessKindWire::ClaudeCode,
+                    effective_model: summary.as_ref().and_then(|s| s.model.clone()),
                     bot_override: summary.clone(),
                     effective_provider: summary.unwrap_or_default(),
                 },
@@ -934,18 +947,7 @@ fn handle_rpc(id: RequestId, req: SomadRequest, state: &MockState) -> SomadServe
             }],
             evaluated_epochs: std::collections::BTreeMap::new(),
         },
-        SomadRequest::CreateInvite { .. }
-        | SomadRequest::RevokeInvite { .. }
-        | SomadRequest::AcceptInvite { .. }
-        | SomadRequest::GetInviteReceipt { .. }
-        | SomadRequest::GetCatalog { .. }
-        | SomadRequest::ResolveCatalogEntry { .. }
-        | SomadRequest::ListVaults { .. }
-        | SomadRequest::MoveSquadMember { .. }
-        | SomadRequest::UpdateIssue { .. }
-        | SomadRequest::SyncProject { .. }
-        | SomadRequest::ListCreateIntents { .. }
-        | SomadRequest::ResolveCreateIntent { .. } => {
+        _ => {
             return SomadServerFrame::Error(ErrorFrame::request(
                 id,
                 ErrorCode::UnsupportedCapability,

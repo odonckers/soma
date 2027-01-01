@@ -888,6 +888,8 @@ fn adversarial_review_regressions() {
         id: RequestId(20),
         body: SomadRequest::ListSessions {
             workspace_id: Some(WorkspaceId::new_v4()),
+            profile_id: None,
+            include_internal_routing: false,
             limit: 50,
         },
     });
@@ -1946,5 +1948,163 @@ fn external_trackers_capability_defaults_and_helpers() {
     assert_eq!(
         synapse::tracker::extract_parent_comment_marker(&reply).as_deref(),
         Some("99")
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn profiles_spaces_wire_contracts_and_capability_pairing() {
+    use synapse::handshake::{Capability, validate_extension_capabilities};
+    use synapse::ids::{BotId, CommandId, HostId, ItemId, ProjectId, SessionId, ThreadId};
+    use synapse::somad::{
+        BotHarnessScope, BotProviderOverride, CostStatusWire, InspectorCostUsage,
+        InspectorSelection, IntakePolicyWire, MainThreadBinding, PlacementDeltaEntry,
+        RoutingReceipt, RoutingReceiptStatus, SessionKind, SomadEvent, SpacePlacementKind,
+    };
+
+    // Capability pairing: profiles_spaces requires policy_epoch_fence.
+    let mut only_ps = BTreeSet::new();
+    only_ps.insert(Capability::ProfilesSpaces);
+    assert_eq!(
+        validate_extension_capabilities(&only_ps),
+        Err(ErrorCode::UnsupportedCapability)
+    );
+    only_ps.insert(Capability::PolicyEpochFence);
+    assert!(validate_extension_capabilities(&only_ps).is_ok());
+
+    // BotHarnessScope serialization per SOMA-SPEC-PROFILES-SPACES §5.1.
+    assert_eq!(
+        serde_json::to_value(BotHarnessScope::MainChat).unwrap(),
+        serde_json::json!("main_chat")
+    );
+    assert_eq!(
+        serde_json::to_value(BotHarnessScope::InternalRoutingDefault).unwrap(),
+        serde_json::json!("internal_routing_default")
+    );
+    let pid = ProjectId::new_v4();
+    assert_eq!(
+        serde_json::to_value(BotHarnessScope::InternalRoutingProject(pid)).unwrap(),
+        serde_json::json!({ "internal_routing_project": pid.to_string() })
+    );
+
+    // BotProviderOverride Debug redacts env values.
+    let mut env = std::collections::BTreeMap::new();
+    env.insert("ANTHROPIC_API_KEY".to_owned(), "sk-secret-value".to_owned());
+    let ov = BotProviderOverride {
+        command: Some("/opt/bin/claude".to_owned()),
+        args: None,
+        env,
+        model: Some("opus".to_owned()),
+        clear_model: false,
+    };
+    let dbg = format!("{ov:?}");
+    assert!(!dbg.contains("sk-secret-value"));
+    assert!(dbg.contains("[REDACTED]"));
+
+    // Trace A: place_bot + CatalogUpdated sparse delta round-trip.
+    let profile_id = uuid::Uuid::new_v4();
+    let space_id = uuid::Uuid::new_v4();
+    let host_id = HostId::new_v4();
+    let bot_id = BotId::new_v4();
+    let ev = SomadServerFrame::Event(EventEnvelope {
+        subscription_id: SubscriptionId(3),
+        previous: Some(Sequence(1041)),
+        sequence: Sequence(1042),
+        body: SomadEvent::CatalogUpdated {
+            host_id,
+            policy_generation: 12,
+            issuer_host_id: Some(host_id),
+            profile_id: Some(profile_id),
+            space_id: Some(space_id),
+            layout_revision: Some(8),
+            favorites: None,
+            spaces: None,
+            changed: vec![PlacementDeltaEntry {
+                target_host_id: host_id,
+                bot_id: Some(bot_id),
+                squad_id: None,
+                placement: SpacePlacementKind::Standalone,
+                sort_order: 5,
+                collapsed_default: None,
+            }],
+            host: None,
+            bot: None,
+            squad: None,
+            vault: None,
+        },
+    });
+    let ev_json = serde_json::to_string(&ev).unwrap();
+    assert_eq!(
+        serde_json::from_str::<SomadServerFrame>(&ev_json).unwrap(),
+        ev
+    );
+
+    // Trace E: InternalRoutingThread + RoutingReceipt round-trip.
+    let kind = SessionKind::InternalRoutingThread {
+        profile_id,
+        project_id: pid,
+        lead_bot_id: bot_id,
+    };
+    let kind_json = serde_json::to_string(&kind).unwrap();
+    assert_eq!(
+        serde_json::from_str::<SessionKind>(&kind_json).unwrap(),
+        kind
+    );
+
+    let receipt = RoutingReceipt {
+        receipt_id: uuid::Uuid::new_v4(),
+        command_id: CommandId::new_v4(),
+        profile_id,
+        lead_bot_id: bot_id,
+        message_id: ItemId::new_v4(),
+        routing_revision: 1,
+        session_kind: "internal_routing_thread".to_owned(),
+        internal_thread_id: None,
+        intake_policy_applied: IntakePolicyWire::TriageOnly,
+        project_id: None,
+        project_label: None,
+        task_id: None,
+        target_bot_id: None,
+        status: RoutingReceiptStatus::PendingProject,
+        created_at: Timestamp::parse("2026-12-31T18:00:00Z").unwrap(),
+        updated_at: Timestamp::parse("2026-12-31T18:00:00Z").unwrap(),
+    };
+    let r_json = serde_json::to_string(&receipt).unwrap();
+    assert_eq!(
+        serde_json::from_str::<RoutingReceipt>(&r_json).unwrap(),
+        receipt
+    );
+
+    // CostStatusWire distinguishes unreported from reported $0.00.
+    let unreported = InspectorCostUsage {
+        cost_status: CostStatusWire::Unreported,
+        amount_micros: None,
+        input_tokens: 100,
+        output_tokens: 50,
+    };
+    let reported_zero = InspectorCostUsage {
+        cost_status: CostStatusWire::Reported,
+        amount_micros: Some(0),
+        input_tokens: 100,
+        output_tokens: 50,
+    };
+    assert_ne!(unreported, reported_zero);
+
+    // InspectorSelection & MainThreadBinding round-trip.
+    let sel = InspectorSelection::MainThread { thread_id: None };
+    let sel_json = serde_json::to_string(&sel).unwrap();
+    assert_eq!(
+        serde_json::from_str::<InspectorSelection>(&sel_json).unwrap(),
+        sel
+    );
+    let binding = MainThreadBinding {
+        session_id: SessionId::new_v4(),
+        thread_id: ThreadId::new_v4(),
+        label: "Main chat".to_owned(),
+    };
+    let b_json = serde_json::to_string(&binding).unwrap();
+    assert_eq!(
+        serde_json::from_str::<MainThreadBinding>(&b_json).unwrap(),
+        binding
     );
 }

@@ -241,6 +241,7 @@ somad = ael.Component("somad") {
         ref.invariant("tracker_secret_hygiene"),
         ref.invariant("tracker_untrusted_external_taint"),
         ref.invariant("shared_terminology_obo_and_priming_isolation"),
+        ref.invariant("profiles_spaces_isolation_and_privilege_split"),
     ]
 }
 
@@ -582,6 +583,14 @@ per_bot_provider_override_isolation = ael.Invariant("per_bot_provider_override_i
     statement = "Per-bot provider overrides layer Global -> Profile -> Per-bot cleanly, spawn via direct argv without shell interpolation, reject relative paths containing separators and forbidden env keys, fingerprint provider overrides on session resume, redact env values from wire/WAL/logs/diagnostics, persist somad.toml at mode 0600, and restrict Synapse reads/mutations to LocalUnixOwner humans holding owner or direct approve authority."
     category = "security"
     scope = [ref.component("somad"), ref.interface("synapse_somad"), ref.interface("external_harness")]
+}
+
+profiles_spaces_isolation_and_privilege_split = ael.Invariant("profiles_spaces_isolation_and_privilege_split") {
+    aliases = ["ADR-0012", "SOMA-SPEC-PROFILES-SPACES"]
+    title = "Profile vault ceiling narrowing, zero-authz Spaces, and layout/execution privilege split"
+    statement = "Profiles monotonically narrow Vault permissions via ProfileVaultCeiling(P, v) (omitted Vaults fail closed to empty); Space membership grants zero Circle/Vault/dispatch authority; profile_layout:write is strictly separated from Profile isolation fields, execution overrides (local-human circle:owner only), and task/project dispatch; Team Leads expose zero personal worker slots and hidden context-gapped InternalRoutingThread sessions with independent 5-layer harness/model overrides."
+    category = "security"
+    scope = [ref.component("somad"), ref.component("synapse"), ref.component("soma_client")]
 }
 
 tracker_obo_monotonic_intersection = ael.Invariant("tracker_obo_monotonic_intersection") {
@@ -987,5 +996,15 @@ impl.Bind(ref.invariant("tracker_untrusted_external_taint")) {
         impl.symbol("classify_external_author", file = "crates/somad/src/tracker_sync.rs"),
         impl.symbol("fold_issue_taint", file = "crates/somad/src/tracker_sync.rs"),
         impl.file("crates/somad/tests/interoperable_trackers.rs"),
+    ]
+}
+
+impl.Bind(ref.invariant("profiles_spaces_isolation_and_privilege_split")) {
+    verified_by = [
+        impl.symbol("validate_extension_capabilities", file = "crates/synapse/src/handshake.rs"),
+        impl.symbol("CompiledPolicy::narrow_with_profile_ceiling", file = "crates/somad/src/authz.rs"),
+        impl.symbol("resolve_scoped_bot_harness_profile", file = "crates/somad/src/config.rs"),
+        impl.symbol("handle_request", file = "crates/somad/src/profiles_spaces.rs"),
+        impl.file("crates/somad/tests/profiles_spaces.rs"),
     ]
 }

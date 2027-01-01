@@ -400,7 +400,27 @@ impl ConnectionInner {
             }
             | SomadResponse::GatewayMounts {
                 evaluated_epochs, ..
+            }
+            | SomadResponse::Profiles {
+                evaluated_epochs, ..
+            }
+            | SomadResponse::Profile {
+                evaluated_epochs, ..
+            }
+            | SomadResponse::Spaces {
+                evaluated_epochs, ..
+            }
+            | SomadResponse::Favorites {
+                evaluated_epochs, ..
+            }
+            | SomadResponse::RoutingReceipt {
+                evaluated_epochs, ..
             } => Some(evaluated_epochs),
+            SomadResponse::NodePanel { panel } => Some(&panel.evaluated_epochs),
+            SomadResponse::BotAssignedTasks { tasks } => Some(&tasks.evaluated_epochs),
+            SomadResponse::TeamAssignments { assignments } => Some(&assignments.evaluated_epochs),
+            SomadResponse::BotInspectorSnapshot { snapshot } => Some(&snapshot.evaluated_epochs),
+            SomadResponse::BotConfig { config } => Some(&config.evaluated_epochs),
             _ => None,
         };
         let Some(epochs) = epochs else {

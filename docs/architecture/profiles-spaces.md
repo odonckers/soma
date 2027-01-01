@@ -4,7 +4,7 @@
 | --- | --- |
 | **Spec ID** | `SOMA-SPEC-PROFILES-SPACES` |
 | **Version** | `0.1.0` |
-| **Status** | Draft (Living Specification — Proposed Wire Extensions Not Yet Shipped) |
+| **Status** | Partially Shipped (`profiles_spaces` backend, Synapse wire, and `soma-client` SDK shipped in `OOS-39`; Desktop/TUI UI & `PS-08` captures tracked in `OOS-40`) |
 | **Governing ADRs** | [ADR-0003](../adr/0003-synapse-open-wire-protocol.md), [ADR-0005](../adr/0005-engram-dual-scope-documents-and-vaults.md), [ADR-0006](../adr/0006-circles-vaults-obo-federated-authorization.md), [ADR-0008](../adr/0008-cognitect-adrs-and-openid-living-specifications.md), [ADR-0009](../adr/0009-glass-box-xdg-and-zero-friction-ux.md), [ADR-0012](../adr/0012-profiles-spaces-and-bot-configurable-layout.md) |
 | **Normative References** | RFC 2119, RFC 8174, [`.ael/system.k`](../../.ael/system.k), [synapse.md](../protocol/synapse.md), [authorization.md](authorization.md), [onboarding-discovery.md](onboarding-discovery.md), [soma-clients.md](../design/soma-clients.md), [multica-carryover.md](../design/multica-carryover.md) |
 

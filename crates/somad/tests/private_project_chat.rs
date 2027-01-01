@@ -369,6 +369,7 @@ tier_ceiling = "act"
             classification: None,
             audience: None,
             approval_id: None,
+            profile_id: None,
         })
     };
 
@@ -780,6 +781,7 @@ name = "Team"
                 vault_id: None,
                 term_id: None,
                 include_shadowed: false,
+                profile_id: None,
             }),
         )
         .await

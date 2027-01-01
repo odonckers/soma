@@ -372,7 +372,7 @@ pub enum HarnessPermissionMode {
     Auto,
 }
 
-/// Provider command, prepended args, and environment variable override table.
+/// Provider command, prepended args, optional model, and environment variable override table.
 ///
 /// Custom `Debug` masks all `env` values as `"[REDACTED]"`.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -382,6 +382,8 @@ pub struct ProviderOverrideConfig {
     pub command: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub args: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
 }
@@ -396,12 +398,123 @@ impl std::fmt::Debug for ProviderOverrideConfig {
         f.debug_struct("ProviderOverrideConfig")
             .field("command", &self.command)
             .field("args", &self.args)
+            .field("model", &self.model)
             .field("env", &redacted_env)
             .finish()
     }
 }
 
-/// `[profiles.<slug>]` middle-layer defaults (forward-compatible with `OOS-24`).
+/// Role of a bot in config (`worker` vs. `lead`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotRoleConfig {
+    #[default]
+    Worker,
+    Lead,
+}
+
+/// Intake policy for Team Leads and projects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntakePolicyConfig {
+    #[default]
+    TriageOnly,
+    AutoDispatch,
+}
+
+/// Worker concurrency limits (forbidden on Team Leads).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BotConcurrencyConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_waiting: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_in_progress: Option<u32>,
+}
+
+/// Non-security bot persona metadata.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BotPersonaConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_cue: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bio: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soul_path: Option<PathBuf>,
+}
+
+/// Scoped harness/model/provider override used for Lead `InternalRoutingThread` layers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScopedHarnessOverrideConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderOverrideConfig>,
+}
+
+/// Per-Profile, per-Lead overrides keyed by project slug.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileBotRoutingConfig {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub internal_routing_projects: BTreeMap<String, ScopedHarnessOverrideConfig>,
+}
+
+/// Favorite bot tile entry under `[[profiles.<slug>.favorites]]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FavoriteBotConfig {
+    pub target_host_id: Uuid,
+    pub bot_id: Uuid,
+    #[serde(default)]
+    pub sort_order: i32,
+}
+
+/// Placement kind in XDG TOML.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpacePlacementKindConfig {
+    TeamFolder,
+    Standalone,
+}
+
+/// Space placement entry under `[[profiles.<slug>.spaces.placements]]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpacePlacementConfig {
+    pub target_host_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub squad_id: Option<Uuid>,
+    pub placement: SpacePlacementKindConfig,
+    #[serde(default)]
+    pub sort_order: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collapsed_default: Option<bool>,
+}
+
+/// Space definition under `[[profiles.<slug>.spaces]]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpaceConfig {
+    pub id: Uuid,
+    pub name: String,
+    #[serde(default)]
+    pub cue: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_token: Option<String>,
+    #[serde(default)]
+    pub sort_order: i32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub placements: Vec<SpacePlacementConfig>,
+}
+
+/// `[profiles.<slug>]` configuration (OOS-28 defaults + ADR-0012 isolation & layout).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileDefaultsConfig {
@@ -410,11 +523,31 @@ pub struct ProfileDefaultsConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cue: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_hosts: Option<Vec<Uuid>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_vaults: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vault_ceiling: BTreeMap<String, Vec<VaultPerm>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layout_writers: Vec<String>,
+    #[serde(default)]
+    pub layout_revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<ProviderOverrideConfig>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub providers: BTreeMap<HarnessKindConfig, ProviderOverrideConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub favorites: Vec<FavoriteBotConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spaces: Vec<SpaceConfig>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bots: BTreeMap<String, ProfileBotRoutingConfig>,
 }
 
 /// `[harnesses]` top-level section.
@@ -748,14 +881,30 @@ pub struct BotConfig {
     pub policy: BotPolicyConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    #[serde(default)]
+    pub bot_role: BotRoleConfig,
+    #[serde(default = "default_direct_chat_allowed")]
+    pub direct_chat_allowed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intake_policy: Option<IntakePolicyConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrency: Option<BotConcurrencyConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persona: Option<BotPersonaConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness: Option<BotHarnessSelection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<ProviderOverrideConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal_routing_provider: Option<ScopedHarnessOverrideConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_classification: Option<Classification>,
+}
+
+fn default_direct_chat_allowed() -> bool {
+    true
 }
 
 fn default_contact_private() -> ContactVisibility {
@@ -918,6 +1067,8 @@ pub struct ProjectBootstrapConfig {
     pub workflow: Vec<WorkflowColumnBootstrap>,
     #[serde(default)]
     pub lead_bot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intake_policy: Option<IntakePolicyConfig>,
     #[serde(default)]
     pub viewers: Vec<String>,
     #[serde(default)]
@@ -1315,6 +1466,30 @@ pub fn validate_and_expand(
                 "duplicate UUID {} for bot '{slug}'",
                 bot.id
             )));
+        }
+        if bot.bot_role == BotRoleConfig::Lead
+            && bot
+                .concurrency
+                .is_some_and(|c| c.max_waiting.is_some() || c.max_in_progress.is_some())
+        {
+            return Err(ConfigError::Validation(format!(
+                "lead bot '{slug}' cannot configure personal worker concurrency limits"
+            )));
+        }
+        if let Some(ref irp) = bot.internal_routing_provider {
+            if let Some(ref h) = irp.harness {
+                validate_harness_name(
+                    h,
+                    &cfg.harnesses.profiles,
+                    &format!("bots.{slug}.internal_routing_provider.harness"),
+                )?;
+            }
+            if let Some(ref pov) = irp.provider {
+                validate_provider_override(
+                    pov,
+                    &format!("bots.{slug}.internal_routing_provider.provider"),
+                )?;
+            }
         }
         bot_ids_by_slug.insert(slug.clone(), bot.id);
     }
@@ -1856,8 +2031,34 @@ fn apply_provider_override(target: &mut HarnessProfileConfig, ov: &ProviderOverr
     if let Some(ref args) = ov.args {
         target.args = Some(args.clone());
     }
+    if let Some(ref model) = ov.model {
+        target.model = Some(model.clone());
+    }
     for (k, v) in &ov.env {
         target.env.insert(k.clone(), v.clone());
+    }
+}
+
+fn apply_scoped_override(
+    cfg: &SomadConfig,
+    target: &mut HarnessProfileConfig,
+    ov: &ScopedHarnessOverrideConfig,
+) {
+    if let Some(ref harness_name) = ov.harness {
+        let (base, named_ov) = resolve_named_base_profile(cfg, harness_name);
+        target.kind = base.kind;
+        if let Some(m) = base.model {
+            target.model = Some(m);
+        }
+        if let Some(nov) = named_ov {
+            apply_provider_override(target, &nov);
+        }
+    }
+    if let Some(ref model) = ov.model {
+        target.model = Some(model.clone());
+    }
+    if let Some(ref pov) = ov.provider {
+        apply_provider_override(target, pov);
     }
 }
 
@@ -1867,11 +2068,13 @@ fn split_profile_override(
     let ov = ProviderOverrideConfig {
         command: p.command.clone(),
         args: p.args.clone(),
+        model: p.model.clone(),
         env: p.env.clone(),
     };
     let mut base = p.clone();
     base.command = None;
     base.args = None;
+    base.model = None;
     base.env.clear();
     (base, ov)
 }
@@ -1969,6 +2172,55 @@ pub fn resolve_bot_harness_profile(cfg: &SomadConfig, bot_slug: &str) -> Harness
     }
 
     effective
+}
+
+/// Resolves the effective [`HarnessProfileConfig`] using 5-layer precedence for Team Leads:
+/// 1. Global `[harnesses]`
+/// 2. Profile `[profiles.<profile_slug>]`
+/// 3. Per-bot (`Main chat`) `[bots.<bot_slug>]`
+/// 4. Lead internal-thread default `[bots.<bot_slug>.internal_routing_provider]` (when `is_internal_routing`)
+/// 5. Per-`(profile, lead, project)` `[profiles.<profile_slug>.bots.<bot_slug>.internal_routing_projects.<project_slug>]`
+pub fn resolve_scoped_bot_harness_profile(
+    cfg: &SomadConfig,
+    bot_slug: &str,
+    active_profile_slug: Option<&str>,
+    project_slug: Option<&str>,
+    is_internal_routing: bool,
+) -> HarnessProfileConfig {
+    let mut effective = resolve_bot_harness_profile(cfg, bot_slug);
+    if !is_internal_routing {
+        return effective;
+    }
+    let bot = cfg.bots.get(bot_slug);
+    if let Some(ov) = bot.and_then(|b| b.internal_routing_provider.as_ref()) {
+        apply_scoped_override(cfg, &mut effective, ov);
+    }
+    let prof_slug = active_profile_slug.or_else(|| bot.and_then(|b| b.profile.as_deref()));
+    if let (Some(ps), Some(proj)) = (prof_slug, project_slug)
+        && let Some(ov) = cfg
+            .profiles
+            .get(ps)
+            .and_then(|p| p.bots.get(bot_slug))
+            .and_then(|b| b.internal_routing_projects.get(proj))
+    {
+        apply_scoped_override(cfg, &mut effective, ov);
+    }
+    effective
+}
+
+/// Deterministic fallback Profile ID for a host when `[profiles]` is empty.
+pub fn default_profile_id(host_id: Uuid) -> Uuid {
+    Uuid::new_v5(&host_id, b"profile:default")
+}
+
+/// Deterministic fallback Space ID for a host when a Profile declares no Spaces.
+pub fn default_space_id(host_id: Uuid) -> Uuid {
+    Uuid::new_v5(&host_id, b"space:default")
+}
+
+/// Deterministic Profile ID from slug when `id` is omitted in TOML.
+pub fn derive_profile_id(host_id: Uuid, slug: &str) -> Uuid {
+    Uuid::new_v5(&host_id, format!("profile:{slug}").as_bytes())
 }
 
 fn validate_harness_name(

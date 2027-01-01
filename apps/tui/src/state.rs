@@ -1520,6 +1520,9 @@ impl App {
                             *existing = session;
                         }
                     }
+                    synapse::somad::SessionKind::InternalRoutingThread { .. } => {
+                        // Hidden from default sidebar and chat lists (`OOS-49`).
+                    }
                     synapse::somad::SessionKind::Standing { .. } => {
                         if let Some(existing) =
                             self.sessions.iter_mut().find(|s| s.thread_id == tid)
@@ -1544,7 +1547,7 @@ impl App {
             SomadSnapshot::PeerHandoffs { handoffs } => {
                 self.handoffs = handoffs.into_iter().map(|h| (h.handoff_id, h)).collect();
             }
-            SomadSnapshot::Catalog { .. } => {}
+            SomadSnapshot::Catalog { .. } | SomadSnapshot::BotInspector { .. } => {}
         }
     }
 
@@ -1701,7 +1704,9 @@ impl App {
             SomadEvent::PersonMentioned { .. }
             | SomadEvent::CatalogUpdated { .. }
             | SomadEvent::CatalogEntryRemoved { .. }
-            | SomadEvent::TeamMoved { .. } => {}
+            | SomadEvent::TeamMoved { .. }
+            | SomadEvent::BotInspectorUpdated { .. }
+            | SomadEvent::RoutingReceiptUpdated { .. } => {}
         }
     }
 

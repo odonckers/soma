@@ -191,13 +191,37 @@
         "max_hops"
       ]
     },
+    "BotHarnessScope": {
+      "description": "Scope selector for two-phase Team Lead harness/provider/model overrides (`OOS-49`).",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "main_chat",
+            "internal_routing_default"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "internal_routing_project": {
+              "$ref": "#/$defs/ProjectId"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "internal_routing_project"
+          ]
+        }
+      ]
+    },
     "BotId": {
       "description": "Identifies a bot/agent principal.",
       "type": "string",
       "format": "uuid"
     },
     "BotProviderOverride": {
-      "description": "Write-only per-bot provider command/args/env override sent over Synapse.\n\nCustom `Debug` masks all `env` values as `\"[REDACTED]\"`.",
+      "description": "Write-only per-bot provider command/args/env/model override sent over Synapse.\n\nCustom `Debug` masks all `env` values as `\"[REDACTED]\"`.",
       "type": "object",
       "properties": {
         "args": {
@@ -208,6 +232,10 @@
           "items": {
             "type": "string"
           }
+        },
+        "clear_model": {
+          "type": "boolean",
+          "default": false
         },
         "command": {
           "type": [
@@ -221,6 +249,12 @@
             "type": "string"
           },
           "default": {}
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       }
     },
@@ -263,7 +297,8 @@
             "federated_catalog",
             "vault_ownership_query",
             "policy_epoch_fence",
-            "external_trackers"
+            "external_trackers",
+            "profiles_spaces"
           ]
         },
         {
@@ -511,6 +546,13 @@
               "type": "string",
               "const": "get_doc"
             },
+            "profile_id": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "uuid"
+            },
             "target_host_id": {
               "anyOf": [
                 {
@@ -584,6 +626,13 @@
                 }
               ]
             },
+            "profile_id": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "uuid"
+            },
             "target_host_id": {
               "anyOf": [
                 {
@@ -630,6 +679,13 @@
             "op": {
               "type": "string",
               "const": "search_docs"
+            },
+            "profile_id": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "uuid"
             },
             "query": {
               "type": "string"
@@ -686,6 +742,13 @@
             "op": {
               "type": "string",
               "const": "lookup_term"
+            },
+            "profile_id": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "uuid"
             },
             "term": {
               "type": [
@@ -755,6 +818,13 @@
             "op": {
               "type": "string",
               "const": "list_terminology"
+            },
+            "profile_id": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "uuid"
             },
             "query": {
               "type": [
@@ -896,6 +966,13 @@
               "type": "string",
               "const": "upsert_term"
             },
+            "profile_id": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "uuid"
+            },
             "see_also": {
               "type": [
                 "array",
@@ -978,6 +1055,23 @@
       "description": "Identifies a federated host running `somad` or `engramd`.",
       "type": "string",
       "format": "uuid"
+    },
+    "HostQualifiedId": {
+      "description": "Host-qualified resource identifier preventing cross-host slug/UUID collisions.",
+      "type": "object",
+      "properties": {
+        "host_id": {
+          "$ref": "#/$defs/HostId"
+        },
+        "resource_id": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "required": [
+        "host_id",
+        "resource_id"
+      ]
     },
     "InboxMutation": {
       "description": "Inbox mutations supported by `somad`.",
@@ -1076,6 +1170,67 @@
         }
       ]
     },
+    "InspectorSelection": {
+      "description": "Target selection for `get_bot_inspector_snapshot` and `BotInspector` subscription.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "main_thread"
+            },
+            "thread_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ThreadId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "task"
+            },
+            "run_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RunId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "task_id": {
+              "$ref": "#/$defs/IssueId"
+            }
+          },
+          "required": [
+            "kind",
+            "task_id"
+          ]
+        }
+      ]
+    },
+    "IntakePolicyWire": {
+      "description": "Wire intake policy for a Team Lead or project.",
+      "type": "string",
+      "enum": [
+        "triage_only",
+        "auto_dispatch"
+      ]
+    },
     "IssueId": {
       "description": "Identifies an issue or sub-issue.",
       "type": "string",
@@ -1135,6 +1290,43 @@
       },
       "required": [
         "nonce"
+      ]
+    },
+    "ProjectAssignmentTarget": {
+      "description": "Target for `assign_project_to_bot_or_team`.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "bot_id": {
+              "$ref": "#/$defs/BotId"
+            },
+            "kind": {
+              "type": "string",
+              "const": "bot"
+            }
+          },
+          "required": [
+            "kind",
+            "bot_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "squad"
+            },
+            "squad_id": {
+              "$ref": "#/$defs/SquadId"
+            }
+          },
+          "required": [
+            "kind",
+            "squad_id"
+          ]
+        }
       ]
     },
     "ProjectId": {
@@ -1307,6 +1499,15 @@
           "type": "string",
           "const": "engramd"
         }
+      ]
+    },
+    "SlotTargetSection": {
+      "description": "Slot target section for `assign_task_to_slot`.",
+      "type": "string",
+      "enum": [
+        "waiting",
+        "in_progress",
+        "squad_intake"
       ]
     },
     "SomadRequest": {
@@ -1952,6 +2153,10 @@
         {
           "type": "object",
           "properties": {
+            "include_internal_routing": {
+              "type": "boolean",
+              "default": false
+            },
             "limit": {
               "type": "integer",
               "format": "uint32",
@@ -1960,6 +2165,13 @@
             "method": {
               "type": "string",
               "const": "list_sessions"
+            },
+            "profile_id": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "uuid"
             },
             "workspace_id": {
               "anyOf": [
@@ -2122,6 +2334,17 @@
             "method": {
               "type": "string",
               "const": "get_bot_harness_config"
+            },
+            "profile_id": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "uuid"
+            },
+            "scope": {
+              "$ref": "#/$defs/BotHarnessScope",
+              "default": "main_chat"
             }
           },
           "required": [
@@ -2136,6 +2359,10 @@
               "$ref": "#/$defs/BotId"
             },
             "clear_harness": {
+              "type": "boolean",
+              "default": false
+            },
+            "clear_override": {
               "type": "boolean",
               "default": false
             },
@@ -2170,6 +2397,13 @@
                 "null"
               ]
             },
+            "profile_id": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "uuid"
+            },
             "provider": {
               "anyOf": [
                 {
@@ -2179,6 +2413,10 @@
                   "type": "null"
                 }
               ]
+            },
+            "scope": {
+              "$ref": "#/$defs/BotHarnessScope",
+              "default": "main_chat"
             }
           },
           "required": [
@@ -2475,6 +2713,1230 @@
             "command_id",
             "bot_id"
           ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "list_profiles"
+            }
+          },
+          "required": [
+            "method"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "get_profile"
+            },
+            "profile_id": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          "required": [
+            "method",
+            "profile_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "accent_token": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "allowed_hosts": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/HostId"
+              }
+            },
+            "allowed_vaults": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string"
+              }
+            },
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "cue": {
+              "type": "string",
+              "default": ""
+            },
+            "display_name": {
+              "type": "string"
+            },
+            "harness": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "method": {
+              "type": "string",
+              "const": "create_profile"
+            },
+            "provider": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BotProviderOverride"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "slug": {
+              "type": "string"
+            },
+            "vault_ceiling": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/VaultPerm"
+                },
+                "uniqueItems": true
+              },
+              "default": {}
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "slug",
+            "display_name"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "accent_token": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "allowed_hosts": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "$ref": "#/$defs/HostId"
+              }
+            },
+            "allowed_vaults": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "type": "string"
+              }
+            },
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "cue": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "display_name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "expected_layout_revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "harness": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "method": {
+              "type": "string",
+              "const": "update_profile"
+            },
+            "profile_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "provider": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BotProviderOverride"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "slug": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "vault_ceiling": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "additionalProperties": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/VaultPerm"
+                },
+                "uniqueItems": true
+              }
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "profile_id",
+            "expected_layout_revision"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "expected_layout_revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "method": {
+              "type": "string",
+              "const": "delete_profile"
+            },
+            "profile_id": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "profile_id",
+            "expected_layout_revision"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "list_spaces"
+            },
+            "profile_id": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          "required": [
+            "method",
+            "profile_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "accent_token": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "cue": {
+              "type": "string",
+              "default": ""
+            },
+            "expected_layout_revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "method": {
+              "type": "string",
+              "const": "create_space"
+            },
+            "name": {
+              "type": "string"
+            },
+            "profile_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "sort_order": {
+              "type": "integer",
+              "format": "int32",
+              "default": 0
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "profile_id",
+            "name",
+            "expected_layout_revision"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "accent_token": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "cue": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "expected_layout_revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "method": {
+              "type": "string",
+              "const": "update_space"
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "profile_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "space_id": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "profile_id",
+            "space_id",
+            "expected_layout_revision"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "expected_layout_revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "method": {
+              "type": "string",
+              "const": "reorder_spaces"
+            },
+            "profile_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "space_ids": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "format": "uuid"
+              }
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "profile_id",
+            "space_ids",
+            "expected_layout_revision"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "expected_layout_revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "method": {
+              "type": "string",
+              "const": "delete_space"
+            },
+            "profile_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "space_id": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "profile_id",
+            "space_id",
+            "expected_layout_revision"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "list_favorites"
+            },
+            "profile_id": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          "required": [
+            "method",
+            "profile_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "bot_id": {
+              "$ref": "#/$defs/BotId"
+            },
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "expected_layout_revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "method": {
+              "type": "string",
+              "const": "pin_favorite_bot"
+            },
+            "profile_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "sort_order": {
+              "type": "integer",
+              "format": "int32",
+              "default": 0
+            },
+            "target_host_id": {
+              "$ref": "#/$defs/HostId"
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "profile_id",
+            "target_host_id",
+            "bot_id",
+            "expected_layout_revision"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "bot_id": {
+              "$ref": "#/$defs/BotId"
+            },
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "expected_layout_revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "method": {
+              "type": "string",
+              "const": "unpin_favorite_bot"
+            },
+            "profile_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "target_host_id": {
+              "$ref": "#/$defs/HostId"
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "profile_id",
+            "target_host_id",
+            "bot_id",
+            "expected_layout_revision"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "expected_layout_revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "method": {
+              "type": "string",
+              "const": "reorder_favorites"
+            },
+            "ordered": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/HostQualifiedId"
+              }
+            },
+            "profile_id": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "profile_id",
+            "ordered",
+            "expected_layout_revision"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "bot_id": {
+              "$ref": "#/$defs/BotId"
+            },
+            "collapsed_default": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "expected_layout_revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "method": {
+              "type": "string",
+              "const": "place_bot"
+            },
+            "placement": {
+              "$ref": "#/$defs/SpacePlacementKind"
+            },
+            "profile_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "sort_order": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "space_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "target_host_id": {
+              "$ref": "#/$defs/HostId"
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "profile_id",
+            "space_id",
+            "target_host_id",
+            "bot_id",
+            "placement",
+            "sort_order",
+            "expected_layout_revision"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "collapsed_default": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "expected_layout_revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "member_bot_ids": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/BotId"
+              }
+            },
+            "method": {
+              "type": "string",
+              "const": "reorder_team_folder"
+            },
+            "profile_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "space_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "squad_id": {
+              "$ref": "#/$defs/SquadId"
+            },
+            "target_host_id": {
+              "$ref": "#/$defs/HostId"
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "profile_id",
+            "space_id",
+            "target_host_id",
+            "squad_id",
+            "member_bot_ids",
+            "expected_layout_revision"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "avatar_cue": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "bio": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "bot_id": {
+              "$ref": "#/$defs/BotId"
+            },
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "display_name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "expected_layout_revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "method": {
+              "type": "string",
+              "const": "update_bot_persona"
+            },
+            "profile_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "target_host_id": {
+              "$ref": "#/$defs/HostId"
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "profile_id",
+            "target_host_id",
+            "bot_id",
+            "expected_layout_revision"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "get_node_panel"
+            },
+            "profile_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "target_host_id": {
+              "$ref": "#/$defs/HostId"
+            }
+          },
+          "required": [
+            "method",
+            "profile_id",
+            "target_host_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "bot_id": {
+              "$ref": "#/$defs/BotId"
+            },
+            "method": {
+              "type": "string",
+              "const": "get_bot_assigned_tasks"
+            },
+            "profile_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "target_host_id": {
+              "$ref": "#/$defs/HostId"
+            }
+          },
+          "required": [
+            "method",
+            "profile_id",
+            "target_host_id",
+            "bot_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "bot_id": {
+              "$ref": "#/$defs/BotId"
+            },
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "expected_capacity_revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "max_in_progress": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0
+            },
+            "max_waiting": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0
+            },
+            "method": {
+              "type": "string",
+              "const": "set_bot_concurrency_limits"
+            },
+            "profile_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "target_host_id": {
+              "$ref": "#/$defs/HostId"
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "profile_id",
+            "target_host_id",
+            "bot_id",
+            "expected_capacity_revision"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "lead_bot_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BotId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "method": {
+              "type": "string",
+              "const": "list_team_assignments"
+            },
+            "profile_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "squad_id": {
+              "$ref": "#/$defs/SquadId"
+            },
+            "target_host_id": {
+              "$ref": "#/$defs/HostId"
+            }
+          },
+          "required": [
+            "method",
+            "profile_id",
+            "target_host_id",
+            "squad_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "bot_id": {
+              "$ref": "#/$defs/BotId"
+            },
+            "method": {
+              "type": "string",
+              "const": "get_bot_inspector_snapshot"
+            },
+            "profile_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "selection": {
+              "$ref": "#/$defs/InspectorSelection"
+            },
+            "selection_generation": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "target_host_id": {
+              "$ref": "#/$defs/HostId"
+            }
+          },
+          "required": [
+            "method",
+            "profile_id",
+            "target_host_id",
+            "bot_id",
+            "selection_generation",
+            "selection"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "expected_routing_revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "lead_bot_id": {
+              "$ref": "#/$defs/BotId"
+            },
+            "message_id": {
+              "$ref": "#/$defs/ItemId"
+            },
+            "method": {
+              "type": "string",
+              "const": "route_main_chat_input"
+            },
+            "profile_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "project_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ProjectId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "target_bot_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BotId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "profile_id",
+            "lead_bot_id",
+            "message_id",
+            "text",
+            "expected_routing_revision"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "expected_routing_revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "method": {
+              "type": "string",
+              "const": "reroute_routing_receipt"
+            },
+            "profile_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "project_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ProjectId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "receipt_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "target_bot_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BotId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "profile_id",
+            "receipt_id",
+            "expected_routing_revision"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "inspect_routing_receipt"
+            },
+            "profile_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "receipt_id": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          "required": [
+            "method",
+            "profile_id",
+            "receipt_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "bot_id": {
+              "$ref": "#/$defs/BotId"
+            },
+            "method": {
+              "type": "string",
+              "const": "get_bot_config"
+            },
+            "profile_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "target_host_id": {
+              "$ref": "#/$defs/HostId"
+            }
+          },
+          "required": [
+            "method",
+            "profile_id",
+            "target_host_id",
+            "bot_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "bot_id": {
+              "$ref": "#/$defs/BotId"
+            },
+            "clear_max_in_progress": {
+              "type": "boolean",
+              "default": false
+            },
+            "clear_max_waiting": {
+              "type": "boolean",
+              "default": false
+            },
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "expected_capacity_revision": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "expected_soul_revision": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "intake_policy": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/IntakePolicyWire"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "max_in_progress": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0
+            },
+            "max_waiting": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0
+            },
+            "method": {
+              "type": "string",
+              "const": "update_bot_config"
+            },
+            "profile_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "soul_markdown": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "target_host_id": {
+              "$ref": "#/$defs/HostId"
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "profile_id",
+            "target_host_id",
+            "bot_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "expected_capacity_revision": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "expected_intake_revision": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "issue_id": {
+              "$ref": "#/$defs/IssueId"
+            },
+            "method": {
+              "type": "string",
+              "const": "assign_task_to_slot"
+            },
+            "profile_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "squad_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SquadId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "target_bot_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BotId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "target_host_id": {
+              "$ref": "#/$defs/HostId"
+            },
+            "target_section": {
+              "$ref": "#/$defs/SlotTargetSection"
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "profile_id",
+            "target_host_id",
+            "issue_id",
+            "target_section"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "expected_capacity_revision": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "expected_intake_revision": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "method": {
+              "type": "string",
+              "const": "assign_project_to_bot_or_team"
+            },
+            "profile_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "project_id": {
+              "$ref": "#/$defs/ProjectId"
+            },
+            "target": {
+              "$ref": "#/$defs/ProjectAssignmentTarget"
+            },
+            "target_host_id": {
+              "$ref": "#/$defs/HostId"
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "profile_id",
+            "target_host_id",
+            "project_id",
+            "target"
+          ]
         }
       ]
     },
@@ -2696,7 +4158,51 @@
           "required": [
             "target"
           ]
+        },
+        {
+          "description": "Live Bot Inspector subscription fenced by client-supplied `selection_generation`.",
+          "type": "object",
+          "properties": {
+            "bot_id": {
+              "$ref": "#/$defs/BotId"
+            },
+            "profile_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "selection": {
+              "$ref": "#/$defs/InspectorSelection"
+            },
+            "selection_generation": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "target": {
+              "type": "string",
+              "const": "bot_inspector"
+            },
+            "target_host_id": {
+              "$ref": "#/$defs/HostId"
+            }
+          },
+          "required": [
+            "target",
+            "profile_id",
+            "target_host_id",
+            "bot_id",
+            "selection_generation",
+            "selection"
+          ]
         }
+      ]
+    },
+    "SpacePlacementKind": {
+      "description": "Placement kind for a bot or squad within a Space.",
+      "type": "string",
+      "enum": [
+        "team_folder",
+        "standalone"
       ]
     },
     "SquadId": {

@@ -155,12 +155,25 @@ pub struct AuthContext {
     pub delegators: Vec<AuthPrincipal>,
     pub channel_viewers: BTreeSet<AuthPrincipal>,
     pub workspace_id: Option<WorkspaceId>,
+    #[serde(default)]
+    pub profile_id: Option<Uuid>,
     pub peer_ceiling: Option<PeerCeiling>,
     pub hops: u8,
     pub worker_depth: u8,
     pub workers_spawned: u16,
     pub active_handoff_ancestors: Vec<Uuid>,
     pub policy_generation: u64,
+}
+
+/// Compiled Profile isolation & layout-writer policy (`ADR-0012`).
+#[derive(Debug, Clone)]
+pub struct CompiledProfile {
+    pub profile_id: Uuid,
+    pub slug: String,
+    pub allowed_hosts: Option<BTreeSet<Uuid>>,
+    pub allowed_vaults: Option<BTreeSet<String>>,
+    pub vault_ceiling: BTreeMap<String, BTreeSet<VaultPerm>>,
+    pub layout_writers: BTreeSet<AuthPrincipal>,
 }
 
 /// Evaluated effective permissions for a single invocation.
@@ -282,6 +295,8 @@ pub struct CompiledPolicy {
     pub project_trackers: BTreeMap<ProjectId, crate::config::ProjectTrackerBindingConfig>,
     /// Raw tracker definitions (non-secret metadata + `SecretRef`s, never inline tokens).
     pub trackers: BTreeMap<String, crate::config::TrackerConfig>,
+    pub profiles_by_id: BTreeMap<Uuid, CompiledProfile>,
+    pub profile_ids_by_slug: BTreeMap<String, Uuid>,
 }
 
 impl CompiledPolicy {
@@ -696,6 +711,71 @@ impl CompiledPolicy {
             }
         }
 
+        let mut profiles_by_id = BTreeMap::new();
+        let mut profile_ids_by_slug = BTreeMap::new();
+        for (slug, prof) in &cfg.profiles {
+            let pid = prof
+                .id
+                .unwrap_or_else(|| crate::config::derive_profile_id(host_id, slug));
+            let allowed_hosts = prof
+                .allowed_hosts
+                .as_ref()
+                .map(|v| v.iter().copied().collect::<BTreeSet<_>>());
+            let allowed_vaults = prof
+                .allowed_vaults
+                .as_ref()
+                .map(|v| v.iter().cloned().collect::<BTreeSet<_>>());
+            let mut vault_ceiling = BTreeMap::new();
+            for (vref, perms) in &prof.vault_ceiling {
+                let raw: BTreeSet<VaultPerm> = perms.iter().copied().collect();
+                vault_ceiling.insert(vref.clone(), normalize_vault_perms(raw, false));
+            }
+            let mut layout_writers = BTreeSet::new();
+            if let Some(owners) = circles.get("owner") {
+                layout_writers.extend(owners.iter().copied());
+            }
+            for raw_writer in &prof.layout_writers {
+                resolve_subject_principals(
+                    raw_writer,
+                    &cfg,
+                    &circles,
+                    &peers_by_alias,
+                    &mut layout_writers,
+                );
+            }
+            profile_ids_by_slug.insert(slug.clone(), pid);
+            profiles_by_id.insert(
+                pid,
+                CompiledProfile {
+                    profile_id: pid,
+                    slug: slug.clone(),
+                    allowed_hosts,
+                    allowed_vaults,
+                    vault_ceiling,
+                    layout_writers,
+                },
+            );
+        }
+        if profiles_by_id.is_empty() {
+            let pid = crate::config::default_profile_id(host_id);
+            let mut layout_writers = BTreeSet::new();
+            if let Some(owners) = circles.get("owner") {
+                layout_writers.extend(owners.iter().copied());
+            }
+            profile_ids_by_slug.insert("default".to_owned(), pid);
+            profiles_by_id.insert(
+                pid,
+                CompiledProfile {
+                    profile_id: pid,
+                    slug: "default".to_owned(),
+                    allowed_hosts: None,
+                    allowed_vaults: None,
+                    vault_ceiling: BTreeMap::new(),
+                    layout_writers,
+                },
+            );
+        }
+
         Ok(Self {
             policy_generation,
             host_id,
@@ -728,6 +808,8 @@ impl CompiledPolicy {
             external_identities,
             project_trackers,
             trackers: cfg.trackers,
+            profiles_by_id,
+            profile_ids_by_slug,
         })
     }
 
@@ -746,6 +828,64 @@ impl CompiledPolicy {
             }
         }
         out
+    }
+
+    /// Returns `true` when `profile_id` allows accessing `host_id` (fail closed if profile unknown).
+    pub fn profile_allows_host(&self, profile_id: Option<Uuid>, host_id: Uuid) -> bool {
+        let Some(pid) = profile_id else {
+            return true;
+        };
+        let Some(prof) = self.profiles_by_id.get(&pid) else {
+            return false;
+        };
+        match &prof.allowed_hosts {
+            Some(hosts) => hosts.contains(&host_id),
+            None => true,
+        }
+    }
+
+    /// Returns `true` when `principal` holds `profile_layout:write` on `profile_id`
+    /// (always true for `circle:owner` members).
+    pub fn can_write_profile_layout(&self, principal: &AuthPrincipal, profile_id: Uuid) -> bool {
+        if self
+            .circles
+            .get("owner")
+            .is_some_and(|owners| owners.contains(principal))
+        {
+            return true;
+        }
+        self.profiles_by_id
+            .get(&profile_id)
+            .is_some_and(|p| p.layout_writers.contains(principal))
+    }
+
+    /// Monotonically narrows `perms` by `ProfileVaultCeiling(P, vault)`.
+    /// Unknown `profile_id` or omitted vault (when `allowed_vaults` or `vault_ceiling` is declared)
+    /// evaluates to `∅` (fail closed).
+    pub fn narrow_with_profile_ceiling(
+        &self,
+        profile_id: Option<Uuid>,
+        vault: &str,
+        perms: BTreeSet<VaultPerm>,
+    ) -> BTreeSet<VaultPerm> {
+        let Some(pid) = profile_id else {
+            return perms;
+        };
+        let Some(prof) = self.profiles_by_id.get(&pid) else {
+            return BTreeSet::new();
+        };
+        if let Some(ref allowed) = prof.allowed_vaults
+            && !allowed.contains(vault)
+        {
+            return BTreeSet::new();
+        }
+        if !prof.vault_ceiling.is_empty() {
+            let Some(ceil) = prof.vault_ceiling.get(vault) else {
+                return BTreeSet::new();
+            };
+            return perms.intersection(ceil).copied().collect();
+        }
+        perms
     }
 
     /// Looks up the maximum granted bot tier for `principal` targeting `bot_slug`.
@@ -903,6 +1043,7 @@ impl CompiledPolicy {
             delegators: delegators.to_vec(),
             channel_viewers,
             workspace_id: Some(workspace_id),
+            profile_id: None,
             peer_ceiling: None,
             hops: 0,
             worker_depth: 0,
@@ -1124,6 +1265,7 @@ pub fn evaluate_gateway_vault_scope(
                 .unwrap_or_default();
             eff = eff.intersection(&p_perms).copied().collect();
         }
+        eff = policy.narrow_with_profile_ceiling(ctx.profile_id, &vault, eff);
         if !eff.is_empty() {
             out.insert(vault, eff);
         }
@@ -1206,6 +1348,7 @@ pub fn evaluate_effective_scope(
                 .unwrap_or_default();
             eff = eff.intersection(&p_perms).copied().collect();
         }
+        eff = policy.narrow_with_profile_ceiling(ctx.profile_id, vault, eff);
         let normalized = normalize_vault_perms(eff, policy.read_only_vaults.contains(vault));
         if !normalized.is_empty() {
             vault_perms.insert(vault.clone(), normalized);
@@ -1592,6 +1735,7 @@ pub fn evaluate_effective_vault_scope(
                 effective.clear();
             }
         }
+        effective = policy.narrow_with_profile_ceiling(ctx.profile_id, vref, effective);
         if !effective.is_empty() {
             out.insert(vref.clone(), effective);
         }
@@ -2049,12 +2193,15 @@ impl PolicyEpochStore {
 }
 
 /// Optional `0600` SHA-256 hash-chained JSONL authorization audit ledger.
+#[allow(clippy::struct_excessive_bools)]
 pub struct AuditLedger {
     path: PathBuf,
     hash_chained: bool,
     log_admissions: bool,
     log_denials: bool,
     prev_hash: String,
+    seen_keys: std::collections::HashSet<String>,
+    loaded: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -2062,10 +2209,13 @@ struct AuditEntry<'a> {
     timestamp: String,
     policy_generation: u64,
     actor: Uuid,
+    delegator_chain: &'a [Uuid],
     action: &'a str,
     target: &'a str,
     admitted: bool,
     reason: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    idempotency_key: Option<&'a str>,
     prev_hash: &'a str,
     entry_hash: String,
 }
@@ -2077,13 +2227,72 @@ impl AuditLedger {
         log_admissions: bool,
         log_denials: bool,
     ) -> Self {
-        Self {
+        let mut ledger = Self {
             path,
             hash_chained,
             log_admissions,
             log_denials,
             prev_hash: "0".repeat(64),
+            seen_keys: std::collections::HashSet::new(),
+            loaded: false,
+        };
+        let _ = ledger.reload_from_disk();
+        ledger
+    }
+
+    fn reload_from_disk(&mut self) -> std::io::Result<()> {
+        let contents = match std::fs::read_to_string(&self.path) {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.prev_hash = "0".repeat(64);
+                self.seen_keys.clear();
+                self.loaded = true;
+                return Ok(());
+            }
+            Err(e) => {
+                self.loaded = false;
+                return Err(e);
+            }
+        };
+        let mut prev_hash = "0".repeat(64);
+        let mut seen_keys = std::collections::HashSet::new();
+        for line in contents.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                if self.hash_chained
+                    && let Some(h) = val.get("entry_hash").and_then(|v| v.as_str())
+                {
+                    h.clone_into(&mut prev_hash);
+                }
+                if let Some(k) = val.get("idempotency_key").and_then(|v| v.as_str()) {
+                    seen_keys.insert(k.to_owned());
+                }
+            }
         }
+        self.prev_hash = prev_hash;
+        self.seen_keys = seen_keys;
+        self.loaded = true;
+        Ok(())
+    }
+
+    fn file_needs_leading_newline(&self) -> std::io::Result<bool> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = match std::fs::File::open(&self.path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let len = file.metadata()?.len();
+        if len == 0 {
+            return Ok(false);
+        }
+        file.seek(SeekFrom::End(-1))?;
+        let mut last = [0u8; 1];
+        file.read_exact(&mut last)?;
+        Ok(last[0] != b'\n')
     }
 
     pub fn record(
@@ -2095,9 +2304,64 @@ impl AuditLedger {
         admitted: bool,
         reason: &str,
     ) -> std::io::Result<()> {
+        self.record_with_delegators(
+            policy_generation,
+            actor,
+            &[],
+            action,
+            target,
+            admitted,
+            reason,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_with_delegators(
+        &mut self,
+        policy_generation: u64,
+        actor: Uuid,
+        delegator_chain: &[Uuid],
+        action: &str,
+        target: &str,
+        admitted: bool,
+        reason: &str,
+    ) -> std::io::Result<()> {
+        self.record_with_key(
+            None,
+            policy_generation,
+            actor,
+            delegator_chain,
+            action,
+            target,
+            admitted,
+            reason,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_with_key(
+        &mut self,
+        idempotency_key: Option<&str>,
+        policy_generation: u64,
+        actor: Uuid,
+        delegator_chain: &[Uuid],
+        action: &str,
+        target: &str,
+        admitted: bool,
+        reason: &str,
+    ) -> std::io::Result<()> {
         if (admitted && !self.log_admissions) || (!admitted && !self.log_denials) {
             return Ok(());
         }
+        if !self.loaded {
+            self.reload_from_disk()?;
+        }
+        if let Some(key) = idempotency_key
+            && self.seen_keys.contains(key)
+        {
+            return Ok(());
+        }
+        let needs_leading_newline = self.file_needs_leading_newline()?;
         let timestamp = format_unix_secs(now_unix_secs()).as_str().to_owned();
         let prev = if self.hash_chained {
             self.prev_hash.as_str()
@@ -2105,21 +2369,27 @@ impl AuditLedger {
             ""
         };
         let hash_input = format!(
-            "{timestamp}|{policy_generation}|{actor}|{action}|{target}|{admitted}|{reason}|{prev}"
+            "{timestamp}|{policy_generation}|{actor}|{delegator_chain:?}|{action}|{target}|{admitted}|{reason}|{prev}"
         );
         let entry_hash = sha256_hex(hash_input.as_bytes());
         let entry = AuditEntry {
             timestamp,
             policy_generation,
             actor,
+            delegator_chain,
             action,
             target,
             admitted,
             reason,
+            idempotency_key,
             prev_hash: prev,
             entry_hash: entry_hash.clone(),
         };
-        let mut line = serde_json::to_vec(&entry)
+        let mut line = Vec::new();
+        if needs_leading_newline {
+            line.push(b'\n');
+        }
+        serde_json::to_writer(&mut line, &entry)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         line.push(b'\n');
         let mut file = open_private_append(&self.path)?;
@@ -2127,6 +2397,9 @@ impl AuditLedger {
         file.sync_all()?;
         if self.hash_chained {
             self.prev_hash = entry_hash;
+        }
+        if let Some(key) = idempotency_key {
+            self.seen_keys.insert(key.to_owned());
         }
         Ok(())
     }

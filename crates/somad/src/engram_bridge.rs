@@ -828,6 +828,7 @@ impl EngramConnector for WireEngramConnector {
                     vault_id,
                     term_id,
                     include_shadowed,
+                    profile_id: _,
                 } => {
                     let (effective, shadowed) = client
                         .lookup_term(
@@ -857,6 +858,7 @@ impl EngramConnector for WireEngramConnector {
                     include_candidates,
                     cursor,
                     limit,
+                    profile_id: _,
                 } => {
                     let (items, conflicts, next_cursor) = client
                         .list_terminology(
@@ -897,6 +899,7 @@ impl EngramConnector for WireEngramConnector {
                     classification,
                     audience,
                     approval_id: _,
+                    profile_id: _,
                 } => {
                     let (record, status) = client
                         .upsert_term(

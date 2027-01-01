@@ -140,6 +140,12 @@ pub fn compute_provider_fingerprint(
     feed(&mut hasher, b"kind:", adapter_kind.as_str().as_bytes());
     let eff_cmd = profile.effective_command().unwrap_or_default();
     feed(&mut hasher, b"cmd:", eff_cmd.as_bytes());
+    if let Some(ref model) = profile.model {
+        feed(&mut hasher, b"model_present:", b"1");
+        feed(&mut hasher, b"model:", model.as_bytes());
+    } else {
+        feed(&mut hasher, b"model_present:", b"0");
+    }
     if let Some(ref args) = profile.args {
         feed(&mut hasher, b"args_present:", b"1");
         for a in args {
@@ -185,7 +191,9 @@ pub struct HarnessUsage {
     pub output_tokens: u64,
     pub cached_input_tokens: u64,
     pub total_tokens: u64,
-    pub cost_usd_micros: u64,
+    /// Authoritative provider-reported cost in micro-USD (`None` when unreported,
+    /// `Some(0)` when genuinely `$0.00`).
+    pub cost_usd_micros: Option<u64>,
     pub duration_ms: u64,
     pub num_turns: u32,
     pub model: Option<String>,

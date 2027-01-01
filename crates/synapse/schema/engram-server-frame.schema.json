@@ -203,7 +203,8 @@
             "federated_catalog",
             "vault_ownership_query",
             "policy_epoch_fence",
-            "external_trackers"
+            "external_trackers",
+            "profiles_spaces"
           ]
         },
         {

@@ -1189,6 +1189,9 @@ async fn concurrent_set_bot_harness_config_and_create_invite_single_winner() {
                 SomadRequest::SetBotHarnessConfig {
                     command_id: shared_cmd,
                     bot_id,
+                    scope: synapse::somad::BotHarnessScope::MainChat,
+                    profile_id: None,
+                    clear_override: false,
                     expected_policy_generation: None,
                     profile: None,
                     clear_profile: false,
@@ -1198,6 +1201,8 @@ async fn concurrent_set_bot_harness_config_and_create_invite_single_winner() {
                         command: None,
                         args: Some(vec![m1]),
                         env: BTreeMap::new(),
+                        model: None,
+                        clear_model: false,
                     }),
                 },
             )

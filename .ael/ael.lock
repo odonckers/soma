@@ -25,7 +25,7 @@
     "invariant.bilateral_peer_attenuation": {
       "verifier_files": {
         "crates/somad/tests/authorization_and_topology.rs": {
-          "content_hash": "2193b27c278d006680fa053f96861e0cda76199f23fd95a344dc02499024be68"
+          "content_hash": "42cc9eb68b2169631682bab024ab5a0fbf6fc7a9f665f41b06be4c44003aa2ea"
         }
       },
       "verifier_symbols": {
@@ -39,7 +39,7 @@
     "invariant.early_turn_priming_degradation": {
       "verifier_files": {
         "crates/somad/tests/harness_worktree_priming.rs": {
-          "content_hash": "b91eb5d91fb53ce4a4a2afc219684d335a67c6e1f4af4ec927dff17bae6faf77"
+          "content_hash": "99c509a8562b86911859bb8f7a1101a58ad97365ed9e245d9aae0dac93d648d1"
         }
       },
       "verifier_symbols": {
@@ -67,7 +67,7 @@
     "invariant.hop_bound_and_no_worker_reset": {
       "verifier_files": {
         "crates/somad/tests/authorization_and_topology.rs": {
-          "content_hash": "2193b27c278d006680fa053f96861e0cda76199f23fd95a344dc02499024be68"
+          "content_hash": "42cc9eb68b2169631682bab024ab5a0fbf6fc7a9f665f41b06be4c44003aa2ea"
         }
       },
       "verifier_symbols": {
@@ -81,7 +81,7 @@
     "invariant.human_only_approval_gate": {
       "verifier_files": {
         "crates/somad/tests/authorization_and_topology.rs": {
-          "content_hash": "2193b27c278d006680fa053f96861e0cda76199f23fd95a344dc02499024be68"
+          "content_hash": "42cc9eb68b2169631682bab024ab5a0fbf6fc7a9f665f41b06be4c44003aa2ea"
         }
       },
       "verifier_symbols": {
@@ -95,7 +95,7 @@
     "invariant.internal_bot_isolation": {
       "verifier_files": {
         "crates/somad/tests/authorization_and_topology.rs": {
-          "content_hash": "2193b27c278d006680fa053f96861e0cda76199f23fd95a344dc02499024be68"
+          "content_hash": "42cc9eb68b2169631682bab024ab5a0fbf6fc7a9f665f41b06be4c44003aa2ea"
         }
       },
       "verifier_symbols": {
@@ -112,7 +112,7 @@
           "content_hash": "14634af8d08c9e80bd9386770ae02b7de09c0d6fbde768bb977dbdf1c8e13952"
         },
         "crates/somad/tests/authorization_and_topology.rs": {
-          "content_hash": "2193b27c278d006680fa053f96861e0cda76199f23fd95a344dc02499024be68"
+          "content_hash": "42cc9eb68b2169631682bab024ab5a0fbf6fc7a9f665f41b06be4c44003aa2ea"
         }
       },
       "verifier_symbols": {
@@ -134,7 +134,7 @@
           "content_hash": "14634af8d08c9e80bd9386770ae02b7de09c0d6fbde768bb977dbdf1c8e13952"
         },
         "crates/somad/tests/authorization_and_topology.rs": {
-          "content_hash": "2193b27c278d006680fa053f96861e0cda76199f23fd95a344dc02499024be68"
+          "content_hash": "42cc9eb68b2169631682bab024ab5a0fbf6fc7a9f665f41b06be4c44003aa2ea"
         }
       },
       "verifier_symbols": {
@@ -146,7 +146,7 @@
         "crates::somad::src::authz::evaluate_effective_scope": {
           "file": "crates/somad/src/authz.rs",
           "signature_hash": "de3bd67db5f1eb80c104ab2d5db64fdd03167fa15017c1ee65e5a3cec2c2aff1",
-          "body_hash": "e48864c6ac7d953bd71ced0c2a9f7752853a1fb2f188a3553afa33e6f4f53fdb"
+          "body_hash": "4d2e6771c8692915a00d84140de9a8d35e86b539850f0963762d0d9395c37429"
         }
       }
     },
@@ -167,7 +167,7 @@
     "invariant.per_bot_provider_override_isolation": {
       "verifier_files": {
         "crates/somad/tests/provider_overrides.rs": {
-          "content_hash": "4b760d4d48f532d9d4512ed8854cf69273c3636c54fb4f0185241b11f1b12711"
+          "content_hash": "2d4f8ba933b95b6fbd60d325078ac7c69e352958f32ba2264a8be893407f3c53"
         }
       },
       "verifier_symbols": {
@@ -185,6 +185,35 @@
           "file": "crates/somad/src/server.rs",
           "signature_hash": "1f6cfa9e9e7f5e79cf4111bce738120c354801863e648d9a51e94e99df5d0197",
           "body_hash": "9222bb5595f32a50eadc2b34f393ee801189e4f9fdf2916b95f9d427a9d0922f"
+        }
+      }
+    },
+    "invariant.profiles_spaces_isolation_and_privilege_split": {
+      "verifier_files": {
+        "crates/somad/tests/profiles_spaces.rs": {
+          "content_hash": "8d91f3d19caddfbd0c3068bb610d9c227e4aaeb1a9f6115dfe287fb0f6b6ec07"
+        }
+      },
+      "verifier_symbols": {
+        "crates::somad::src::authz::CompiledPolicy::narrow_with_profile_ceiling": {
+          "file": "crates/somad/src/authz.rs",
+          "signature_hash": "e403e0e3c48c679b6ad3a54bc9e3c07dcf1d7321e971bd9b742b669bd6eb3efc",
+          "body_hash": "c7354e2b71e417bd86a7267384e901d556e88172e23e9762396ba9e691e50201"
+        },
+        "crates::somad::src::config::resolve_scoped_bot_harness_profile": {
+          "file": "crates/somad/src/config.rs",
+          "signature_hash": "5f6bb0b5bac73d2f9846c6943ecd8db6b8c225b1ebe1f9ca23b1296870b18efe",
+          "body_hash": "e725188fca6435556e50f5e295b253a320351cf8ffbf4288bd551d9ba7824d9b"
+        },
+        "crates::somad::src::profiles_spaces::handle_request": {
+          "file": "crates/somad/src/profiles_spaces.rs",
+          "signature_hash": "f4a93d5eb341852aad93a509c2fa04e63b8f90d620168a1e6d183387d6761f86",
+          "body_hash": "2ec948224883f8e009b8c886fde1ad7dceb9b874c888562f7c54b62bfc5c0542"
+        },
+        "crates::synapse::src::handshake::validate_extension_capabilities": {
+          "file": "crates/synapse/src/handshake.rs",
+          "signature_hash": "369d057d81a421eb0350221f73f3373e81819087719cef188d0ee4a5089221fb",
+          "body_hash": "aed26c9b0bfb67a033c8542a6487ca84dcd702f353e87b52387882d0372c3121"
         }
       }
     },
@@ -288,7 +317,7 @@
     "invariant.worktree_and_harness_isolation": {
       "verifier_files": {
         "crates/somad/tests/harness_worktree_priming.rs": {
-          "content_hash": "b91eb5d91fb53ce4a4a2afc219684d335a67c6e1f4af4ec927dff17bae6faf77"
+          "content_hash": "99c509a8562b86911859bb8f7a1101a58ad97365ed9e245d9aae0dac93d648d1"
         }
       },
       "verifier_symbols": {
@@ -471,7 +500,7 @@
       },
       "verifier_files": {
         "crates/synapse/tests/conformance.rs": {
-          "content_hash": "0e4ed2f5ab8fe68f5c3708ccf08314d6ff5244376af2dea9458d21e4bcc8c42d"
+          "content_hash": "ce319a84240f43ec098fb724e377b73e0bc83ffe69c041b99dfc12b8c24ffc50"
         }
       },
       "verifier_symbols": {
@@ -491,7 +520,7 @@
       },
       "verifier_files": {
         "crates/somad/tests/harness_worktree_priming.rs": {
-          "content_hash": "b91eb5d91fb53ce4a4a2afc219684d335a67c6e1f4af4ec927dff17bae6faf77"
+          "content_hash": "99c509a8562b86911859bb8f7a1101a58ad97365ed9e245d9aae0dac93d648d1"
         }
       }
     },
