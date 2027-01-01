@@ -342,6 +342,11 @@ impl TrackerCoordinator {
         self.providers.lock().await.insert(alias, provider);
     }
 
+    /// Atomically replaces all registered providers after a live policy reload.
+    pub async fn replace_providers(&self, next: BTreeMap<String, SharedTrackerProvider>) {
+        *self.providers.lock().await = next;
+    }
+
     pub async fn provider(&self, alias: &str) -> Option<SharedTrackerProvider> {
         self.providers.lock().await.get(alias).cloned()
     }

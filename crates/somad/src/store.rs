@@ -1111,6 +1111,41 @@ impl EventStore {
         task: &synapse::tracker::NormalizedTask,
         source_integrity: synapse::engram::authz::IntegrityTier,
     ) -> Result<IssueRecord, ErrorCode> {
+        self.materialize_external_task_checked(
+            tracker_uuid,
+            tracker_alias,
+            provider_kind,
+            project_id,
+            task,
+            source_integrity,
+            None,
+        )
+        .map(|(issue, _)| issue)
+    }
+
+    /// Materializes a normalized external task, skipping unchanged revisions/broadcasts
+    /// and optionally preserving Soma overlay fields (`parent_id`, `stage`, assignees).
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::missing_panics_doc,
+        clippy::type_complexity
+    )]
+    pub fn materialize_external_task_checked(
+        &mut self,
+        tracker_uuid: Uuid,
+        tracker_alias: &str,
+        provider_kind: synapse::tracker::TrackerProviderKind,
+        project_id: ProjectId,
+        task: &synapse::tracker::NormalizedTask,
+        source_integrity: synapse::engram::authz::IntegrityTier,
+        overlay: Option<(
+            Option<IssueId>,
+            Option<u32>,
+            Vec<synapse::ids::PersonId>,
+            Option<BotId>,
+        )>,
+    ) -> Result<(IssueRecord, bool), ErrorCode> {
         if let Some(moved_to) = &task.moved_to_external_id {
             let _ = self.reconcile_external_move(tracker_uuid, &task.external_id, moved_to)?;
         }
@@ -1146,6 +1181,22 @@ impl EventStore {
         let (issue, is_new) = if let Some(mut existing) =
             self.state.issues.get(&canonical_id).cloned()
         {
+            let prev_ver = self.state.issue_upstream_versions.get(&canonical_id);
+            let same_body = task
+                .body
+                .as_ref()
+                .is_none_or(|b| b == &existing.description);
+            if prev_ver.is_some_and(|v| v == &task.upstream_version)
+                && existing.title == task.title
+                && same_body
+                && existing.status == task.status_key
+                && existing.labels == task.labels
+                && existing.priority == priority
+                && existing.sync_state == sync_state
+                && overlay.is_none()
+            {
+                return Ok((existing, false));
+            }
             existing.title.clone_from(&task.title);
             if let Some(b) = &task.body {
                 existing.description.clone_from(b);
@@ -1156,6 +1207,12 @@ impl EventStore {
             existing.external_ref = Some(ext_ref);
             existing.sync_state = sync_state;
             existing.source_integrity = source_integrity;
+            if let Some((parent_id, stage, human_assignees, bot_assignee)) = overlay {
+                existing.parent_id = parent_id;
+                existing.stage = stage;
+                existing.human_assignees = human_assignees;
+                existing.bot_assignee = bot_assignee;
+            }
             existing.revision = existing.revision.saturating_add(1);
             existing.updated_at = updated_at;
             (existing, false)
@@ -1175,6 +1232,8 @@ impl EventStore {
             let key_str = format!("{key_prefix}-{next_num}");
             let key = IssueKey::parse(&key_str)
                 .unwrap_or_else(|_| IssueKey::parse("EXT-1").expect("static fallback key valid"));
+            let (parent_id, stage, human_assignees, bot_assignee) =
+                overlay.unwrap_or((None, None, Vec::new(), None));
             let rec = IssueRecord {
                 issue_id: canonical_id,
                 key,
@@ -1183,13 +1242,13 @@ impl EventStore {
                 description: task.body.clone().unwrap_or_default(),
                 status: task.status_key.clone(),
                 priority,
-                parent_id: None,
-                stage: None,
+                parent_id,
+                stage,
                 blocked_by: Vec::new(),
                 properties: BTreeMap::new(),
                 external_ref: Some(ext_ref),
-                human_assignees: Vec::new(),
-                bot_assignee: None,
+                human_assignees,
+                bot_assignee,
                 labels: task.labels.clone(),
                 sync_state,
                 source_integrity,
@@ -1229,7 +1288,7 @@ impl EventStore {
             peer_tainted: false,
             inbox_principal: None,
         });
-        Ok(issue)
+        Ok((issue, true))
     }
 
     /// Appends a mutation event together with its `CommandRecorded` entry in a single atomic WAL line.
@@ -1548,10 +1607,19 @@ impl EventStore {
             if intent.request_digest != request_digest {
                 return Err(ErrorCode::CommandIdTaken);
             }
+            if intent.state == synapse::tracker::ExternalCreateIntentState::Committed
+                && let Some(iid) = intent.resolved_issue_id
+                && let Some(issue) = self.state.issues.get(&iid)
+            {
+                return Ok(Some(SomadResponse::Issue {
+                    issue: issue.clone(),
+                }));
+            }
             if matches!(
                 intent.state,
                 synapse::tracker::ExternalCreateIntentState::InFlight
                     | synapse::tracker::ExternalCreateIntentState::UnknownOutcome
+                    | synapse::tracker::ExternalCreateIntentState::Discarded
             ) {
                 return Err(ErrorCode::Unavailable);
             }
