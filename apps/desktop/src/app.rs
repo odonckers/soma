@@ -23,9 +23,9 @@ use crate::state::{
     is_snooze_active, now_rfc3339_utc, priority_label, project_progress_percent,
 };
 use crate::tokens::{
-    CONTROL_RADIUS_PT, INSPECTOR_WIDTH_PT, MIN_HIT_AREA_PT, PaneLayout, ROW_HEIGHT_PT,
-    SHEET_RADIUS_PT, SIDEBAR_WIDTH_PT, SPACE_4, SPACE_8, SPACE_12, SPACE_16, TOOLBAR_HEIGHT_PT,
-    TYPE_BODY_PT, TYPE_HEADING_PT, TYPE_META_PT, TYPE_MONO_PT, ThemePalette, color, scaled_pt,
+    CONTROL_RADIUS_PT, INSPECTOR_WIDTH_PT, PaneLayout, ROW_HEIGHT_PT, SHEET_RADIUS_PT,
+    SIDEBAR_WIDTH_PT, SPACE_4, SPACE_8, SPACE_12, SPACE_16, TOOLBAR_HEIGHT_PT, TYPE_BODY_PT,
+    TYPE_HEADING_PT, TYPE_META_PT, TYPE_MONO_PT, ThemePalette, color, scaled_pt,
 };
 
 /// Drag payload for Board card drag-and-drop across workflow lanes.
@@ -5663,19 +5663,11 @@ impl Render for SomaDesktopApp {
 }
 
 fn heading(text: &str, p: ThemePalette, scale: f32) -> impl IntoElement {
-    div()
-        .text_size(px(scaled_pt(TYPE_HEADING_PT, scale)))
-        .text_color(color(p.text))
-        .child(text.to_owned())
+    crate::ui::heading(text, p, scale)
 }
 
 fn section_label(text: &str, p: ThemePalette, scale: f32) -> impl IntoElement {
-    div()
-        .px(px(SPACE_8))
-        .py(px(SPACE_4))
-        .text_size(px(scaled_pt(TYPE_META_PT, scale)))
-        .text_color(color(p.secondary))
-        .child(text.to_owned())
+    crate::ui::section_label(text, p, scale)
 }
 
 fn toolbar_button(
@@ -5684,21 +5676,7 @@ fn toolbar_button(
     p: ThemePalette,
     scale: f32,
 ) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id.into())
-        .min_h(px(MIN_HIT_AREA_PT))
-        .px(px(SPACE_8))
-        .rounded(px(CONTROL_RADIUS_PT))
-        .bg(color(p.elevated))
-        .border_1()
-        .border_color(color(p.border_strong))
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .text_size(px(scaled_pt(TYPE_META_PT, scale)))
-        .text_color(color(p.text))
-        .child(label.into())
+    crate::ui::toolbar_button(id, label, p, scale)
 }
 
 fn tab_chip(
@@ -5708,20 +5686,7 @@ fn tab_chip(
     p: ThemePalette,
     scale: f32,
 ) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id.into())
-        .min_h(px(MIN_HIT_AREA_PT))
-        .px(px(SPACE_8))
-        .rounded(px(CONTROL_RADIUS_PT))
-        .bg(color(if active { p.selection } else { p.panel }))
-        .border_1()
-        .border_color(color(if active { p.accent } else { p.border }))
-        .flex()
-        .items_center()
-        .cursor_pointer()
-        .text_size(px(scaled_pt(TYPE_META_PT, scale)))
-        .text_color(color(if active { p.accent } else { p.text }))
-        .child(label.to_owned())
+    crate::ui::tab_chip(id, label, active, p, scale)
 }
 
 fn sidebar_row(
@@ -5732,82 +5697,15 @@ fn sidebar_row(
     p: ThemePalette,
     scale: f32,
 ) -> gpui::Stateful<gpui::Div> {
-    let mut row = div()
-        .id(SharedString::from(id.to_owned()))
-        .min_h(px(ROW_HEIGHT_PT))
-        .px(px(SPACE_8))
-        .rounded(px(CONTROL_RADIUS_PT))
-        .bg(color(if active { p.selection } else { p.panel }))
-        .flex()
-        .items_center()
-        .justify_between()
-        .cursor_pointer()
-        .child(
-            div()
-                .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
-                .text_color(color(if active { p.accent } else { p.text }))
-                .child(label.to_owned()),
-        );
-    if let Some(count) = badge {
-        row = row.child(
-            div()
-                .px(px(SPACE_4))
-                .rounded(px(CONTROL_RADIUS_PT))
-                .bg(color(p.info_bg))
-                .text_size(px(scaled_pt(TYPE_META_PT, scale)))
-                .text_color(color(p.info))
-                .child(count.to_string()),
-        );
-    }
-    row
+    crate::ui::sidebar_row(id, label, badge, active, p, scale)
 }
 
 fn empty_state(title: &str, subtitle: &str, p: ThemePalette, scale: f32) -> impl IntoElement {
-    div()
-        .p(px(SPACE_16))
-        .rounded(px(CONTROL_RADIUS_PT))
-        .bg(color(p.panel))
-        .border_1()
-        .border_color(color(p.border))
-        .flex()
-        .flex_col()
-        .gap(px(SPACE_4))
-        .child(
-            div()
-                .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
-                .text_color(color(p.text))
-                .child(title.to_owned()),
-        )
-        .child(
-            div()
-                .text_size(px(scaled_pt(TYPE_META_PT, scale)))
-                .text_color(color(p.secondary))
-                .child(subtitle.to_owned()),
-        )
+    crate::ui::empty_state(title, subtitle, p, scale)
 }
 
 fn info_card(title: &str, detail: &str, p: ThemePalette, scale: f32) -> impl IntoElement {
-    div()
-        .p(px(SPACE_12))
-        .rounded(px(CONTROL_RADIUS_PT))
-        .bg(color(p.panel))
-        .border_1()
-        .border_color(color(p.border))
-        .flex()
-        .flex_col()
-        .gap(px(SPACE_4))
-        .child(
-            div()
-                .text_size(px(scaled_pt(TYPE_META_PT, scale)))
-                .text_color(color(p.secondary))
-                .child(title.to_owned()),
-        )
-        .child(
-            div()
-                .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
-                .text_color(color(p.text))
-                .child(detail.to_owned()),
-        )
+    crate::ui::info_card(title, detail, p, scale)
 }
 
 /// Launches the GPUI window with periodic bridge event polling so incoming events trigger redraws.

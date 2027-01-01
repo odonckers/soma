@@ -1,0 +1,1107 @@
+#![allow(clippy::too_many_lines)]
+//! Standalone interactive Component Gallery (`soma-desktop --showcase`).
+//!
+//! Renders every primitive in `crate::ui` using in-memory state only — no `somad`,
+//! bridge, socket, or state-directory access occurs.
+
+use gpui::{
+    App, AppContext, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+};
+
+use crate::tokens::{
+    DIVIDER_WIDTH_PT, PaneLayout, SPACE_4, SPACE_8, SPACE_12, SPACE_16, SPACE_24,
+    TOOLBAR_HEIGHT_PT, TYPE_BODY_PT, TYPE_HEADING_PT, TYPE_META_PT, ThemeMode, ThemePalette, color,
+    scaled_pt,
+};
+use crate::ui::{
+    AvatarSize, BotCardProps, BotCardStatus, ButtonProps, ButtonSize, ButtonVariant, ControlState,
+    DividerOrientation, EmptyStateKind, IconButtonProps, MessageRole, MessageRowProps,
+    SemanticTone, SurfaceTone, TaskPriority, TaskRowProps, TextInputProps, TraceRowProps,
+    TraceStatus, avatar, badge, bot_card, button, card, card_lg, chip, collapsible_group,
+    collapsible_group_header, composer, divider, empty_offline_state, heading, icon_button,
+    info_card, inspector_shell, message_row, modal_sheet, scroll_pane, section_label, sidebar_row,
+    space_rail, space_rail_item, split_pane, status_dot, task_row, text_input, trace_row,
+};
+
+const MIN_SHOWCASE_WIDTH_PT: f32 = 360.0;
+const SHOWCASE_HEIGHT_PT: f32 = 900.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveField {
+    None,
+    Search,
+    Composer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GallerySection {
+    All,
+    Foundation,
+    Controls,
+    Layout,
+    Domain,
+}
+
+impl GallerySection {
+    const ALL: [Self; 5] = [
+        Self::All,
+        Self::Foundation,
+        Self::Controls,
+        Self::Layout,
+        Self::Domain,
+    ];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Foundation => "Foundation",
+            Self::Controls => "Controls",
+            Self::Layout => "Chrome & Layout",
+            Self::Domain => "Domain Rows",
+        }
+    }
+
+    const fn shows(self, section: Self) -> bool {
+        matches!(self, Self::All) || self as u8 == section as u8
+    }
+}
+
+/// Interactive in-memory state backing the Component Gallery view.
+pub struct ShowcaseApp {
+    pub theme: ThemeMode,
+    pub scale: f32,
+    pub window_width_pt: f32,
+    section: GallerySection,
+    click_count: usize,
+    active_chip: usize,
+    selected_sidebar_row: usize,
+    selected_space: usize,
+    group_expanded: bool,
+    selected_bot: usize,
+    selected_task: usize,
+    sheet_open: bool,
+    active_field: ActiveField,
+    search_draft: String,
+    composer_draft: String,
+    submitted_messages: Vec<String>,
+    root_focus: Option<FocusHandle>,
+    sheet_trigger_focus: Option<FocusHandle>,
+}
+
+impl ShowcaseApp {
+    #[must_use]
+    pub fn new(theme: ThemeMode, initial_width_pt: f32) -> Self {
+        Self {
+            theme,
+            scale: 1.0,
+            window_width_pt: initial_width_pt.max(MIN_SHOWCASE_WIDTH_PT),
+            section: GallerySection::All,
+            click_count: 0,
+            active_chip: 0,
+            selected_sidebar_row: 0,
+            selected_space: 0,
+            group_expanded: true,
+            selected_bot: 0,
+            selected_task: 1,
+            sheet_open: false,
+            active_field: ActiveField::None,
+            search_draft: "soma ui".to_owned(),
+            composer_draft: String::new(),
+            submitted_messages: vec!["Verify Light and Dark tokens across breakpoints.".to_owned()],
+            root_focus: None,
+            sheet_trigger_focus: None,
+        }
+    }
+
+    fn palette(&self) -> ThemePalette {
+        ThemePalette::for_mode(self.theme)
+    }
+
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        if self.sheet_open && key == "escape" {
+            self.sheet_open = false;
+            if let Some(handle) = &self.sheet_trigger_focus {
+                handle.focus(window);
+            }
+            cx.notify();
+            return;
+        }
+
+        if self.active_field == ActiveField::None {
+            return;
+        }
+
+        let target = match self.active_field {
+            ActiveField::Search => &mut self.search_draft,
+            ActiveField::Composer => &mut self.composer_draft,
+            ActiveField::None => return,
+        };
+
+        match key {
+            "escape" => {
+                self.active_field = ActiveField::None;
+                cx.notify();
+            }
+            "backspace" => {
+                target.pop();
+                cx.notify();
+            }
+            "enter" => {
+                if self.active_field == ActiveField::Composer {
+                    let trimmed = target.trim().to_owned();
+                    if !trimmed.is_empty() {
+                        self.submitted_messages.push(trimmed);
+                        target.clear();
+                    }
+                    cx.notify();
+                }
+            }
+            "space" => {
+                target.push(' ');
+                cx.notify();
+            }
+            _ => {
+                if let Some(ch) = &event.keystroke.key_char
+                    && !event.keystroke.modifiers.control
+                    && !event.keystroke.modifiers.platform
+                {
+                    target.push_str(ch);
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn render_header(
+        &self,
+        layout: PaneLayout,
+        p: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let s = self.scale;
+        let width_label = format!("{:.0} pt · {}", self.window_width_pt, layout.label());
+        div()
+            .w_full()
+            .min_h(px(TOOLBAR_HEIGHT_PT))
+            .px(px(SPACE_16))
+            .py(px(SPACE_8))
+            .bg(color(p.panel))
+            .border_b(px(DIVIDER_WIDTH_PT))
+            .border_color(color(p.border))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(SPACE_8))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_8))
+                    .child(
+                        div()
+                            .text_size(px(scaled_pt(TYPE_HEADING_PT, s)))
+                            .text_color(color(p.text))
+                            .child("Soma Desktop · Component Gallery"),
+                    )
+                    .child(badge(self.theme.label(), SemanticTone::Accent, p, s))
+                    .child(badge(width_label, SemanticTone::Neutral, p, s)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(SPACE_8))
+                    .child(
+                        button(
+                            ButtonProps::new(
+                                "showcase-toggle-theme",
+                                format!("Theme: {}", self.theme.label()),
+                            )
+                            .size(ButtonSize::Compact)
+                            .variant(ButtonVariant::Secondary),
+                            p,
+                            s,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.theme = this.theme.toggle();
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        button(
+                            ButtonProps::new(
+                                "showcase-toggle-scale",
+                                format!("Scale: {:.2}×", self.scale),
+                            )
+                            .size(ButtonSize::Compact)
+                            .variant(ButtonVariant::Secondary),
+                            p,
+                            s,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.scale = if (this.scale - 1.0).abs() < 0.01 {
+                                1.25
+                            } else if (this.scale - 1.25).abs() < 0.01 {
+                                1.5
+                            } else {
+                                1.0
+                            };
+                            cx.notify();
+                        })),
+                    )
+                    .child({
+                        let mut trigger = button(
+                            ButtonProps::new("showcase-open-sheet", "Open Modal Sheet")
+                                .size(ButtonSize::Compact)
+                                .variant(ButtonVariant::Primary),
+                            p,
+                            s,
+                        );
+                        if let Some(handle) = &self.sheet_trigger_focus {
+                            trigger = trigger.track_focus(handle);
+                        }
+                        trigger.on_click(cx.listener(|this, _, _, cx| {
+                            this.sheet_open = true;
+                            cx.notify();
+                        }))
+                    }),
+            )
+    }
+
+    fn render_section_tabs(&self, p: ThemePalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut row = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(SPACE_8));
+        for sec in GallerySection::ALL {
+            let active = self.section == sec;
+            row = row.child(
+                chip(
+                    SharedString::from(format!("showcase-sec-{}", sec.label())),
+                    sec.label(),
+                    active,
+                    false,
+                    p,
+                    self.scale,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.section = sec;
+                    cx.notify();
+                })),
+            );
+        }
+        row
+    }
+
+    fn render_foundation(&self, p: ThemePalette) -> impl IntoElement {
+        let s = self.scale;
+        let palette_swatches = [
+            ("Canvas", p.canvas),
+            ("Panel", p.panel),
+            ("Elevated", p.elevated),
+            ("Selection", p.selection),
+            ("Accent", p.accent),
+            ("Success", p.success),
+            ("Warning", p.warning),
+            ("Danger", p.danger),
+        ];
+
+        let mut swatches = div().w_full().flex().flex_wrap().gap(px(SPACE_8));
+        for (name, hex) in palette_swatches {
+            swatches = swatches.child(
+                div()
+                    .w(px(110.0))
+                    .p(px(SPACE_8))
+                    .rounded(px(6.0))
+                    .bg(color(p.elevated))
+                    .border_1()
+                    .border_color(color(p.border))
+                    .flex()
+                    .flex_col()
+                    .gap(px(SPACE_4))
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(24.0))
+                            .rounded(px(4.0))
+                            .bg(color(hex))
+                            .border_1()
+                            .border_color(color(p.border)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(scaled_pt(TYPE_META_PT, s)))
+                            .text_color(color(p.text))
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(scaled_pt(TYPE_META_PT, s)))
+                            .text_color(color(p.secondary))
+                            .child(format!("#{hex:06X}")),
+                    ),
+            );
+        }
+
+        card_lg(SurfaceTone::Canvas, p)
+            .child(heading("Foundation", p, s))
+            .child(section_label("Theme palette tokens", p, s))
+            .child(swatches)
+            .child(divider(DividerOrientation::Horizontal, false, p))
+            .child(section_label("Surfaces & cards", p, s))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(SPACE_12))
+                    .child(info_card(
+                        "Panel Card",
+                        "Standard surface with hairline border.",
+                        p,
+                        s,
+                    ))
+                    .child(
+                        card(SurfaceTone::Elevated, p)
+                            .child(
+                                div()
+                                    .text_size(px(scaled_pt(TYPE_META_PT, s)))
+                                    .text_color(color(p.secondary))
+                                    .child("Elevated Card"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(scaled_pt(TYPE_BODY_PT, s)))
+                                    .text_color(color(p.text))
+                                    .child(
+                                        "Grouped content container using SurfaceTone::Elevated.",
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_controls(&self, p: ThemePalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = self.scale;
+        let states = [
+            ControlState::Default,
+            ControlState::Hover,
+            ControlState::Active,
+            ControlState::Focused,
+            ControlState::Disabled,
+        ];
+
+        let mut button_rows = div().flex().flex_col().gap(px(SPACE_8));
+        for variant in [
+            ButtonVariant::Primary,
+            ButtonVariant::Secondary,
+            ButtonVariant::Ghost,
+            ButtonVariant::Danger,
+        ] {
+            let mut row = div().flex().flex_wrap().items_center().gap(px(SPACE_8));
+            for state in states {
+                let id = format!("btn-{variant:?}-{state:?}");
+                let btn = button(
+                    ButtonProps::new(id, state.label())
+                        .variant(variant)
+                        .size(ButtonSize::Compact)
+                        .state(state),
+                    p,
+                    s,
+                );
+                let btn = if state.is_disabled() {
+                    btn
+                } else {
+                    btn.on_click(cx.listener(|this, _, _, cx| {
+                        this.click_count += 1;
+                        cx.notify();
+                    }))
+                };
+                row = row.child(btn);
+            }
+            button_rows = button_rows.child(row);
+        }
+
+        let mut icon_row = div().flex().flex_wrap().items_center().gap(px(SPACE_8));
+        for (i, (glyph, state)) in [
+            ("+", ControlState::Default),
+            ("⌕", ControlState::Hover),
+            ("✓", ControlState::Active),
+            ("⚙", ControlState::Focused),
+            ("×", ControlState::Disabled),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ib = icon_button(
+                IconButtonProps::new(format!("icon-btn-{i}"), glyph)
+                    .variant(ButtonVariant::Secondary)
+                    .state(state),
+                p,
+                s,
+            );
+            let ib = if state.is_disabled() {
+                ib
+            } else {
+                ib.on_click(cx.listener(|this, _, _, cx| {
+                    this.click_count += 1;
+                    cx.notify();
+                }))
+            };
+            icon_row = icon_row.child(ib);
+        }
+
+        let mut chip_row = div().flex().flex_wrap().items_center().gap(px(SPACE_8));
+        for (idx, label) in ["All", "Assigned", "In Review", "Blocked"]
+            .into_iter()
+            .enumerate()
+        {
+            chip_row = chip_row.child(
+                chip(
+                    format!("gallery-chip-{idx}"),
+                    label,
+                    self.active_chip == idx,
+                    false,
+                    p,
+                    s,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.active_chip = idx;
+                    cx.notify();
+                })),
+            );
+        }
+        chip_row = chip_row.child(chip("gallery-chip-disabled", "Disabled", false, true, p, s));
+
+        let badge_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(SPACE_8))
+            .child(badge("Neutral", SemanticTone::Neutral, p, s))
+            .child(badge("Accent", SemanticTone::Accent, p, s))
+            .child(badge("Success", SemanticTone::Success, p, s))
+            .child(badge("Warning", SemanticTone::Warning, p, s))
+            .child(badge("Danger", SemanticTone::Danger, p, s))
+            .child(badge("Info", SemanticTone::Info, p, s))
+            .child(status_dot(SemanticTone::Success, 8.0, p))
+            .child(status_dot(SemanticTone::Warning, 8.0, p))
+            .child(status_dot(SemanticTone::Danger, 8.0, p));
+
+        let avatar_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(SPACE_12))
+            .child(avatar(
+                "Owen Donckers",
+                AvatarSize::Small,
+                SemanticTone::Accent,
+                Some(SemanticTone::Success),
+                p,
+                s,
+            ))
+            .child(avatar(
+                "Kit",
+                AvatarSize::Medium,
+                SemanticTone::Info,
+                Some(SemanticTone::Success),
+                p,
+                s,
+            ))
+            .child(avatar(
+                "Soma Core",
+                AvatarSize::Large,
+                SemanticTone::Success,
+                Some(SemanticTone::Warning),
+                p,
+                s,
+            ))
+            .child(avatar(
+                "Vex",
+                AvatarSize::Medium,
+                SemanticTone::Danger,
+                None,
+                p,
+                s,
+            ));
+
+        let search_state = if self.active_field == ActiveField::Search {
+            ControlState::Focused
+        } else {
+            ControlState::Default
+        };
+        let composer_state = if self.active_field == ActiveField::Composer {
+            ControlState::Focused
+        } else {
+            ControlState::Default
+        };
+
+        card_lg(SurfaceTone::Canvas, p)
+            .child(heading("Controls", p, s))
+            .child(section_label(
+                &format!(
+                    "Buttons across states · enabled clicks: {}",
+                    self.click_count
+                ),
+                p,
+                s,
+            ))
+            .child(button_rows)
+            .child(section_label(
+                "Icon buttons (28 pt minimum hit target)",
+                p,
+                s,
+            ))
+            .child(icon_row)
+            .child(section_label(
+                "Badges, status dots & interactive chips",
+                p,
+                s,
+            ))
+            .child(badge_row)
+            .child(chip_row)
+            .child(section_label("Avatars & monograms", p, s))
+            .child(avatar_row)
+            .child(section_label(
+                "Text input & composer (click to focus and type)",
+                p,
+                s,
+            ))
+            .child(
+                text_input(
+                    TextInputProps::new(
+                        "gallery-search-input",
+                        &self.search_draft,
+                        "Search primitives...",
+                    )
+                    .state(search_state),
+                    p,
+                    s,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.active_field = ActiveField::Search;
+                    cx.notify();
+                })),
+            )
+            .child(text_input(
+                TextInputProps::new("gallery-disabled-input", "Read-only value", "Disabled")
+                    .state(ControlState::Disabled),
+                p,
+                s,
+            ))
+            .child(
+                composer(
+                    "gallery-composer",
+                    &self.composer_draft,
+                    "Write a message and press Enter or click Send...",
+                    "Enter to append · Esc to blur",
+                    composer_state,
+                    button(
+                        ButtonProps::new("gallery-composer-send", "Send")
+                            .variant(ButtonVariant::Primary)
+                            .size(ButtonSize::Compact),
+                        p,
+                        s,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let trimmed = this.composer_draft.trim().to_owned();
+                        if !trimmed.is_empty() {
+                            this.submitted_messages.push(trimmed);
+                            this.composer_draft.clear();
+                        }
+                        cx.notify();
+                    })),
+                    p,
+                    s,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.active_field = ActiveField::Composer;
+                    cx.notify();
+                })),
+            )
+    }
+
+    fn render_layout(
+        &self,
+        layout: PaneLayout,
+        p: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let s = self.scale;
+        let rail = space_rail(
+            ["O", "S", "E", "D"]
+                .into_iter()
+                .enumerate()
+                .map(|(idx, mono)| {
+                    space_rail_item(
+                        format!("gallery-space-{idx}"),
+                        mono,
+                        self.selected_space == idx,
+                        p,
+                        s,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.selected_space = idx;
+                        cx.notify();
+                    }))
+                }),
+            p,
+        );
+
+        let nav_rows = ["Inbox", "Issues", "Projects", "Docs"]
+            .into_iter()
+            .enumerate()
+            .map(|(idx, name)| {
+                let badge_count = if idx == 0 { Some(3) } else { None };
+                sidebar_row(
+                    &format!("gallery-nav-{idx}"),
+                    name,
+                    badge_count,
+                    self.selected_sidebar_row == idx,
+                    p,
+                    s,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.selected_sidebar_row = idx;
+                    cx.notify();
+                }))
+            });
+
+        let sidebar_preview = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .bg(color(p.panel))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(color(p.border))
+            .overflow_hidden()
+            .child(rail)
+            .child(
+                div()
+                    .flex_1()
+                    .p(px(SPACE_8))
+                    .flex()
+                    .flex_col()
+                    .gap(px(SPACE_4))
+                    .child(collapsible_group(
+                        collapsible_group_header(
+                            "gallery-group-header",
+                            "Workspace",
+                            self.group_expanded,
+                            Some(4),
+                            p,
+                            s,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.group_expanded = !this.group_expanded;
+                            cx.notify();
+                        })),
+                        self.group_expanded,
+                        nav_rows,
+                    )),
+            );
+
+        let inspector_preview = inspector_shell(
+            "Inspector Shell",
+            Some(layout.label()),
+            icon_button(
+                IconButtonProps::new("gallery-inspector-btn", "×").variant(ButtonVariant::Ghost),
+                p,
+                s,
+            ),
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(SPACE_8))
+                .child(badge("Synced", SemanticTone::Success, p, s))
+                .child(
+                    div()
+                        .text_size(px(scaled_pt(TYPE_META_PT, s)))
+                        .text_color(color(p.secondary))
+                        .child("Adapts smoothly between 1-pane, 2-pane, and 3-pane widths."),
+                ),
+            None,
+            p,
+            s,
+        );
+
+        let main_split = split_pane(sidebar_preview, inspector_preview, 240.0, layout, p);
+
+        card_lg(SurfaceTone::Canvas, p)
+            .child(heading("Chrome & Layout", p, s))
+            .child(section_label(
+                &format!(
+                    "Space rail, collapsible group, sidebar rows, split pane & inspector shell ({})",
+                    layout.label()
+                ),
+                p,
+                s,
+            ))
+            .child(main_split)
+    }
+
+    fn render_domain_rows(&self, p: ThemePalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = self.scale;
+
+        let bots = [
+            ("Kit", "Builder", "Soma Core", BotCardStatus::Working),
+            (
+                "Vex",
+                "Adversarial Reviewer",
+                "Soma Core",
+                BotCardStatus::Idle,
+            ),
+            ("Clara", "Architect", "Research", BotCardStatus::Offline),
+        ];
+        let mut bot_list = div().flex().flex_col().gap(px(SPACE_8));
+        for (idx, (name, role, space, status)) in bots.into_iter().enumerate() {
+            bot_list = bot_list.child(
+                bot_card(
+                    BotCardProps {
+                        id: SharedString::from(format!("gallery-bot-{idx}")),
+                        name,
+                        role,
+                        space,
+                        status,
+                        selected: self.selected_bot == idx,
+                    },
+                    p,
+                    s,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.selected_bot = idx;
+                    cx.notify();
+                })),
+            );
+        }
+
+        let tasks = [
+            (
+                "OOS-62",
+                "Interactive mutation sheets",
+                "Todo",
+                SemanticTone::Neutral,
+                TaskPriority::High,
+                Some("Kit"),
+            ),
+            (
+                "OOS-63",
+                "Extract GPUI primitives & --showcase gallery",
+                "In Progress",
+                SemanticTone::Accent,
+                TaskPriority::High,
+                Some("Kit"),
+            ),
+            (
+                "OOS-54",
+                "Observability waterfall trace view",
+                "Blocked",
+                SemanticTone::Warning,
+                TaskPriority::Medium,
+                None,
+            ),
+        ];
+        let mut task_list = div().flex().flex_col().gap(px(SPACE_8));
+        for (idx, (key, title, status, tone, priority, assignee)) in tasks.into_iter().enumerate() {
+            task_list = task_list.child(
+                task_row(
+                    TaskRowProps {
+                        id: SharedString::from(format!("gallery-task-{idx}")),
+                        key,
+                        title,
+                        status_label: status,
+                        status_tone: tone,
+                        priority,
+                        assignee,
+                        selected: self.selected_task == idx,
+                    },
+                    p,
+                    s,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.selected_task = idx;
+                    cx.notify();
+                })),
+            );
+        }
+
+        let mut messages = div().flex().flex_col().gap(px(SPACE_12));
+        for (idx, text) in self.submitted_messages.iter().enumerate() {
+            messages = messages.child(message_row(
+                MessageRowProps {
+                    author: if idx % 2 == 0 { "Owen Donckers" } else { "Kit" },
+                    timestamp: if idx == 0 { "16:20" } else { "just now" },
+                    body: text,
+                    role: if idx % 2 == 0 {
+                        MessageRole::Human
+                    } else {
+                        MessageRole::Agent
+                    },
+                    delivery_note: if idx == 0 { Some("Delivered") } else { None },
+                },
+                p,
+                s,
+            ));
+        }
+
+        let traces = div()
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_8))
+            .child(trace_row(
+                TraceRowProps {
+                    name: "synapse.handshake",
+                    duration_label: "14 ms",
+                    start_frac: 0.0,
+                    width_frac: 0.22,
+                    status: TraceStatus::Ok,
+                },
+                p,
+                s,
+            ))
+            .child(trace_row(
+                TraceRowProps {
+                    name: "engram.recall",
+                    duration_label: "148 ms",
+                    start_frac: 0.18,
+                    width_frac: 0.45,
+                    status: TraceStatus::Slow,
+                },
+                p,
+                s,
+            ))
+            .child(trace_row(
+                TraceRowProps {
+                    name: "peer.dial_tls",
+                    duration_label: "82 ms",
+                    start_frac: 0.58,
+                    width_frac: 0.28,
+                    status: TraceStatus::Error,
+                },
+                p,
+                s,
+            ));
+
+        let empty_states = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .gap(px(SPACE_12))
+            .child(div().flex_1().min_w(px(220.0)).child(empty_offline_state(
+                EmptyStateKind::Empty,
+                "No issues match this filter",
+                "Clear filters or switch spaces to view tasks.",
+                None::<gpui::Div>,
+                p,
+                s,
+            )))
+            .child(
+                div().flex_1().min_w(px(220.0)).child(empty_offline_state(
+                    EmptyStateKind::Offline,
+                    "Local Soma Node offline",
+                    "Showcase runs without somad. Start a node to sync live data.",
+                    Some(
+                        button(
+                            ButtonProps::new("gallery-retry-btn", "Retry")
+                                .size(ButtonSize::Compact)
+                                .variant(ButtonVariant::Secondary),
+                            p,
+                            s,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.click_count += 1;
+                            cx.notify();
+                        })),
+                    ),
+                    p,
+                    s,
+                )),
+            );
+
+        card_lg(SurfaceTone::Canvas, p)
+            .child(heading("Domain Rows", p, s))
+            .child(section_label("Bot cards", p, s))
+            .child(bot_list)
+            .child(section_label("Task rows", p, s))
+            .child(task_list)
+            .child(section_label(
+                "Message rows (live from composer above)",
+                p,
+                s,
+            ))
+            .child(messages)
+            .child(section_label("Trace waterfall rows", p, s))
+            .child(traces)
+            .child(section_label("Empty & offline states", p, s))
+            .child(empty_states)
+    }
+
+    fn render_sheet(&self, p: ThemePalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = self.scale;
+        modal_sheet(
+            "gallery-modal-sheet",
+            "Modal Sheet Preview",
+            Some("Press Escape or click Close to dismiss and return focus."),
+            460.0,
+            icon_button(
+                IconButtonProps::new("gallery-sheet-x", "×").variant(ButtonVariant::Ghost),
+                p,
+                s,
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.sheet_open = false;
+                if let Some(handle) = &this.sheet_trigger_focus {
+                    handle.focus(window);
+                }
+                cx.notify();
+            })),
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(SPACE_8))
+                .child(
+                    div()
+                        .text_size(px(scaled_pt(TYPE_BODY_PT, s)))
+                        .text_color(color(p.text))
+                        .child("This modal uses the shared modal_sheet primitive with Light/Dark surface tokens."),
+                )
+                .child(badge("In-memory only", SemanticTone::Info, p, s)),
+            div()
+                .flex()
+                .items_center()
+                .gap(px(SPACE_8))
+                .child(
+                    button(
+                        ButtonProps::new("gallery-sheet-cancel", "Close")
+                            .variant(ButtonVariant::Secondary)
+                            .size(ButtonSize::Compact),
+                        p,
+                        s,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.sheet_open = false;
+                        if let Some(handle) = &this.sheet_trigger_focus {
+                            handle.focus(window);
+                        }
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    button(
+                        ButtonProps::new("gallery-sheet-confirm", "Confirm")
+                            .variant(ButtonVariant::Primary)
+                            .size(ButtonSize::Compact),
+                        p,
+                        s,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.click_count += 1;
+                        this.sheet_open = false;
+                        if let Some(handle) = &this.sheet_trigger_focus {
+                            handle.focus(window);
+                        }
+                        cx.notify();
+                    })),
+                ),
+            p,
+            s,
+        )
+    }
+}
+
+impl Render for ShowcaseApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        self.window_width_pt = f32::from(viewport.width).max(MIN_SHOWCASE_WIDTH_PT);
+
+        let layout = PaneLayout::for_width(self.window_width_pt);
+        let p = self.palette();
+
+        let mut content = div()
+            .w_full()
+            .p(px(SPACE_16))
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_24))
+            .child(self.render_section_tabs(p, cx));
+
+        if self.section.shows(GallerySection::Foundation) {
+            content = content.child(self.render_foundation(p));
+        }
+        if self.section.shows(GallerySection::Controls) {
+            content = content.child(self.render_controls(p, cx));
+        }
+        if self.section.shows(GallerySection::Layout) {
+            content = content.child(self.render_layout(layout, p, cx));
+        }
+        if self.section.shows(GallerySection::Domain) {
+            content = content.child(self.render_domain_rows(p, cx));
+        }
+
+        let mut root = div()
+            .id("soma-showcase-root")
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .bg(color(p.canvas))
+            .text_color(color(p.text));
+        if let Some(handle) = &self.root_focus {
+            root = root.track_focus(handle);
+        }
+        root = root
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .child(self.render_header(layout, p, cx))
+            .child(scroll_pane("showcase-scroll").child(content));
+
+        if self.sheet_open {
+            root = root.child(self.render_sheet(p, cx));
+        }
+
+        root
+    }
+}
+
+/// Launches the standalone Component Gallery window at the requested theme and width.
+/// Does not spawn or attach to `somad`, does not steal foreground activation.
+pub fn run_showcase_window(theme: ThemeMode, initial_width_pt: f32) {
+    let width = initial_width_pt.max(MIN_SHOWCASE_WIDTH_PT);
+    gpui::Application::new().run(move |cx: &mut App| {
+        let bounds =
+            gpui::Bounds::centered(None, gpui::size(px(width), px(SHOWCASE_HEIGHT_PT)), cx);
+        let titlebar = gpui::TitlebarOptions {
+            title: Some(SharedString::from("Soma Desktop · Component Gallery")),
+            appears_transparent: true,
+            traffic_light_position: Some(gpui::point(px(16.0), px(16.0))),
+        };
+        let options = gpui::WindowOptions {
+            window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+            titlebar: Some(titlebar),
+            ..Default::default()
+        };
+        let _ = cx.open_window(options, |window, cx| {
+            let root_focus = cx.focus_handle();
+            let trigger_focus = cx.focus_handle();
+            root_focus.focus(window);
+            cx.new(|_| {
+                let mut app = ShowcaseApp::new(theme, width);
+                app.root_focus = Some(root_focus);
+                app.sheet_trigger_focus = Some(trigger_focus);
+                app
+            })
+        });
+    });
+}

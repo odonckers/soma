@@ -332,6 +332,9 @@ soma_desktop = ael.Component("soma_desktop") {
     statement = "Native GPUI desktop client for Soma (`apps/desktop`, binary: `soma-desktop`) communicating via soma-client / Synapse."
     runtime = "rust_gui_app"
     uses = [
+        ael.Use(ref.component("soma_desktop_ui")) {
+            purpose = "Compose Desktop views and the standalone --showcase gallery from reusable GPUI primitives."
+        }
         ael.Use(ref.component("soma_client")) {
             purpose = "Communicate with somad using the typed Rust client SDK."
         }
@@ -341,6 +344,22 @@ soma_desktop = ael.Component("soma_desktop") {
         }
     ]
     consumes = [ref.interface("synapse_somad")]
+    preserves = [ref.invariant("unsafe_code_forbidden")]
+}
+
+soma_desktop_ui = ael.Component("soma_desktop_ui") {
+    parent = ref.component("soma_desktop")
+    title = "Soma Desktop UI Primitives"
+    statement = "Composable GPUI design-system primitives under `apps/desktop/src/ui/` depending only on `gpui` and shared tokens, independent of node/bridge/state/app."
+    runtime = "rust_module"
+    forbids = [
+        ael.Forbid(ref.component("soma_client")) {
+            reason = "UI primitives must remain pure presentation components without network or SDK coupling."
+        }
+        ael.Forbid(ref.component("synapse")) {
+            reason = "UI primitives must use typed view props rather than Synapse wire structs."
+        }
+    ]
     preserves = [ref.invariant("unsafe_code_forbidden")]
 }
 
@@ -467,6 +486,7 @@ unsafe_code_forbidden = ael.Invariant("unsafe_code_forbidden") {
         ref.component("engram_client"),
         ref.component("heme"),
         ref.component("soma_desktop"),
+        ref.component("soma_desktop_ui"),
         ref.component("soma_tui"),
     ]
 }
@@ -669,6 +689,7 @@ run_observability = ael.Decision("run_observability") {
         ref.interface("synapse_somad"),
         ref.component("soma_client"),
         ref.component("soma_desktop"),
+        ref.component("soma_desktop_ui"),
         ref.component("soma_tui"),
     ]
 }
@@ -701,6 +722,7 @@ client_sdk_boundary = ael.Decision("client_sdk_boundary") {
     governs = [
         ref.component("clients"),
         ref.component("soma_desktop"),
+        ref.component("soma_desktop_ui"),
         ref.component("soma_tui"),
         ref.component("raybot"),
         ref.component("soma_client"),
@@ -818,9 +840,25 @@ impl.Bind(ref.component("heme")) {
 }
 
 impl.Bind(ref.component("soma_desktop")) {
-    owns = [impl.glob("apps/desktop/src/**", purpose = "Soma Desktop GPUI client sources")]
+    owns = [
+        impl.glob("apps/desktop/src/*.rs", purpose = "Soma Desktop GPUI client shell, state, bridge, node, and showcase sources"),
+        impl.glob("apps/desktop/build.rs", purpose = "Embeds macOS Info.plist bundle identifier for dev.odonckers.soma.desktop"),
+    ]
     code = [impl.symbol("APP_NAME", file = "apps/desktop/src/main.rs", purpose = "Canonical soma-desktop binary identifier")]
-    verified_by = [impl.symbol("app_name_matches_package", file = "apps/desktop/src/main.rs")]
+    verified_by = [
+        impl.symbol("app_name_matches_package", file = "apps/desktop/src/main.rs"),
+        impl.symbol("parse_args_showcase_theme_and_width", file = "apps/desktop/src/main.rs"),
+    ]
+}
+
+impl.Bind(ref.component("soma_desktop_ui")) {
+    owns = [impl.glob("apps/desktop/src/ui/**", purpose = "Composable GPUI design-system primitives")]
+    code = [impl.symbol("UiTheme", file = "apps/desktop/src/ui/theme.rs", purpose = "Shared theme palette and scale wrapper for UI primitives")]
+    verified_by = [
+        impl.symbol("ui_layer_smoke_exports_core_types", file = "apps/desktop/src/ui/mod.rs"),
+        impl.symbol("semantic_tones_meet_text_contrast", file = "apps/desktop/src/ui/theme.rs"),
+        impl.symbol("primary_and_secondary_button_contrast_passes", file = "apps/desktop/src/ui/button.rs"),
+    ]
 }
 
 impl.Bind(ref.component("soma_tui")) {

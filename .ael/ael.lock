@@ -465,6 +465,36 @@
           "file": "apps/desktop/src/main.rs",
           "signature_hash": "6ef811ffd772ef3e0210d33619c509edd482949160e99ae31f2636d664c0cf2e",
           "body_hash": "6d30782a57d0de9822d1226936292b90628e8f1e95cbd2ae152a6bc4b6550545"
+        },
+        "apps::desktop::src::main::tests::parse_args_showcase_theme_and_width": {
+          "file": "apps/desktop/src/main.rs",
+          "signature_hash": "88945d1bff39410162d8a6546dd948e82667deedb90f6a351210edd2ea49e2ea",
+          "body_hash": "c39adb82182a7d9a2da62f6053a78336a618df071ff28c4000a5988a52349442"
+        }
+      }
+    },
+    "component.soma_desktop_ui": {
+      "signatures": {
+        "apps::desktop::src::ui::theme::UiTheme": {
+          "file": "apps/desktop/src/ui/theme.rs",
+          "signature_hash": "700617565f59f59e62d21cb391fb6fdb1972022bbcfedd44a40041cefe3f83d9"
+        }
+      },
+      "verifier_symbols": {
+        "apps::desktop::src::ui::button::tests::primary_and_secondary_button_contrast_passes": {
+          "file": "apps/desktop/src/ui/button.rs",
+          "signature_hash": "e94853964145a10acff257f3e981bc40829f15c82d1d144b9d829ca11f15ae05",
+          "body_hash": "551103dae6249d5e64d4b59d3201fd559a56a50107438d2568d835ac0a803ec8"
+        },
+        "apps::desktop::src::ui::tests::ui_layer_smoke_exports_core_types": {
+          "file": "apps/desktop/src/ui/mod.rs",
+          "signature_hash": "7fe0d005fd275371d4832e145221120341d2cfeb24afc32e59cf8168e4b4b5ca",
+          "body_hash": "98a190bdb9ef255bf108c280ea82898b7ba23ff8a9a0afbb0500ddd10bd1cf50"
+        },
+        "apps::desktop::src::ui::theme::tests::semantic_tones_meet_text_contrast": {
+          "file": "apps/desktop/src/ui/theme.rs",
+          "signature_hash": "3d3eb21a03cd53c9f0c680996689b4fd34aa1d04a7d31680d07d38ba651d3c9d",
+          "body_hash": "ecf5ba21e97406f5c84f7acdbde04662a31aaf54450de2c1db1e54fc5ece2a1f"
         }
       }
     },
