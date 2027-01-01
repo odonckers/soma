@@ -3540,7 +3540,7 @@ pub async fn handle_request(
                 )
             })?;
             if let Some((pid, issue)) = pending_issue_evt {
-                store.push_broadcast(crate::store::BroadcastEvent {
+                store.record_broadcast(crate::store::BroadcastEvent {
                     sequence: seq,
                     target_hint: crate::store::EventTargetHint::Project(pid),
                     event: SomadEvent::IssueUpdated {
@@ -3559,7 +3559,7 @@ pub async fn handle_request(
                     snoozed_until: None,
                     latest_sequence: seq,
                 };
-                store.push_broadcast(crate::store::BroadcastEvent {
+                store.record_broadcast(crate::store::BroadcastEvent {
                     sequence: seq,
                     target_hint: crate::store::EventTargetHint::Inbox,
                     event: SomadEvent::InboxUpdated { item: inbox_item },
@@ -3568,7 +3568,7 @@ pub async fn handle_request(
                 });
             }
             if let Some(bid) = pending_workload_bot {
-                store.push_broadcast(crate::store::BroadcastEvent {
+                store.record_broadcast(crate::store::BroadcastEvent {
                     sequence: seq,
                     target_hint: crate::store::EventTargetHint::Catalog,
                     event: SomadEvent::CatalogUpdated {
@@ -3597,7 +3597,7 @@ pub async fn handle_request(
                     inbox_principal: None,
                 });
             }
-            store.push_broadcast(crate::store::BroadcastEvent {
+            store.record_broadcast(crate::store::BroadcastEvent {
                 sequence: seq,
                 target_hint: crate::store::EventTargetHint::BotInspector(receipt.lead_bot_id),
                 event: SomadEvent::RoutingReceiptUpdated { receipt },
@@ -3850,7 +3850,7 @@ pub async fn handle_request(
             })?;
             let next_seq = synapse::ids::Sequence(seq.0 + 1);
             if let Some((pid, issue)) = pending_issue_evt {
-                store.push_broadcast(crate::store::BroadcastEvent {
+                store.record_broadcast(crate::store::BroadcastEvent {
                     sequence: next_seq,
                     target_hint: crate::store::EventTargetHint::Project(pid),
                     event: SomadEvent::IssueUpdated {
@@ -3869,7 +3869,7 @@ pub async fn handle_request(
                     snoozed_until: None,
                     latest_sequence: next_seq,
                 };
-                store.push_broadcast(crate::store::BroadcastEvent {
+                store.record_broadcast(crate::store::BroadcastEvent {
                     sequence: next_seq,
                     target_hint: crate::store::EventTargetHint::Inbox,
                     event: SomadEvent::InboxUpdated { item: inbox_item },
@@ -3878,7 +3878,7 @@ pub async fn handle_request(
                 });
             }
             if let Some(bid) = pending_workload_bot {
-                store.push_broadcast(crate::store::BroadcastEvent {
+                store.record_broadcast(crate::store::BroadcastEvent {
                     sequence: next_seq,
                     target_hint: crate::store::EventTargetHint::Catalog,
                     event: SomadEvent::CatalogUpdated {
@@ -3907,7 +3907,7 @@ pub async fn handle_request(
                     inbox_principal: None,
                 });
             }
-            store.push_broadcast(crate::store::BroadcastEvent {
+            store.record_broadcast(crate::store::BroadcastEvent {
                 sequence: seq,
                 target_hint: crate::store::EventTargetHint::BotInspector(old_receipt.lead_bot_id),
                 event: SomadEvent::RoutingReceiptUpdated {
@@ -3916,7 +3916,7 @@ pub async fn handle_request(
                 peer_tainted: false,
                 inbox_principal: None,
             });
-            store.push_broadcast(crate::store::BroadcastEvent {
+            store.record_broadcast(crate::store::BroadcastEvent {
                 sequence: next_seq,
                 target_hint: crate::store::EventTargetHint::BotInspector(new_receipt.lead_bot_id),
                 event: SomadEvent::RoutingReceiptUpdated {
@@ -4277,7 +4277,7 @@ pub async fn handle_request(
                 }
             };
             if limits_changed {
-                store.push_broadcast(crate::store::BroadcastEvent {
+                store.record_broadcast(crate::store::BroadcastEvent {
                     sequence: seq,
                     target_hint: crate::store::EventTargetHint::Catalog,
                     event: SomadEvent::CatalogUpdated {
@@ -4747,7 +4747,7 @@ pub async fn handle_request(
                     if let Some(issue) = updated_issue_opt {
                         let issue_seq = synapse::ids::Sequence(next_seq);
                         next_seq += 1;
-                        store.push_broadcast(crate::store::BroadcastEvent {
+                        store.record_broadcast(crate::store::BroadcastEvent {
                             sequence: issue_seq,
                             target_hint: crate::store::EventTargetHint::Issue {
                                 project_id: issue.project_id,
@@ -4761,7 +4761,7 @@ pub async fn handle_request(
                     if let Some((run, issue_project_id)) = started_run {
                         let run_seq = synapse::ids::Sequence(next_seq);
                         next_seq += 1;
-                        store.push_broadcast(crate::store::BroadcastEvent {
+                        store.record_broadcast(crate::store::BroadcastEvent {
                             sequence: run_seq,
                             target_hint: crate::store::EventTargetHint::Issue {
                                 project_id: issue_project_id,
@@ -4774,7 +4774,7 @@ pub async fn handle_request(
                     }
                     let catalog_seq = synapse::ids::Sequence(next_seq);
                     next_seq += 1;
-                    store.push_broadcast(crate::store::BroadcastEvent {
+                    store.record_broadcast(crate::store::BroadcastEvent {
                         sequence: catalog_seq,
                         target_hint: crate::store::EventTargetHint::Catalog,
                         event: SomadEvent::CatalogUpdated {
@@ -4803,7 +4803,7 @@ pub async fn handle_request(
                         inbox_principal: None,
                     });
                     for (idx, other_bid) in evicted_bots.into_iter().enumerate() {
-                        store.push_broadcast(crate::store::BroadcastEvent {
+                        store.record_broadcast(crate::store::BroadcastEvent {
                             sequence: synapse::ids::Sequence(next_seq + idx as u64),
                             target_hint: crate::store::EventTargetHint::Catalog,
                             event: SomadEvent::CatalogUpdated {
@@ -5086,7 +5086,7 @@ pub async fn handle_request(
                         format!("project assignment atomic WAL write failed: {e}"),
                     )
                 })?;
-                store.push_broadcast(crate::store::BroadcastEvent {
+                store.record_broadcast(crate::store::BroadcastEvent {
                     sequence: seq,
                     target_hint: crate::store::EventTargetHint::Project(*project_id),
                     event: SomadEvent::IssueUpdated {
@@ -5105,14 +5105,14 @@ pub async fn handle_request(
                     snoozed_until: None,
                     latest_sequence: seq,
                 };
-                store.push_broadcast(crate::store::BroadcastEvent {
+                store.record_broadcast(crate::store::BroadcastEvent {
                     sequence: seq,
                     target_hint: crate::store::EventTargetHint::Inbox,
                     event: SomadEvent::InboxUpdated { item: inbox_item },
                     peer_tainted: false,
                     inbox_principal: Some(ctx.principal_uuid),
                 });
-                store.push_broadcast(crate::store::BroadcastEvent {
+                store.record_broadcast(crate::store::BroadcastEvent {
                     sequence: seq,
                     target_hint: crate::store::EventTargetHint::Catalog,
                     event: SomadEvent::CatalogUpdated {
