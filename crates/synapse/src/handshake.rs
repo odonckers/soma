@@ -75,6 +75,7 @@ pub enum Capability {
     PolicyEpochFence,
     ExternalTrackers,
     ProfilesSpaces,
+    GroupChatPairing,
     /// Forward-compatible unknown capability from a newer client or server.
     Other(String),
 }
@@ -117,6 +118,7 @@ impl Capability {
         ("policy_epoch_fence", Self::PolicyEpochFence),
         ("external_trackers", Self::ExternalTrackers),
         ("profiles_spaces", Self::ProfilesSpaces),
+        ("group_chat_pairing", Self::GroupChatPairing),
     ];
 
     /// Returns the wire string representation.
@@ -158,6 +160,7 @@ impl Capability {
             Self::PolicyEpochFence => "policy_epoch_fence",
             Self::ExternalTrackers => "external_trackers",
             Self::ProfilesSpaces => "profiles_spaces",
+            Self::GroupChatPairing => "group_chat_pairing",
             Self::Other(s) => s.as_str(),
         }
     }

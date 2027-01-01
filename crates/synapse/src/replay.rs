@@ -48,6 +48,12 @@ pub struct CursorBinding {
     /// Active workspace selection per host bound to `Catalog` streams.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub workspaces_by_host: BTreeMap<HostId, WorkspaceId>,
+    /// Room roster revision bound to `GroupRoom` `Thread` streams.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roster_revision: Option<u64>,
+    /// Policy generation bound to `GroupRoom` `Thread` streams.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_generation: Option<u64>,
 }
 
 /// Client decision when comparing a saved [`CursorBinding`] against a new [`ServerHello`].
@@ -92,6 +98,20 @@ pub fn validate_catalog_client_resume(
     workspaces_by_host: &BTreeMap<HostId, WorkspaceId>,
 ) -> ClientResumeDecision {
     if cursor.profile_id != profile_id || &cursor.workspaces_by_host != workspaces_by_host {
+        return ClientResumeDecision::DiscardAllAndSnapshot;
+    }
+    validate_client_resume(cursor, hello, peer_tls_fingerprint)
+}
+
+/// Evaluates whether a client may resume a `GroupRoom` `Thread` stream binding `(roster_revision, policy_generation)`.
+pub fn validate_thread_client_resume(
+    cursor: &CursorBinding,
+    hello: &ServerHello,
+    peer_tls_fingerprint: Option<&CertFingerprint>,
+    roster_revision: Option<u64>,
+    policy_generation: Option<u64>,
+) -> ClientResumeDecision {
+    if cursor.roster_revision != roster_revision || cursor.policy_generation != policy_generation {
         return ClientResumeDecision::DiscardAllAndSnapshot;
     }
     validate_client_resume(cursor, hello, peer_tls_fingerprint)

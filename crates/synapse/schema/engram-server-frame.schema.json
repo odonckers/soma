@@ -204,7 +204,8 @@
             "vault_ownership_query",
             "policy_epoch_fence",
             "external_trackers",
-            "profiles_spaces"
+            "profiles_spaces",
+            "group_chat_pairing"
           ]
         },
         {

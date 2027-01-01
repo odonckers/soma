@@ -36,7 +36,7 @@ use crate::tracker::{
     ExternalCreateIntentSummary, ExternalIssueRef, IssueSyncState, ProjectTrackerSummary,
     TrackerHealth,
 };
-use crate::visibility::{ContactVisibility, DocumentScope, Origin};
+use crate::visibility::{ConnectionRole, ContactVisibility, DocumentScope, Origin};
 
 /// Top-level frame sent by a client connected to `somad`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -82,6 +82,8 @@ pub enum SomadServerFrame {
     Event(EventEnvelope<SomadEvent>),
     /// Ephemeral credit-gated streaming turn delta (dropped at 0 credits).
     TurnDelta(TurnDeltaFrame),
+    /// Ephemeral room presence update (zero `fsync`, TTL <= 8s).
+    RoomPresence(RoomPresenceFrame),
     /// Server-mandated resync signal.
     Resync(ResyncFrame),
     /// Connection-fatal (`id: None`) or request-scoped (`id: Some`) error frame.
@@ -535,8 +537,229 @@ pub struct TurnDeltaFrame {
     pub thread_id: ThreadId,
     pub turn_id: TurnId,
     pub item_id: ItemId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<BotId>,
     pub chunk_index: u32,
     pub text_delta: String,
+}
+
+/// Principal kind inside a `GroupRoom` roster.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomPrincipalKind {
+    Human,
+    Bot,
+}
+
+/// Host-qualified principal reference inside a `GroupRoom` roster.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+pub struct PrincipalRef {
+    pub host_id: HostId,
+    pub kind: RoomPrincipalKind,
+    pub id: Uuid,
+    pub slug: String,
+}
+
+/// Membership role for a human participant in a `GroupRoom`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomRole {
+    Owner,
+    Member,
+    Observer,
+}
+
+/// Turn-taking trigger mode for a `GroupRoom`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomTriggerMode {
+    #[default]
+    MentionOnly,
+    LeadAuto,
+}
+
+/// Pre-join history visibility policy for a `GroupRoom`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryVisibilityMode {
+    #[default]
+    FromJoin,
+    FullRoomHistory,
+}
+
+/// Message delivery mode for `SendChatMessage`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatDeliveryMode {
+    #[default]
+    Queue,
+    Steer,
+    Interrupt,
+}
+
+/// Per-message dispatch override recorded on `GroupRoom` turns.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchOverrideWire {
+    #[default]
+    Default,
+    HumanOnly,
+}
+
+/// Kind of structured `@mention` attached to a room message.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomMentionKind {
+    Bot,
+    Human,
+}
+
+/// Structured `@mention` attached to a room message.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+pub struct RoomMention {
+    pub kind: RoomMentionKind,
+    pub principal_id: String,
+}
+
+/// Wire representation of `BotCapTier` (`none < observe < chat < act < approve`).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum BotCapTierWire {
+    #[default]
+    None,
+    Observe,
+    Chat,
+    Act,
+    Approve,
+}
+
+/// Human member entry in a `GroupRoom` roster.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RoomHumanMember {
+    pub principal: PrincipalRef,
+    pub role: RoomRole,
+    pub join_sequence: u64,
+    pub added_by: PrincipalRef,
+    pub joined_at: Timestamp,
+}
+
+/// Bot participant entry in a `GroupRoom` roster.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RoomBotMember {
+    pub bot_id: BotId,
+    pub slug: String,
+    pub added_by: PrincipalRef,
+    pub effective_room_tier: BotCapTierWire,
+}
+
+/// Oracle-free per-caller Vault scope summary for a `GroupRoom`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RoomScopeSummary {
+    pub roster_revision: u64,
+    #[serde(default)]
+    pub effective_vaults: Vec<VaultId>,
+    #[serde(default)]
+    pub excluded_caller_vaults: Vec<VaultId>,
+}
+
+/// Ephemeral presence activity inside a `GroupRoom`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomPresenceActivity {
+    Viewing,
+    Typing,
+    Idle,
+}
+
+/// Maximum TTL in milliseconds allowed for ephemeral `RoomPresence` frames.
+pub const MAX_ROOM_PRESENCE_TTL_MS: u64 = 8_000;
+
+/// Ephemeral presence broadcast frame (zero `fsync`, TTL <= 8s).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RoomPresenceFrame {
+    pub thread_id: ThreadId,
+    pub principal_id: String,
+    pub activity: RoomPresenceActivity,
+    pub expires_in_ms: u64,
+}
+
+/// Presence entry embedded in `GetRoomRoster` and `SomadSnapshot::Thread`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RoomPresenceEntry {
+    pub principal_id: String,
+    pub activity: RoomPresenceActivity,
+    pub expires_in_ms: u64,
+}
+
+/// Snapshot view of an active or queued turn inside a `GroupRoom`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct QueuedRoomTurnView {
+    pub turn_id: TurnId,
+    pub bot_id: BotId,
+    pub initiator_principal_id: String,
+    #[serde(default)]
+    pub delegator_principal_ids: Vec<String>,
+    pub roster_revision: u64,
+    pub state: String,
+}
+
+/// Reason a `GroupRoom` turn was cancelled.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomTurnCancelReason {
+    ScopeNarrowedOnMemberJoin,
+    Interrupted,
+    MemberRemoved,
+    PolicyRevoked,
+}
+
+/// Atomic room roster snapshot returned by `GetRoomRoster` and `SomadSnapshot::Thread`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GroupRoomRosterView {
+    pub session_id: SessionId,
+    pub thread_id: ThreadId,
+    pub roster_revision: u64,
+    pub settings_revision: u64,
+    pub trigger_mode: RoomTriggerMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_bot_id: Option<BotId>,
+    pub history_visibility: HistoryVisibilityMode,
+    pub archived: bool,
+    #[serde(default)]
+    pub require_distinct_approver: bool,
+    #[serde(default)]
+    pub human_members: Vec<RoomHumanMember>,
+    #[serde(default)]
+    pub bot_participants: Vec<RoomBotMember>,
+    #[serde(default)]
+    pub live_presence: Vec<RoomPresenceEntry>,
+    pub scope_summary: RoomScopeSummary,
+    #[serde(default)]
+    pub turn_queue: Vec<QueuedRoomTurnView>,
 }
 
 /// Scope discriminator for chat sessions.
@@ -556,6 +779,27 @@ pub enum SessionKind {
         profile_id: Uuid,
         project_id: ProjectId,
         lead_bot_id: BotId,
+    },
+    GroupRoom {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_id: Option<WorkspaceId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<ProjectId>,
+        host_id: HostId,
+        created_by: PrincipalRef,
+        roster_revision: u64,
+        settings_revision: u64,
+        trigger_mode: RoomTriggerMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lead_bot_id: Option<BotId>,
+        history_visibility: HistoryVisibilityMode,
+        #[serde(default)]
+        human_members: Vec<RoomHumanMember>,
+        #[serde(default)]
+        bot_participants: Vec<RoomBotMember>,
+        archived: bool,
+        #[serde(default)]
+        require_distinct_approver: bool,
     },
 }
 
@@ -587,6 +831,20 @@ pub struct TurnRecord {
     pub text: String,
     pub sequence: Sequence,
     pub created_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roster_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub conf_audience: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<RoomMention>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_turn_id: Option<TurnId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_override: Option<DispatchOverrideWire>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_host_id: Option<HostId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_device_id: Option<String>,
 }
 
 /// Squad dispatch mode.
@@ -1368,11 +1626,12 @@ pub enum SlotAssignOutcome {
 /// Deserializes a JSON field into three states: omitted (`None`), explicit `null` (`Some(None)`),
 /// or string value (`Some(Some(s))`).
 #[allow(clippy::option_option)]
-fn deserialize_double_option<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
+    T: Deserialize<'de>,
     D: serde::Deserializer<'de>,
 {
-    Option::<String>::deserialize(deserializer).map(Some)
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 /// Worker/lead assigned tasks and concurrency slot summary.
@@ -1636,6 +1895,20 @@ pub enum SomadRequest {
         command_id: CommandId,
         thread_id: ThreadId,
         text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        mentions: Vec<RoomMention>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to_turn_id: Option<TurnId>,
+        #[serde(default)]
+        delivery_mode: ChatDeliveryMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_turn_id: Option<TurnId>,
+        #[serde(default)]
+        human_only: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_roster_revision: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_settings_revision: Option<u64>,
     },
     ListSessions {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1661,6 +1934,10 @@ pub enum SomadRequest {
     CreatePairingCode {
         command_id: CommandId,
         label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        person_id: Option<PersonId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<ConnectionRole>,
     },
     QueryActivity {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2048,6 +2325,89 @@ pub enum SomadRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_intake_revision: Option<u64>,
     },
+    CreateGroupRoom {
+        command_id: CommandId,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_id: Option<WorkspaceId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<ProjectId>,
+        #[serde(default)]
+        human_members: Vec<PrincipalRef>,
+        #[serde(default)]
+        bot_participants: Vec<BotId>,
+        #[serde(default)]
+        trigger_mode: RoomTriggerMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lead_bot_id: Option<BotId>,
+        #[serde(default)]
+        history_visibility: HistoryVisibilityMode,
+        #[serde(default)]
+        require_distinct_approver: bool,
+    },
+    UpdateGroupRoom {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        base_settings_revision: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trigger_mode: Option<RoomTriggerMode>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_double_option"
+        )]
+        lead_bot_id: Option<Option<BotId>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        history_visibility: Option<HistoryVisibilityMode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval_id: Option<ApprovalId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        archived: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        require_distinct_approver: Option<bool>,
+    },
+    AddRoomMember {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        base_roster_revision: u64,
+        member: PrincipalRef,
+        role: RoomRole,
+    },
+    UpdateRoomMember {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        base_roster_revision: u64,
+        principal: PrincipalRef,
+        role: RoomRole,
+    },
+    RemoveRoomMember {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        base_roster_revision: u64,
+        principal: PrincipalRef,
+    },
+    AddRoomBot {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        base_roster_revision: u64,
+        bot_id: BotId,
+    },
+    RemoveRoomBot {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        base_roster_revision: u64,
+        bot_id: BotId,
+    },
+    GetRoomRoster {
+        thread_id: ThreadId,
+    },
+    /// Ephemeral presence heartbeat (no `command_id`; zero WAL write).
+    SetRoomPresence {
+        thread_id: ThreadId,
+        activity: RoomPresenceActivity,
+    },
 }
 
 /// Typed RPC responses returned by `somad`.
@@ -2325,6 +2685,17 @@ pub enum SomadResponse {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         intake_id: Option<Uuid>,
     },
+    GroupRoom {
+        session: SessionRecord,
+        roster: GroupRoomRosterView,
+    },
+    RoomRoster {
+        roster: GroupRoomRosterView,
+    },
+    RoomPresenceAck {
+        thread_id: ThreadId,
+        expires_in_ms: u64,
+    },
 }
 
 /// Authoritative snapshot payloads emitted by `somad` subscriptions.
@@ -2364,6 +2735,14 @@ pub enum SomadSnapshot {
         session: SessionRecord,
         #[serde(default)]
         turns: Vec<TurnRecord>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        roster: Option<GroupRoomRosterView>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope_summary: Option<RoomScopeSummary>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        live_presence: Vec<RoomPresenceEntry>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        turn_queue: Vec<QueuedRoomTurnView>,
     },
     Automation {
         squads: Vec<SquadRecord>,
@@ -2438,6 +2817,20 @@ pub enum SomadEvent {
         item_id: ItemId,
         origin: Origin,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        roster_revision: Option<u64>,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        conf_audience: BTreeSet<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        mentions: Vec<RoomMention>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to_turn_id: Option<TurnId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dispatch_override: Option<DispatchOverrideWire>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender_host_id: Option<HostId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender_device_id: Option<String>,
     },
     SquadUpdated {
         squad: SquadRecord,
@@ -2501,5 +2894,36 @@ pub enum SomadEvent {
     },
     RoutingReceiptUpdated {
         receipt: RoutingReceipt,
+    },
+    GroupRoomUpdated {
+        session: SessionRecord,
+        settings_revision: u64,
+        trigger_mode: RoomTriggerMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lead_bot_id: Option<BotId>,
+        history_visibility: HistoryVisibilityMode,
+        archived: bool,
+    },
+    GroupRoomRosterChanged {
+        thread_id: ThreadId,
+        roster_revision: u64,
+        #[serde(default)]
+        human_members: Vec<RoomHumanMember>,
+        #[serde(default)]
+        bot_participants: Vec<RoomBotMember>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        added_principal_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        removed_principal_id: Option<String>,
+    },
+    RoomTurnQueueUpdated {
+        thread_id: ThreadId,
+        #[serde(default)]
+        queue: Vec<QueuedRoomTurnView>,
+    },
+    RoomTurnCancelled {
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        reason: RoomTurnCancelReason,
     },
 }
