@@ -239,6 +239,7 @@ pub fn default_somad_capabilities() -> BTreeSet<Capability> {
         Capability::PolicyEpochFence,
         Capability::ExternalTrackers,
         Capability::ProfilesSpaces,
+        Capability::GroupChatPairing,
     ]
     .into_iter()
     .collect()

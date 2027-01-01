@@ -216,6 +216,10 @@ fn seeded_app() -> (
             kind: synapse::somad::SessionKind::default(),
         },
         turns: vec![],
+        roster: None,
+        scope_summary: None,
+        live_presence: vec![],
+        turn_queue: vec![],
     });
     app.runs_by_issue.entry(child_id).or_default().insert(
         run_id,
@@ -409,6 +413,7 @@ fn lost_ack_send_marks_unknown_and_blocks_blind_resend() {
         thread_id,
         turn_id,
         item_id,
+        bot_id: None,
         chunk_index: 0,
         text_delta: "partial ".to_owned(),
     });
@@ -417,6 +422,7 @@ fn lost_ack_send_marks_unknown_and_blocks_blind_resend() {
         thread_id,
         turn_id,
         item_id,
+        bot_id: None,
         chunk_index: 1,
         text_delta: "reply".to_owned(),
     });
@@ -439,6 +445,13 @@ fn lost_ack_send_marks_unknown_and_blocks_blind_resend() {
             item_id,
             origin,
             text: "partial reply".to_owned(),
+            roster_revision: None,
+            conf_audience: std::collections::BTreeSet::default(),
+            mentions: vec![],
+            reply_to_turn_id: None,
+            dispatch_override: None,
+            sender_host_id: None,
+            sender_device_id: None,
         },
     );
     assert!(app.streaming_by_thread.get(&thread_id).unwrap().is_empty());
@@ -768,6 +781,13 @@ fn vex_review_regressions_all_fixed() {
             item_id: ItemId::new_v4(),
             origin,
             text: "hello world".to_owned(),
+            roster_revision: None,
+            conf_audience: std::collections::BTreeSet::default(),
+            mentions: vec![],
+            reply_to_turn_id: None,
+            dispatch_override: None,
+            sender_host_id: None,
+            sender_device_id: None,
         },
     );
     // Passive TurnCommitted cannot prove which client/CommandId produced the turn;
@@ -997,6 +1017,10 @@ fn vex_second_pass_regressions_all_fixed() {
     app.apply_snapshot(SomadSnapshot::Thread {
         session: bot_session,
         turns: vec![],
+        roster: None,
+        scope_summary: None,
+        live_presence: vec![],
+        turn_queue: vec![],
     });
     assert!(!app.project_threads.contains_key(&proj_id));
     app.main_view = MainView::ProjectChat;
@@ -1026,11 +1050,22 @@ fn vex_second_pass_regressions_all_fixed() {
             item_id: ItemId::new_v4(),
             origin: bot_origin,
             text: "ok".to_owned(),
+            roster_revision: None,
+            conf_audience: std::collections::BTreeSet::default(),
+            mentions: vec![],
+            reply_to_turn_id: None,
+            dispatch_override: None,
+            sender_host_id: None,
+            sender_device_id: None,
         },
     );
     let history = SomadSnapshot::Thread {
         session: app.sessions[0].clone(),
         turns: app.turns_by_thread[&tid].clone(),
+        roster: None,
+        scope_summary: None,
+        live_presence: vec![],
+        turn_queue: vec![],
     };
     app.main_view = MainView::Chat;
     app.compose_active = true;
@@ -1125,6 +1160,13 @@ fn vex_second_pass_regressions_all_fixed() {
                 vec![],
             ),
             text: "kept history".to_owned(),
+            roster_revision: None,
+            conf_audience: std::collections::BTreeSet::default(),
+            mentions: vec![],
+            reply_to_turn_id: None,
+            dispatch_override: None,
+            sender_host_id: None,
+            sender_device_id: None,
         },
     );
     let sessions = app.sessions.clone();
@@ -1484,6 +1526,10 @@ fn pass12_project_lead_thread_binding_requires_authorized_session() {
         BackendMsg::Snapshot(SomadSnapshot::Thread {
             session: private_session,
             turns: vec![],
+            roster: None,
+            scope_summary: None,
+            live_presence: vec![],
+            turn_queue: vec![],
         }),
     );
     assert_eq!(app.sessions.len(), standing_count);

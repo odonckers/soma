@@ -6,7 +6,7 @@
           "content_hash": "14634af8d08c9e80bd9386770ae02b7de09c0d6fbde768bb977dbdf1c8e13952"
         },
         "crates/somad/tests/wire_and_store.rs": {
-          "content_hash": "02f10cddde9856541bdb0f6458c21bde3473b6364d4a3314d639d65fb936cb89"
+          "content_hash": "0d54d100a0cd51a9b9b398364122b56a891854b9ab214ae6c609db2b8750c071"
         }
       },
       "verifier_symbols": {
@@ -39,7 +39,7 @@
     "invariant.early_turn_priming_degradation": {
       "verifier_files": {
         "crates/somad/tests/harness_worktree_priming.rs": {
-          "content_hash": "99c509a8562b86911859bb8f7a1101a58ad97365ed9e245d9aae0dac93d648d1"
+          "content_hash": "d1fa3a3791a29bb34f4aecc76f58d147e174ce85938545b4a2c72f3dac6cae5b"
         }
       },
       "verifier_symbols": {
@@ -61,6 +61,30 @@
           "file": "crates/engram/src/authz.rs",
           "signature_hash": "b5a079e7348adc82e16eb672d455e984e7faa9ad6528119371871c1da4f9f5b6",
           "body_hash": "65a860009e48474436d0c3257cd61ac0cec5d87bf03deb87ce024d11ab5869de"
+        }
+      }
+    },
+    "invariant.group_chat_pairing_isolation_and_narrowing": {
+      "verifier_files": {
+        "crates/somad/tests/group_chat_pairing.rs": {
+          "content_hash": "daf5c757321078073e4acf987865d5fba0057adca3fb2d2371983ebb936f4c72"
+        }
+      },
+      "verifier_symbols": {
+        "crates::somad::src::group_room::audience_hash": {
+          "file": "crates/somad/src/group_room.rs",
+          "signature_hash": "414316fcad575d48f333acaa078181805b414382b77c7e63943fe0620668ee18",
+          "body_hash": "dee38c9e7c90d1c5652edcf73bba269b523fa053e8777788dd671569c6e04807"
+        },
+        "crates::somad::src::harness::HarnessSessionBinding::can_resume": {
+          "file": "crates/somad/src/harness/mod.rs",
+          "signature_hash": "481d86850989988f3460b6604d52ff3c59b746f1ecaf86e901adf254e3295105",
+          "body_hash": "b3cb71f07b9cb675ff55bef9fb6d49d682b71f436f71e1092a9df4012f34e43e"
+        },
+        "crates::somad::src::store::EventStore::commit_group_room_turn_with_events": {
+          "file": "crates/somad/src/store.rs",
+          "signature_hash": "f761b53a0f3779f83bbd36e13997e824845624e2145ae09abead2ce6e24485e7",
+          "body_hash": "d52df65455a96696c307a46a8f8a90cb7499c20a575a4df5bbdb39900c634120"
         }
       }
     },
@@ -167,7 +191,7 @@
     "invariant.per_bot_provider_override_isolation": {
       "verifier_files": {
         "crates/somad/tests/provider_overrides.rs": {
-          "content_hash": "2d4f8ba933b95b6fbd60d325078ac7c69e352958f32ba2264a8be893407f3c53"
+          "content_hash": "4db5c675726bf6a8a0b85355c99d9023c6f905e8acfdc94d469ce436f40626c1"
         }
       },
       "verifier_symbols": {
@@ -317,7 +341,7 @@
     "invariant.worktree_and_harness_isolation": {
       "verifier_files": {
         "crates/somad/tests/harness_worktree_priming.rs": {
-          "content_hash": "99c509a8562b86911859bb8f7a1101a58ad97365ed9e245d9aae0dac93d648d1"
+          "content_hash": "d1fa3a3791a29bb34f4aecc76f58d147e174ce85938545b4a2c72f3dac6cae5b"
         }
       },
       "verifier_symbols": {
@@ -500,7 +524,7 @@
       },
       "verifier_files": {
         "crates/synapse/tests/conformance.rs": {
-          "content_hash": "ce319a84240f43ec098fb724e377b73e0bc83ffe69c041b99dfc12b8c24ffc50"
+          "content_hash": "0d5b2175ac1e5bc31032a7b89cf81d2a288f79e55ce9b2c900badad0ca8faa4c"
         }
       },
       "verifier_symbols": {
@@ -520,7 +544,7 @@
       },
       "verifier_files": {
         "crates/somad/tests/harness_worktree_priming.rs": {
-          "content_hash": "99c509a8562b86911859bb8f7a1101a58ad97365ed9e245d9aae0dac93d648d1"
+          "content_hash": "d1fa3a3791a29bb34f4aecc76f58d147e174ce85938545b4a2c72f3dac6cae5b"
         }
       }
     },

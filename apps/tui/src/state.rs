@@ -1510,7 +1510,7 @@ impl App {
                 self.approvals = approvals.into_iter().map(|a| (a.approval_id, a)).collect();
                 self.reconcile_open_approval_review();
             }
-            SomadSnapshot::Thread { session, turns } => {
+            SomadSnapshot::Thread { session, turns, .. } => {
                 let tid = session.thread_id;
                 match session.kind {
                     synapse::somad::SessionKind::ProjectChat { project_id, .. } => {
@@ -1522,6 +1522,15 @@ impl App {
                     }
                     synapse::somad::SessionKind::InternalRoutingThread { .. } => {
                         // Hidden from default sidebar and chat lists (`OOS-49`).
+                    }
+                    synapse::somad::SessionKind::GroupRoom { .. } => {
+                        if let Some(existing) =
+                            self.sessions.iter_mut().find(|s| s.thread_id == tid)
+                        {
+                            *existing = session;
+                        } else {
+                            self.sessions.push(session);
+                        }
                     }
                     synapse::somad::SessionKind::Standing { .. } => {
                         if let Some(existing) =
@@ -1652,6 +1661,13 @@ impl App {
                 item_id,
                 origin,
                 text,
+                roster_revision,
+                conf_audience,
+                mentions,
+                reply_to_turn_id,
+                dispatch_override,
+                sender_host_id,
+                sender_device_id,
             } => {
                 if let Some(bufs) = self.streaming_by_thread.get_mut(&thread_id) {
                     bufs.remove(&(turn_id, item_id));
@@ -1670,6 +1686,13 @@ impl App {
                         sequence,
                         created_at: Timestamp::parse("1970-01-01T00:00:00Z")
                             .expect("epoch timestamp"),
+                        roster_revision,
+                        conf_audience,
+                        mentions,
+                        reply_to_turn_id,
+                        dispatch_override,
+                        sender_host_id,
+                        sender_device_id,
                     });
                 }
                 if let Some(s) = self.sessions.iter_mut().find(|s| s.thread_id == thread_id)
@@ -1706,7 +1729,11 @@ impl App {
             | SomadEvent::CatalogEntryRemoved { .. }
             | SomadEvent::TeamMoved { .. }
             | SomadEvent::BotInspectorUpdated { .. }
-            | SomadEvent::RoutingReceiptUpdated { .. } => {}
+            | SomadEvent::RoutingReceiptUpdated { .. }
+            | SomadEvent::GroupRoomUpdated { .. }
+            | SomadEvent::GroupRoomRosterChanged { .. }
+            | SomadEvent::RoomTurnQueueUpdated { .. }
+            | SomadEvent::RoomTurnCancelled { .. } => {}
         }
     }
 

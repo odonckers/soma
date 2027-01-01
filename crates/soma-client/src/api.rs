@@ -596,11 +596,259 @@ impl HostConnection {
                 command_id,
                 thread_id,
                 text: text.into(),
+                mentions: Vec::new(),
+                reply_to_turn_id: None,
+                delivery_mode: synapse::somad::ChatDeliveryMode::Queue,
+                target_turn_id: None,
+                human_only: false,
+                expected_roster_revision: None,
+                expected_settings_revision: None,
             })
             .await?
         {
             SomadResponse::ChatAccepted { turn_id, sequence } => Ok((turn_id, sequence)),
             other => Err(unexpected("chat_accepted", &other)),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_group_chat_message(
+        &self,
+        command_id: CommandId,
+        thread_id: ThreadId,
+        text: impl Into<String>,
+        mentions: Vec<synapse::somad::RoomMention>,
+        reply_to_turn_id: Option<TurnId>,
+        delivery_mode: synapse::somad::ChatDeliveryMode,
+        target_turn_id: Option<TurnId>,
+        human_only: bool,
+        expected_roster_revision: u64,
+        expected_settings_revision: u64,
+    ) -> Result<(TurnId, Sequence), ClientError> {
+        match self
+            .request(SomadRequest::SendChatMessage {
+                command_id,
+                thread_id,
+                text: text.into(),
+                mentions,
+                reply_to_turn_id,
+                delivery_mode,
+                target_turn_id,
+                human_only,
+                expected_roster_revision: Some(expected_roster_revision),
+                expected_settings_revision: Some(expected_settings_revision),
+            })
+            .await?
+        {
+            SomadResponse::ChatAccepted { turn_id, sequence } => Ok((turn_id, sequence)),
+            other => Err(unexpected("chat_accepted", &other)),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_group_room(
+        &self,
+        command_id: CommandId,
+        title: impl Into<String>,
+        workspace_id: Option<WorkspaceId>,
+        project_id: Option<ProjectId>,
+        human_members: Vec<synapse::somad::PrincipalRef>,
+        bot_participants: Vec<BotId>,
+        trigger_mode: synapse::somad::RoomTriggerMode,
+        lead_bot_id: Option<BotId>,
+        history_visibility: synapse::somad::HistoryVisibilityMode,
+        require_distinct_approver: bool,
+    ) -> Result<(SessionRecord, synapse::somad::GroupRoomRosterView), ClientError> {
+        match self
+            .request(SomadRequest::CreateGroupRoom {
+                command_id,
+                title: title.into(),
+                workspace_id,
+                project_id,
+                human_members,
+                bot_participants,
+                trigger_mode,
+                lead_bot_id,
+                history_visibility,
+                require_distinct_approver,
+            })
+            .await?
+        {
+            SomadResponse::GroupRoom { session, roster } => Ok((session, roster)),
+            other => Err(unexpected("group_room", &other)),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_group_room(
+        &self,
+        command_id: CommandId,
+        thread_id: ThreadId,
+        base_settings_revision: u64,
+        title: Option<String>,
+        trigger_mode: Option<synapse::somad::RoomTriggerMode>,
+        lead_bot_id: Option<Option<BotId>>,
+        history_visibility: Option<synapse::somad::HistoryVisibilityMode>,
+        approval_id: Option<ApprovalId>,
+        archived: Option<bool>,
+        require_distinct_approver: Option<bool>,
+    ) -> Result<(SessionRecord, synapse::somad::GroupRoomRosterView), ClientError> {
+        match self
+            .request(SomadRequest::UpdateGroupRoom {
+                command_id,
+                thread_id,
+                base_settings_revision,
+                title,
+                trigger_mode,
+                lead_bot_id,
+                history_visibility,
+                approval_id,
+                archived,
+                require_distinct_approver,
+            })
+            .await?
+        {
+            SomadResponse::GroupRoom { session, roster } => Ok((session, roster)),
+            other => Err(unexpected("group_room", &other)),
+        }
+    }
+
+    pub async fn add_room_member(
+        &self,
+        command_id: CommandId,
+        thread_id: ThreadId,
+        base_roster_revision: u64,
+        member: synapse::somad::PrincipalRef,
+        role: synapse::somad::RoomRole,
+    ) -> Result<synapse::somad::GroupRoomRosterView, ClientError> {
+        match self
+            .request(SomadRequest::AddRoomMember {
+                command_id,
+                thread_id,
+                base_roster_revision,
+                member,
+                role,
+            })
+            .await?
+        {
+            SomadResponse::RoomRoster { roster } => Ok(roster),
+            other => Err(unexpected("room_roster", &other)),
+        }
+    }
+
+    pub async fn update_room_member(
+        &self,
+        command_id: CommandId,
+        thread_id: ThreadId,
+        base_roster_revision: u64,
+        principal: synapse::somad::PrincipalRef,
+        role: synapse::somad::RoomRole,
+    ) -> Result<synapse::somad::GroupRoomRosterView, ClientError> {
+        match self
+            .request(SomadRequest::UpdateRoomMember {
+                command_id,
+                thread_id,
+                base_roster_revision,
+                principal,
+                role,
+            })
+            .await?
+        {
+            SomadResponse::RoomRoster { roster } => Ok(roster),
+            other => Err(unexpected("room_roster", &other)),
+        }
+    }
+
+    pub async fn remove_room_member(
+        &self,
+        command_id: CommandId,
+        thread_id: ThreadId,
+        base_roster_revision: u64,
+        principal: synapse::somad::PrincipalRef,
+    ) -> Result<synapse::somad::GroupRoomRosterView, ClientError> {
+        match self
+            .request(SomadRequest::RemoveRoomMember {
+                command_id,
+                thread_id,
+                base_roster_revision,
+                principal,
+            })
+            .await?
+        {
+            SomadResponse::RoomRoster { roster } => Ok(roster),
+            other => Err(unexpected("room_roster", &other)),
+        }
+    }
+
+    pub async fn add_room_bot(
+        &self,
+        command_id: CommandId,
+        thread_id: ThreadId,
+        base_roster_revision: u64,
+        bot_id: BotId,
+    ) -> Result<synapse::somad::GroupRoomRosterView, ClientError> {
+        match self
+            .request(SomadRequest::AddRoomBot {
+                command_id,
+                thread_id,
+                base_roster_revision,
+                bot_id,
+            })
+            .await?
+        {
+            SomadResponse::RoomRoster { roster } => Ok(roster),
+            other => Err(unexpected("room_roster", &other)),
+        }
+    }
+
+    pub async fn remove_room_bot(
+        &self,
+        command_id: CommandId,
+        thread_id: ThreadId,
+        base_roster_revision: u64,
+        bot_id: BotId,
+    ) -> Result<synapse::somad::GroupRoomRosterView, ClientError> {
+        match self
+            .request(SomadRequest::RemoveRoomBot {
+                command_id,
+                thread_id,
+                base_roster_revision,
+                bot_id,
+            })
+            .await?
+        {
+            SomadResponse::RoomRoster { roster } => Ok(roster),
+            other => Err(unexpected("room_roster", &other)),
+        }
+    }
+
+    pub async fn get_room_roster(
+        &self,
+        thread_id: ThreadId,
+    ) -> Result<synapse::somad::GroupRoomRosterView, ClientError> {
+        match self
+            .request(SomadRequest::GetRoomRoster { thread_id })
+            .await?
+        {
+            SomadResponse::RoomRoster { roster } => Ok(roster),
+            other => Err(unexpected("room_roster", &other)),
+        }
+    }
+
+    pub async fn set_room_presence(
+        &self,
+        thread_id: ThreadId,
+        activity: synapse::somad::RoomPresenceActivity,
+    ) -> Result<u64, ClientError> {
+        match self
+            .request(SomadRequest::SetRoomPresence {
+                thread_id,
+                activity,
+            })
+            .await?
+        {
+            SomadResponse::RoomPresenceAck { expires_in_ms, .. } => Ok(expires_in_ms),
+            other => Err(unexpected("room_presence_ack", &other)),
         }
     }
 
@@ -673,10 +921,23 @@ impl HostConnection {
         command_id: CommandId,
         label: impl Into<String>,
     ) -> Result<(String, Timestamp), ClientError> {
+        self.create_pairing_code_for_person(command_id, label, None, None)
+            .await
+    }
+
+    pub async fn create_pairing_code_for_person(
+        &self,
+        command_id: CommandId,
+        label: impl Into<String>,
+        person_id: Option<synapse::ids::PersonId>,
+        role: Option<synapse::visibility::ConnectionRole>,
+    ) -> Result<(String, Timestamp), ClientError> {
         match self
             .request(SomadRequest::CreatePairingCode {
                 command_id,
                 label: label.into(),
+                person_id,
+                role,
             })
             .await?
         {

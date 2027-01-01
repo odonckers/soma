@@ -325,6 +325,10 @@ fn round_trip_envelopes_and_forward_compatibility() {
                     kind: synapse::somad::SessionKind::default(),
                 },
                 turns: Vec::new(),
+                roster: None,
+                scope_summary: None,
+                live_presence: Vec::new(),
+                turn_queue: Vec::new(),
             },
         }),
         SomadServerFrame::Event(EventEnvelope {
@@ -342,6 +346,7 @@ fn round_trip_envelopes_and_forward_compatibility() {
             thread_id: synapse::ids::ThreadId::new_v4(),
             turn_id: synapse::ids::TurnId::new_v4(),
             item_id: synapse::ids::ItemId::new_v4(),
+            bot_id: None,
             chunk_index: 0,
             text_delta: "hi".to_owned(),
         }),
@@ -395,6 +400,8 @@ fn replay_reconnect_dense_run_logs_and_credits() {
         sequence: Sequence(40),
         profile_id: None,
         workspaces_by_host: BTreeMap::new(),
+        roster_revision: None,
+        policy_generation: None,
     };
     assert_eq!(
         validate_client_resume(&binding, &hello, Some(&fp)),
@@ -1279,6 +1286,8 @@ fn cursor_binding_invalidation_matrix() {
         sequence: Sequence(42),
         profile_id: None,
         workspaces_by_host: BTreeMap::new(),
+        roster_revision: None,
+        policy_generation: None,
     };
     assert_eq!(
         validate_client_resume(&base, &hello, Some(&fp)),
@@ -2106,5 +2115,200 @@ fn profiles_spaces_wire_contracts_and_capability_pairing() {
     assert_eq!(
         serde_json::from_str::<MainThreadBinding>(&b_json).unwrap(),
         binding
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn group_chat_pairing_wire_and_cursor_binding_round_trip() {
+    use synapse::ids::{ItemId, SessionId, ThreadId, Timestamp, TurnId};
+    use synapse::replay::validate_thread_client_resume;
+    use synapse::somad::{
+        BotCapTierWire, ChatDeliveryMode, GroupRoomRosterView, HistoryVisibilityMode,
+        MAX_ROOM_PRESENCE_TTL_MS, PrincipalRef, RoomBotMember, RoomHumanMember, RoomMention,
+        RoomMentionKind, RoomPresenceActivity, RoomPresenceEntry, RoomPresenceFrame,
+        RoomPrincipalKind, RoomRole, RoomScopeSummary, RoomTriggerMode, RoomTurnCancelReason,
+        SessionKind, SomadEvent, SomadRequest, SomadResponse, TurnDeltaFrame,
+    };
+
+    assert_eq!(
+        Capability::from_wire("group_chat_pairing"),
+        Capability::GroupChatPairing
+    );
+    assert_eq!(Capability::GroupChatPairing.as_str(), "group_chat_pairing");
+
+    let host_id = HostId::new_v4();
+    let owen_id = uuid::Uuid::new_v4();
+    let owen = PrincipalRef {
+        host_id,
+        kind: RoomPrincipalKind::Human,
+        id: owen_id,
+        slug: "owen".to_owned(),
+    };
+    let bot_id = BotId::new_v4();
+    let thread_id = ThreadId::new_v4();
+    let session_id = SessionId::new_v4();
+
+    let presence = SomadServerFrame::RoomPresence(RoomPresenceFrame {
+        thread_id,
+        principal_id: "human:owen".to_owned(),
+        activity: RoomPresenceActivity::Typing,
+        expires_in_ms: MAX_ROOM_PRESENCE_TTL_MS,
+    });
+    let p_json = serde_json::to_string(&presence).unwrap();
+    assert!(p_json.contains("\"frame\":\"room_presence\""));
+    assert_eq!(
+        serde_json::from_str::<SomadServerFrame>(&p_json).unwrap(),
+        presence
+    );
+
+    let send = SomadRequest::SendChatMessage {
+        command_id: CommandId::new_v4(),
+        thread_id,
+        text: "@hearth check".to_owned(),
+        mentions: vec![RoomMention {
+            kind: RoomMentionKind::Bot,
+            principal_id: "bot:hearth".to_owned(),
+        }],
+        reply_to_turn_id: None,
+        delivery_mode: ChatDeliveryMode::Queue,
+        target_turn_id: None,
+        human_only: false,
+        expected_roster_revision: Some(2),
+        expected_settings_revision: Some(1),
+    };
+    let s_json = serde_json::to_string(&send).unwrap();
+    assert_eq!(serde_json::from_str::<SomadRequest>(&s_json).unwrap(), send);
+
+    // Backwards-compatible legacy SendChatMessage omits all group-room fields.
+    let legacy_send = serde_json::json!({
+        "method": "send_chat_message",
+        "command_id": CommandId::new_v4(),
+        "thread_id": thread_id,
+        "text": "hello"
+    });
+    let parsed: SomadRequest = serde_json::from_value(legacy_send).unwrap();
+    match parsed {
+        SomadRequest::SendChatMessage {
+            delivery_mode,
+            expected_roster_revision,
+            expected_settings_revision,
+            ..
+        } => {
+            assert_eq!(delivery_mode, ChatDeliveryMode::Queue);
+            assert_eq!(expected_roster_revision, None);
+            assert_eq!(expected_settings_revision, None);
+        }
+        other => panic!("unexpected variant: {other:?}"),
+    }
+
+    let roster = GroupRoomRosterView {
+        session_id,
+        thread_id,
+        roster_revision: 2,
+        settings_revision: 1,
+        trigger_mode: RoomTriggerMode::MentionOnly,
+        lead_bot_id: Some(bot_id),
+        history_visibility: HistoryVisibilityMode::FromJoin,
+        archived: false,
+        require_distinct_approver: true,
+        human_members: vec![RoomHumanMember {
+            principal: owen.clone(),
+            role: RoomRole::Owner,
+            join_sequence: 1,
+            added_by: owen.clone(),
+            joined_at: Timestamp::parse("2026-12-30T00:00:00Z").unwrap(),
+        }],
+        bot_participants: vec![RoomBotMember {
+            bot_id,
+            slug: "hearth".to_owned(),
+            added_by: owen.clone(),
+            effective_room_tier: BotCapTierWire::Chat,
+        }],
+        live_presence: vec![RoomPresenceEntry {
+            principal_id: "human:owen".to_owned(),
+            activity: RoomPresenceActivity::Viewing,
+            expires_in_ms: 8000,
+        }],
+        scope_summary: RoomScopeSummary {
+            roster_revision: 2,
+            effective_vaults: vec![],
+            excluded_caller_vaults: vec![],
+        },
+        turn_queue: vec![],
+    };
+    let resp = SomadResponse::RoomRoster { roster };
+    let r_json = serde_json::to_string(&resp).unwrap();
+    assert_eq!(
+        serde_json::from_str::<SomadResponse>(&r_json).unwrap(),
+        resp
+    );
+
+    let cancel = SomadEvent::RoomTurnCancelled {
+        thread_id,
+        turn_id: TurnId::new_v4(),
+        reason: RoomTurnCancelReason::ScopeNarrowedOnMemberJoin,
+    };
+    let c_json = serde_json::to_string(&cancel).unwrap();
+    assert_eq!(serde_json::from_str::<SomadEvent>(&c_json).unwrap(), cancel);
+
+    let kind = SessionKind::GroupRoom {
+        workspace_id: None,
+        project_id: None,
+        host_id,
+        created_by: owen,
+        roster_revision: 1,
+        settings_revision: 1,
+        trigger_mode: RoomTriggerMode::MentionOnly,
+        lead_bot_id: None,
+        history_visibility: HistoryVisibilityMode::FromJoin,
+        human_members: vec![],
+        bot_participants: vec![],
+        archived: false,
+        require_distinct_approver: false,
+    };
+    let k_json = serde_json::to_string(&kind).unwrap();
+    assert_eq!(serde_json::from_str::<SessionKind>(&k_json).unwrap(), kind);
+
+    let delta = TurnDeltaFrame {
+        subscription_id: SubscriptionId(1),
+        thread_id,
+        turn_id: TurnId::new_v4(),
+        item_id: ItemId::new_v4(),
+        bot_id: Some(bot_id),
+        chunk_index: 0,
+        text_delta: "ok".to_owned(),
+    };
+    assert_eq!(
+        serde_json::from_str::<TurnDeltaFrame>(&serde_json::to_string(&delta).unwrap()).unwrap(),
+        delta
+    );
+
+    // CursorBinding rejects roster_revision or policy_generation drift.
+    let hello = sample_server_hello(ServiceKind::Somad);
+    let binding = CursorBinding {
+        service: hello.service,
+        host_id: hello.server.host_id,
+        tls_fingerprint: None,
+        log_id: hello.log_id,
+        role: hello.role.clone(),
+        principal: hello.visibility.principal_id.clone(),
+        sequence: Sequence(40),
+        profile_id: None,
+        workspaces_by_host: BTreeMap::new(),
+        roster_revision: Some(2),
+        policy_generation: Some(5),
+    };
+    assert_eq!(
+        validate_thread_client_resume(&binding, &hello, None, Some(2), Some(5)),
+        ClientResumeDecision::Resume
+    );
+    assert_eq!(
+        validate_thread_client_resume(&binding, &hello, None, Some(3), Some(5)),
+        ClientResumeDecision::DiscardAllAndSnapshot
+    );
+    assert_eq!(
+        validate_thread_client_resume(&binding, &hello, None, Some(2), Some(6)),
+        ClientResumeDecision::DiscardAllAndSnapshot
     );
 }

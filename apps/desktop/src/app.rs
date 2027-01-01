@@ -487,6 +487,13 @@ impl SomaDesktopApp {
                     item_id,
                     origin,
                     text,
+                    roster_revision,
+                    conf_audience,
+                    mentions,
+                    reply_to_turn_id,
+                    dispatch_override,
+                    sender_host_id,
+                    sender_device_id,
                 } => {
                     let turns = self.state.thread_turns.entry(thread_id).or_default();
                     if !turns
@@ -507,6 +514,13 @@ impl SomaDesktopApp {
                             text,
                             sequence: synapse::ids::Sequence(0),
                             created_at,
+                            roster_revision,
+                            conf_audience,
+                            mentions,
+                            reply_to_turn_id,
+                            dispatch_override,
+                            sender_host_id,
+                            sender_device_id,
                         });
                     }
                 }
@@ -736,7 +750,7 @@ impl SomaDesktopApp {
                 }
                 self.state.approvals = approvals.into_iter().map(|a| (a.approval_id, a)).collect();
             }
-            SomadSnapshot::Thread { session, turns } => {
+            SomadSnapshot::Thread { session, turns, .. } => {
                 let entry = self
                     .state
                     .thread_turns

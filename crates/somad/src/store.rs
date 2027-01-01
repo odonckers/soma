@@ -83,6 +83,16 @@ pub enum StoredEvent {
     },
     AutopilotUpserted(AutopilotRecord),
     SessionCreated(SessionRecord),
+    SessionUpdated(SessionRecord),
+    RoomTurnCancelled {
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        reason: synapse::somad::RoomTurnCancelReason,
+    },
+    RoomTurnQueueUpdated {
+        thread_id: ThreadId,
+        queue: Vec<synapse::somad::QueuedRoomTurnView>,
+    },
     ProjectChatSessionCreated {
         session: SessionRecord,
         owner_principal: Uuid,
@@ -388,6 +398,14 @@ pub struct ApprovalMeta {
     pub approved_by: Option<Uuid>,
     #[serde(default)]
     pub approved_at: Option<synapse::ids::Timestamp>,
+    #[serde(default)]
+    pub thread_id: Option<ThreadId>,
+    #[serde(default)]
+    pub bound_roster_revision: Option<u64>,
+    #[serde(default)]
+    pub initiator_principal_id: Option<Uuid>,
+    #[serde(default)]
+    pub require_distinct_approver: bool,
 }
 
 /// Atomic cross-server deduplication receipt keyed by `UUIDv5(sender_host_id, sender_command_id)`.
@@ -480,6 +498,10 @@ impl StoreState {
             StoredEvent::SessionCreated(sess) => {
                 self.sessions.entry(sess.thread_id).or_insert(sess);
             }
+            StoredEvent::SessionUpdated(sess) => {
+                self.sessions.insert(sess.thread_id, sess);
+            }
+            StoredEvent::RoomTurnCancelled { .. } | StoredEvent::RoomTurnQueueUpdated { .. } => {}
             StoredEvent::ProjectChatSessionCreated {
                 session,
                 owner_principal,
@@ -2604,7 +2626,14 @@ impl EventStore {
                     return Err(ErrorCode::NotFound);
                 }
                 let turns = self.state.turns.get(thread_id).cloned().unwrap_or_default();
-                Ok(SomadSnapshot::Thread { session, turns })
+                Ok(SomadSnapshot::Thread {
+                    session,
+                    turns,
+                    roster: None,
+                    scope_summary: None,
+                    live_presence: Vec::new(),
+                    turn_queue: Vec::new(),
+                })
             }
             SomadSubscriptionTarget::Automation { workspace_id } => {
                 let squads = self
@@ -3674,6 +3703,13 @@ impl EventStore {
             text: text.clone(),
             sequence: next_seq,
             created_at: now_timestamp(),
+            roster_revision: None,
+            conf_audience: BTreeSet::new(),
+            mentions: Vec::new(),
+            reply_to_turn_id: None,
+            dispatch_override: None,
+            sender_host_id: None,
+            sender_device_id: None,
         };
         let event = if let Some((principal, command_id, request_digest)) = command {
             StoredEvent::Batch(vec![
@@ -3707,10 +3743,252 @@ impl EventStore {
                 item_id,
                 origin,
                 text,
+                roster_revision: None,
+                conf_audience: BTreeSet::new(),
+                mentions: Vec::new(),
+                reply_to_turn_id: None,
+                dispatch_override: None,
+                sender_host_id: None,
+                sender_device_id: None,
             },
             peer_tainted,
             inbox_principal: None,
         });
+        Ok((turn, seq))
+    }
+
+    /// Appends a single durable room event with its own strictly monotonic `Sequence(u64)`.
+    pub fn append_room_event(
+        &mut self,
+        thread_id: ThreadId,
+        stored: StoredEvent,
+        event: SomadEvent,
+    ) -> Result<Sequence, ErrorCode> {
+        let seq = self.append(stored).map_err(|_| ErrorCode::Internal)?;
+        self.record_broadcast(BroadcastEvent {
+            sequence: seq,
+            target_hint: EventTargetHint::Thread(thread_id),
+            event,
+            peer_tainted: false,
+            inbox_principal: None,
+        });
+        Ok(seq)
+    }
+
+    /// Creates a durable `SessionKind::GroupRoom` and records the caller's command receipt.
+    pub fn create_group_room(
+        &mut self,
+        session: SessionRecord,
+        command: Option<(Uuid, CommandId, String, SomadResponse)>,
+    ) -> Result<(SessionRecord, Sequence), ErrorCode> {
+        let mut events = vec![StoredEvent::SessionCreated(session.clone())];
+        if let Some((principal, command_id, request_digest, response)) = command {
+            events.push(StoredEvent::CommandRecorded {
+                principal,
+                command_id: command_id.as_uuid(),
+                request_digest,
+                response,
+            });
+        }
+        let seq = self
+            .append(StoredEvent::Batch(events))
+            .map_err(|_| ErrorCode::Internal)?;
+        if let SessionKind::GroupRoom {
+            settings_revision,
+            trigger_mode,
+            lead_bot_id,
+            history_visibility,
+            archived,
+            ..
+        } = &session.kind
+        {
+            self.record_broadcast(BroadcastEvent {
+                sequence: seq,
+                target_hint: EventTargetHint::Thread(session.thread_id),
+                event: SomadEvent::GroupRoomUpdated {
+                    session: session.clone(),
+                    settings_revision: *settings_revision,
+                    trigger_mode: *trigger_mode,
+                    lead_bot_id: *lead_bot_id,
+                    history_visibility: *history_visibility,
+                    archived: *archived,
+                },
+                peer_tainted: false,
+                inbox_principal: None,
+            });
+        }
+        Ok((session, seq))
+    }
+
+    /// Persists an updated `GroupRoom` session atomically with a broadcast event and command receipt.
+    pub fn update_group_room_session(
+        &mut self,
+        session: SessionRecord,
+        event: SomadEvent,
+        command: Option<(Uuid, CommandId, String, SomadResponse)>,
+    ) -> Result<Sequence, ErrorCode> {
+        let thread_id = session.thread_id;
+        let mut events = vec![StoredEvent::SessionUpdated(session)];
+        if let Some((principal, command_id, request_digest, response)) = command {
+            events.push(StoredEvent::CommandRecorded {
+                principal,
+                command_id: command_id.as_uuid(),
+                request_digest,
+                response,
+            });
+        }
+        let seq = self
+            .append(StoredEvent::Batch(events))
+            .map_err(|_| ErrorCode::Internal)?;
+        self.record_broadcast(BroadcastEvent {
+            sequence: seq,
+            target_hint: EventTargetHint::Thread(thread_id),
+            event,
+            peer_tainted: false,
+            inbox_principal: None,
+        });
+        Ok(seq)
+    }
+
+    /// Commits a `GroupRoom` turn with full audience and attribution metadata (`INV-PAIR-03`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_group_room_turn_with_ids(
+        &mut self,
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        item_id: ItemId,
+        origin: Origin,
+        text: String,
+        peer_tainted: bool,
+        roster_revision: u64,
+        conf_audience: BTreeSet<String>,
+        mentions: Vec<synapse::somad::RoomMention>,
+        reply_to_turn_id: Option<TurnId>,
+        dispatch_override: Option<synapse::somad::DispatchOverrideWire>,
+        sender_host_id: Option<HostId>,
+        sender_device_id: Option<String>,
+        command: Option<(Uuid, CommandId, String)>,
+    ) -> Result<(TurnRecord, Sequence), ErrorCode> {
+        self.commit_group_room_turn_with_events(
+            thread_id,
+            turn_id,
+            item_id,
+            origin,
+            text,
+            peer_tainted,
+            roster_revision,
+            conf_audience,
+            mentions,
+            reply_to_turn_id,
+            dispatch_override,
+            sender_host_id,
+            sender_device_id,
+            command,
+            Vec::new(),
+        )
+    }
+
+    /// Commits a `GroupRoom` turn, its optional idempotency receipt, and any companion room events
+    /// as ONE atomic, synced WAL line with strictly increasing durable sequence numbers (`INV-PAIR-05`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_group_room_turn_with_events(
+        &mut self,
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        item_id: ItemId,
+        origin: Origin,
+        text: String,
+        peer_tainted: bool,
+        roster_revision: u64,
+        conf_audience: BTreeSet<String>,
+        mentions: Vec<synapse::somad::RoomMention>,
+        reply_to_turn_id: Option<TurnId>,
+        dispatch_override: Option<synapse::somad::DispatchOverrideWire>,
+        sender_host_id: Option<HostId>,
+        sender_device_id: Option<String>,
+        command: Option<(Uuid, CommandId, String)>,
+        extra_events: Vec<(StoredEvent, SomadEvent)>,
+    ) -> Result<(TurnRecord, Sequence), ErrorCode> {
+        if !self.state.sessions.contains_key(&thread_id) {
+            return Err(ErrorCode::NotFound);
+        }
+        let next_seq = Sequence(self.state.high_water + 1);
+        let turn = TurnRecord {
+            turn_id,
+            thread_id,
+            item_id,
+            origin: origin.clone(),
+            text: text.clone(),
+            sequence: next_seq,
+            created_at: now_timestamp(),
+            roster_revision: Some(roster_revision),
+            conf_audience: conf_audience.clone(),
+            mentions: mentions.clone(),
+            reply_to_turn_id,
+            dispatch_override,
+            sender_host_id,
+            sender_device_id: sender_device_id.clone(),
+        };
+        let extra_stored: Vec<StoredEvent> = extra_events.iter().map(|(s, _)| s.clone()).collect();
+        let extra_wire: Vec<SomadEvent> = extra_events.into_iter().map(|(_, w)| w).collect();
+        let span = 1 + extra_wire.len() as u64;
+        let event = if command.is_none() && extra_stored.is_empty() {
+            StoredEvent::TurnCommitted {
+                turn: turn.clone(),
+                peer_tainted,
+            }
+        } else {
+            let mut batch = Vec::with_capacity(2 + extra_stored.len());
+            batch.push(StoredEvent::TurnCommitted {
+                turn: turn.clone(),
+                peer_tainted,
+            });
+            if let Some((principal, command_id, request_digest)) = command {
+                batch.push(StoredEvent::CommandRecorded {
+                    principal,
+                    command_id: command_id.as_uuid(),
+                    request_digest,
+                    response: SomadResponse::ChatAccepted {
+                        turn_id,
+                        sequence: next_seq,
+                    },
+                });
+            }
+            batch.extend(extra_stored);
+            StoredEvent::Batch(batch)
+        };
+        let seq = self
+            .append_with_span(event, span)
+            .map_err(|_| ErrorCode::Internal)?;
+        self.record_broadcast(BroadcastEvent {
+            sequence: seq,
+            target_hint: EventTargetHint::Thread(thread_id),
+            event: SomadEvent::TurnCommitted {
+                thread_id,
+                turn_id,
+                item_id,
+                origin,
+                text,
+                roster_revision: Some(roster_revision),
+                conf_audience,
+                mentions,
+                reply_to_turn_id,
+                dispatch_override,
+                sender_host_id,
+                sender_device_id,
+            },
+            peer_tainted,
+            inbox_principal: None,
+        });
+        for (idx, wire_event) in extra_wire.into_iter().enumerate() {
+            self.record_broadcast(BroadcastEvent {
+                sequence: Sequence(seq.0 + 1 + idx as u64),
+                target_hint: EventTargetHint::Thread(thread_id),
+                event: wire_event,
+                peer_tainted: false,
+                inbox_principal: None,
+            });
+        }
         Ok((turn, seq))
     }
 

@@ -179,6 +179,8 @@ pub struct PairedDeviceRecord {
     pub label: String,
     pub token_sha256: String,
     pub role: ConnectionRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person_id: Option<Uuid>,
     pub paired_at: String,
 }
 
@@ -186,6 +188,8 @@ pub struct PairedDeviceRecord {
 struct OpenPairingCode {
     normalized: String,
     label: String,
+    person_id: Option<Uuid>,
+    role: Option<ConnectionRole>,
     expires_at_unix: i64,
 }
 
@@ -261,7 +265,12 @@ impl PairingRegistry {
     }
 
     /// Generates a formatted 16-character Crockford base32 pairing code (`XXXX-XXXX-XXXX-XXXX`).
-    pub async fn create_code(&self, label: String) -> (String, String) {
+    pub async fn create_code(
+        &self,
+        label: String,
+        person_id: Option<Uuid>,
+        role: Option<ConnectionRole>,
+    ) -> (String, String) {
         let mut raw = [0u8; 16];
         OsRng.fill_bytes(&mut raw);
         let mut chars = String::with_capacity(16);
@@ -282,6 +291,8 @@ impl PairingRegistry {
         guard.open_codes.push(OpenPairingCode {
             normalized: chars,
             label,
+            person_id,
+            role,
             expires_at_unix: expires,
         });
         (formatted, format_unix_secs(expires).as_str().to_owned())
@@ -344,7 +355,11 @@ impl PairingRegistry {
             let bearer_token = format!("sdt_{}", hex_encode(&token_bytes));
             let token_sha256 = sha256_hex(bearer_token.as_bytes());
             let device_id = Uuid::now_v7().to_string();
-            let role = self.default_role.clone();
+            let role = code
+                .role
+                .clone()
+                .unwrap_or_else(|| self.default_role.clone());
+            let person_id = code.person_id;
             let server_proof =
                 server_pairing_proof(&code.normalized, cert_sha256).map_err(|_| "proof error")?;
 
@@ -357,6 +372,7 @@ impl PairingRegistry {
                 },
                 token_sha256,
                 role: role.clone(),
+                person_id,
                 paired_at: format_unix_secs(now).as_str().to_owned(),
             };
             guard.devices.insert(device_id.clone(), record);

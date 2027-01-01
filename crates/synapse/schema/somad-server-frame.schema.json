@@ -116,6 +116,20 @@
       ]
     },
     {
+      "description": "Ephemeral room presence update (zero `fsync`, TTL <= 8s).",
+      "type": "object",
+      "properties": {
+        "frame": {
+          "type": "string",
+          "const": "room_presence"
+        }
+      },
+      "$ref": "#/$defs/RoomPresenceFrame",
+      "required": [
+        "frame"
+      ]
+    },
+    {
       "description": "Server-mandated resync signal.",
       "type": "object",
       "properties": {
@@ -440,6 +454,17 @@
         "direct_chat_allowed",
         "slots_disabled",
         "capacity_revision"
+      ]
+    },
+    "BotCapTierWire": {
+      "description": "Wire representation of `BotCapTier` (`none < observe < chat < act < approve`).",
+      "type": "string",
+      "enum": [
+        "none",
+        "observe",
+        "chat",
+        "act",
+        "approve"
       ]
     },
     "BotConfigView": {
@@ -860,7 +885,8 @@
             "vault_ownership_query",
             "policy_epoch_fence",
             "external_trackers",
-            "profiles_spaces"
+            "profiles_spaces",
+            "group_chat_pairing"
           ]
         },
         {
@@ -1340,6 +1366,14 @@
         }
       }
     },
+    "DispatchOverrideWire": {
+      "description": "Per-message dispatch override recorded on `GroupRoom` turns.",
+      "type": "string",
+      "enum": [
+        "default",
+        "human_only"
+      ]
+    },
     "DocId": {
       "description": "Identifies a Markdown document in `engramd`.",
       "type": "string",
@@ -1792,6 +1826,92 @@
         }
       ]
     },
+    "GroupRoomRosterView": {
+      "description": "Atomic room roster snapshot returned by `GetRoomRoster` and `SomadSnapshot::Thread`.",
+      "type": "object",
+      "properties": {
+        "archived": {
+          "type": "boolean"
+        },
+        "bot_participants": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/RoomBotMember"
+          }
+        },
+        "history_visibility": {
+          "$ref": "#/$defs/HistoryVisibilityMode"
+        },
+        "human_members": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/RoomHumanMember"
+          }
+        },
+        "lead_bot_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BotId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "live_presence": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/RoomPresenceEntry"
+          }
+        },
+        "require_distinct_approver": {
+          "type": "boolean",
+          "default": false
+        },
+        "roster_revision": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "scope_summary": {
+          "$ref": "#/$defs/RoomScopeSummary"
+        },
+        "session_id": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "settings_revision": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "thread_id": {
+          "$ref": "#/$defs/ThreadId"
+        },
+        "trigger_mode": {
+          "$ref": "#/$defs/RoomTriggerMode"
+        },
+        "turn_queue": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/QueuedRoomTurnView"
+          }
+        }
+      },
+      "required": [
+        "session_id",
+        "thread_id",
+        "roster_revision",
+        "settings_revision",
+        "trigger_mode",
+        "history_visibility",
+        "archived",
+        "scope_summary"
+      ]
+    },
     "HandoffDirection": {
       "description": "Directional authorization class for cross-bot and cross-server handoffs.",
       "type": "string",
@@ -1823,6 +1943,14 @@
         "claude_code",
         "opencode",
         "mistral_vibe"
+      ]
+    },
+    "HistoryVisibilityMode": {
+      "description": "Pre-join history visibility policy for a `GroupRoom`.",
+      "type": "string",
+      "enum": [
+        "from_join",
+        "full_room_history"
       ]
     },
     "HostDescriptor": {
@@ -2680,6 +2808,31 @@
         "subject"
       ]
     },
+    "PrincipalRef": {
+      "description": "Host-qualified principal reference inside a `GroupRoom` roster.",
+      "type": "object",
+      "properties": {
+        "host_id": {
+          "$ref": "#/$defs/HostId"
+        },
+        "id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "kind": {
+          "$ref": "#/$defs/RoomPrincipalKind"
+        },
+        "slug": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "host_id",
+        "kind",
+        "id",
+        "slug"
+      ]
+    },
     "PrincipalSubject": {
       "description": "Kind of authenticated principal on the wire.",
       "oneOf": [
@@ -3151,6 +3304,43 @@
       "description": "Fully qualified federated address in `name@daemon` form.",
       "type": "string"
     },
+    "QueuedRoomTurnView": {
+      "description": "Snapshot view of an active or queued turn inside a `GroupRoom`.",
+      "type": "object",
+      "properties": {
+        "bot_id": {
+          "$ref": "#/$defs/BotId"
+        },
+        "delegator_principal_ids": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "initiator_principal_id": {
+          "type": "string"
+        },
+        "roster_revision": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "state": {
+          "type": "string"
+        },
+        "turn_id": {
+          "$ref": "#/$defs/TurnId"
+        }
+      },
+      "required": [
+        "turn_id",
+        "bot_id",
+        "initiator_principal_id",
+        "roster_revision",
+        "state"
+      ]
+    },
     "RecordAudience": {
       "description": "Record-level audience controlling who may read or prime a record.",
       "oneOf": [
@@ -3340,6 +3530,204 @@
           "type": "string",
           "const": "log_rotated"
         }
+      ]
+    },
+    "RoomBotMember": {
+      "description": "Bot participant entry in a `GroupRoom` roster.",
+      "type": "object",
+      "properties": {
+        "added_by": {
+          "$ref": "#/$defs/PrincipalRef"
+        },
+        "bot_id": {
+          "$ref": "#/$defs/BotId"
+        },
+        "effective_room_tier": {
+          "$ref": "#/$defs/BotCapTierWire"
+        },
+        "slug": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "bot_id",
+        "slug",
+        "added_by",
+        "effective_room_tier"
+      ]
+    },
+    "RoomHumanMember": {
+      "description": "Human member entry in a `GroupRoom` roster.",
+      "type": "object",
+      "properties": {
+        "added_by": {
+          "$ref": "#/$defs/PrincipalRef"
+        },
+        "join_sequence": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "joined_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "principal": {
+          "$ref": "#/$defs/PrincipalRef"
+        },
+        "role": {
+          "$ref": "#/$defs/RoomRole"
+        }
+      },
+      "required": [
+        "principal",
+        "role",
+        "join_sequence",
+        "added_by",
+        "joined_at"
+      ]
+    },
+    "RoomMention": {
+      "description": "Structured `@mention` attached to a room message.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/RoomMentionKind"
+        },
+        "principal_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "principal_id"
+      ]
+    },
+    "RoomMentionKind": {
+      "description": "Kind of structured `@mention` attached to a room message.",
+      "type": "string",
+      "enum": [
+        "bot",
+        "human"
+      ]
+    },
+    "RoomPresenceActivity": {
+      "description": "Ephemeral presence activity inside a `GroupRoom`.",
+      "type": "string",
+      "enum": [
+        "viewing",
+        "typing",
+        "idle"
+      ]
+    },
+    "RoomPresenceEntry": {
+      "description": "Presence entry embedded in `GetRoomRoster` and `SomadSnapshot::Thread`.",
+      "type": "object",
+      "properties": {
+        "activity": {
+          "$ref": "#/$defs/RoomPresenceActivity"
+        },
+        "expires_in_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "principal_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "principal_id",
+        "activity",
+        "expires_in_ms"
+      ]
+    },
+    "RoomPresenceFrame": {
+      "description": "Ephemeral presence broadcast frame (zero `fsync`, TTL <= 8s).",
+      "type": "object",
+      "properties": {
+        "activity": {
+          "$ref": "#/$defs/RoomPresenceActivity"
+        },
+        "expires_in_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "principal_id": {
+          "type": "string"
+        },
+        "thread_id": {
+          "$ref": "#/$defs/ThreadId"
+        }
+      },
+      "required": [
+        "thread_id",
+        "principal_id",
+        "activity",
+        "expires_in_ms"
+      ]
+    },
+    "RoomPrincipalKind": {
+      "description": "Principal kind inside a `GroupRoom` roster.",
+      "type": "string",
+      "enum": [
+        "human",
+        "bot"
+      ]
+    },
+    "RoomRole": {
+      "description": "Membership role for a human participant in a `GroupRoom`.",
+      "type": "string",
+      "enum": [
+        "owner",
+        "member",
+        "observer"
+      ]
+    },
+    "RoomScopeSummary": {
+      "description": "Oracle-free per-caller Vault scope summary for a `GroupRoom`.",
+      "type": "object",
+      "properties": {
+        "effective_vaults": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/VaultId"
+          }
+        },
+        "excluded_caller_vaults": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/VaultId"
+          }
+        },
+        "roster_revision": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "roster_revision"
+      ]
+    },
+    "RoomTriggerMode": {
+      "description": "Turn-taking trigger mode for a `GroupRoom`.",
+      "type": "string",
+      "enum": [
+        "mention_only",
+        "lead_auto"
+      ]
+    },
+    "RoomTurnCancelReason": {
+      "description": "Reason a `GroupRoom` turn was cancelled.",
+      "type": "string",
+      "enum": [
+        "scope_narrowed_on_member_join",
+        "interrupted",
+        "member_removed",
+        "policy_revoked"
       ]
     },
     "RoutingReceipt": {
@@ -3724,6 +4112,98 @@
             "project_id",
             "lead_bot_id"
           ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "archived": {
+              "type": "boolean"
+            },
+            "bot_participants": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/RoomBotMember"
+              }
+            },
+            "created_by": {
+              "$ref": "#/$defs/PrincipalRef"
+            },
+            "history_visibility": {
+              "$ref": "#/$defs/HistoryVisibilityMode"
+            },
+            "host_id": {
+              "$ref": "#/$defs/HostId"
+            },
+            "human_members": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/RoomHumanMember"
+              }
+            },
+            "lead_bot_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BotId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "project_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ProjectId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "require_distinct_approver": {
+              "type": "boolean",
+              "default": false
+            },
+            "roster_revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "scope": {
+              "type": "string",
+              "const": "group_room"
+            },
+            "settings_revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "trigger_mode": {
+              "$ref": "#/$defs/RoomTriggerMode"
+            },
+            "workspace_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WorkspaceId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "scope",
+            "host_id",
+            "created_by",
+            "roster_revision",
+            "settings_revision",
+            "trigger_mode",
+            "history_visibility",
+            "archived"
+          ]
         }
       ]
     },
@@ -3967,6 +4447,23 @@
         {
           "type": "object",
           "properties": {
+            "conf_audience": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true
+            },
+            "dispatch_override": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DispatchOverrideWire"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "event": {
               "type": "string",
               "const": "turn_committed"
@@ -3974,8 +4471,48 @@
             "item_id": {
               "$ref": "#/$defs/ItemId"
             },
+            "mentions": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/RoomMention"
+              }
+            },
             "origin": {
               "$ref": "#/$defs/Origin"
+            },
+            "reply_to_turn_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TurnId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "roster_revision": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "sender_device_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "sender_host_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HostId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "text": {
               "type": "string"
@@ -4298,6 +4835,145 @@
           "required": [
             "event",
             "receipt"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "archived": {
+              "type": "boolean"
+            },
+            "event": {
+              "type": "string",
+              "const": "group_room_updated"
+            },
+            "history_visibility": {
+              "$ref": "#/$defs/HistoryVisibilityMode"
+            },
+            "lead_bot_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BotId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "session": {
+              "$ref": "#/$defs/SessionRecord"
+            },
+            "settings_revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "trigger_mode": {
+              "$ref": "#/$defs/RoomTriggerMode"
+            }
+          },
+          "required": [
+            "event",
+            "session",
+            "settings_revision",
+            "trigger_mode",
+            "history_visibility",
+            "archived"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "added_principal_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "bot_participants": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/RoomBotMember"
+              }
+            },
+            "event": {
+              "type": "string",
+              "const": "group_room_roster_changed"
+            },
+            "human_members": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/RoomHumanMember"
+              }
+            },
+            "removed_principal_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "roster_revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "thread_id": {
+              "$ref": "#/$defs/ThreadId"
+            }
+          },
+          "required": [
+            "event",
+            "thread_id",
+            "roster_revision"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "type": "string",
+              "const": "room_turn_queue_updated"
+            },
+            "queue": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/QueuedRoomTurnView"
+              }
+            },
+            "thread_id": {
+              "$ref": "#/$defs/ThreadId"
+            }
+          },
+          "required": [
+            "event",
+            "thread_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "type": "string",
+              "const": "room_turn_cancelled"
+            },
+            "reason": {
+              "$ref": "#/$defs/RoomTurnCancelReason"
+            },
+            "thread_id": {
+              "$ref": "#/$defs/ThreadId"
+            },
+            "turn_id": {
+              "$ref": "#/$defs/TurnId"
+            }
+          },
+          "required": [
+            "event",
+            "thread_id",
+            "turn_id",
+            "reason"
           ]
         }
       ]
@@ -5694,6 +6370,64 @@
             "project_id",
             "target"
           ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "result": {
+              "type": "string",
+              "const": "group_room"
+            },
+            "roster": {
+              "$ref": "#/$defs/GroupRoomRosterView"
+            },
+            "session": {
+              "$ref": "#/$defs/SessionRecord"
+            }
+          },
+          "required": [
+            "result",
+            "session",
+            "roster"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "result": {
+              "type": "string",
+              "const": "room_roster"
+            },
+            "roster": {
+              "$ref": "#/$defs/GroupRoomRosterView"
+            }
+          },
+          "required": [
+            "result",
+            "roster"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "expires_in_ms": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "result": {
+              "type": "string",
+              "const": "room_presence_ack"
+            },
+            "thread_id": {
+              "$ref": "#/$defs/ThreadId"
+            }
+          },
+          "required": [
+            "result",
+            "thread_id",
+            "expires_in_ms"
+          ]
         }
       ]
     },
@@ -5880,8 +6614,40 @@
               "type": "string",
               "const": "thread"
             },
+            "live_presence": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/RoomPresenceEntry"
+              }
+            },
+            "roster": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/GroupRoomRosterView"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "scope_summary": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RoomScopeSummary"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "session": {
               "$ref": "#/$defs/SessionRecord"
+            },
+            "turn_queue": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/QueuedRoomTurnView"
+              }
             },
             "turns": {
               "type": "array",
@@ -6929,6 +7695,16 @@
       "description": "Ephemeral streaming turn delta frame (gated by `CreditWindow`).",
       "type": "object",
       "properties": {
+        "bot_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BotId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "chunk_index": {
           "type": "integer",
           "format": "uint32",
@@ -6968,14 +7744,71 @@
       "description": "Durable committed turn returned in thread snapshots and history RPCs.",
       "type": "object",
       "properties": {
+        "conf_audience": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
         "created_at": {
           "$ref": "#/$defs/Timestamp"
+        },
+        "dispatch_override": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DispatchOverrideWire"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "item_id": {
           "$ref": "#/$defs/ItemId"
         },
+        "mentions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RoomMention"
+          }
+        },
         "origin": {
           "$ref": "#/$defs/Origin"
+        },
+        "reply_to_turn_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TurnId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "roster_revision": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "sender_device_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sender_host_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HostId"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "sequence": {
           "$ref": "#/$defs/Sequence"

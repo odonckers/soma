@@ -362,6 +362,8 @@ async fn request_pairing_code(
         body: SomadRequest::CreatePairingCode {
             command_id: CommandId::new_v4(),
             label,
+            person_id: None,
+            role: None,
         },
     });
     write_async_frame(&mut stream, &req, MAX_FRAME_BYTES).await?;

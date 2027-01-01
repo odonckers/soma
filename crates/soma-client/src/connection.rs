@@ -381,6 +381,8 @@ impl ConnectionInner {
             sequence,
             profile_id: None,
             workspaces_by_host: std::collections::BTreeMap::new(),
+            roster_revision: None,
+            policy_generation: None,
         }
     }
 
@@ -532,6 +534,7 @@ impl ConnectionInner {
             || prev_fp.as_ref() != new_tls_fp
     }
 
+    #[allow(clippy::too_many_lines)]
     fn handle_hello_on_connect(
         &self,
         new_hello: &ServerHello,
@@ -588,18 +591,40 @@ impl ConnectionInner {
                 continue;
             }
             let after = match &sub.cursor {
-                Some(cursor) => match validate_client_resume(cursor, new_hello, new_tls_fp) {
-                    ClientResumeDecision::Resume => Some(cursor.sequence),
-                    ClientResumeDecision::SnapshotOnly
-                    | ClientResumeDecision::DiscardAllAndSnapshot => {
-                        sub.cursor = None;
-                        sub.projection
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .reset();
-                        None
+                Some(cursor) => {
+                    let decision = if matches!(sub.target, SomadSubscriptionTarget::Thread { .. }) {
+                        let is_group_room = {
+                            let proj = sub
+                                .projection
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            matches!(
+                                proj.state(),
+                                ProjectionState::Thread(t) if t.roster.is_some()
+                            )
+                        };
+                        if is_group_room || cursor.roster_revision.is_some() {
+                            // Always fetch a fresh authoritative snapshot for GroupRoom threads (#4).
+                            ClientResumeDecision::SnapshotOnly
+                        } else {
+                            validate_client_resume(cursor, new_hello, new_tls_fp)
+                        }
+                    } else {
+                        validate_client_resume(cursor, new_hello, new_tls_fp)
+                    };
+                    match decision {
+                        ClientResumeDecision::Resume => Some(cursor.sequence),
+                        ClientResumeDecision::SnapshotOnly
+                        | ClientResumeDecision::DiscardAllAndSnapshot => {
+                            sub.cursor = None;
+                            sub.projection
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .reset();
+                            None
+                        }
                     }
-                },
+                }
                 None => None,
             };
             let req_id = self.next_request_id();
@@ -636,6 +661,7 @@ impl ConnectionInner {
         resubscribes
     }
 
+    #[allow(clippy::too_many_lines)]
     fn handle_server_frame(
         &self,
         frame: SomadServerFrame,
@@ -700,6 +726,24 @@ impl ConnectionInner {
             }
             SomadServerFrame::TurnDelta(delta) => {
                 self.on_turn_delta(delta);
+            }
+            SomadServerFrame::RoomPresence(presence) => {
+                let subs = self
+                    .saved_subs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for sub in subs.values() {
+                    if sub.target
+                        == (SomadSubscriptionTarget::Thread {
+                            thread_id: presence.thread_id,
+                        })
+                    {
+                        sub.projection
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .on_room_presence(&presence);
+                    }
+                }
             }
             SomadServerFrame::Resync(resync) => {
                 self.on_resync(resync.subscription_id, resync.reason, resync.high_water);
@@ -908,7 +952,16 @@ impl ConnectionInner {
                     .on_snapshot(at_sequence, snapshot.clone());
                 sub.cursor = match (at_sequence, hello_pair) {
                     (Some(seq), Some((hello, fp))) => {
-                        Some(Self::cursor_from_hello(&hello, fp.as_ref(), seq))
+                        let mut c = Self::cursor_from_hello(&hello, fp.as_ref(), seq);
+                        if let ProjectionState::Thread(t) = sub
+                            .projection
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .state()
+                        {
+                            c.roster_revision = t.roster.as_ref().map(|r| r.roster_revision);
+                        }
+                        Some(c)
                     }
                     _ => None,
                 };
@@ -1023,8 +1076,16 @@ impl ConnectionInner {
                 match step {
                     ProjectionStep::Applied => {
                         if let Some((hello, fp)) = hello_pair {
-                            sub.cursor =
-                                Some(Self::cursor_from_hello(&hello, fp.as_ref(), sequence));
+                            let mut c = Self::cursor_from_hello(&hello, fp.as_ref(), sequence);
+                            if let ProjectionState::Thread(t) = sub
+                                .projection
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .state()
+                            {
+                                c.roster_revision = t.roster.as_ref().map(|r| r.roster_revision);
+                            }
+                            sub.cursor = Some(c);
                         }
                     }
                     ProjectionStep::Duplicate => return,

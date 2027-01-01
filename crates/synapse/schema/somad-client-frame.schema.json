@@ -298,12 +298,22 @@
             "vault_ownership_query",
             "policy_epoch_fence",
             "external_trackers",
-            "profiles_spaces"
+            "profiles_spaces",
+            "group_chat_pairing"
           ]
         },
         {
           "type": "string"
         }
+      ]
+    },
+    "ChatDeliveryMode": {
+      "description": "Message delivery mode for `SendChatMessage`.",
+      "type": "string",
+      "enum": [
+        "queue",
+        "steer",
+        "interrupt"
       ]
     },
     "ClientAuth": {
@@ -449,6 +459,23 @@
       "enum": [
         "public",
         "internal"
+      ]
+    },
+    "ConnectionRole": {
+      "anyOf": [
+        {
+          "type": "string",
+          "enum": [
+            "operator",
+            "observer",
+            "agent",
+            "guest",
+            "peer"
+          ]
+        },
+        {
+          "type": "string"
+        }
       ]
     },
     "CreateIntentResolution": {
@@ -1051,6 +1078,14 @@
         "cross_server"
       ]
     },
+    "HistoryVisibilityMode": {
+      "description": "Pre-join history visibility policy for a `GroupRoom`.",
+      "type": "string",
+      "enum": [
+        "from_join",
+        "full_room_history"
+      ]
+    },
     "HostId": {
       "description": "Identifies a federated host running `somad` or `engramd`.",
       "type": "string",
@@ -1292,6 +1327,31 @@
         "nonce"
       ]
     },
+    "PrincipalRef": {
+      "description": "Host-qualified principal reference inside a `GroupRoom` roster.",
+      "type": "object",
+      "properties": {
+        "host_id": {
+          "$ref": "#/$defs/HostId"
+        },
+        "id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "kind": {
+          "$ref": "#/$defs/RoomPrincipalKind"
+        },
+        "slug": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "host_id",
+        "kind",
+        "id",
+        "slug"
+      ]
+    },
     "ProjectAssignmentTarget": {
       "description": "Target for `assign_project_to_bot_or_team`.",
       "oneOf": [
@@ -1474,6 +1534,64 @@
       "type": "integer",
       "format": "uint64",
       "minimum": 0
+    },
+    "RoomMention": {
+      "description": "Structured `@mention` attached to a room message.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/RoomMentionKind"
+        },
+        "principal_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "principal_id"
+      ]
+    },
+    "RoomMentionKind": {
+      "description": "Kind of structured `@mention` attached to a room message.",
+      "type": "string",
+      "enum": [
+        "bot",
+        "human"
+      ]
+    },
+    "RoomPresenceActivity": {
+      "description": "Ephemeral presence activity inside a `GroupRoom`.",
+      "type": "string",
+      "enum": [
+        "viewing",
+        "typing",
+        "idle"
+      ]
+    },
+    "RoomPrincipalKind": {
+      "description": "Principal kind inside a `GroupRoom` roster.",
+      "type": "string",
+      "enum": [
+        "human",
+        "bot"
+      ]
+    },
+    "RoomRole": {
+      "description": "Membership role for a human participant in a `GroupRoom`.",
+      "type": "string",
+      "enum": [
+        "owner",
+        "member",
+        "observer"
+      ]
+    },
+    "RoomTriggerMode": {
+      "description": "Turn-taking trigger mode for a `GroupRoom`.",
+      "type": "string",
+      "enum": [
+        "mention_only",
+        "lead_auto"
+      ]
     },
     "RunId": {
       "description": "Identifies a single agent execution run.",
@@ -2132,9 +2250,59 @@
             "command_id": {
               "$ref": "#/$defs/CommandId"
             },
+            "delivery_mode": {
+              "$ref": "#/$defs/ChatDeliveryMode",
+              "default": "queue"
+            },
+            "expected_roster_revision": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "expected_settings_revision": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "human_only": {
+              "type": "boolean",
+              "default": false
+            },
+            "mentions": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/RoomMention"
+              }
+            },
             "method": {
               "type": "string",
               "const": "send_chat_message"
+            },
+            "reply_to_turn_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TurnId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "target_turn_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TurnId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "text": {
               "type": "string"
@@ -2265,6 +2433,26 @@
             "method": {
               "type": "string",
               "const": "create_pairing_code"
+            },
+            "person_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PersonId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "role": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ConnectionRole"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
           "required": [
@@ -3937,6 +4125,361 @@
             "project_id",
             "target"
           ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "bot_participants": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/BotId"
+              }
+            },
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "history_visibility": {
+              "$ref": "#/$defs/HistoryVisibilityMode",
+              "default": "from_join"
+            },
+            "human_members": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/PrincipalRef"
+              }
+            },
+            "lead_bot_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BotId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "method": {
+              "type": "string",
+              "const": "create_group_room"
+            },
+            "project_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ProjectId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "require_distinct_approver": {
+              "type": "boolean",
+              "default": false
+            },
+            "title": {
+              "type": "string"
+            },
+            "trigger_mode": {
+              "$ref": "#/$defs/RoomTriggerMode",
+              "default": "mention_only"
+            },
+            "workspace_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WorkspaceId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "title"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "approval_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ApprovalId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "archived": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "base_settings_revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "history_visibility": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HistoryVisibilityMode"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "lead_bot_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BotId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "method": {
+              "type": "string",
+              "const": "update_group_room"
+            },
+            "require_distinct_approver": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "thread_id": {
+              "$ref": "#/$defs/ThreadId"
+            },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "trigger_mode": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RoomTriggerMode"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "thread_id",
+            "base_settings_revision"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "base_roster_revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "member": {
+              "$ref": "#/$defs/PrincipalRef"
+            },
+            "method": {
+              "type": "string",
+              "const": "add_room_member"
+            },
+            "role": {
+              "$ref": "#/$defs/RoomRole"
+            },
+            "thread_id": {
+              "$ref": "#/$defs/ThreadId"
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "thread_id",
+            "base_roster_revision",
+            "member",
+            "role"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "base_roster_revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "method": {
+              "type": "string",
+              "const": "update_room_member"
+            },
+            "principal": {
+              "$ref": "#/$defs/PrincipalRef"
+            },
+            "role": {
+              "$ref": "#/$defs/RoomRole"
+            },
+            "thread_id": {
+              "$ref": "#/$defs/ThreadId"
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "thread_id",
+            "base_roster_revision",
+            "principal",
+            "role"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "base_roster_revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "method": {
+              "type": "string",
+              "const": "remove_room_member"
+            },
+            "principal": {
+              "$ref": "#/$defs/PrincipalRef"
+            },
+            "thread_id": {
+              "$ref": "#/$defs/ThreadId"
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "thread_id",
+            "base_roster_revision",
+            "principal"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "base_roster_revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "bot_id": {
+              "$ref": "#/$defs/BotId"
+            },
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "method": {
+              "type": "string",
+              "const": "add_room_bot"
+            },
+            "thread_id": {
+              "$ref": "#/$defs/ThreadId"
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "thread_id",
+            "base_roster_revision",
+            "bot_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "base_roster_revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "bot_id": {
+              "$ref": "#/$defs/BotId"
+            },
+            "command_id": {
+              "$ref": "#/$defs/CommandId"
+            },
+            "method": {
+              "type": "string",
+              "const": "remove_room_bot"
+            },
+            "thread_id": {
+              "$ref": "#/$defs/ThreadId"
+            }
+          },
+          "required": [
+            "method",
+            "command_id",
+            "thread_id",
+            "base_roster_revision",
+            "bot_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "get_room_roster"
+            },
+            "thread_id": {
+              "$ref": "#/$defs/ThreadId"
+            }
+          },
+          "required": [
+            "method",
+            "thread_id"
+          ]
+        },
+        {
+          "description": "Ephemeral presence heartbeat (no `command_id`; zero WAL write).",
+          "type": "object",
+          "properties": {
+            "activity": {
+              "$ref": "#/$defs/RoomPresenceActivity"
+            },
+            "method": {
+              "type": "string",
+              "const": "set_room_presence"
+            },
+            "thread_id": {
+              "$ref": "#/$defs/ThreadId"
+            }
+          },
+          "required": [
+            "method",
+            "thread_id",
+            "activity"
+          ]
         }
       ]
     },
@@ -4229,6 +4772,11 @@
     "Timestamp": {
       "description": "RFC 3339 UTC timestamp string (for example, `2026-12-29T20:00:00Z`).",
       "type": "string"
+    },
+    "TurnId": {
+      "description": "Identifies a single turn within a session or thread.",
+      "type": "string",
+      "format": "uuid"
     },
     "VaultId": {
       "description": "Identifies a configured Vault on `engramd`.",
