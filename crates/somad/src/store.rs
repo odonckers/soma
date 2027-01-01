@@ -208,6 +208,14 @@ pub enum StoredEvent {
         #[serde(default)]
         source_text: Option<String>,
     },
+    /// Durable binding between a specific `(receipt_id, routing_revision)` and the exact
+    /// execution attempt (`run_id`) created while triaging that receipt (`ADR-0014`).
+    RoutingReceiptAttemptBound {
+        receipt_id: Uuid,
+        routing_revision: u64,
+        internal_thread_id: ThreadId,
+        run_id: RunId,
+    },
     /// Durable `SquadIntakeItem` for Team Lead / Team Folder intake queues (`PS-17`).
     SquadIntakeUpserted(synapse::somad::SquadIntakeItem),
     /// Worker concurrency limit config revision bump (advances ONLY on limit changes, `PS-11`).
@@ -350,6 +358,7 @@ pub struct StoreState {
     pub create_intent_commands: BTreeMap<String, Uuid>,
     #[serde(default)]
     pub routing_receipts: BTreeMap<Uuid, synapse::somad::RoutingReceipt>,
+    pub routing_receipt_runs: BTreeMap<(Uuid, u64), (ThreadId, RunId)>,
     #[serde(default)]
     pub routing_source_texts: BTreeMap<Uuid, String>,
     #[serde(default)]
@@ -459,6 +468,7 @@ impl StoreState {
             create_intents: BTreeMap::new(),
             create_intent_commands: BTreeMap::new(),
             routing_receipts: BTreeMap::new(),
+            routing_receipt_runs: BTreeMap::new(),
             routing_source_texts: BTreeMap::new(),
             routing_revisions: BTreeMap::new(),
             squad_intake_items: Vec::new(),
@@ -803,6 +813,15 @@ impl StoreState {
                 let key = format!("{}:{}", receipt.profile_id, receipt.lead_bot_id);
                 self.routing_revisions.insert(key, routing_revision);
                 self.routing_receipts.insert(receipt.receipt_id, receipt);
+            }
+            StoredEvent::RoutingReceiptAttemptBound {
+                receipt_id,
+                routing_revision,
+                internal_thread_id,
+                run_id,
+            } => {
+                self.routing_receipt_runs
+                    .insert((receipt_id, routing_revision), (internal_thread_id, run_id));
             }
             StoredEvent::SquadIntakeUpserted(item) => {
                 if let Some(existing) = self

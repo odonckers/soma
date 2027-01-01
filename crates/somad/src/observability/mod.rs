@@ -1,6 +1,7 @@
 //! Glass-Box structured run observability journal, OTel fold, search, paging, and retention (`ADR-0014`).
 
 pub mod scrubber;
+pub mod service;
 
 pub use scrubber::{StreamingScrubber, floor_char_boundary, sanitize_controls, scrub_json_value, scrub_text};
 

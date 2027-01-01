@@ -185,11 +185,56 @@ pub(crate) async fn run_jsonl_subprocess(
                         }
                         if let Some((call_id, name, kind, status)) = extract_tool_activity(&val) {
                             let _ = sink.send(HarnessEvent::ToolActivity {
-                                call_id,
-                                name,
-                                kind,
-                                status,
+                                call_id: call_id.clone(),
+                                name: name.clone(),
+                                kind: kind.clone(),
+                                status: status.clone(),
                             }).await;
+                            if !call_id.is_empty() {
+                                let mut attrs = std::collections::BTreeMap::new();
+                                attrs.insert(
+                                    "gen_ai.tool.call.id".to_owned(),
+                                    Value::String(call_id.clone()),
+                                );
+                                attrs.insert(
+                                    "gen_ai.tool.name".to_owned(),
+                                    Value::String(name.clone()),
+                                );
+                                attrs.insert(
+                                    "soma.tool.kind".to_owned(),
+                                    Value::String(kind),
+                                );
+                                let ty = val.get("type").and_then(Value::as_str).unwrap_or("");
+                                if ty == "tool_use" || ty == "tool_call" {
+                                    let _ = sink.send(HarnessEvent::TraceObservation(
+                                        super::TraceObservation::StepStart {
+                                            source_event_id: Some(format!("jsonl:{call_id}:start")),
+                                            native_call_id: call_id.clone(),
+                                            parent_native_call_id: None,
+                                            kind: synapse::somad::TraceStepKind::Tool,
+                                            name,
+                                            content_type: synapse::somad::TraceContentType::ApplicationJson,
+                                            attributes: attrs,
+                                        },
+                                    )).await;
+                                } else if matches!(status.as_str(), "completed" | "failed" | "cancelled") {
+                                    let step_status = match status.as_str() {
+                                        "failed" => synapse::somad::TraceStepStatus::Failed,
+                                        "cancelled" => synapse::somad::TraceStepStatus::Cancelled,
+                                        _ => synapse::somad::TraceStepStatus::Succeeded,
+                                    };
+                                    let _ = sink.send(HarnessEvent::TraceObservation(
+                                        super::TraceObservation::StepFinish {
+                                            source_event_id: Some(format!("jsonl:{call_id}:finish")),
+                                            native_call_id: call_id,
+                                            status: step_status,
+                                            attributes: attrs,
+                                            usage: None,
+                                            counters: None,
+                                        },
+                                    )).await;
+                                }
+                            }
                         }
                         extract_usage(&val, &mut usage);
                         if val.get("is_error").and_then(Value::as_bool) == Some(true)
