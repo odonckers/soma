@@ -115,6 +115,11 @@ pub enum BackendCmd {
         thread_id: ThreadId,
         fence_epoch: u64,
     },
+    RevalidateBot {
+        host_id: HostId,
+        bot_id: synapse::ids::BotId,
+        fence_epoch: u64,
+    },
     Reconnect,
 }
 
@@ -226,7 +231,15 @@ pub enum BackendMsg {
     ThreadRevalidated {
         fence_epoch: u64,
         thread_id: ThreadId,
-        authorized: bool,
+        /// `Some(true)` = authorized, `Some(false)` = confirmed denied (`Forbidden`/`NotFound`),
+        /// `None` = unresolved (timeout/disconnect; keep hidden and suspended).
+        authorized: Option<bool>,
+    },
+    BotRevalidated {
+        fence_epoch: u64,
+        host_id: HostId,
+        bot_id: synapse::ids::BotId,
+        authorized: Option<bool>,
     },
     Error(String),
 }
@@ -615,7 +628,8 @@ async fn handle_cmd(
     subs: &mut ActiveSubs,
 ) {
     match cmd {
-        BackendCmd::RefreshAll { epoch } => {
+        BackendCmd::RefreshAll { epoch: _ } | BackendCmd::Reconnect => {
+            let epoch = reset_epoch.load(Ordering::Acquire);
             bootstrap_initial(conn, tx, epoch, reset_epoch, subs).await;
         }
         BackendCmd::LoadProfilesSpaces => {
@@ -704,16 +718,41 @@ async fn handle_cmd(
             thread_id,
             fence_epoch,
         } => {
-            let authorized = conn.get_thread_history(thread_id, None, 1).await.is_ok();
+            let authorized = match conn.get_thread_history(thread_id, None, 1).await {
+                Ok(_) => Some(true),
+                Err(ClientError::Server(frame))
+                    if matches!(frame.code, ErrorCode::Forbidden | ErrorCode::NotFound) =>
+                {
+                    Some(false)
+                }
+                Err(_) => None,
+            };
             let _ = tx.send(BackendMsg::ThreadRevalidated {
                 fence_epoch,
                 thread_id,
                 authorized,
             });
         }
-        BackendCmd::Reconnect => {
-            let epoch = reset_epoch.load(Ordering::Acquire);
-            bootstrap_initial(conn, tx, epoch, reset_epoch, subs).await;
+        BackendCmd::RevalidateBot {
+            host_id,
+            bot_id,
+            fence_epoch,
+        } => {
+            let authorized = match conn.resolve_bot(bot_id.0.to_string()).await {
+                Ok(_) => Some(true),
+                Err(ClientError::Server(frame))
+                    if matches!(frame.code, ErrorCode::Forbidden | ErrorCode::NotFound) =>
+                {
+                    Some(false)
+                }
+                Err(_) => None,
+            };
+            let _ = tx.send(BackendMsg::BotRevalidated {
+                fence_epoch,
+                host_id,
+                bot_id,
+                authorized,
+            });
         }
         BackendCmd::SelectWorkspace { workspace_id } => {
             let epoch = reset_epoch.load(Ordering::Acquire);

@@ -946,7 +946,19 @@ impl App {
         })
     }
 
+    /// Returns `true` when the active thread is hidden or sends are suspended under revocation.
+    pub fn is_active_draft_quarantined(&self) -> bool {
+        if self.ps.fence.sends_suspended || self.ps.fence.quarantine_active {
+            return true;
+        }
+        self.current_draft_key()
+            .is_some_and(|k| self.ps.fence.is_thread_quarantined(k.thread_id))
+    }
+
     pub fn current_draft(&self) -> &str {
+        if self.is_active_draft_quarantined() {
+            return "";
+        }
         self.current_draft_key()
             .and_then(|k| self.drafts.get(&k).map(String::as_str))
             .unwrap_or("")
@@ -1777,7 +1789,14 @@ impl App {
             SomadEvent::CatalogUpdated { .. }
             | SomadEvent::CatalogEntryRemoved { .. }
             | SomadEvent::TeamMoved { .. } => {
+                let ws_label = self
+                    .active_workspace()
+                    .map_or("default", |ws| ws.slug.as_str())
+                    .to_owned();
+                let prev_rows = self.ps.build_sidebar_rows(&ws_label);
                 self.ps.catalog.apply_event(sequence, &event);
+                let new_rows = self.ps.build_sidebar_rows(&ws_label);
+                self.ps.restore_focus_after_update(&prev_rows, &new_rows);
             }
             SomadEvent::BotInspectorUpdated { .. } => {
                 let _ = self.ps.bot_inspector.apply_event(&event);
@@ -1907,6 +1926,7 @@ impl App {
         self.back_stack.clear();
         self.selected_issue_id = None;
         self.stream_gap_notice = None;
+        self.ps = crate::profiles_spaces::ProfilesSpacesState::default();
         self.set_banner(reason.to_owned(), true);
     }
 

@@ -940,6 +940,7 @@ impl DesktopState {
         self.engram_available = false;
         self.engram_status_note = None;
         "Resyncing after identity change".clone_into(&mut self.last_synced_label);
+        self.ps = crate::profiles_spaces::ProfilesSpacesState::default();
         self.revoked_notice = Some(notice.into());
     }
 

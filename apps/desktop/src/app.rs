@@ -527,10 +527,26 @@ impl SomaDesktopApp {
                 SomadEvent::CatalogUpdated { .. }
                 | SomadEvent::CatalogEntryRemoved { .. }
                 | SomadEvent::TeamMoved { .. } => {
+                    let ws_label = self
+                        .state
+                        .active_workspace_id
+                        .and_then(|wid| {
+                            self.state
+                                .workspaces
+                                .iter()
+                                .find(|w| w.workspace_id == wid)
+                                .map(|w| w.slug.as_str())
+                        })
+                        .unwrap_or("default");
+                    let prev_rows = self.state.ps.build_sidebar_rows(ws_label);
                     self.state
                         .ps
                         .catalog
                         .apply_event(synapse::ids::Sequence(0), &ev);
+                    let new_rows = self.state.ps.build_sidebar_rows(ws_label);
+                    self.state
+                        .ps
+                        .restore_focus_after_update(&prev_rows, &new_rows);
                 }
                 SomadEvent::BotInspectorUpdated { .. } => {
                     let _ = self.state.ps.bot_inspector.apply_event(&ev);
@@ -731,11 +747,13 @@ impl SomaDesktopApp {
                 thread_id,
                 authorized,
             } => {
-                if self.state.ps.fence.record_thread_revalidation(
-                    fence_epoch,
-                    thread_id,
-                    authorized,
-                ) {
+                if let Some(still_authorized) = authorized
+                    && self.state.ps.fence.record_thread_revalidation(
+                        fence_epoch,
+                        thread_id,
+                        still_authorized,
+                    )
+                {
                     let (_revoked_bots, revoked_threads) =
                         self.state.ps.fence.take_confirmed_revoked();
                     self.state
@@ -770,6 +788,7 @@ impl SomaDesktopApp {
                     self.state.ps.node_panel = None;
                     self.state.ps.bot_config = None;
                     self.state.ps.bot_harness_config = None;
+                    self.state.synced = false;
                     self.state.status_banner = Some(
                         "Access changed — verifying permissions; drafts quarantined".to_owned(),
                     );
@@ -1834,7 +1853,8 @@ impl SomaDesktopApp {
                                     .open_bot_fresh(entry.target_host_id, entry.bot_id);
                                 this.state.destination = Destination::BotView;
                             }
-                            SidebarRow::NodeHeader { .. } => {
+                            SidebarRow::NodeHeader { host, .. } => {
+                                this.state.ps.open_node_panel_host = Some(host.host_id);
                                 this.state.destination = Destination::NodePanel;
                             }
                             SidebarRow::SpaceHeading { .. } => {}
@@ -1875,6 +1895,7 @@ impl SomaDesktopApp {
                         );
                     }
                     for s in spaces {
+                        let pid = s.profile_id;
                         let sid = s.space_id;
                         let active = self.state.ps.active_space_id == Some(sid);
                         let label = if active {
@@ -1896,6 +1917,9 @@ impl SomaDesktopApp {
                                 .text_size(px(scaled_pt(TYPE_META_PT, scale)))
                                 .text_color(color(p.text))
                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.state.ps.active_profile_id != Some(pid) {
+                                        this.state.ps.switch_profile(pid);
+                                    }
                                     this.state.ps.switch_space(sid);
                                     cx.notify();
                                 }))
@@ -2390,6 +2414,10 @@ impl SomaDesktopApp {
     }
 
     fn render_node_panel(&self, p: ThemePalette, scale: f32) -> impl IntoElement {
+        let target_host = self.state.ps.open_node_panel_host;
+        let host_label = target_host
+            .and_then(|hid| self.state.ps.catalog.hosts.get(&hid))
+            .map_or("Node Panel", |h| h.daemon_name.as_str());
         let mut body = div()
             .flex()
             .flex_col()
@@ -2399,9 +2427,18 @@ impl SomaDesktopApp {
                 div()
                     .text_size(px(scaled_pt(TYPE_HEADING_PT, scale)))
                     .text_color(color(p.text))
-                    .child("Node Panel — Bots, Tasks, Projects, Autopilot & Vaults"),
+                    .child(format!(
+                        "{host_label} — Bots, Tasks, Projects, Autopilot & Vaults"
+                    )),
             );
-        for bot in self.state.ps.catalog.bots.values() {
+        for bot in self
+            .state
+            .ps
+            .catalog
+            .bots
+            .values()
+            .filter(|b| target_host.is_none_or(|hid| b.host_id == hid))
+        {
             body = body.child(
                 div()
                     .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
@@ -5398,7 +5435,9 @@ impl Render for SomaDesktopApp {
         let layout = self.state.layout();
         let p = self.palette();
         let show_sidebar = !self.state.sidebar_collapsed;
-        let show_inspector = layout == PaneLayout::ThreePane && self.state.inspector_open;
+        let show_inspector = layout == PaneLayout::ThreePane
+            && self.state.inspector_open
+            && self.state.destination != Destination::BotView;
 
         let mut content = div().flex_1().w_full().min_h_0().flex().flex_row();
         if show_sidebar && layout != PaneLayout::OnePane {

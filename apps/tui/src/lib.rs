@@ -434,6 +434,19 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
                     }
                     app.drafts
                         .retain(|k, _| !revoked_threads.contains(&k.thread_id));
+                    // Schedule exact revalidation for any bot absent from the resnapshot.
+                    let pending_bots: Vec<_> =
+                        app.ps.fence.quarantined_targets.iter().copied().collect();
+                    if !pending_bots.is_empty() {
+                        return pending_bots
+                            .into_iter()
+                            .map(|(host_id, bot_id)| BackendCmd::RevalidateBot {
+                                host_id,
+                                bot_id,
+                                fence_epoch,
+                            })
+                            .collect();
+                    }
                 }
             }
         }
@@ -442,14 +455,35 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
             thread_id,
             authorized,
         } => {
-            if app
-                .ps
-                .fence
-                .record_thread_revalidation(fence_epoch, thread_id, authorized)
+            if let Some(still_authorized) = authorized
+                && app
+                    .ps
+                    .fence
+                    .record_thread_revalidation(fence_epoch, thread_id, still_authorized)
             {
                 let (_revoked_bots, revoked_threads) = app.ps.fence.take_confirmed_revoked();
                 app.drafts
                     .retain(|k, _| !revoked_threads.contains(&k.thread_id));
+            }
+        }
+        BackendMsg::BotRevalidated {
+            fence_epoch,
+            host_id,
+            bot_id,
+            authorized,
+        } => {
+            if let Some(still_authorized) = authorized
+                && app.ps.fence.record_bot_revalidation(
+                    fence_epoch,
+                    host_id,
+                    bot_id,
+                    still_authorized,
+                )
+            {
+                let (revoked_bots, _revoked_threads) = app.ps.fence.take_confirmed_revoked();
+                for (hid, bid) in revoked_bots {
+                    app.ps.catalog.bots.remove(&(hid, bid));
+                }
             }
         }
         BackendMsg::Error(err) => {

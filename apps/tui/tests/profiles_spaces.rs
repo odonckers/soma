@@ -850,3 +850,181 @@ fn vex_review_all_seven_findings_fixed() {
         "post-resync unverified receipt must not be cached"
     );
 }
+
+#[allow(clippy::too_many_lines)]
+#[test]
+fn vex_recheck_findings_fixed() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use soma_tui::apply_backend_msg;
+    use soma_tui::client::{BackendCmd, BackendMsg};
+    use soma_tui::input::handle_key;
+    use soma_tui::state::{DraftKey, MainView};
+    use synapse::ids::{Sequence, SessionId};
+    use synapse::replay::ResyncReason;
+
+    let (mut app, local, peer, work, _personal, _acme, _clara, kit, vex, egg, _squad) =
+        make_fixture();
+    let tid = ThreadId::from_uuid(uuid_n(0x9991));
+    let key = DraftKey {
+        account_id: "owen".into(),
+        profile_id: Some(work),
+        host_id: local,
+        workspace_id: WorkspaceId::from_uuid(uuid_n(0xb001)),
+        session_id: SessionId::from_uuid(uuid_n(0x9990)),
+        thread_id: tid,
+    };
+    app.drafts.insert(key, "secret-draft".into());
+
+    // Finding 1 & 2: Revocation hides draft, blocks Ctrl-G send, and unresolved (timeout)
+    // leaves draft intact and sends suspended.
+    let _ = apply_backend_msg(
+        &mut app,
+        BackendMsg::Resync {
+            reason: ResyncReason::VisibilityRevoked,
+            high_water: Some(Sequence(2000)),
+        },
+    );
+    let epoch = app.ps.fence.client_fence_epoch;
+    assert!(app.is_active_draft_quarantined());
+    assert_eq!(app.current_draft(), "");
+    app.compose_active = true;
+    let send_cmds = handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+    );
+    assert!(
+        !send_cmds
+            .iter()
+            .any(|c| matches!(c, BackendCmd::SendChat { .. })),
+        "SendChat must be blocked while quarantined"
+    );
+
+    // Timeout (`authorized: None`) MUST NOT delete the draft or clear quarantine.
+    let _ = apply_backend_msg(
+        &mut app,
+        BackendMsg::ThreadRevalidated {
+            fence_epoch: epoch,
+            thread_id: tid,
+            authorized: None,
+        },
+    );
+    assert_eq!(app.drafts.len(), 1);
+    assert!(app.ps.fence.is_thread_quarantined(tid));
+    assert!(app.ps.fence.sends_suspended);
+
+    // Finding 8: Resnapshot omitting peer eggbot emits RevalidateBot so recovery never stalls.
+    let hosts: Vec<_> = app.ps.catalog.hosts.values().cloned().collect();
+    let bots: Vec<_> = app
+        .ps
+        .catalog
+        .bots
+        .values()
+        .filter(|b| b.bot_id != egg)
+        .cloned()
+        .collect();
+    let workspaces = app.ps.catalog.workspaces.clone();
+    let spaces = app.ps.catalog.spaces.clone();
+    let squads: Vec<_> = app.ps.catalog.squads.values().cloned().collect();
+    let followups = apply_backend_msg(
+        &mut app,
+        BackendMsg::CatalogResnapshot {
+            fence_epoch: epoch,
+            snapshot: SomadSnapshot::Catalog {
+                catalog_revision: 2001,
+                profile_id: Some(work),
+                layout_revision: 7,
+                hosts,
+                workspaces,
+                favorites: Vec::new(),
+                spaces,
+                squads,
+                bots,
+                vaults: Vec::new(),
+            },
+        },
+    );
+    assert!(
+        followups
+            .iter()
+            .any(|c| matches!(c, BackendCmd::RevalidateBot { host_id, bot_id, .. } if *host_id == peer && *bot_id == egg)),
+        "expected RevalidateBot for absent peer bot"
+    );
+
+    // Finding 3: StateReset clears all Profiles/Spaces/Catalog state.
+    let _ = apply_backend_msg(
+        &mut app,
+        BackendMsg::StateReset {
+            reason: "identity changed".into(),
+        },
+    );
+    assert!(app.ps.catalog.bots.is_empty());
+    assert_eq!(app.ps.catalog.favorites, Vec::<FavoriteBotEntry>::new());
+    assert_eq!(app.ps.profiles, Vec::<ProfileSummary>::new());
+
+    // Finding 4: Opening a bot then switching to Inbox renders Inbox, NOT the bot view.
+    let (mut app2, local2, peer2, ..) = make_fixture();
+    app2.cols = 120;
+    app2.rows = 36;
+    app2.ps.open_bot_fresh(local2, kit);
+    app2.main_view = MainView::Inbox;
+    let mut term = Terminal::new(TestBackend::new(120, 36)).unwrap();
+    term.draw(|f| render(f, &mut app2, Theme::no_color_ascii()))
+        .unwrap();
+    let full: String = (0..36)
+        .map(|y| {
+            (0..120)
+                .map(|x| term.backend().buffer()[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        full.contains("All caught up"),
+        "expected Inbox content, not BotView:\n{full}"
+    );
+
+    // Finding 9: Live CatalogEntryRemoved automatically restores focus to sibling kit.
+    app2.ps.focused_row_id = Some(SidebarRowId::Bot {
+        host_id: local2,
+        bot_id: vex,
+    });
+    let _ = apply_backend_msg(
+        &mut app2,
+        BackendMsg::Event {
+            sequence: Sequence(2005),
+            event: SomadEvent::CatalogEntryRemoved {
+                host_id: local2,
+                policy_generation: 13,
+                bot_id: Some(vex),
+                squad_id: None,
+                vault_id: None,
+            },
+        },
+    );
+    assert_eq!(
+        app2.ps.focused_row_id,
+        Some(SidebarRowId::Bot {
+            host_id: local2,
+            bot_id: kit,
+        })
+    );
+
+    // Finding 10: Node Panel filters bots strictly to the opened host.
+    app2.ps.open_node_panel_host = Some(peer2);
+    app2.main_view = MainView::NodePanel;
+    term.draw(|f| render(f, &mut app2, Theme::no_color_ascii()))
+        .unwrap();
+    let panel: String = (0..36)
+        .map(|y| {
+            (23..77)
+                .map(|x| term.backend().buffer()[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(panel.contains("dr-eggbot"), "peer bot missing:\n{panel}");
+    assert!(
+        !panel.contains("kit "),
+        "local bot leaked into peer Node Panel:\n{panel}"
+    );
+}

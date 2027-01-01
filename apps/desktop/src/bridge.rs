@@ -175,7 +175,9 @@ pub enum BridgeEvent {
     ThreadRevalidated {
         fence_epoch: u64,
         thread_id: ThreadId,
-        authorized: bool,
+        /// `Some(true)` = authorized, `Some(false)` = confirmed denied (`Forbidden`/`NotFound`),
+        /// `None` = unresolved (timeout/disconnect; keep hidden and suspended).
+        authorized: Option<bool>,
     },
     StateReset,
     VisibilityRevoked,
@@ -936,10 +938,19 @@ async fn sync_and_stream(
                         thread_id,
                         fence_epoch,
                     } => {
-                        let authorized = conn
-                            .get_thread_history(thread_id, None, 1)
-                            .await
-                            .is_ok();
+                        let authorized = match conn.get_thread_history(thread_id, None, 1).await {
+                            Ok(_) => Some(true),
+                            Err(soma_client::ClientError::Server(frame))
+                                if matches!(
+                                    frame.code,
+                                    synapse::error::ErrorCode::Forbidden
+                                        | synapse::error::ErrorCode::NotFound
+                                ) =>
+                            {
+                                Some(false)
+                            }
+                            Err(_) => None,
+                        };
                         let _ = tx.send(BridgeEvent::ThreadRevalidated {
                             fence_epoch,
                             thread_id,

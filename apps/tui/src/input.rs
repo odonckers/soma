@@ -294,18 +294,26 @@ fn handle_sidebar_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
                     app.main_view = MainView::BotView;
                     app.focus = FocusPane::Main;
                 }
-                SidebarRow::NodeHeader { .. } => {
+                SidebarRow::NodeHeader { host, .. } => {
+                    app.ps.open_node_panel_host = Some(host.host_id);
                     app.main_view = MainView::NodePanel;
                     app.focus = FocusPane::Main;
                 }
                 SidebarRow::SpaceHeading { .. } => {
-                    let spaces = app.ps.spaces_for_active_profile();
-                    if let Some(pos) = spaces
+                    let grouped = app.ps.spaces_grouped_by_profile();
+                    let all_spaces: Vec<_> = grouped
+                        .into_iter()
+                        .flat_map(|(pid, list)| list.into_iter().map(move |s| (pid, s.space_id)))
+                        .collect();
+                    if let Some(pos) = all_spaces
                         .iter()
-                        .position(|s| Some(s.space_id) == app.ps.active_space_id)
+                        .position(|(_, sid)| Some(*sid) == app.ps.active_space_id)
                     {
-                        let next = spaces[(pos + 1) % spaces.len()].space_id;
-                        app.ps.switch_space(next);
+                        let (next_profile, next_space) = all_spaces[(pos + 1) % all_spaces.len()];
+                        if app.ps.active_profile_id != Some(next_profile) {
+                            app.ps.switch_profile(next_profile);
+                        }
+                        app.ps.switch_space(next_space);
                     }
                 }
             },
@@ -424,7 +432,22 @@ fn handle_main_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
             }
             Vec::new()
         }
-        MainView::Settings | MainView::BotView | MainView::NodePanel => Vec::new(),
+        MainView::BotView => {
+            if matches!(key.code, KeyCode::Char('e'))
+                && app
+                    .ps
+                    .active_bot_view_mode()
+                    .is_some_and(crate::profiles_spaces::BotViewMode::allows_direct_chat)
+            {
+                if app.is_active_draft_quarantined() {
+                    app.set_banner("Sends suspended while verifying access", true);
+                } else {
+                    app.compose_active = true;
+                }
+            }
+            Vec::new()
+        }
+        MainView::Settings | MainView::NodePanel => Vec::new(),
     }
 }
 
@@ -837,6 +860,10 @@ fn handle_compose_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
 }
 
 fn submit_current_chat_draft(app: &mut App) -> Vec<BackendCmd> {
+    if app.is_active_draft_quarantined() {
+        app.set_banner("Sends suspended while verifying access", true);
+        return Vec::new();
+    }
     let Some(key) = app.current_draft_key() else {
         app.set_banner("No active session to send message", true);
         return Vec::new();

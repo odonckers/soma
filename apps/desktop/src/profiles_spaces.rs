@@ -358,6 +358,7 @@ pub struct ProfilesSpacesState {
 
     // Open Bot View state
     pub open_bot: Option<(HostId, BotId)>,
+    pub open_node_panel_host: Option<HostId>,
     pub aux_cursor_row: Option<BotAuxTarget>,
     pub bot_inspector: BotInspectorProjection,
     pub bot_assigned_tasks: Option<BotAssignedTasksView>,

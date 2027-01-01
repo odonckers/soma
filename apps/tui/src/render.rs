@@ -523,7 +523,6 @@ fn render_main(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme, compa
     }
 
     match app.main_view {
-        MainView::Inbox if app.ps.open_bot.is_some() => render_bot_view(frame, area, app, theme),
         MainView::Inbox => render_inbox(frame, area, app, theme),
         MainView::Approvals => render_approvals_queue(frame, area, app, theme),
         MainView::ProjectChat | MainView::Chat => render_chat(frame, area, app, theme, compact),
@@ -651,11 +650,24 @@ fn render_bot_view(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme) {
 
 fn render_node_panel(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme) {
     let w = usize::from(area.width);
+    let target_host = app.ps.open_node_panel_host;
+    let host_label = target_host
+        .and_then(|hid| app.ps.catalog.hosts.get(&hid))
+        .map_or("Node Panel", |h| h.daemon_name.as_str());
     let mut lines = vec![Line::from(Span::styled(
-        theme.fit_exact("Node Panel — Bots, Tasks, Projects, Autopilot & Vaults", w),
+        theme.fit_exact(
+            &format!("{host_label} — Bots, Tasks, Projects, Autopilot & Vaults"),
+            w,
+        ),
         theme.header(),
     ))];
-    for bot in app.ps.catalog.bots.values() {
+    for bot in app
+        .ps
+        .catalog
+        .bots
+        .values()
+        .filter(|b| target_host.is_none_or(|hid| b.host_id == hid))
+    {
         lines.push(Line::from(Span::styled(
             theme.fit_exact(
                 &format!(
@@ -844,7 +856,9 @@ fn render_chat(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme, compa
     )));
 
     let draft_text = app.current_draft();
-    let draft_lines = if draft_text.is_empty() {
+    let draft_lines = if app.is_active_draft_quarantined() {
+        vec![" [Verifying access — sends suspended]".to_owned()]
+    } else if draft_text.is_empty() {
         vec![if app.compose_active {
             " _".to_owned()
         } else {
