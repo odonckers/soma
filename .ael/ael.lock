@@ -275,7 +275,7 @@
         "crates::somad::src::observability::TraceJournalManager::start_run": {
           "file": "crates/somad/src/observability/mod.rs",
           "signature_hash": "189f464b4a48cceb1ec707ff05ef391ef036fe183c41927ebb05c2a530282ab3",
-          "body_hash": "109256f2419e7942ba6501ebf706379d7c134e787dd5b9bff7654066f52713e7"
+          "body_hash": "af931c2f907ca070adc7d27b73acf40352dcb8ea00afd88034015f6c4f8646b1"
         },
         "crates::somad::src::observability::otlp::select_exportable_spans": {
           "file": "crates/somad/src/observability/otlp.rs",
@@ -290,7 +290,7 @@
         "crates::somad::src::observability::service::authorize_trace_access": {
           "file": "crates/somad/src/observability/service.rs",
           "signature_hash": "1615cd3baa92a1571014d46c31aa22c93d58cfc93a3a78c74a6b783878ec5760",
-          "body_hash": "f06bcf42de46123d9987ddcebf939b3eed51d2b0dc3e4a15025670886bd292ca"
+          "body_hash": "bf802a2084b56b6fbdd5ee67291045d3baef84ccf89e90ecd0b45da008efcf30"
         },
         "crates::somad::src::observability::service::handle_resolve_routing_receipt_trace": {
           "file": "crates/somad/src/observability/service.rs",

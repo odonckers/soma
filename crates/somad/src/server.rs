@@ -9963,35 +9963,8 @@ impl SomadNode {
 
         let item_id = ItemId::new_v4();
         let run_id = synapse::ids::RunId::new_v4();
-        let active_receipt = {
-            let mut store = self.store.write().await;
-            let matched = store
-                .state()
-                .routing_receipts
-                .values()
-                .filter(|r| {
-                    r.internal_thread_id == Some(thread_id)
-                        && !matches!(
-                            r.status,
-                            synapse::somad::RoutingReceiptStatus::Superseded
-                                | synapse::somad::RoutingReceiptStatus::Revoked
-                        )
-                })
-                .max_by_key(|r| r.routing_revision)
-                .map(|r| (r.receipt_id, r.routing_revision, r.project_id));
-            if let Some((receipt_id, routing_revision, _)) = matched {
-                let _ = store.append(crate::store::StoredEvent::RoutingReceiptAttemptBound {
-                    receipt_id,
-                    routing_revision,
-                    internal_thread_id: thread_id,
-                    run_id,
-                });
-                for evt in store.drain_broadcasts() {
-                    let _ = self.events_tx.send(evt);
-                }
-            }
-            matched
-        };
+        // Do NOT bind routing receipts by shared thread_id here: ordinary chat turns are
+        // unrelated to triage-only receipts, which must remain NoRun until their own dispatch.
         {
             let dynamic_secrets: Vec<String> = profile
                 .env
@@ -9999,21 +9972,26 @@ impl SomadNode {
                 .filter(|(k, v)| crate::harness::is_sensitive_env_key(k) && v.len() >= 4)
                 .map(|(_, v)| v.clone())
                 .collect();
+            let primed_peer_tainted = peer_tainted
+                || taint
+                    .sensitive_tags
+                    .contains(&synapse::engram::SensitiveTag::PeerTainted);
+            let source_vaults: BTreeSet<String> = allowed_refs.keys().cloned().collect();
             let provenance = crate::observability::TraceProvenance {
                 profile_id: eff_profile_id,
                 workspace_id: eff_workspace_id,
-                project_id: active_receipt.and_then(|(_, _, p)| p),
+                project_id: None,
                 issue_id: None,
                 thread_id: Some(thread_id),
-                receipt_id: active_receipt.map(|(id, _, _)| id),
+                receipt_id: None,
                 bot_id: Some(bot_id),
                 delegators: turn_delegators
                     .iter()
                     .map(|d| format!("human:{}", d.id))
                     .collect(),
                 viewers: viewer_strs.iter().cloned().collect(),
-                source_vaults: BTreeSet::new(),
-                peer_tainted,
+                source_vaults,
+                peer_tainted: primed_peer_tainted,
                 turn_sequence: None,
             };
             let _ = self

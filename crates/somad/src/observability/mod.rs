@@ -1022,14 +1022,12 @@ impl RunTraceState {
                 folded.span.input.complete = true;
                 folded.span.result.complete = true;
                 if folded.span.input.content_type == TraceContentType::ApplicationJson
-                    && !folded.span.input.truncated
                     && !folded.input_bytes.is_empty()
                     && serde_json::from_str::<serde_json::Value>(&folded.input_bytes).is_err()
                 {
                     folded.span.input.content_type = TraceContentType::TextPlain;
                 }
                 if folded.span.result.content_type == TraceContentType::ApplicationJson
-                    && !folded.span.result.truncated
                     && !folded.result_bytes.is_empty()
                     && serde_json::from_str::<serde_json::Value>(&folded.result_bytes).is_err()
                 {
@@ -1443,15 +1441,24 @@ impl TraceJournalManager {
             start_time_unix_nano: now_ns,
             provenance,
         };
-        match self.append_wal_line(run_id, &record) {
-            Ok(n) => state.wal_size_bytes = state.wal_size_bytes.saturating_add(n),
-            Err(_) => {
-                state.wal_failed = true;
-                state.coverage = TraceCoverage::Partial;
+        let encoded_len = serde_json::to_vec(&record)
+            .map(|b| (b.len() + 1) as u64)
+            .unwrap_or(0);
+        let mut runs = self.runs.write().await;
+        if self.reserve_wal_space(&mut runs, encoded_len).await {
+            match self.append_wal_line(run_id, &record) {
+                Ok(n) => state.wal_size_bytes = state.wal_size_bytes.saturating_add(n),
+                Err(_) => {
+                    state.wal_failed = true;
+                    state.coverage = TraceCoverage::Partial;
+                }
             }
+        } else {
+            state.coverage = TraceCoverage::Partial;
         }
         let summary = state.build_summary();
-        self.runs.write().await.insert(run_id, state);
+        runs.insert(run_id, state);
+        drop(runs);
         let (tx, _) = broadcast::channel(512);
         self.channels.write().await.insert(run_id, tx);
         summary
@@ -1472,16 +1479,44 @@ impl TraceJournalManager {
             delegator: delegator.clone(),
             peer_tainted,
         };
-        let written = self.append_wal_line(run_id, &record);
+        let encoded_len = serde_json::to_vec(&record)
+            .map(|b| (b.len() + 1) as u64)
+            .unwrap_or(0);
         let mut runs = self.runs.write().await;
+        let open_steps = {
+            let Some(state) = runs.get(&run_id) else {
+                return;
+            };
+            if state.status != TraceRunStatus::Running {
+                return;
+            }
+            state
+                .steps
+                .values()
+                .filter(|s| s.span.status == TraceStepStatus::Running)
+                .count() as u64
+        };
+        let headroom = open_steps.saturating_mul(225).saturating_add(210);
+        if !self
+            .reserve_wal_space(&mut runs, encoded_len.saturating_add(headroom))
+            .await
+        {
+            if let Some(state) = runs.get_mut(&run_id) {
+                state.coverage = TraceCoverage::Partial;
+                state.summary_revision = state.summary_revision.saturating_add(1);
+            }
+            return;
+        }
         let Some(state) = runs.get_mut(&run_id) else {
             return;
         };
-        match written {
+        match self.append_wal_line(run_id, &record) {
             Ok(n) => state.wal_size_bytes = state.wal_size_bytes.saturating_add(n),
             Err(_) => {
                 state.wal_failed = true;
                 state.coverage = TraceCoverage::Partial;
+                state.summary_revision = state.summary_revision.saturating_add(1);
+                return;
             }
         }
         state.apply_record(&record);
@@ -1551,7 +1586,20 @@ impl TraceJournalManager {
         let encoded_len = serde_json::to_vec(&record)
             .map(|b| (b.len() + 1) as u64)
             .unwrap_or(0);
-        if !self.reserve_wal_space(&mut runs, encoded_len).await {
+        let open_steps = state
+            .steps
+            .values()
+            .filter(|s| s.span.status == TraceStepStatus::Running)
+            .count() as u64;
+        // Reserve headroom for closing the open steps (including this one) and run_end.
+        let headroom = open_steps
+            .saturating_add(1)
+            .saturating_mul(225)
+            .saturating_add(210);
+        if !self
+            .reserve_wal_space(&mut runs, encoded_len.saturating_add(headroom))
+            .await
+        {
             if let Some(state) = runs.get_mut(&run_id) {
                 state.coverage = TraceCoverage::Partial;
                 state.summary_revision = state.summary_revision.saturating_add(1);
@@ -1645,7 +1693,18 @@ impl TraceJournalManager {
         let encoded_len = serde_json::to_vec(&record)
             .map(|b| (b.len() + 1) as u64)
             .unwrap_or(0);
-        if !self.reserve_wal_space(&mut runs, encoded_len).await {
+        let open_steps = state
+            .steps
+            .values()
+            .filter(|s| s.span.status == TraceStepStatus::Running)
+            .count() as u64;
+        // Reserve headroom for closing open steps and writing run_end so live and recovered
+        // terminal states always agree under max_bytes pressure.
+        let headroom = open_steps.saturating_mul(225).saturating_add(210);
+        if !self
+            .reserve_wal_space(&mut runs, encoded_len.saturating_add(headroom))
+            .await
+        {
             if let Some(state) = runs.get_mut(&run_id) {
                 state.coverage = TraceCoverage::Partial;
                 state.summary_revision = state.summary_revision.saturating_add(1);
@@ -1845,7 +1904,18 @@ impl TraceJournalManager {
             run_id,
             coverage,
         };
-        let _ = self.append_wal_line(run_id, &record);
+        let encoded_len = serde_json::to_vec(&record)
+            .map(|b| (b.len() + 1) as u64)
+            .unwrap_or(0);
+        if self.reserve_wal_space(&mut runs, encoded_len).await
+            && let Some(state) = runs.get_mut(&run_id)
+            && let Ok(n) = self.append_wal_line(run_id, &record)
+        {
+            state.wal_size_bytes = state.wal_size_bytes.saturating_add(n);
+        }
+        let Some(state) = runs.get_mut(&run_id) else {
+            return;
+        };
         state.apply_record(&record);
         let summary = state.build_summary();
         let through = state.through_run_seq;

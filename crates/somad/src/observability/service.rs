@@ -48,7 +48,14 @@ pub async fn authorize_trace_access(
     // Check active profile visibility & host/vault ceiling from live_config.
     let profile_vault_ceiling: Option<BTreeSet<String>> = {
         let cfg = node.live_config.read().await;
-        let found = cfg.profiles.values().find(|p| p.id == Some(profile_id));
+        let found = cfg
+            .profiles
+            .iter()
+            .find(|(slug, p)| {
+                p.id.unwrap_or_else(|| crate::config::derive_profile_id(cfg.host.id, slug))
+                    == profile_id
+            })
+            .map(|(_, p)| p);
         if let Some(prof) = found {
             if let Some(allowed_hosts) = &prof.allowed_hosts
                 && !allowed_hosts.is_empty()

@@ -820,8 +820,10 @@ impl StoreState {
                 internal_thread_id,
                 run_id,
             } => {
+                // Keep a receipt revision's bound attempt immutable once recorded.
                 self.routing_receipt_runs
-                    .insert((receipt_id, routing_revision), (internal_thread_id, run_id));
+                    .entry((receipt_id, routing_revision))
+                    .or_insert((internal_thread_id, run_id));
             }
             StoredEvent::SquadIntakeUpserted(item) => {
                 if let Some(existing) = self
