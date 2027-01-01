@@ -2860,6 +2860,10 @@ impl SomadNode {
                                     for c in comments {
                                         if c.sync_state
                                             == synapse::tracker::IssueSyncState::PendingPush
+                                            && !s
+                                                .state()
+                                                .in_flight_comment_flushes
+                                                .contains(&c.comment_id)
                                         {
                                             out.push((
                                                 iss.issue_id,
@@ -2890,12 +2894,15 @@ impl SomadNode {
                                     })
                                 })
                             };
-                            // Pre-flight WAL durability check before POST so read-only/failing WAL
-                            // never sends an irreversible upstream POST that cannot be committed.
+                            // Persist a durable in-flight delivery attempt BEFORE calling POST so
+                            // uncertain outcomes (lost ack / post-POST WAL failure) never repost.
                             {
                                 let mut s = self.store.write().await;
-                                if s.append(crate::store::StoredEvent::CommentAdded(cmt.clone()))
-                                    .is_err()
+                                if s.append(crate::store::StoredEvent::CommentFlushAttempted {
+                                    comment_id: cmt.comment_id,
+                                    in_flight: true,
+                                })
+                                .is_err()
                                 {
                                     let msg = "failed to persist pre-flight flush attempt to WAL"
                                         .to_owned();
@@ -2925,8 +2932,13 @@ impl SomadNode {
                                         Some(receipt.comment.external_comment_id.clone());
                                     cmt.sync_state = synapse::tracker::IssueSyncState::Synced;
                                     let mut s = self.store.write().await;
-                                    let mut batch =
-                                        vec![crate::store::StoredEvent::CommentAdded(cmt.clone())];
+                                    let mut batch = vec![
+                                        crate::store::StoredEvent::CommentFlushAttempted {
+                                            comment_id: cmt.comment_id,
+                                            in_flight: false,
+                                        },
+                                        crate::store::StoredEvent::CommentAdded(cmt.clone()),
+                                    ];
                                     if let Some(tid) = receipt.comment.thread_id {
                                         batch.push(
                                             crate::store::StoredEvent::ExternalCommentThreadRecorded {
@@ -2969,6 +2981,15 @@ impl SomadNode {
                                     applied_events += 1;
                                 }
                                 Err(e) => {
+                                    if !e.outcome_unknown {
+                                        let mut s = self.store.write().await;
+                                        let _ = s.append(
+                                            crate::store::StoredEvent::CommentFlushAttempted {
+                                                comment_id: cmt.comment_id,
+                                                in_flight: false,
+                                            },
+                                        );
+                                    }
                                     let redacted = crate::harness::redact_secrets(&e.message);
                                     flush_error = Some((e.code, redacted));
                                     break;
@@ -3472,11 +3493,14 @@ impl SomadNode {
                                 .iter()
                                 .map(|(_, iss)| iss.issue_id)
                                 .collect();
-                            for &iss_id in &pulled_ids {
+                            let mut candidate_ids = pulled_ids.clone();
+                            candidate_ids.extend(store.state().upstream_blocked_by.keys().copied());
+                            for iss_id in candidate_ids {
                                 if let Some(mut iss) = store.state().issues.get(&iss_id).cloned() {
                                     let mut batch = Vec::new();
                                     let mut changed = false;
-                                    if iss.parent_id.is_some()
+                                    if pulled_ids.contains(&iss_id)
+                                        && iss.parent_id.is_some()
                                         && store.state().upstream_parent_ids.contains(&iss_id)
                                         && !upstream_parents.contains_key(&iss_id)
                                     {

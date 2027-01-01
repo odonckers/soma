@@ -163,6 +163,11 @@ pub enum StoredEvent {
         blocker_issue_id: IssueId,
         from_upstream: bool,
     },
+    /// Tracks an in-flight/uncertain outbox comment delivery attempt so retries never repost blindly.
+    CommentFlushAttempted {
+        comment_id: ItemId,
+        in_flight: bool,
+    },
     /// Atomic alias merge reparenting a provisional destination issue onto the canonical source issue.
     ExternalAliasMerged {
         provisional_issue_id: IssueId,
@@ -254,6 +259,9 @@ pub struct StoreState {
     /// Upstream-originated `blocked_by` edges (`blocked -> set of blockers`).
     #[serde(default)]
     pub upstream_blocked_by: BTreeMap<IssueId, BTreeSet<IssueId>>,
+    /// Comments with an in-flight or uncertain upstream delivery attempt (do not blindly repost).
+    #[serde(default)]
+    pub in_flight_comment_flushes: BTreeSet<ItemId>,
     /// Forwarding tombstones after order-independent move merge (`provisional -> canonical`).
     #[serde(default)]
     pub issue_redirects: BTreeMap<IssueId, IssueId>,
@@ -340,6 +348,7 @@ impl StoreState {
             external_comment_threads: BTreeMap::new(),
             upstream_parent_ids: BTreeSet::new(),
             upstream_blocked_by: BTreeMap::new(),
+            in_flight_comment_flushes: BTreeSet::new(),
             issue_redirects: BTreeMap::new(),
             issue_upstream_versions: BTreeMap::new(),
             create_intents: BTreeMap::new(),
@@ -540,6 +549,16 @@ impl StoreState {
                     if set.is_empty() {
                         self.upstream_blocked_by.remove(&blocked_issue_id);
                     }
+                }
+            }
+            StoredEvent::CommentFlushAttempted {
+                comment_id,
+                in_flight,
+            } => {
+                if in_flight {
+                    self.in_flight_comment_flushes.insert(comment_id);
+                } else {
+                    self.in_flight_comment_flushes.remove(&comment_id);
                 }
             }
             StoredEvent::ExternalAliasMerged {
