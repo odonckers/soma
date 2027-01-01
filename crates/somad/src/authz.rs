@@ -2193,6 +2193,7 @@ impl PolicyEpochStore {
 }
 
 /// Optional `0600` SHA-256 hash-chained JSONL authorization audit ledger.
+#[allow(clippy::struct_excessive_bools)]
 pub struct AuditLedger {
     path: PathBuf,
     hash_chained: bool,
@@ -2200,6 +2201,7 @@ pub struct AuditLedger {
     log_denials: bool,
     prev_hash: String,
     seen_keys: std::collections::HashSet<String>,
+    loaded: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -2225,33 +2227,72 @@ impl AuditLedger {
         log_admissions: bool,
         log_denials: bool,
     ) -> Self {
-        let mut prev_hash = "0".repeat(64);
-        let mut seen_keys = std::collections::HashSet::new();
-        if let Ok(contents) = std::fs::read_to_string(&path) {
-            for line in contents.lines() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                    if hash_chained && let Some(h) = val.get("entry_hash").and_then(|v| v.as_str())
-                    {
-                        h.clone_into(&mut prev_hash);
-                    }
-                    if let Some(k) = val.get("idempotency_key").and_then(|v| v.as_str()) {
-                        seen_keys.insert(k.to_owned());
-                    }
-                }
-            }
-        }
-        Self {
+        let mut ledger = Self {
             path,
             hash_chained,
             log_admissions,
             log_denials,
-            prev_hash,
-            seen_keys,
+            prev_hash: "0".repeat(64),
+            seen_keys: std::collections::HashSet::new(),
+            loaded: false,
+        };
+        let _ = ledger.reload_from_disk();
+        ledger
+    }
+
+    fn reload_from_disk(&mut self) -> std::io::Result<()> {
+        let contents = match std::fs::read_to_string(&self.path) {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.prev_hash = "0".repeat(64);
+                self.seen_keys.clear();
+                self.loaded = true;
+                return Ok(());
+            }
+            Err(e) => {
+                self.loaded = false;
+                return Err(e);
+            }
+        };
+        let mut prev_hash = "0".repeat(64);
+        let mut seen_keys = std::collections::HashSet::new();
+        for line in contents.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                if self.hash_chained
+                    && let Some(h) = val.get("entry_hash").and_then(|v| v.as_str())
+                {
+                    h.clone_into(&mut prev_hash);
+                }
+                if let Some(k) = val.get("idempotency_key").and_then(|v| v.as_str()) {
+                    seen_keys.insert(k.to_owned());
+                }
+            }
         }
+        self.prev_hash = prev_hash;
+        self.seen_keys = seen_keys;
+        self.loaded = true;
+        Ok(())
+    }
+
+    fn file_needs_leading_newline(&self) -> std::io::Result<bool> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = match std::fs::File::open(&self.path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let len = file.metadata()?.len();
+        if len == 0 {
+            return Ok(false);
+        }
+        file.seek(SeekFrom::End(-1))?;
+        let mut last = [0u8; 1];
+        file.read_exact(&mut last)?;
+        Ok(last[0] != b'\n')
     }
 
     pub fn record(
@@ -2312,11 +2353,15 @@ impl AuditLedger {
         if (admitted && !self.log_admissions) || (!admitted && !self.log_denials) {
             return Ok(());
         }
+        if !self.loaded {
+            self.reload_from_disk()?;
+        }
         if let Some(key) = idempotency_key
             && self.seen_keys.contains(key)
         {
             return Ok(());
         }
+        let needs_leading_newline = self.file_needs_leading_newline()?;
         let timestamp = format_unix_secs(now_unix_secs()).as_str().to_owned();
         let prev = if self.hash_chained {
             self.prev_hash.as_str()
@@ -2340,7 +2385,11 @@ impl AuditLedger {
             prev_hash: prev,
             entry_hash: entry_hash.clone(),
         };
-        let mut line = serde_json::to_vec(&entry)
+        let mut line = Vec::new();
+        if needs_leading_newline {
+            line.push(b'\n');
+        }
+        serde_json::to_writer(&mut line, &entry)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         line.push(b'\n');
         let mut file = open_private_append(&self.path)?;

@@ -1053,6 +1053,10 @@ fn prepare_new_issue_events(
         .map_or_else(|| "backlog".to_owned(), |c| c.key.clone());
     let now_ts = Ok::<_, String>(format_unix_secs(now_unix_secs()))
         .unwrap_or_else(|_| synapse::ids::Timestamp::parse("2026-12-31T00:00:00Z").expect("valid"));
+    let bot_assignee = properties
+        .get("assignee_bot_id")
+        .and_then(|raw| Uuid::parse_str(raw).ok())
+        .map(BotId::from_uuid);
     let issue = synapse::somad::IssueRecord {
         issue_id: IssueId::new_v4(),
         key: key.clone(),
@@ -1067,7 +1071,7 @@ fn prepare_new_issue_events(
         properties,
         external_ref: None,
         human_assignees: Vec::new(),
-        bot_assignee: None,
+        bot_assignee,
         labels: Vec::new(),
         sync_state: synapse::tracker::IssueSyncState::default(),
         source_integrity: synapse::engram::authz::IntegrityTier::T1VerifiedHuman,
