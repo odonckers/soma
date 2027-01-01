@@ -1271,6 +1271,13 @@ fn vex_fourth_review_findings_fixed() {
             text: "SECRET_TURN_TEXT".to_string(),
             sequence: Sequence(1),
             created_at: ts(),
+            roster_revision: None,
+            conf_audience: std::collections::BTreeSet::new(),
+            mentions: Vec::new(),
+            reply_to_turn_id: None,
+            dispatch_override: None,
+            sender_host_id: None,
+            sender_device_id: None,
         }],
     );
     app.drafts.insert(
@@ -1428,6 +1435,13 @@ fn vex_fifth_review_findings_fixed() {
             text: "NODRAFT_SECRET".to_string(),
             sequence: Sequence(1),
             created_at: ts(),
+            roster_revision: None,
+            conf_audience: std::collections::BTreeSet::new(),
+            mentions: Vec::new(),
+            reply_to_turn_id: None,
+            dispatch_override: None,
+            sender_host_id: None,
+            sender_device_id: None,
         }],
     );
     app.main_view = MainView::Chat;
@@ -1644,6 +1658,13 @@ fn vex_sixth_review_findings_fixed() {
             text: format!("turn-{i}"),
             sequence: Sequence(i),
             created_at: ts(),
+            roster_revision: None,
+            conf_audience: std::collections::BTreeSet::new(),
+            mentions: Vec::new(),
+            reply_to_turn_id: None,
+            dispatch_override: None,
+            sender_host_id: None,
+            sender_device_id: None,
         });
     }
     bapp.turns_by_thread.insert(tid, turns);
