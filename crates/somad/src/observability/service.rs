@@ -683,6 +683,37 @@ pub async fn handle_resolve_routing_receipt_trace(
         },
     };
 
+    // Revalidate receipt status, revision, and binding after the last await so a
+    // concurrent reroute during lookup never returns a stale Bound or NoRun response.
+    {
+        let store = node.store.read().await;
+        let fresh = store
+            .state()
+            .routing_receipts
+            .get(&receipt_id)
+            .ok_or_else(TraceError::not_found)?;
+        if fresh.status == RoutingReceiptStatus::Revoked {
+            return Err(TraceError::not_found());
+        }
+        if fresh.routing_revision != routing_revision
+            || fresh.status == RoutingReceiptStatus::Superseded
+        {
+            return Err(TraceError::conflict(
+                "routing receipt revision mismatch or superseded",
+            ));
+        }
+        let fresh_bound = store
+            .state()
+            .routing_receipt_runs
+            .get(&(receipt_id, routing_revision))
+            .copied();
+        if fresh_bound != bound {
+            return Err(TraceError::conflict(
+                "routing receipt binding changed during lookup",
+            ));
+        }
+    }
+
     Ok(SomadResponse::RoutingReceiptTrace {
         profile_id,
         target_host_id,

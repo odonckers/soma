@@ -9402,172 +9402,19 @@ impl SomadNode {
                         drop(store);
                         // Only emit a fallback Model span when codex/acp did not already emit
                         // an authoritative Option<u64> TraceObservation for `model:usage`.
-                        if !call_steps.contains_key("model:usage")
-                            && (usage.input_tokens > 0
-                                || usage.output_tokens > 0
-                                || usage.cached_input_tokens > 0
-                                || usage.cost_usd_micros.is_some())
-                        {
-                            let usage_step_id = Uuid::new_v5(&run_id.as_uuid(), b"model:usage");
-                            let mut attrs = BTreeMap::new();
-                            attrs.insert(
-                                "gen_ai.operation.name".to_owned(),
-                                serde_json::Value::String("chat".to_owned()),
-                            );
-                            attrs.insert(
-                                "gen_ai.usage.input_tokens".to_owned(),
-                                serde_json::json!(usage.input_tokens),
-                            );
-                            attrs.insert(
-                                "gen_ai.usage.output_tokens".to_owned(),
-                                serde_json::json!(usage.output_tokens),
-                            );
-                            if usage.cached_input_tokens > 0 {
-                                attrs.insert(
-                                    "gen_ai.usage.cache_read.input_tokens".to_owned(),
-                                    serde_json::json!(usage.cached_input_tokens),
-                                );
-                            }
-                            let _ = node_for_events
-                                .trace_journal
-                                .record_step_start(
-                                    run_id,
-                                    usage_step_id,
-                                    Some("model:usage:start".to_owned()),
-                                    None,
-                                    synapse::somad::TraceStepKind::Model,
-                                    "model_turn",
-                                    synapse::somad::TraceContentType::ApplicationJson,
-                                    synapse::somad::TraceContentType::ApplicationJson,
-                                    attrs.clone(),
-                                )
-                                .await;
-                            let _ = node_for_events
-                                .trace_journal
-                                .record_step_finish(
-                                    run_id,
-                                    usage_step_id,
-                                    Some("model:usage:finish".to_owned()),
-                                    synapse::somad::TraceStepStatus::Succeeded,
-                                    None,
-                                    attrs,
-                                    Vec::new(),
-                                    Some(crate::observability::StepUsageMetrics {
-                                        tokens_in: Some(usage.input_tokens),
-                                        tokens_out: Some(usage.output_tokens),
-                                        tokens_cached: Some(usage.cached_input_tokens),
-                                        cost_usd_micros: usage.cost_usd_micros,
-                                        billable: true,
-                                    }),
-                                    None,
-                                )
+                        if !call_steps.contains_key("model:usage") {
+                            record_fallback_usage(&node_for_events.trace_journal, run_id, &usage)
                                 .await;
                         }
                     }
                     HarnessEvent::TraceObservation(obs) => {
-                        use crate::harness::TraceObservation;
-                        match obs {
-                            TraceObservation::StepStart {
-                                source_event_id,
-                                native_call_id,
-                                parent_native_call_id,
-                                kind,
-                                name,
-                                content_type,
-                                attributes,
-                            } => {
-                                let step_id =
-                                    Uuid::new_v5(&run_id.as_uuid(), native_call_id.as_bytes());
-                                let parent_step_id = parent_native_call_id
-                                    .and_then(|pid| call_steps.get(&pid).copied());
-                                call_steps.insert(native_call_id, step_id);
-                                node_for_events
-                                    .trace_journal
-                                    .record_step_start(
-                                        run_id,
-                                        step_id,
-                                        source_event_id,
-                                        parent_step_id,
-                                        kind,
-                                        &name,
-                                        content_type,
-                                        content_type,
-                                        attributes,
-                                    )
-                                    .await;
-                            }
-                            TraceObservation::StepChunk {
-                                source_event_id,
-                                native_call_id,
-                                field,
-                                content_type,
-                                data,
-                            } => {
-                                if let Some(&step_id) = call_steps.get(&native_call_id) {
-                                    node_for_events
-                                        .trace_journal
-                                        .record_step_chunk(
-                                            run_id,
-                                            step_id,
-                                            source_event_id,
-                                            field,
-                                            content_type,
-                                            &data,
-                                        )
-                                        .await;
-                                } else {
-                                    node_for_events
-                                        .trace_journal
-                                        .mark_coverage(
-                                            run_id,
-                                            synapse::somad::TraceCoverage::Partial,
-                                        )
-                                        .await;
-                                }
-                            }
-                            TraceObservation::StepFinish {
-                                source_event_id,
-                                native_call_id,
-                                status,
-                                attributes,
-                                usage,
-                                counters,
-                            } => {
-                                if let Some(&step_id) = call_steps.get(&native_call_id) {
-                                    node_for_events
-                                        .trace_journal
-                                        .record_step_finish(
-                                            run_id,
-                                            step_id,
-                                            source_event_id,
-                                            status,
-                                            None,
-                                            attributes,
-                                            Vec::new(),
-                                            usage,
-                                            counters,
-                                        )
-                                        .await;
-                                } else {
-                                    node_for_events
-                                        .trace_journal
-                                        .mark_coverage(
-                                            run_id,
-                                            synapse::somad::TraceCoverage::Partial,
-                                        )
-                                        .await;
-                                }
-                            }
-                            TraceObservation::ConsoleOnlyObserved => {
-                                node_for_events
-                                    .trace_journal
-                                    .mark_coverage(
-                                        run_id,
-                                        synapse::somad::TraceCoverage::Unavailable,
-                                    )
-                                    .await;
-                            }
-                        }
+                        record_trace_observation(
+                            &node_for_events.trace_journal,
+                            run_id,
+                            &mut call_steps,
+                            obs,
+                        )
+                        .await;
                     }
                     HarnessEvent::SessionEstablished { .. } | HarnessEvent::TextDelta { .. } => {}
                 }
@@ -9587,6 +9434,7 @@ impl SomadNode {
             bound_roster_revision: None,
             initiator_principal_id: Some(caller.id),
             require_distinct_approver: false,
+            run_id: Some(run_id),
         });
 
         self.register_active_bot_turn(
@@ -9603,7 +9451,9 @@ impl SomadNode {
         let result =
             dispatch_harness_turn(adapter.as_ref(), req, ev_tx, mediator, cancel.clone()).await;
         self.remove_active_bot_turn(bot_id.as_uuid(), turn_id).await;
-        let _ = tokio::time::timeout(Duration::from_millis(500), log_task).await;
+        // Drain the event consumer completely before sealing the trace journal so no
+        // detached task can append observations after run_end.
+        let _ = log_task.await;
         self.active_runs.lock().await.remove(&run_id);
 
         let (final_state, was_cancelled, reply_text, new_session_id, diag) = match result {
@@ -10112,6 +9962,65 @@ impl SomadNode {
         };
 
         let item_id = ItemId::new_v4();
+        let run_id = synapse::ids::RunId::new_v4();
+        let active_receipt = {
+            let mut store = self.store.write().await;
+            let matched = store
+                .state()
+                .routing_receipts
+                .values()
+                .filter(|r| {
+                    r.internal_thread_id == Some(thread_id)
+                        && !matches!(
+                            r.status,
+                            synapse::somad::RoutingReceiptStatus::Superseded
+                                | synapse::somad::RoutingReceiptStatus::Revoked
+                        )
+                })
+                .max_by_key(|r| r.routing_revision)
+                .map(|r| (r.receipt_id, r.routing_revision, r.project_id));
+            if let Some((receipt_id, routing_revision, _)) = matched {
+                let _ = store.append(crate::store::StoredEvent::RoutingReceiptAttemptBound {
+                    receipt_id,
+                    routing_revision,
+                    internal_thread_id: thread_id,
+                    run_id,
+                });
+                for evt in store.drain_broadcasts() {
+                    let _ = self.events_tx.send(evt);
+                }
+            }
+            matched
+        };
+        {
+            let dynamic_secrets: Vec<String> = profile
+                .env
+                .iter()
+                .filter(|(k, v)| crate::harness::is_sensitive_env_key(k) && v.len() >= 4)
+                .map(|(_, v)| v.clone())
+                .collect();
+            let provenance = crate::observability::TraceProvenance {
+                profile_id: eff_profile_id,
+                workspace_id: eff_workspace_id,
+                project_id: active_receipt.and_then(|(_, _, p)| p),
+                issue_id: None,
+                thread_id: Some(thread_id),
+                receipt_id: active_receipt.map(|(id, _, _)| id),
+                bot_id: Some(bot_id),
+                delegators: turn_delegators
+                    .iter()
+                    .map(|d| format!("human:{}", d.id))
+                    .collect(),
+                viewers: viewer_strs.iter().cloned().collect(),
+                source_vaults: BTreeSet::new(),
+                peer_tainted,
+                turn_sequence: None,
+            };
+            let _ = self
+                .trace_journal
+                .start_run(run_id, provenance, dynamic_secrets)
+                .await;
+        }
         let (ev_tx, mut ev_rx) = tokio::sync::mpsc::channel::<HarnessEvent>(128);
         let tx_deltas = self.turn_deltas_tx.clone();
         let delta_bot_id = Some(bot_id);
@@ -10120,6 +10029,7 @@ impl SomadNode {
         let launch_provider_fingerprint = provider_fp.clone();
         let delta_task = tokio::spawn(async move {
             let mut idx = 0u32;
+            let mut call_steps: BTreeMap<String, Uuid> = BTreeMap::new();
             while let Some(ev) = ev_rx.recv().await {
                 match ev {
                     HarnessEvent::SessionEstablished {
@@ -10143,6 +10053,20 @@ impl SomadNode {
                             tx_deltas.send((thread_id, turn_id, item_id, delta_bot_id, idx, text));
                         idx = idx.saturating_add(1);
                     }
+                    HarnessEvent::Usage(usage) => {
+                        if !call_steps.contains_key("model:usage") {
+                            record_fallback_usage(&delta_node.trace_journal, run_id, &usage).await;
+                        }
+                    }
+                    HarnessEvent::TraceObservation(obs) => {
+                        record_trace_observation(
+                            &delta_node.trace_journal,
+                            run_id,
+                            &mut call_steps,
+                            obs,
+                        )
+                        .await;
+                    }
                     _ => {}
                 }
             }
@@ -10150,6 +10074,14 @@ impl SomadNode {
         });
 
         if cancel_token.is_cancelled() {
+            let _ = self
+                .trace_journal
+                .finish_run(
+                    run_id,
+                    synapse::somad::TraceRunStatus::Cancelled,
+                    Some(synapse::somad::TraceCoverage::Unavailable),
+                )
+                .await;
             return;
         }
         let bound_roster_rev_for_approval =
@@ -10165,10 +10097,11 @@ impl SomadNode {
             bound_roster_revision: bound_roster_rev_for_approval,
             initiator_principal_id: Some(caller.id),
             require_distinct_approver,
+            run_id: Some(run_id),
         });
         let profile_env_for_err = profile.env.clone();
         let req = HarnessTurnRequest {
-            run_id: synapse::ids::RunId::new_v4(),
+            run_id,
             issue_id: None,
             thread_id: Some(thread_id),
             bot_id,
@@ -10257,11 +10190,23 @@ impl SomadNode {
             dispatch_harness_turn(adapter.as_ref(), req, ev_tx, mediator, cancel_token.clone())
                 .await;
         self.remove_active_bot_turn(bot_id.as_uuid(), turn_id).await;
-        let emitted_delta = tokio::time::timeout(Duration::from_millis(500), delta_task)
+        let emitted_delta = delta_task.await.unwrap_or(true);
+        let trace_status = match &result {
+            Ok(outcome) if outcome.cancelled => synapse::somad::TraceRunStatus::Cancelled,
+            Ok(outcome) if outcome.succeeded => synapse::somad::TraceRunStatus::Succeeded,
+            _ => synapse::somad::TraceRunStatus::Failed,
+        };
+        let coverage_override = self
+            .trace_journal
+            .get_state(run_id)
             .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or(true);
+            .filter(|s| s.span_count() == 0)
+            .map(|_| synapse::somad::TraceCoverage::Unavailable);
+        let _ = self
+            .trace_journal
+            .finish_run(run_id, trace_status, coverage_override)
+            .await;
+        self.maybe_spawn_otlp_export(run_id);
 
         let outcome = match result {
             Ok(outcome) => outcome,
@@ -11963,6 +11908,160 @@ impl Drop for AbortOnDrop {
 }
 
 /// Interactive human-in-the-loop permission mediator backed by durable `ApprovalRecord`s.
+async fn record_fallback_usage(
+    journal: &crate::observability::TraceJournalManager,
+    run_id: synapse::ids::RunId,
+    usage: &crate::harness::HarnessUsage,
+) {
+    if usage.input_tokens == 0
+        && usage.output_tokens == 0
+        && usage.cached_input_tokens == 0
+        && usage.cost_usd_micros.is_none()
+    {
+        return;
+    }
+    let usage_step_id = Uuid::new_v5(&run_id.as_uuid(), b"model:usage");
+    let mut attrs = BTreeMap::new();
+    attrs.insert(
+        "gen_ai.operation.name".to_owned(),
+        serde_json::Value::String("chat".to_owned()),
+    );
+    attrs.insert(
+        "gen_ai.usage.input_tokens".to_owned(),
+        serde_json::json!(usage.input_tokens),
+    );
+    attrs.insert(
+        "gen_ai.usage.output_tokens".to_owned(),
+        serde_json::json!(usage.output_tokens),
+    );
+    if usage.cached_input_tokens > 0 {
+        attrs.insert(
+            "gen_ai.usage.cache_read.input_tokens".to_owned(),
+            serde_json::json!(usage.cached_input_tokens),
+        );
+    }
+    let _ = journal
+        .record_step_start(
+            run_id,
+            usage_step_id,
+            Some("model:usage:start".to_owned()),
+            None,
+            synapse::somad::TraceStepKind::Model,
+            "model_turn",
+            synapse::somad::TraceContentType::ApplicationJson,
+            synapse::somad::TraceContentType::ApplicationJson,
+            attrs.clone(),
+        )
+        .await;
+    let _ = journal
+        .record_step_finish(
+            run_id,
+            usage_step_id,
+            Some("model:usage:finish".to_owned()),
+            synapse::somad::TraceStepStatus::Succeeded,
+            None,
+            attrs,
+            Vec::new(),
+            Some(crate::observability::StepUsageMetrics {
+                tokens_in: Some(usage.input_tokens),
+                tokens_out: Some(usage.output_tokens),
+                tokens_cached: Some(usage.cached_input_tokens),
+                cost_usd_micros: usage.cost_usd_micros,
+                billable: true,
+            }),
+            None,
+        )
+        .await;
+}
+
+async fn record_trace_observation(
+    journal: &crate::observability::TraceJournalManager,
+    run_id: synapse::ids::RunId,
+    call_steps: &mut BTreeMap<String, Uuid>,
+    obs: crate::harness::TraceObservation,
+) {
+    use crate::harness::TraceObservation;
+    match obs {
+        TraceObservation::StepStart {
+            source_event_id,
+            native_call_id,
+            parent_native_call_id,
+            kind,
+            name,
+            content_type,
+            attributes,
+        } => {
+            let step_id = Uuid::new_v5(&run_id.as_uuid(), native_call_id.as_bytes());
+            let parent_step_id =
+                parent_native_call_id.and_then(|pid| call_steps.get(&pid).copied());
+            call_steps.insert(native_call_id, step_id);
+            journal
+                .record_step_start(
+                    run_id,
+                    step_id,
+                    source_event_id,
+                    parent_step_id,
+                    kind,
+                    &name,
+                    content_type,
+                    content_type,
+                    attributes,
+                )
+                .await;
+        }
+        TraceObservation::StepChunk {
+            source_event_id,
+            native_call_id,
+            field,
+            content_type,
+            data,
+        } => {
+            if let Some(&step_id) = call_steps.get(&native_call_id) {
+                journal
+                    .record_step_chunk(run_id, step_id, source_event_id, field, content_type, &data)
+                    .await;
+            } else {
+                journal
+                    .mark_coverage(run_id, synapse::somad::TraceCoverage::Partial)
+                    .await;
+            }
+        }
+        TraceObservation::StepFinish {
+            source_event_id,
+            native_call_id,
+            status,
+            attributes,
+            usage,
+            counters,
+        } => {
+            if let Some(&step_id) = call_steps.get(&native_call_id) {
+                journal
+                    .record_step_finish(
+                        run_id,
+                        step_id,
+                        source_event_id,
+                        status,
+                        None,
+                        attributes,
+                        Vec::new(),
+                        usage,
+                        counters,
+                    )
+                    .await;
+            } else {
+                journal
+                    .mark_coverage(run_id, synapse::somad::TraceCoverage::Partial)
+                    .await;
+            }
+        }
+        TraceObservation::ConsoleOnlyObserved => {
+            journal
+                .mark_coverage(run_id, synapse::somad::TraceCoverage::Unavailable)
+                .await;
+        }
+    }
+}
+
 struct NodeApprovalMediator {
     node: Arc<SomadNode>,
     bot_slug: String,
@@ -11974,6 +12073,7 @@ struct NodeApprovalMediator {
     bound_roster_revision: Option<u64>,
     initiator_principal_id: Option<Uuid>,
     require_distinct_approver: bool,
+    run_id: Option<synapse::ids::RunId>,
 }
 
 impl HarnessPermissionMediator for NodeApprovalMediator {
@@ -12060,6 +12160,39 @@ impl HarnessPermissionMediator for NodeApprovalMediator {
                     let _ = self.node.events_tx.send(evt);
                 }
             }
+            let approval_step_id = self.run_id.map(|rid| {
+                Uuid::new_v5(&rid.as_uuid(), format!("approval:{approval_id}").as_bytes())
+            });
+            if let (Some(rid), Some(step_id)) = (self.run_id, approval_step_id) {
+                let mut attrs = BTreeMap::new();
+                attrs.insert(
+                    "soma.approval.id".to_owned(),
+                    serde_json::Value::String(approval_id.to_string()),
+                );
+                attrs.insert(
+                    "soma.approval.action".to_owned(),
+                    serde_json::Value::String(req.action.clone()),
+                );
+                attrs.insert(
+                    "gen_ai.tool.name".to_owned(),
+                    serde_json::Value::String(req.tool_name.clone()),
+                );
+                let _ = self
+                    .node
+                    .trace_journal
+                    .record_step_start(
+                        rid,
+                        step_id,
+                        Some(format!("approval:{approval_id}:start")),
+                        None,
+                        synapse::somad::TraceStepKind::Approval,
+                        &req.tool_name,
+                        synapse::somad::TraceContentType::ApplicationJson,
+                        synapse::somad::TraceContentType::ApplicationJson,
+                        attrs,
+                    )
+                    .await;
+            }
 
             let decision = tokio::select! {
                 () = cancel.cancelled() => {
@@ -12103,6 +12236,39 @@ impl HarnessPermissionMediator for NodeApprovalMediator {
                     }
                 }
             };
+            if let (Some(rid), Some(step_id)) = (self.run_id, approval_step_id) {
+                let (step_status, outcome_label) = match &decision {
+                    PermissionDecision::Allow { .. } => {
+                        (synapse::somad::TraceStepStatus::Succeeded, "allowed")
+                    }
+                    PermissionDecision::Deny { .. } => {
+                        (synapse::somad::TraceStepStatus::Failed, "denied")
+                    }
+                    PermissionDecision::Cancelled => {
+                        (synapse::somad::TraceStepStatus::Cancelled, "cancelled")
+                    }
+                };
+                let mut end_attrs = BTreeMap::new();
+                end_attrs.insert(
+                    "soma.approval.outcome".to_owned(),
+                    serde_json::Value::String(outcome_label.to_owned()),
+                );
+                let _ = self
+                    .node
+                    .trace_journal
+                    .record_step_finish(
+                        rid,
+                        step_id,
+                        Some(format!("approval:{approval_id}:finish")),
+                        step_status,
+                        None,
+                        end_attrs,
+                        Vec::new(),
+                        None,
+                        None,
+                    )
+                    .await;
+            }
             decision
         })
     }

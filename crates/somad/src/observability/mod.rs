@@ -945,15 +945,12 @@ impl RunTraceState {
                     self.coverage = TraceCoverage::Partial;
                     return None;
                 }
-                // Concatenating two separate JSON documents produces invalid JSON; downgrade to
-                // TextPlain so `complete && !truncated && ApplicationJson` always parses cleanly.
-                if !buf.is_empty()
-                    && desc.content_type == TraceContentType::ApplicationJson
-                    && *content_type == TraceContentType::ApplicationJson
-                {
-                    desc.content_type = TraceContentType::TextPlain;
-                } else {
+                // Preserve the initial document content_type across split chunks; only downgrade
+                // if chunks disagree. Final JSON validity is checked on Finish once assembled.
+                if buf.is_empty() {
                     desc.content_type = *content_type;
+                } else if *content_type != desc.content_type {
+                    desc.content_type = TraceContentType::TextPlain;
                 }
                 let prev_preview_len = desc.preview.len();
                 buf.push_str(data);
@@ -1024,6 +1021,20 @@ impl RunTraceState {
                 folded.span.events.extend(events.clone());
                 folded.span.input.complete = true;
                 folded.span.result.complete = true;
+                if folded.span.input.content_type == TraceContentType::ApplicationJson
+                    && !folded.span.input.truncated
+                    && !folded.input_bytes.is_empty()
+                    && serde_json::from_str::<serde_json::Value>(&folded.input_bytes).is_err()
+                {
+                    folded.span.input.content_type = TraceContentType::TextPlain;
+                }
+                if folded.span.result.content_type == TraceContentType::ApplicationJson
+                    && !folded.span.result.truncated
+                    && !folded.result_bytes.is_empty()
+                    && serde_json::from_str::<serde_json::Value>(&folded.result_bytes).is_err()
+                {
+                    folded.span.result.content_type = TraceContentType::TextPlain;
+                }
                 folded.span.latest_run_seq = *run_seq;
                 folded.usage = match (folded.usage.take(), usage.clone()) {
                     (Some(mut prev), Some(next)) => {
@@ -1336,8 +1347,60 @@ impl TraceJournalManager {
         }
         if let Ok(mut guard) = self.runs.try_write() {
             *guard = recovered;
+            // Enforce retention_secs and max_bytes on startup before returning from open().
+            let now_ms = now_unix_ms();
+            let cutoff_ms = now_ms.saturating_sub(self.retention_secs.saturating_mul(1000));
+            let expired: Vec<RunId> = guard
+                .values()
+                .filter(|s| {
+                    s.status != TraceRunStatus::Running
+                        && s.finished_at_ms.is_some_and(|f| f < cutoff_ms)
+                })
+                .map(|s| s.run_id)
+                .collect();
+            for id in expired {
+                self.evict_run_sync(&mut guard, id);
+            }
+            loop {
+                let total: u64 = guard.values().map(|s| s.wal_size_bytes).sum();
+                if total <= self.max_bytes {
+                    break;
+                }
+                let oldest = guard
+                    .values()
+                    .filter(|s| s.status != TraceRunStatus::Running)
+                    .min_by_key(|s| (s.finished_at_ms.unwrap_or(s.started_at_ms), s.run_id))
+                    .map(|s| s.run_id);
+                let Some(victim) = oldest else {
+                    break;
+                };
+                self.evict_run_sync(&mut guard, victim);
+            }
         }
         Ok(())
+    }
+
+    fn evict_run_sync(&self, runs: &mut BTreeMap<RunId, RunTraceState>, run_id: RunId) {
+        let Some(removed) = runs.remove(&run_id) else {
+            return;
+        };
+        let new_gen = if let Ok(mut rgen) = self.retention_generation.try_write() {
+            *rgen = rgen.saturating_add(1);
+            *rgen
+        } else {
+            0
+        };
+        let _ = fs::remove_file(self.wal_path(run_id));
+        if let Ok(mut tombstones) = self.tombstones.try_write() {
+            tombstones.insert(
+                run_id,
+                ExpiredTombstone {
+                    provenance: removed.provenance,
+                    trace_id: removed.trace_id,
+                    retention_generation: new_gen,
+                },
+            );
+        }
     }
 
     fn append_wal_line(&self, run_id: RunId, record: &TraceWalRecord) -> io::Result<u64> {
@@ -1447,6 +1510,9 @@ impl TraceJournalManager {
     ) -> Option<RunStepMutation> {
         let mut runs = self.runs.write().await;
         let state = runs.get_mut(&run_id)?;
+        if state.status != TraceRunStatus::Running {
+            return None;
+        }
         if let Some(sid) = &source_event_id
             && state.seen_source_event_ids.contains(sid)
         {
@@ -1527,6 +1593,9 @@ impl TraceJournalManager {
     ) -> Option<RunStepMutation> {
         let mut runs = self.runs.write().await;
         let state = runs.get_mut(&run_id)?;
+        if state.status != TraceRunStatus::Running {
+            return None;
+        }
         if let Some(sid) = &source_event_id
             && state.seen_source_event_ids.contains(sid)
         {
@@ -1622,9 +1691,15 @@ impl TraceJournalManager {
     ) -> Option<RunStepMutation> {
         let mut runs = self.runs.write().await;
         let state = runs.get_mut(&run_id)?;
+        if state.status != TraceRunStatus::Running {
+            return None;
+        }
         if let Some(sid) = &source_event_id
             && state.seen_source_event_ids.contains(sid)
         {
+            return None;
+        }
+        if state.steps.get(&step_id)?.span.status != TraceStepStatus::Running {
             return None;
         }
         // Flush pending scrubber tails before sealing.
@@ -1647,7 +1722,7 @@ impl TraceJournalManager {
             (TracePayloadField::Result, res_ct, res_off, flushed_res),
         ] {
             if !data.is_empty() {
-                let seq = state.through_run_seq.saturating_add(1);
+                let seq = runs.get(&run_id)?.through_run_seq.saturating_add(1);
                 let chunk_rec = TraceWalRecord::Chunk {
                     schema_version: TRACE_WAL_SCHEMA_VERSION,
                     run_id,
@@ -1659,6 +1734,17 @@ impl TraceJournalManager {
                     byte_offset: off,
                     data,
                 };
+                let encoded_len = serde_json::to_vec(&chunk_rec)
+                    .map(|b| (b.len() + 1) as u64)
+                    .unwrap_or(0);
+                if !self.reserve_wal_space(&mut runs, encoded_len).await {
+                    if let Some(state) = runs.get_mut(&run_id) {
+                        state.coverage = TraceCoverage::Partial;
+                        state.summary_revision = state.summary_revision.saturating_add(1);
+                    }
+                    continue;
+                }
+                let state = runs.get_mut(&run_id)?;
                 match self.append_wal_line(run_id, &chunk_rec) {
                     Ok(n) => {
                         state.wal_size_bytes = state.wal_size_bytes.saturating_add(n);
@@ -1675,6 +1761,7 @@ impl TraceJournalManager {
                 }
             }
         }
+        let state = runs.get_mut(&run_id)?;
         let duration_ms = match explicit_duration_ms {
             Some(d) => Some(d),
             None if status == TraceStepStatus::Interrupted => None,
@@ -1750,6 +1837,9 @@ impl TraceJournalManager {
         let Some(state) = runs.get_mut(&run_id) else {
             return;
         };
+        if state.status != TraceRunStatus::Running {
+            return;
+        }
         let record = TraceWalRecord::Coverage {
             schema_version: TRACE_WAL_SCHEMA_VERSION,
             run_id,
@@ -1778,6 +1868,9 @@ impl TraceJournalManager {
     ) -> Option<RunTraceSummary> {
         let mut runs = self.runs.write().await;
         let state = runs.get_mut(&run_id)?;
+        if state.status != TraceRunStatus::Running {
+            return None;
+        }
         let open_steps: Vec<Uuid> = state
             .steps
             .values()
@@ -1788,7 +1881,7 @@ impl TraceJournalManager {
         for open_step_id in open_steps {
             // Flush any buffered scrubber tails before sealing the interrupted step.
             let (flushed_in, flushed_res, in_ct, res_ct, in_off, res_off) = {
-                let Some(folded) = state.steps.get_mut(&open_step_id) else {
+                let Some(folded) = runs.get_mut(&run_id)?.steps.get_mut(&open_step_id) else {
                     continue;
                 };
                 (
@@ -1805,7 +1898,7 @@ impl TraceJournalManager {
                 (TracePayloadField::Result, res_ct, res_off, flushed_res),
             ] {
                 if !data.is_empty() {
-                    let seq = state.through_run_seq.saturating_add(1);
+                    let seq = runs.get(&run_id)?.through_run_seq.saturating_add(1);
                     let chunk_rec = TraceWalRecord::Chunk {
                         schema_version: TRACE_WAL_SCHEMA_VERSION,
                         run_id,
@@ -1817,6 +1910,17 @@ impl TraceJournalManager {
                         byte_offset: off,
                         data,
                     };
+                    let encoded_len = serde_json::to_vec(&chunk_rec)
+                        .map(|b| (b.len() + 1) as u64)
+                        .unwrap_or(0);
+                    if !self.reserve_wal_space(&mut runs, encoded_len).await {
+                        if let Some(state) = runs.get_mut(&run_id) {
+                            state.coverage = worse_coverage(state.coverage, TraceCoverage::Partial);
+                            state.otlp_export_coverage = Some(TraceCoverage::Partial);
+                        }
+                        continue;
+                    }
+                    let state = runs.get_mut(&run_id)?;
                     if let Ok(n) = self.append_wal_line(run_id, &chunk_rec) {
                         state.wal_size_bytes = state.wal_size_bytes.saturating_add(n);
                         if let Some(m) = state.apply_record(&chunk_rec) {
@@ -1825,6 +1929,7 @@ impl TraceJournalManager {
                     }
                 }
             }
+            let state = runs.get_mut(&run_id)?;
             let seq = state.through_run_seq.saturating_add(1);
             let fin_rec = TraceWalRecord::Finish {
                 schema_version: TRACE_WAL_SCHEMA_VERSION,
@@ -1840,6 +1945,17 @@ impl TraceJournalManager {
                 usage: None,
                 counters: None,
             };
+            let encoded_len = serde_json::to_vec(&fin_rec)
+                .map(|b| (b.len() + 1) as u64)
+                .unwrap_or(0);
+            if !self.reserve_wal_space(&mut runs, encoded_len).await {
+                if let Some(state) = runs.get_mut(&run_id) {
+                    state.coverage = worse_coverage(state.coverage, TraceCoverage::Partial);
+                    state.otlp_export_coverage = Some(TraceCoverage::Partial);
+                }
+                continue;
+            }
+            let state = runs.get_mut(&run_id)?;
             match self.append_wal_line(run_id, &fin_rec) {
                 Ok(n) => {
                     state.wal_size_bytes = state.wal_size_bytes.saturating_add(n);
@@ -1857,6 +1973,7 @@ impl TraceJournalManager {
                 }
             }
         }
+        let state = runs.get_mut(&run_id)?;
         let total_ms = state
             .start_instant
             .map(|inst| u64::try_from(inst.elapsed().as_millis()).unwrap_or(u64::MAX));
@@ -1883,6 +2000,35 @@ impl TraceJournalManager {
             authoritative_cost_usd_micros: state.authoritative_cost_usd_micros,
             authoritative_cost_reported: state.authoritative_cost_reported,
         };
+        let encoded_len = serde_json::to_vec(&record)
+            .map(|b| (b.len() + 1) as u64)
+            .unwrap_or(0);
+        if !self.reserve_wal_space(&mut runs, encoded_len).await {
+            // Do not append past max_bytes; seal in memory as Partial so late writes are rejected.
+            let state = runs.get_mut(&run_id)?;
+            state.status = status;
+            state.finished_at_ms = Some(now_unix_ms());
+            state.coverage = TraceCoverage::Partial;
+            state.otlp_export_coverage = Some(TraceCoverage::Partial);
+            state.summary_revision = state.summary_revision.saturating_add(1);
+            let summary = state.build_summary();
+            let through = state.through_run_seq;
+            drop(runs);
+            if let Some(tx) = self.channels.read().await.get(&run_id) {
+                for m in sealed_muts {
+                    let _ = tx.send(TraceLiveUpdate::Step {
+                        mutation: m,
+                        summary: summary.clone(),
+                    });
+                }
+                let _ = tx.send(TraceLiveUpdate::Summary {
+                    through_run_seq: through,
+                    summary: summary.clone(),
+                });
+            }
+            return Some(summary);
+        }
+        let state = runs.get_mut(&run_id)?;
         match self.append_wal_line(run_id, &record) {
             Ok(n) => state.wal_size_bytes = state.wal_size_bytes.saturating_add(n),
             Err(_) => {
@@ -1981,6 +2127,11 @@ impl TraceJournalManager {
                         retention_generation: new_gen,
                     },
                 );
+                if let Some(tx) = self.channels.read().await.get(&id) {
+                    let _ = tx.send(TraceLiveUpdate::Expired {
+                        retention_generation: new_gen,
+                    });
+                }
             }
         }
         loop {
@@ -2010,6 +2161,11 @@ impl TraceJournalManager {
                         retention_generation: new_gen,
                     },
                 );
+                if let Some(tx) = self.channels.read().await.get(&victim) {
+                    let _ = tx.send(TraceLiveUpdate::Expired {
+                        retention_generation: new_gen,
+                    });
+                }
             }
         }
     }

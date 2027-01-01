@@ -143,6 +143,7 @@ pub(crate) async fn run_jsonl_subprocess(
         model: req.profile.model.clone(),
         ..HarnessUsage::default()
     };
+    let mut trace_usage: Option<crate::observability::StepUsageMetrics> = None;
     let mut cancelled = false;
     let mut succeeded = true;
     let mut exit_reason = "completed".to_owned();
@@ -320,61 +321,27 @@ pub(crate) async fn run_jsonl_subprocess(
                             || tc.is_some()
                             || cost_usd_micros.is_some()
                         {
-                            let mut attrs = std::collections::BTreeMap::new();
-                            attrs.insert(
-                                "gen_ai.operation.name".to_owned(),
-                                Value::String("chat".to_owned()),
+                            let entry = trace_usage.get_or_insert(
+                                crate::observability::StepUsageMetrics {
+                                    tokens_in: None,
+                                    tokens_out: None,
+                                    tokens_cached: None,
+                                    cost_usd_micros: None,
+                                    billable: true,
+                                },
                             );
-                            if let Some(v) = ti {
-                                attrs.insert(
-                                    "gen_ai.usage.input_tokens".to_owned(),
-                                    serde_json::json!(v),
-                                );
+                            if ti.is_some() {
+                                entry.tokens_in = ti;
                             }
-                            if let Some(v) = to {
-                                attrs.insert(
-                                    "gen_ai.usage.output_tokens".to_owned(),
-                                    serde_json::json!(v),
-                                );
+                            if to.is_some() {
+                                entry.tokens_out = to;
                             }
-                            if let Some(v) = tc {
-                                attrs.insert(
-                                    "gen_ai.usage.cache_read.input_tokens".to_owned(),
-                                    serde_json::json!(v),
-                                );
+                            if tc.is_some() {
+                                entry.tokens_cached = tc;
                             }
-                            let _ = sink
-                                .send(HarnessEvent::TraceObservation(
-                                    super::TraceObservation::StepStart {
-                                        source_event_id: Some("model:usage:start".to_owned()),
-                                        native_call_id: "model:usage".to_owned(),
-                                        parent_native_call_id: None,
-                                        kind: synapse::somad::TraceStepKind::Model,
-                                        name: "model_turn".to_owned(),
-                                        content_type:
-                                            synapse::somad::TraceContentType::ApplicationJson,
-                                        attributes: attrs.clone(),
-                                    },
-                                ))
-                                .await;
-                            let _ = sink
-                                .send(HarnessEvent::TraceObservation(
-                                    super::TraceObservation::StepFinish {
-                                        source_event_id: None,
-                                        native_call_id: "model:usage".to_owned(),
-                                        status: synapse::somad::TraceStepStatus::Succeeded,
-                                        attributes: attrs,
-                                        usage: Some(crate::observability::StepUsageMetrics {
-                                            tokens_in: ti,
-                                            tokens_out: to,
-                                            tokens_cached: tc,
-                                            cost_usd_micros,
-                                            billable: true,
-                                        }),
-                                        counters: None,
-                                    },
-                                ))
-                                .await;
+                            if cost_usd_micros.is_some() {
+                                entry.cost_usd_micros = cost_usd_micros;
+                            }
                         }
                         if val.get("is_error").and_then(Value::as_bool) == Some(true)
                             || val.get("type").and_then(Value::as_str) == Some("error")
@@ -414,6 +381,53 @@ pub(crate) async fn run_jsonl_subprocess(
 
     if let Some(task) = stderr_task {
         task.abort();
+    }
+    if let Some(tu) = trace_usage {
+        let mut attrs = std::collections::BTreeMap::new();
+        attrs.insert(
+            "gen_ai.operation.name".to_owned(),
+            Value::String("chat".to_owned()),
+        );
+        if let Some(v) = tu.tokens_in {
+            attrs.insert("gen_ai.usage.input_tokens".to_owned(), serde_json::json!(v));
+        }
+        if let Some(v) = tu.tokens_out {
+            attrs.insert(
+                "gen_ai.usage.output_tokens".to_owned(),
+                serde_json::json!(v),
+            );
+        }
+        if let Some(v) = tu.tokens_cached {
+            attrs.insert(
+                "gen_ai.usage.cache_read.input_tokens".to_owned(),
+                serde_json::json!(v),
+            );
+        }
+        let _ = sink
+            .send(HarnessEvent::TraceObservation(
+                super::TraceObservation::StepStart {
+                    source_event_id: Some("model:usage:start".to_owned()),
+                    native_call_id: "model:usage".to_owned(),
+                    parent_native_call_id: None,
+                    kind: synapse::somad::TraceStepKind::Model,
+                    name: "model_turn".to_owned(),
+                    content_type: synapse::somad::TraceContentType::ApplicationJson,
+                    attributes: attrs.clone(),
+                },
+            ))
+            .await;
+        let _ = sink
+            .send(HarnessEvent::TraceObservation(
+                super::TraceObservation::StepFinish {
+                    source_event_id: Some("model:usage:finish".to_owned()),
+                    native_call_id: "model:usage".to_owned(),
+                    status: synapse::somad::TraceStepStatus::Succeeded,
+                    attributes: attrs,
+                    usage: Some(tu),
+                    counters: None,
+                },
+            ))
+            .await;
     }
     usage.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let _ = sink.send(HarnessEvent::Usage(usage.clone())).await;
