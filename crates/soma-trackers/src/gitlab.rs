@@ -968,4 +968,13 @@ impl TrackerProvider for GitLabProvider {
             self.register_iid(global_id, iid);
         }
     }
+
+    fn register_comment_thread(&self, external_comment_id: &str, thread_id: &str) {
+        if !external_comment_id.is_empty()
+            && !thread_id.is_empty()
+            && let Ok(mut map) = self.note_to_discussion.lock()
+        {
+            map.insert(external_comment_id.to_owned(), thread_id.to_owned());
+        }
+    }
 }

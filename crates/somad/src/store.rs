@@ -146,6 +146,12 @@ pub enum StoredEvent {
         alias_key: String,
         canonical_issue_id: IssueId,
     },
+    /// Durable external comment-to-thread mapping (e.g. GitLab `note_id -> discussion_id`).
+    ExternalCommentThreadRecorded {
+        tracker_alias: String,
+        external_comment_id: String,
+        thread_id: String,
+    },
     /// Atomic alias merge reparenting a provisional destination issue onto the canonical source issue.
     ExternalAliasMerged {
         provisional_issue_id: IssueId,
@@ -228,6 +234,9 @@ pub struct StoreState {
     /// Durable external tracker ID aliases (`"<tracker_uuid>:<external_id>" -> canonical IssueId`).
     #[serde(default)]
     pub external_aliases: BTreeMap<String, IssueId>,
+    /// Durable external comment-to-thread mappings (`"<tracker_alias>:<external_comment_id>" -> thread_id`).
+    #[serde(default)]
+    pub external_comment_threads: BTreeMap<String, String>,
     /// Forwarding tombstones after order-independent move merge (`provisional -> canonical`).
     #[serde(default)]
     pub issue_redirects: BTreeMap<IssueId, IssueId>,
@@ -311,6 +320,7 @@ impl StoreState {
             handoff_deliveries: BTreeMap::new(),
             harness_sessions: BTreeMap::new(),
             external_aliases: BTreeMap::new(),
+            external_comment_threads: BTreeMap::new(),
             issue_redirects: BTreeMap::new(),
             issue_upstream_versions: BTreeMap::new(),
             create_intents: BTreeMap::new(),
@@ -474,6 +484,14 @@ impl StoreState {
                 canonical_issue_id,
             } => {
                 self.external_aliases.insert(alias_key, canonical_issue_id);
+            }
+            StoredEvent::ExternalCommentThreadRecorded {
+                tracker_alias,
+                external_comment_id,
+                thread_id,
+            } => {
+                self.external_comment_threads
+                    .insert(format!("{tracker_alias}:{external_comment_id}"), thread_id);
             }
             StoredEvent::ExternalAliasMerged {
                 provisional_issue_id,

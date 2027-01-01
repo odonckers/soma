@@ -123,6 +123,10 @@ pub trait TrackerProvider: Send + Sync {
     /// Re-seeds any provider-local durable ID mapping (e.g. GitLab global `id -> project iid`)
     /// from an `IssueRecord.external_ref.display` string after daemon restart or policy reload.
     fn register_external_iid(&self, _global_id: &str, _display: &str) {}
+
+    /// Re-seeds any provider-local durable comment-to-thread mapping (e.g. GitLab `note_id -> discussion_id`)
+    /// after daemon restart or policy reload.
+    fn register_comment_thread(&self, _external_comment_id: &str, _thread_id: &str) {}
 }
 
 /// Shared handle to a [`TrackerProvider`].
