@@ -438,9 +438,11 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
                     let pending_bots: Vec<_> =
                         app.ps.fence.quarantined_targets.iter().copied().collect();
                     if !pending_bots.is_empty() {
+                        let profile_id = app.ps.active_profile_id;
                         return pending_bots
                             .into_iter()
                             .map(|(host_id, bot_id)| BackendCmd::RevalidateBot {
+                                profile_id,
                                 host_id,
                                 bot_id,
                                 fence_epoch,
@@ -462,8 +464,21 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
                     .record_thread_revalidation(fence_epoch, thread_id, still_authorized)
             {
                 let (_revoked_bots, revoked_threads) = app.ps.fence.take_confirmed_revoked();
-                app.drafts
-                    .retain(|k, _| !revoked_threads.contains(&k.thread_id));
+                if !revoked_threads.is_empty() {
+                    app.drafts
+                        .retain(|k, _| !revoked_threads.contains(&k.thread_id));
+                    app.deliveries
+                        .retain(|k, _| !revoked_threads.contains(&k.thread_id));
+                    app.sessions
+                        .retain(|s| !revoked_threads.contains(&s.thread_id));
+                    for tid in &revoked_threads {
+                        app.turns_by_thread.remove(tid);
+                        app.streaming_by_thread.remove(tid);
+                        if app.active_thread_id == Some(*tid) {
+                            app.active_thread_id = None;
+                        }
+                    }
+                }
             }
         }
         BackendMsg::BotRevalidated {

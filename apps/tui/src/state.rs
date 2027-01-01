@@ -927,14 +927,33 @@ impl App {
             let pid = self.active_project_id?;
             return self.project_chats.get(&pid).map(|(_, session)| session);
         }
+        if self.main_view == MainView::BotView {
+            let binding = self.ps.verified_open_bot_binding()?;
+            return self
+                .sessions
+                .iter()
+                .find(|s| s.thread_id == binding.thread_id);
+        }
         self.active_thread_id
             .and_then(|tid| self.sessions.iter().find(|s| s.thread_id == tid))
             .or_else(|| self.sessions.first())
     }
 
     pub fn current_draft_key(&self) -> Option<DraftKey> {
-        let host_id = self.active_host_id()?;
         let workspace_id = self.active_workspace().map(|w| w.workspace_id)?;
+        if self.main_view == MainView::BotView {
+            let (host_id, _bot_id) = self.ps.open_bot?;
+            let binding = self.ps.verified_open_bot_binding()?;
+            return Some(DraftKey {
+                account_id: self.account_id.clone(),
+                profile_id: self.ps.active_profile_id,
+                host_id,
+                workspace_id,
+                session_id: binding.session_id,
+                thread_id: binding.thread_id,
+            });
+        }
+        let host_id = self.active_host_id()?;
         let session = self.active_session()?;
         Some(DraftKey {
             account_id: self.account_id.clone(),
@@ -970,6 +989,9 @@ impl App {
     }
 
     pub fn insert_draft_text(&mut self, text: &str) {
+        if self.is_active_draft_quarantined() {
+            return;
+        }
         if let Some(d) = self.current_draft_mut() {
             d.push_str(text);
         }
@@ -977,6 +999,9 @@ impl App {
 
     /// Removes the last grapheme cluster (never splitting combining accents or emoji).
     pub fn pop_draft_grapheme(&mut self) {
+        if self.is_active_draft_quarantined() {
+            return;
+        }
         if let Some(d) = self.current_draft_mut()
             && let Some(last) = d.graphemes(true).next_back()
         {
@@ -1796,7 +1821,11 @@ impl App {
                 let prev_rows = self.ps.build_sidebar_rows(&ws_label);
                 self.ps.catalog.apply_event(sequence, &event);
                 let new_rows = self.ps.build_sidebar_rows(&ws_label);
-                self.ps.restore_focus_after_update(&prev_rows, &new_rows);
+                if let Some(fid) = self.ps.restore_focus_after_update(&prev_rows, &new_rows)
+                    && let Some(pos) = new_rows.iter().position(|r| r.id() == fid)
+                {
+                    self.sidebar_cursor = pos;
+                }
             }
             SomadEvent::BotInspectorUpdated { .. } => {
                 let _ = self.ps.bot_inspector.apply_event(&event);
@@ -1860,6 +1889,8 @@ impl App {
                 self.ps.node_panel = None;
                 self.ps.bot_config = None;
                 self.ps.bot_harness_config = None;
+                self.reset_epoch = self.reset_epoch.saturating_add(1);
+                self.pending_refresh_epoch = Some(self.reset_epoch);
                 self.set_banner(
                     "Access changed — verifying permissions; drafts quarantined",
                     true,

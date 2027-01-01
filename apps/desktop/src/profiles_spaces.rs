@@ -488,7 +488,13 @@ impl ProfilesSpacesState {
 
     #[must_use]
     pub fn open_bot_entry(&self) -> Option<&CatalogBotEntry> {
+        if self.fence.quarantine_active {
+            return None;
+        }
         let key = self.open_bot?;
+        if self.fence.is_bot_quarantined(key.0, key.1) {
+            return None;
+        }
         self.catalog.bots.get(&key)
     }
 

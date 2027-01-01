@@ -422,8 +422,36 @@ impl ProfilesSpacesState {
     }
 
     pub fn open_bot_entry(&self) -> Option<&CatalogBotEntry> {
+        if self.fence.quarantine_active {
+            return None;
+        }
         let key = self.open_bot?;
+        if self.fence.is_bot_quarantined(key.0, key.1) {
+            return None;
+        }
         self.catalog.bots.get(&key)
+    }
+
+    /// Returns the verified `main_thread_binding` for the currently open bot ONLY if
+    /// it belongs to the active Profile, host, bot, and allows direct chat (never falls
+    /// through to an unrelated session).
+    pub fn verified_open_bot_binding(&self) -> Option<&synapse::somad::MainThreadBinding> {
+        if self.fence.quarantine_active || self.fence.sends_suspended {
+            return None;
+        }
+        let (host_id, bot_id) = self.open_bot?;
+        if self.fence.is_bot_quarantined(host_id, bot_id) {
+            return None;
+        }
+        let snap = self.bot_inspector.snapshot.as_ref()?;
+        if snap.target_host_id != host_id
+            || snap.bot_id != bot_id
+            || !snap.direct_chat_allowed
+            || self.active_profile_id.is_some_and(|p| snap.profile_id != p)
+        {
+            return None;
+        }
+        snap.main_thread_binding.as_ref()
     }
 
     pub fn active_bot_view_mode(&self) -> Option<BotViewMode> {

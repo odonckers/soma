@@ -739,6 +739,11 @@ impl SomaDesktopApp {
                         self.state
                             .drafts
                             .retain(|k, _| !revoked_threads.contains(&k.thread_id));
+                        if !self.state.ps.fence.quarantine_active
+                            && !self.state.ps.fence.sends_suspended
+                        {
+                            self.state.synced = true;
+                        }
                     }
                 }
             }
@@ -756,9 +761,25 @@ impl SomaDesktopApp {
                 {
                     let (_revoked_bots, revoked_threads) =
                         self.state.ps.fence.take_confirmed_revoked();
-                    self.state
-                        .drafts
-                        .retain(|k, _| !revoked_threads.contains(&k.thread_id));
+                    if !revoked_threads.is_empty() {
+                        self.state
+                            .drafts
+                            .retain(|k, _| !revoked_threads.contains(&k.thread_id));
+                        self.state
+                            .chat_delivery
+                            .retain(|k, _| !revoked_threads.contains(&k.thread_id));
+                        self.state
+                            .sessions
+                            .retain(|s| !revoked_threads.contains(&s.thread_id));
+                        for tid in &revoked_threads {
+                            self.state.thread_turns.remove(tid);
+                        }
+                    }
+                    if !self.state.ps.fence.quarantine_active
+                        && !self.state.ps.fence.sends_suspended
+                    {
+                        self.state.synced = true;
+                    }
                 }
             }
             BridgeEvent::StateReset => {
@@ -2032,6 +2053,7 @@ impl SomaDesktopApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let scale = self.state.text_scale;
+        let is_bot_view = self.state.destination == Destination::BotView;
         let mut container = div()
             .id("main-pane")
             .flex_1()
@@ -2040,8 +2062,7 @@ impl SomaDesktopApp {
             .flex()
             .flex_col()
             .bg(color(p.canvas))
-            .p(px(SPACE_16))
-            .gap(px(SPACE_12));
+            .when(!is_bot_view, |el| el.p(px(SPACE_16)).gap(px(SPACE_12)));
 
         if let Some(banner) = self.render_node_banner(p, scale, cx) {
             container = container.child(banner);
@@ -2314,6 +2335,13 @@ impl SomaDesktopApp {
 
     fn render_bot_view(&self, p: ThemePalette, scale: f32) -> impl IntoElement {
         use crate::profiles_spaces::{BotPaneWidths, BotViewMode, ProfilesSpacesState};
+        if self.state.ps.fence.quarantine_active {
+            return div()
+                .p(px(SPACE_16))
+                .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
+                .text_color(color(p.warning))
+                .child("Verifying access — unverified bot data hidden.");
+        }
         let Some(bot) = self.state.ps.open_bot_entry() else {
             return div()
                 .p(px(SPACE_16))
@@ -2414,6 +2442,13 @@ impl SomaDesktopApp {
     }
 
     fn render_node_panel(&self, p: ThemePalette, scale: f32) -> impl IntoElement {
+        if self.state.ps.fence.quarantine_active {
+            return div()
+                .p(px(SPACE_16))
+                .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
+                .text_color(color(p.warning))
+                .child("Verifying access — unverified node data hidden.");
+        }
         let target_host = self.state.ps.open_node_panel_host;
         let host_label = target_host
             .and_then(|hid| self.state.ps.catalog.hosts.get(&hid))

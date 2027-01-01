@@ -543,6 +543,17 @@ fn render_main(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme, compa
 fn render_bot_view(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme) {
     use crate::profiles_spaces::{BotViewMode, ProfilesSpacesState};
     let w = usize::from(area.width);
+    if app.ps.fence.quarantine_active {
+        render_notice_block(
+            frame,
+            area,
+            theme,
+            "Verifying access",
+            "Unverified bot data hidden while permissions are rechecked.",
+            false,
+        );
+        return;
+    }
     let Some(bot) = app.ps.open_bot_entry() else {
         render_notice_block(
             frame,
@@ -649,6 +660,17 @@ fn render_bot_view(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme) {
 }
 
 fn render_node_panel(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme) {
+    if app.ps.fence.quarantine_active {
+        render_notice_block(
+            frame,
+            area,
+            theme,
+            "Verifying access",
+            "Unverified node data hidden while permissions are rechecked.",
+            false,
+        );
+        return;
+    }
     let w = usize::from(area.width);
     let target_host = app.ps.open_node_panel_host;
     let host_label = target_host

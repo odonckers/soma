@@ -1028,3 +1028,179 @@ fn vex_recheck_findings_fixed() {
         "local bot leaked into peer Node Panel:\n{panel}"
     );
 }
+
+#[allow(clippy::too_many_lines)]
+#[test]
+fn vex_third_review_findings_fixed() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use soma_tui::apply_backend_msg;
+    use soma_tui::client::{BackendCmd, BackendMsg};
+    use soma_tui::input::handle_key;
+    use soma_tui::state::{DeliveryState, DraftKey, MainView};
+    use synapse::ids::{Sequence, SessionId};
+    use synapse::replay::ResyncReason;
+    use synapse::somad::{SessionKind, SessionRecord};
+
+    let (mut app, local, peer, work, _personal, _acme, _clara, kit, vex, _egg, _squad) =
+        make_fixture();
+    let priv_session = SessionId::from_uuid(uuid_n(0x9990));
+    let priv_thread = ThreadId::from_uuid(uuid_n(0x9991));
+    app.sessions.push(SessionRecord {
+        session_id: priv_session,
+        thread_id: priv_thread,
+        kind: SessionKind::Standing {
+            bot_id: Some(BotId::from_uuid(uuid_n(0x0099))),
+        },
+        title: "Private".to_string(),
+        peer_tainted: false,
+        latest_sequence: Sequence(1),
+    });
+    app.active_thread_id = Some(priv_thread);
+    let priv_key = DraftKey {
+        account_id: "owen".into(),
+        profile_id: Some(work),
+        host_id: local,
+        workspace_id: WorkspaceId::from_uuid(uuid_n(0xb001)),
+        session_id: priv_session,
+        thread_id: priv_thread,
+    };
+    app.drafts.insert(priv_key.clone(), "DRAFT_TOKEN".into());
+
+    // Finding 1: Opening Kit without verified main_thread_binding MUST NOT compose or send
+    // to the unrelated private thread.
+    app.ps.open_bot_fresh(local, kit);
+    app.main_view = MainView::BotView;
+    app.focus = FocusPane::Main;
+    assert_eq!(app.current_draft_key(), None);
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+    );
+    assert!(!app.compose_active);
+    let cmds = handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+    );
+    assert!(
+        !cmds
+            .iter()
+            .any(|c| matches!(c, BackendCmd::SendChat { .. }))
+    );
+    assert_eq!(
+        app.drafts.get(&priv_key).map(String::as_str),
+        Some("DRAFT_TOKEN")
+    );
+
+    // Finding 2 & 3 & 8: Quarantine blocks edits, blocks retry 'r', hides open BotView/NodePanel,
+    // and bumps reset_epoch so fresh epoch-1 snapshots are accepted.
+    app.main_view = MainView::Chat;
+    app.deliveries.insert(
+        priv_key.clone(),
+        DeliveryState::Unknown {
+            command_id: CommandId::from_client(uuid_n(0x7777)).expect("cmd"),
+            text: "DRAFT_TOKEN".into(),
+            sent_after_seq: Sequence(1),
+            message: "timeout".into(),
+        },
+    );
+    let old_reset_epoch = app.reset_epoch;
+    let _ = apply_backend_msg(
+        &mut app,
+        BackendMsg::Resync {
+            reason: ResyncReason::VisibilityRevoked,
+            high_water: Some(Sequence(2050)),
+        },
+    );
+    assert_eq!(app.reset_epoch, old_reset_epoch + 1);
+    app.compose_active = true;
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+    );
+    assert_eq!(
+        app.drafts.get(&priv_key).map(String::as_str),
+        Some("DRAFT_TOKEN"),
+        "quarantined draft must not be mutated by Backspace"
+    );
+    app.compose_active = false;
+    let retry_cmds = handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+    );
+    assert!(
+        !retry_cmds
+            .iter()
+            .any(|c| matches!(c, BackendCmd::SendChat { .. })),
+        "retry must be blocked while quarantined"
+    );
+
+    // Open BotView and NodePanel hide quarantined data.
+    assert!(app.ps.open_bot_entry().is_none());
+    app.cols = 120;
+    app.rows = 36;
+    app.main_view = MainView::NodePanel;
+    app.ps.open_node_panel_host = Some(peer);
+    let mut term = Terminal::new(TestBackend::new(120, 36)).unwrap();
+    term.draw(|f| render(f, &mut app, Theme::no_color_ascii()))
+        .unwrap();
+    let full: String = (0..36)
+        .map(|y| {
+            (0..120)
+                .map(|x| term.backend().buffer()[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !full.contains("dr-eggbot"),
+        "quarantined Node Panel leaked peer:\n{full}"
+    );
+
+    // Confirmed denial clears draft, delivery, session, and active_thread_id.
+    let fence_epoch = app.ps.fence.client_fence_epoch;
+    let _ = apply_backend_msg(
+        &mut app,
+        BackendMsg::ThreadRevalidated {
+            fence_epoch,
+            thread_id: priv_thread,
+            authorized: Some(false),
+        },
+    );
+    assert!(!app.drafts.contains_key(&priv_key));
+    assert!(!app.deliveries.contains_key(&priv_key));
+    assert_eq!(app.active_thread_id, None);
+    assert!(!app.sessions.iter().any(|s| s.thread_id == priv_thread));
+
+    // Finding 9: Live CatalogEntryRemoved syncs sidebar_cursor to restored sibling kit.
+    let (mut app2, local2, ..) = make_fixture();
+    app2.focus = FocusPane::Sidebar;
+    let rows = app2.ps.build_sidebar_rows("oos");
+    let vex_idx = rows
+        .iter()
+        .position(|r| matches!(r, SidebarRow::Bot { entry, .. } if entry.bot_id == vex))
+        .unwrap();
+    app2.sidebar_cursor = vex_idx;
+    app2.ps.focused_row_id = Some(rows[vex_idx].id());
+    let _ = apply_backend_msg(
+        &mut app2,
+        BackendMsg::Event {
+            sequence: Sequence(2100),
+            event: SomadEvent::CatalogEntryRemoved {
+                host_id: local2,
+                policy_generation: 13,
+                bot_id: Some(vex),
+                squad_id: None,
+                vault_id: None,
+            },
+        },
+    );
+    let new_rows = app2.ps.build_sidebar_rows("oos");
+    assert_eq!(
+        new_rows[app2.sidebar_cursor].id(),
+        SidebarRowId::Bot {
+            host_id: local2,
+            bot_id: kit,
+        },
+        "sidebar_cursor must match restored sibling kit"
+    );
+}

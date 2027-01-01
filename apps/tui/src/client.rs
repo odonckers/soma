@@ -116,6 +116,7 @@ pub enum BackendCmd {
         fence_epoch: u64,
     },
     RevalidateBot {
+        profile_id: Option<uuid::Uuid>,
         host_id: HostId,
         bot_id: synapse::ids::BotId,
         fence_epoch: u64,
@@ -734,18 +735,23 @@ async fn handle_cmd(
             });
         }
         BackendCmd::RevalidateBot {
+            profile_id,
             host_id,
             bot_id,
             fence_epoch,
         } => {
-            let authorized = match conn.resolve_bot(bot_id.0.to_string()).await {
-                Ok(_) => Some(true),
-                Err(ClientError::Server(frame))
-                    if matches!(frame.code, ErrorCode::Forbidden | ErrorCode::NotFound) =>
-                {
-                    Some(false)
+            let authorized = if let Some(pid) = profile_id {
+                match conn.get_bot_config(pid, host_id, bot_id).await {
+                    Ok(_) => Some(true),
+                    Err(ClientError::Server(frame))
+                        if matches!(frame.code, ErrorCode::Forbidden | ErrorCode::NotFound) =>
+                    {
+                        Some(false)
+                    }
+                    Err(_) => None,
                 }
-                Err(_) => None,
+            } else {
+                None
             };
             let _ = tx.send(BackendMsg::BotRevalidated {
                 fence_epoch,

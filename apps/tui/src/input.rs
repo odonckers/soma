@@ -441,6 +441,8 @@ fn handle_main_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
             {
                 if app.is_active_draft_quarantined() {
                     app.set_banner("Sends suspended while verifying access", true);
+                } else if app.ps.verified_open_bot_binding().is_none() {
+                    app.set_banner("Waiting for verified bot thread binding", true);
                 } else {
                     app.compose_active = true;
                 }
@@ -790,6 +792,10 @@ fn handle_chat_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
             app.focus = FocusPane::Main;
         }
         KeyCode::Char('r') => {
+            if app.is_active_draft_quarantined() {
+                app.set_banner("Sends suspended while verifying access", true);
+                return Vec::new();
+            }
             // Explicitly reconcile unknown delivery using the ORIGINAL idempotent CommandId
             // and original text so somad deduplicates without duplicate turns (#2).
             let mut cmds = Vec::new();
@@ -835,6 +841,10 @@ fn handle_compose_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
     }
     if key.code == KeyCode::Esc {
         app.compose_active = false;
+        return Vec::new();
+    }
+    if app.is_active_draft_quarantined() {
+        app.set_banner("Editing and sends suspended while verifying access", true);
         return Vec::new();
     }
     // Ctrl-G submits compose (§5.2 & §6.6).
