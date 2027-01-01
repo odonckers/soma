@@ -5539,40 +5539,106 @@ impl SomadNode {
                                     "target_turn_id is queued and not yet running",
                                 ));
                             }
-                            if !target.delegators.contains(&actor) {
-                                target.delegators.push(actor);
-                            }
-                            target.steer_guidance.push(text.clone());
-                            let resume_sid = target.external_session_id.clone().or_else(|| {
-                                store
-                                    .get_harness_session(&thread_id.to_string(), target.bot_id)
-                                    .map(|b| b.external_session_id.clone())
-                            });
-                            let Some(steer_sid) = resume_sid else {
+                            // Validate session continuation BEFORE mutating target or cancelling (#1, #2, #3).
+                            let live_sid = target.external_session_id.clone();
+                            let stored_binding =
+                                store.get_harness_session(&thread_id.to_string(), target.bot_id);
+                            let bot_cfg_opt = policy
+                                .bots_by_slug
+                                .values()
+                                .find(|b| b.id == target.bot_id.as_uuid());
+                            let live_cfg = self.live_config.read().await.clone();
+                            let (adapter_kind, provider_fp, aud_cwd) =
+                                if let Some(bot_cfg) = bot_cfg_opt {
+                                    let profile = crate::config::resolve_scoped_bot_harness_profile(
+                                        &live_cfg,
+                                        &bot_cfg.slug,
+                                        None,
+                                        None,
+                                        false,
+                                    );
+                                    let adapter = adapter_for_profile(&profile);
+                                    let fp = crate::harness::compute_provider_fingerprint(
+                                        adapter.kind(),
+                                        &profile,
+                                    );
+                                    let aud_hash = crate::group_room::audience_hash(&conf_audience);
+                                    let cwd = crate::group_room::group_room_sandbox_cwd(
+                                        self.worktrees.sandboxes_root(),
+                                        thread_id,
+                                        target.bot_id,
+                                        &aud_hash,
+                                    );
+                                    (Some(adapter.kind()), Some(fp), Some(cwd))
+                                } else {
+                                    (None, None, None)
+                                };
+                            let steer_sid = if let Some(sid) = live_sid {
+                                sid
+                            } else if let (Some(b), Some(ak), Some(fp), Some(cwd)) = (
+                                stored_binding.as_ref(),
+                                adapter_kind,
+                                provider_fp.as_deref(),
+                                aud_cwd.as_deref(),
+                            ) && b.can_resume(
+                                ak,
+                                cwd,
+                                &conf_audience,
+                                policy.policy_generation,
+                                fp,
+                            ) {
+                                b.external_session_id.clone()
+                            } else {
                                 return Err(map_err(
                                     ErrorCode::RevisionConflict,
-                                    "cannot steer turn before harness session is established",
+                                    "cannot steer turn without resumable harness session",
                                 ));
                             };
+                            let mut steered_delegators = target.delegators.clone();
+                            if !steered_delegators.contains(&actor) {
+                                steered_delegators.push(actor);
+                            }
                             let (
                                 steered_bot_id,
-                                steered_delegators,
                                 steered_prompt,
                                 steered_cancel,
                                 steered_peer_tainted,
                                 steered_initiator,
                             ) = (
                                 target.bot_id,
-                                target.delegators.clone(),
                                 // Send only the new guidance so the resumed harness session preserves
-                                // completed work instead of repeating the original action (#2).
+                                // completed work instead of repeating the original action.
                                 format!("[Steer guidance]: {text}"),
                                 target.cancel_token.clone(),
                                 target.peer_tainted,
                                 target.initiator,
                             );
-                            // Cancel the running unsteered subprocess and respawn with the guidance
-                            // and unioned delegators so the harness deterministically receives it (#1).
+                            // Commit WAL BEFORE cancelling the original or mutating queue state (#1).
+                            let origin = EventStore::local_human_origin(
+                                &policy.daemon_name,
+                                &ctx.principal_id,
+                                ctx.principal_uuid,
+                            );
+                            let (turn, seq) = store
+                                .commit_group_room_turn_with_ids(
+                                    thread_id,
+                                    TurnId::new_v4(),
+                                    ItemId::new_v4(),
+                                    origin,
+                                    text.clone(),
+                                    session_snapshot.as_ref().is_some_and(|s| s.peer_tainted),
+                                    roster_revision,
+                                    conf_audience.clone(),
+                                    parsed_mentions,
+                                    reply_to_turn_id,
+                                    Some(dispatch_override),
+                                    Some(HostId::from_uuid(policy.host_id)),
+                                    None,
+                                    Some((ctx.principal_uuid, command_id, full_digest)),
+                                )
+                                .map_err(|c| map_err(c, "group chat steer commit failed"))?;
+                            // Now that WAL commit succeeded, cancel the unsteered turn, replace it
+                            // in active_room_turns, and unconditionally bind the live session (#2).
                             steered_cancel.cancel();
                             if let Some(m) = active.get_mut(&thread_id) {
                                 m.remove(&tid);
@@ -5592,51 +5658,24 @@ impl SomadNode {
                                     cancel_token: new_cancel.clone(),
                                     peer_tainted: steered_peer_tainted,
                                     state: "queued".to_owned(),
-                                    steer_guidance: vec![text.clone()],
+                                    steer_guidance: vec![text],
                                     prompt_text: steered_prompt.clone(),
                                     external_session_id: Some(steer_sid.clone()),
                                 },
                             );
-                            // Persist the live session binding before respawning so the steered
-                            // turn deterministically resumes the established session (#1).
-                            if store
-                                .get_harness_session(&thread_id.to_string(), steered_bot_id)
-                                .is_none()
-                                && let Some(bot_cfg) = policy
-                                    .bots_by_slug
-                                    .values()
-                                    .find(|b| b.id == steered_bot_id.as_uuid())
+                            if let (Some(ak), Some(fp), Some(cwd)) =
+                                (adapter_kind, provider_fp, aud_cwd)
                             {
-                                let live_cfg = self.live_config.read().await.clone();
-                                let profile = crate::config::resolve_scoped_bot_harness_profile(
-                                    &live_cfg,
-                                    &bot_cfg.slug,
-                                    None,
-                                    None,
-                                    false,
-                                );
-                                let adapter = adapter_for_profile(&profile);
-                                let provider_fp = crate::harness::compute_provider_fingerprint(
-                                    adapter.kind(),
-                                    &profile,
-                                );
-                                let aud_hash = crate::group_room::audience_hash(&conf_audience);
-                                let cwd = crate::group_room::group_room_sandbox_cwd(
-                                    self.worktrees.sandboxes_root(),
-                                    thread_id,
-                                    steered_bot_id,
-                                    &aud_hash,
-                                );
                                 let _ = store.bind_harness_session(
                                     &thread_id.to_string(),
                                     steered_bot_id,
                                     HarnessSessionBinding {
-                                        adapter_kind: adapter.kind(),
+                                        adapter_kind: ak,
                                         external_session_id: steer_sid,
                                         cwd,
                                         audience_principals: conf_audience.clone(),
                                         policy_generation: policy.policy_generation,
-                                        provider_fingerprint: provider_fp,
+                                        provider_fingerprint: fp,
                                     },
                                 );
                             }
@@ -5647,7 +5686,7 @@ impl SomadNode {
                             drop(active);
                             self.failed_turns.write().await.insert(tid);
                             let _ = self.thread_resync_tx.send((thread_id, tid));
-                            // Propagate narrowed delegators immediately to active_bot_turns (#4).
+                            // Propagate narrowed delegators immediately to active_bot_turns.
                             if let Some(bot_turns) = self
                                 .active_bot_turns
                                 .lock()
@@ -5657,29 +5696,6 @@ impl SomadNode {
                             {
                                 bt.delegators.clone_from(&steered_delegators);
                             }
-                            let origin = EventStore::local_human_origin(
-                                &policy.daemon_name,
-                                &ctx.principal_id,
-                                ctx.principal_uuid,
-                            );
-                            let (turn, seq) = store
-                                .commit_group_room_turn_with_ids(
-                                    thread_id,
-                                    TurnId::new_v4(),
-                                    ItemId::new_v4(),
-                                    origin,
-                                    text,
-                                    session_snapshot.as_ref().is_some_and(|s| s.peer_tainted),
-                                    roster_revision,
-                                    conf_audience.clone(),
-                                    parsed_mentions,
-                                    reply_to_turn_id,
-                                    Some(dispatch_override),
-                                    Some(HostId::from_uuid(policy.host_id)),
-                                    None,
-                                    Some((ctx.principal_uuid, command_id, full_digest)),
-                                )
-                                .map_err(|c| map_err(c, "group chat steer commit failed"))?;
                             let _ = store.append_room_event(
                                 thread_id,
                                 crate::store::StoredEvent::RoomTurnQueueUpdated {
