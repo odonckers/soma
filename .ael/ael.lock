@@ -6,7 +6,7 @@
           "content_hash": "14634af8d08c9e80bd9386770ae02b7de09c0d6fbde768bb977dbdf1c8e13952"
         },
         "crates/soma-client/tests/proptest_revocation_fencing.rs": {
-          "content_hash": "4b86b887f61d110b6980f1994c2ca0f503bb00161d33f7518514ad87d09f6b62"
+          "content_hash": "c802287cf2e7a98dc010326aacc292e48a15f169bb6547aeb32effc68a30102a"
         },
         "crates/somad/tests/wire_and_store.rs": {
           "content_hash": "0d54d100a0cd51a9b9b398364122b56a891854b9ab214ae6c609db2b8750c071"
@@ -187,7 +187,7 @@
           "content_hash": "42cc9eb68b2169631682bab024ab5a0fbf6fc7a9f665f41b06be4c44003aa2ea"
         },
         "crates/somad/tests/proptest_security_kernel.rs": {
-          "content_hash": "5ab97117ce8314744516892dfc6dd22a686372ccce621d25640a037d2dd4e05d"
+          "content_hash": "14daae19524f9338ea87b67ec9cfccf49c6fab1ac05c4034e32f464bd0b03e6a"
         },
         "crates/synapse/tests/proptest_kernel.rs": {
           "content_hash": "c76babebf0aa1c50a870d27c05084686bd6658feb070628c50377e6ebe06e843"

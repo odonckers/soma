@@ -257,6 +257,7 @@ pub(crate) struct ConnectionInner {
         Mutex<HashMap<RequestId, oneshot::Sender<Result<UnsubscribedAck, ClientError>>>>,
     active_subs: Mutex<HashMap<SubscriptionId, ActiveSubscription>>,
     retired_subs: Mutex<std::collections::BTreeSet<SubscriptionId>>,
+    last_revoked_high_water: Mutex<Option<Sequence>>,
     early_frames: Mutex<HashMap<SubscriptionId, Vec<EarlySubFrame>>>,
     saved_subs: Mutex<HashMap<u64, SavedSubscription>>,
     last_hello: Mutex<Option<(ServerHello, Option<CertFingerprint>)>>,
@@ -347,6 +348,10 @@ impl ConnectionInner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
+        *self
+            .last_revoked_high_water
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.early_frames
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1278,6 +1283,7 @@ impl ConnectionInner {
         let _ = self.events_tx.send(ConnectionEvent::TurnDelta(delta));
     }
 
+    #[allow(clippy::too_many_lines)]
     fn on_resync(
         &self,
         sub_id: SubscriptionId,
@@ -1286,6 +1292,37 @@ impl ConnectionInner {
     ) {
         let mut resubs = Vec::new();
         if reason == ResyncReason::VisibilityRevoked {
+            // Coalesce per-subscription VisibilityRevoked fan-out from the same policy change:
+            // if this subscription was already retired by an earlier frame in the same wave and
+            // `high_water` has not strictly advanced, skip bumping/re-resubscribing again.
+            let same_wave = {
+                let mut last_hw = self
+                    .last_revoked_high_water
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let already_retired = self.is_retired_sub(sub_id);
+                let hw_not_advanced = match (*last_hw, high_water) {
+                    (Some(prev), Some(inc)) => inc <= prev,
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                };
+                if already_retired && hw_not_advanced {
+                    true
+                } else {
+                    if let Some(inc) = high_water {
+                        *last_hw = Some(last_hw.map_or(inc, |prev| prev.max(inc)));
+                    }
+                    false
+                }
+            };
+            if same_wave {
+                let _ = self.events_tx.send(ConnectionEvent::Resync {
+                    subscription_id: sub_id,
+                    reason,
+                    high_water,
+                });
+                return;
+            }
             let cur_epoch = self.client_fence_epoch.load(Ordering::Acquire);
             let new_epoch = if let Some(next) =
                 synapse::security_kernel::bump_revocation_fence_epoch(cur_epoch)
@@ -1400,6 +1437,7 @@ impl HostConnection {
             pending_unsubscribes: Mutex::new(HashMap::new()),
             active_subs: Mutex::new(HashMap::new()),
             retired_subs: Mutex::new(std::collections::BTreeSet::new()),
+            last_revoked_high_water: Mutex::new(None),
             early_frames: Mutex::new(HashMap::new()),
             saved_subs: Mutex::new(HashMap::new()),
             last_hello: Mutex::new(Some((hello.clone(), peer_fp))),

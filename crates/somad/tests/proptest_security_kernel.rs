@@ -576,4 +576,186 @@ perms = ["read", "prime", "write"]
             prop_assert!(p2.is_empty());
         }
     }
+
+    #[test]
+    fn grouproom_roster_mutation_sequence_narrows_all_channels(
+        ops in prop::collection::vec(0u8..4u8, 1..12),
+    ) {
+        let (policy, alice, bob, bot, _ws) = build_policy(
+            BotCapTier::Act,
+            BotCapTier::Observe,
+            &[VaultPerm::Read, VaultPerm::Prime, VaultPerm::Write],
+            &[VaultPerm::Read],
+            &[VaultPerm::Read, VaultPerm::Prime, VaultPerm::Write],
+            false,
+            false,
+        );
+        let host = synapse::ids::HostId::from_uuid(policy.host_id);
+        let alice_ref = PrincipalRef {
+            host_id: host,
+            kind: RoomPrincipalKind::Human,
+            id: alice.id,
+            slug: "alice".to_owned(),
+        };
+        let bob_ref = PrincipalRef {
+            host_id: host,
+            kind: RoomPrincipalKind::Human,
+            id: bob.id,
+            slug: "bob".to_owned(),
+        };
+        let alice_id = format!("person:{}", alice.id);
+        let bob_id = format!("person:{}", bob.id);
+        let mut session = SessionRecord {
+            session_id: SessionId::new_v4(),
+            thread_id: ThreadId::new_v4(),
+            title: "mut-room".to_owned(),
+            peer_tainted: false,
+            latest_sequence: Sequence(0),
+            kind: SessionKind::GroupRoom {
+                workspace_id: None,
+                project_id: None,
+                host_id: host,
+                created_by: alice_ref.clone(),
+                roster_revision: 1,
+                settings_revision: 1,
+                trigger_mode: RoomTriggerMode::MentionOnly,
+                lead_bot_id: None,
+                history_visibility: HistoryVisibilityMode::FromJoin,
+                human_members: vec![RoomHumanMember {
+                    principal: alice_ref.clone(),
+                    role: RoomRole::Owner,
+                    join_sequence: 0,
+                    added_by: alice_ref.clone(),
+                    joined_at: Timestamp::parse("2026-12-29T12:00:00Z").unwrap(),
+                }],
+                bot_participants: vec![synapse::somad::RoomBotMember {
+                    bot_id: synapse::ids::BotId::from_uuid(bot.id),
+                    slug: "helper".to_owned(),
+                    added_by: alice_ref.clone(),
+                    effective_room_tier: synapse::somad::BotCapTierWire::Act,
+                }],
+                archived: false,
+                require_distinct_approver: false,
+            },
+        };
+        let alice_turn = TurnRecord {
+            turn_id: TurnId::new_v4(),
+            thread_id: session.thread_id,
+            item_id: ItemId::new_v4(),
+            origin: Origin::new(
+                &alice_id,
+                Principal {
+                    subject: PrincipalSubject::Person {
+                        id: PersonId::from_uuid(alice.id),
+                    },
+                    display_name: None,
+                },
+                synapse::ids::DaemonName::parse("prop").unwrap(),
+                vec![],
+            ),
+            text: "alice-only".to_owned(),
+            sequence: Sequence(5),
+            created_at: Timestamp::parse("2026-12-29T12:00:00Z").unwrap(),
+            roster_revision: Some(1),
+            conf_audience: BTreeSet::from([alice_id.clone()]),
+            mentions: vec![],
+            reply_to_turn_id: None,
+            dispatch_override: None,
+            sender_host_id: Some(host),
+            sender_device_id: None,
+        };
+        let binding = HarnessSessionBinding {
+            adapter_kind: HarnessKind::Codex,
+            external_session_id: "room-sess".to_owned(),
+            cwd: std::path::PathBuf::from("/tmp/ws"),
+            audience_principals: BTreeSet::from([alice_id.clone()]),
+            policy_generation: 1,
+            provider_fingerprint: "fp-1".to_owned(),
+        };
+
+        for (seq, op) in (7u64..).zip(ops) {
+            let SessionKind::GroupRoom {
+                ref mut human_members,
+                ref mut bot_participants,
+                ref mut roster_revision,
+                ..
+            } = session.kind
+            else {
+                unreachable!();
+            };
+            match op {
+                0 => {
+                    if !human_members.iter().any(|m| m.principal.id == bob.id) {
+                        human_members.push(RoomHumanMember {
+                            principal: bob_ref.clone(),
+                            role: RoomRole::Member,
+                            join_sequence: seq,
+                            added_by: alice_ref.clone(),
+                            joined_at: Timestamp::parse("2026-12-29T12:00:00Z").unwrap(),
+                        });
+                        *roster_revision += 1;
+                    }
+                }
+                1 => {
+                    let before = human_members.len();
+                    human_members.retain(|m| m.principal.id != bob.id);
+                    if human_members.len() != before {
+                        *roster_revision += 1;
+                    }
+                }
+                _ => {}
+            }
+            somad::group_room::recompute_bot_room_tiers(
+                &policy,
+                None,
+                human_members,
+                bot_participants,
+                &[],
+            );
+            let has_bob = human_members.iter().any(|m| m.principal.id == bob.id);
+            let expected_tier = if has_bob {
+                synapse::somad::BotCapTierWire::Observe
+            } else {
+                synapse::somad::BotCapTierWire::Act
+            };
+            prop_assert_eq!(bot_participants[0].effective_room_tier, expected_tier);
+
+            let mut cur_aud = BTreeSet::from([alice_id.clone()]);
+            if has_bob {
+                cur_aud.insert(bob_id.clone());
+            }
+            // Channels A & D: resume & standing-hash reset follow live roster.
+            let can_resume = binding.can_resume(
+                HarnessKind::Codex,
+                std::path::Path::new("/tmp/ws"),
+                &cur_aud,
+                1,
+                "fp-1",
+            );
+            prop_assert_eq!(can_resume, !has_bob);
+            prop_assert_eq!(
+                synapse::security_kernel::must_reset_standing_hash_kernel(can_resume),
+                has_bob
+            );
+            // Channel B: restricted Alice turn denied whenever Bob is in the room.
+            prop_assert_eq!(
+                is_turn_visible_to_member(&session, &alice_turn, &alice, &cur_aud),
+                !has_bob
+            );
+            // Channel C: joining Bob cancels Alice-only in-flight turns.
+            prop_assert_eq!(
+                synapse::security_kernel::should_cancel_turn_on_join_kernel(
+                    cur_aud.is_subset(&alice_turn.conf_audience)
+                ),
+                has_bob
+            );
+            // Oracle-free scope summary.
+            let summary = somad::group_room::room_scope_summary(&policy, &session, &alice, &[]);
+            if let Some(s) = summary {
+                for v in &s.excluded_caller_vaults {
+                    prop_assert!(!s.effective_vaults.contains(v));
+                }
+            }
+        }
+    }
 }
