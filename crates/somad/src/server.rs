@@ -11622,6 +11622,20 @@ impl SomadNode {
                 crate::profiles_spaces::flush_pending_audits(&node).await;
             }
         }));
+        let node_retention = Arc::downgrade(&self);
+        let retention_period =
+            Duration::from_secs(self.trace_journal.retention_secs().clamp(1, 60));
+        let _trace_retention_task = AbortOnDrop(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(retention_period);
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let Some(node) = node_retention.upgrade() else {
+                    break;
+                };
+                let _ = node.trace_journal.enforce_retention().await;
+            }
+        }));
         let node_unix = Arc::clone(&self);
         let unix_task = tokio::spawn(async move {
             loop {

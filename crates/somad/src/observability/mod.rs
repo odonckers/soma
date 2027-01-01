@@ -1445,16 +1445,24 @@ impl TraceJournalManager {
             .map(|b| (b.len() + 1) as u64)
             .unwrap_or(0);
         let mut runs = self.runs.write().await;
-        if self.reserve_wal_space(&mut runs, encoded_len).await {
-            match self.append_wal_line(run_id, &record) {
-                Ok(n) => state.wal_size_bytes = state.wal_size_bytes.saturating_add(n),
-                Err(_) => {
-                    state.wal_failed = true;
-                    state.coverage = TraceCoverage::Partial;
-                }
-            }
-        } else {
+        // Account for this new run's run_end reserve plus all existing live runs' closing reserves.
+        let headroom = live_terminal_headroom(&runs).saturating_add(210);
+        if !self
+            .reserve_wal_space(&mut runs, encoded_len.saturating_add(headroom))
+            .await
+        {
+            // Refuse to register a run whose run_start header cannot be durably committed.
+            state.wal_failed = true;
             state.coverage = TraceCoverage::Partial;
+            return state.build_summary();
+        }
+        match self.append_wal_line(run_id, &record) {
+            Ok(n) => state.wal_size_bytes = state.wal_size_bytes.saturating_add(n),
+            Err(_) => {
+                state.wal_failed = true;
+                state.coverage = TraceCoverage::Partial;
+                return state.build_summary();
+            }
         }
         let summary = state.build_summary();
         runs.insert(run_id, state);
@@ -1483,27 +1491,28 @@ impl TraceJournalManager {
             .map(|b| (b.len() + 1) as u64)
             .unwrap_or(0);
         let mut runs = self.runs.write().await;
-        let open_steps = {
-            let Some(state) = runs.get(&run_id) else {
-                return;
-            };
-            if state.status != TraceRunStatus::Running {
-                return;
-            }
-            state
-                .steps
-                .values()
-                .filter(|s| s.span.status == TraceStepStatus::Running)
-                .count() as u64
-        };
-        let headroom = open_steps.saturating_mul(225).saturating_add(210);
+        match runs.get(&run_id) {
+            Some(state) if state.status == TraceRunStatus::Running => {}
+            _ => return,
+        }
+        let headroom = live_terminal_headroom(&runs);
         if !self
             .reserve_wal_space(&mut runs, encoded_len.saturating_add(headroom))
             .await
         {
-            if let Some(state) = runs.get_mut(&run_id) {
+            let update = runs.get_mut(&run_id).map(|state| {
                 state.coverage = TraceCoverage::Partial;
                 state.summary_revision = state.summary_revision.saturating_add(1);
+                (state.through_run_seq, state.build_summary())
+            });
+            drop(runs);
+            if let Some((through_run_seq, summary)) = update
+                && let Some(tx) = self.channels.read().await.get(&run_id)
+            {
+                let _ = tx.send(TraceLiveUpdate::Summary {
+                    through_run_seq,
+                    summary,
+                });
             }
             return;
         }
@@ -1586,23 +1595,25 @@ impl TraceJournalManager {
         let encoded_len = serde_json::to_vec(&record)
             .map(|b| (b.len() + 1) as u64)
             .unwrap_or(0);
-        let open_steps = state
-            .steps
-            .values()
-            .filter(|s| s.span.status == TraceStepStatus::Running)
-            .count() as u64;
-        // Reserve headroom for closing the open steps (including this one) and run_end.
-        let headroom = open_steps
-            .saturating_add(1)
-            .saturating_mul(225)
-            .saturating_add(210);
+        // Reserve headroom for all live runs' closing records plus this new step's Finish.
+        let headroom = live_terminal_headroom(&runs).saturating_add(225);
         if !self
             .reserve_wal_space(&mut runs, encoded_len.saturating_add(headroom))
             .await
         {
-            if let Some(state) = runs.get_mut(&run_id) {
+            let update = runs.get_mut(&run_id).map(|state| {
                 state.coverage = TraceCoverage::Partial;
                 state.summary_revision = state.summary_revision.saturating_add(1);
+                (state.through_run_seq, state.build_summary())
+            });
+            drop(runs);
+            if let Some((through_run_seq, summary)) = update
+                && let Some(tx) = self.channels.read().await.get(&run_id)
+            {
+                let _ = tx.send(TraceLiveUpdate::Summary {
+                    through_run_seq,
+                    summary,
+                });
             }
             return None;
         }
@@ -1651,15 +1662,36 @@ impl TraceJournalManager {
         }
         let step_status = state.steps.get(&step_id)?.span.status;
         if step_status != TraceStepStatus::Running {
-            state.coverage = TraceCoverage::Partial;
-            state.summary_revision = state.summary_revision.saturating_add(1);
-            let cov_rec = TraceWalRecord::Coverage {
-                schema_version: TRACE_WAL_SCHEMA_VERSION,
-                run_id,
-                coverage: TraceCoverage::Partial,
-            };
-            if let Ok(n) = self.append_wal_line(run_id, &cov_rec) {
-                state.wal_size_bytes = state.wal_size_bytes.saturating_add(n);
+            let needs_transition = state.coverage != TraceCoverage::Partial;
+            if needs_transition {
+                state.coverage = TraceCoverage::Partial;
+                state.summary_revision = state.summary_revision.saturating_add(1);
+                let cov_rec = TraceWalRecord::Coverage {
+                    schema_version: TRACE_WAL_SCHEMA_VERSION,
+                    run_id,
+                    coverage: TraceCoverage::Partial,
+                };
+                let encoded_len = serde_json::to_vec(&cov_rec)
+                    .map(|b| (b.len() + 1) as u64)
+                    .unwrap_or(0);
+                if self.reserve_wal_space(&mut runs, encoded_len).await
+                    && let Some(state) = runs.get_mut(&run_id)
+                    && let Ok(n) = self.append_wal_line(run_id, &cov_rec)
+                {
+                    state.wal_size_bytes = state.wal_size_bytes.saturating_add(n);
+                }
+                let update = runs
+                    .get(&run_id)
+                    .map(|s| (s.through_run_seq, s.build_summary()));
+                drop(runs);
+                if let Some((through_run_seq, summary)) = update
+                    && let Some(tx) = self.channels.read().await.get(&run_id)
+                {
+                    let _ = tx.send(TraceLiveUpdate::Summary {
+                        through_run_seq,
+                        summary,
+                    });
+                }
             }
             return None;
         }
@@ -1693,21 +1725,25 @@ impl TraceJournalManager {
         let encoded_len = serde_json::to_vec(&record)
             .map(|b| (b.len() + 1) as u64)
             .unwrap_or(0);
-        let open_steps = state
-            .steps
-            .values()
-            .filter(|s| s.span.status == TraceStepStatus::Running)
-            .count() as u64;
-        // Reserve headroom for closing open steps and writing run_end so live and recovered
-        // terminal states always agree under max_bytes pressure.
-        let headroom = open_steps.saturating_mul(225).saturating_add(210);
+        // Reserve headroom for closing all live open steps and writing their run_ends.
+        let headroom = live_terminal_headroom(&runs);
         if !self
             .reserve_wal_space(&mut runs, encoded_len.saturating_add(headroom))
             .await
         {
-            if let Some(state) = runs.get_mut(&run_id) {
+            let update = runs.get_mut(&run_id).map(|state| {
                 state.coverage = TraceCoverage::Partial;
                 state.summary_revision = state.summary_revision.saturating_add(1);
+                (state.through_run_seq, state.build_summary())
+            });
+            drop(runs);
+            if let Some((through_run_seq, summary)) = update
+                && let Some(tx) = self.channels.read().await.get(&run_id)
+            {
+                let _ = tx.send(TraceLiveUpdate::Summary {
+                    through_run_seq,
+                    summary,
+                });
             }
             return None;
         }
@@ -1837,7 +1873,7 @@ impl TraceJournalManager {
             .filter(|(k, _)| k.starts_with("gen_ai.") || k.starts_with("soma."))
             .map(|(k, v)| (k, scrub_json_value(&v, &state.dynamic_secrets)))
             .collect();
-        let record = TraceWalRecord::Finish {
+        let mut record = TraceWalRecord::Finish {
             schema_version: TRACE_WAL_SCHEMA_VERSION,
             run_id,
             step_id,
@@ -1854,12 +1890,48 @@ impl TraceJournalManager {
         let encoded_len = serde_json::to_vec(&record)
             .map(|b| (b.len() + 1) as u64)
             .unwrap_or(0);
-        if !self.reserve_wal_space(&mut runs, encoded_len).await {
+        // Reserve room for other live runs' closing records (minus this step's own 225 B reserve).
+        let other_headroom = live_terminal_headroom(&runs).saturating_sub(225);
+        if !self
+            .reserve_wal_space(&mut runs, encoded_len.saturating_add(other_headroom))
+            .await
+        {
+            // Fall back to a compact Finish record (dropping optional attributes/events) so the
+            // step seals durably without exceeding max_bytes.
+            if let TraceWalRecord::Finish {
+                attributes, events, ..
+            } = &mut record
+            {
+                attributes.clear();
+                events.clear();
+            }
+            let compact_len = serde_json::to_vec(&record)
+                .map(|b| (b.len() + 1) as u64)
+                .unwrap_or(0);
+            if !self
+                .reserve_wal_space(&mut runs, compact_len.saturating_add(other_headroom))
+                .await
+            {
+                let update = runs.get_mut(&run_id).map(|state| {
+                    state.coverage = TraceCoverage::Partial;
+                    state.summary_revision = state.summary_revision.saturating_add(1);
+                    (state.through_run_seq, state.build_summary())
+                });
+                drop(runs);
+                if let Some((through_run_seq, summary)) = update
+                    && let Some(tx) = self.channels.read().await.get(&run_id)
+                {
+                    let _ = tx.send(TraceLiveUpdate::Summary {
+                        through_run_seq,
+                        summary,
+                    });
+                }
+                return None;
+            }
             if let Some(state) = runs.get_mut(&run_id) {
-                state.coverage = TraceCoverage::Partial;
+                state.coverage = worse_coverage(state.coverage, TraceCoverage::Partial);
                 state.summary_revision = state.summary_revision.saturating_add(1);
             }
-            return None;
         }
         let state = runs.get_mut(&run_id)?;
         match self.append_wal_line(run_id, &record) {
@@ -2321,6 +2393,20 @@ impl TraceJournalManager {
     }
 }
 
+fn live_terminal_headroom(runs: &BTreeMap<RunId, RunTraceState>) -> u64 {
+    runs.values()
+        .filter(|s| s.status == TraceRunStatus::Running)
+        .map(|s| {
+            let open_steps = s
+                .steps
+                .values()
+                .filter(|st| st.span.status == TraceStepStatus::Running)
+                .count() as u64;
+            open_steps.saturating_mul(225).saturating_add(210)
+        })
+        .sum()
+}
+
 fn ensure_private_runs_dir(dir: &Path) -> io::Result<()> {
     if let Ok(meta) = fs::symlink_metadata(dir)
         && meta.file_type().is_symlink()
@@ -2394,6 +2480,7 @@ fn recover_single_wal(
         1,
     );
     let mut saw_corrupt_interior = false;
+    let mut saw_run_start = false;
     let mut saw_run_end = false;
     let mut recovered_from_other_incarnation = false;
     let mut expected_seq = 1u64;
@@ -2406,9 +2493,11 @@ fn recover_single_wal(
                     incarnation_id: inc,
                     ..
                 } = &rec
-                    && inc != incarnation_id
                 {
-                    recovered_from_other_incarnation = true;
+                    saw_run_start = true;
+                    if inc != incarnation_id {
+                        recovered_from_other_incarnation = true;
+                    }
                 }
                 if let TraceWalRecord::RunEnd { .. } = &rec {
                     saw_run_end = true;
@@ -2434,6 +2523,13 @@ fn recover_single_wal(
                 state.coverage = TraceCoverage::Partial;
             }
         }
+    }
+
+    if !saw_run_start {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "trace WAL missing run_start header",
+        ));
     }
 
     if valid_len < bytes.len() {
