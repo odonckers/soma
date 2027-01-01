@@ -495,6 +495,10 @@ async fn handle_server_message(
                                 ))
                                 .await;
                         }
+                        let explicit_src_id = update
+                            .get("source_event_id")
+                            .or_else(|| update.get("event_id"))
+                            .and_then(Value::as_str);
                         if let Some(raw_in) = update.get("rawInput").or_else(|| update.get("input"))
                             && !raw_in.is_null()
                         {
@@ -503,7 +507,8 @@ async fn handle_server_message(
                                 let _ = sink
                                     .send(HarnessEvent::TraceObservation(
                                         super::TraceObservation::StepChunk {
-                                            source_event_id: None,
+                                            source_event_id: explicit_src_id
+                                                .map(|s| format!("acp:{s}:in")),
                                             native_call_id: call_id.clone(),
                                             field: synapse::somad::TracePayloadField::Input,
                                             content_type:
@@ -532,7 +537,8 @@ async fn handle_server_message(
                                 let _ = sink
                                     .send(HarnessEvent::TraceObservation(
                                         super::TraceObservation::StepChunk {
-                                            source_event_id: None,
+                                            source_event_id: explicit_src_id
+                                                .map(|s| format!("acp:{s}:out")),
                                             native_call_id: call_id.clone(),
                                             field: synapse::somad::TracePayloadField::Result,
                                             content_type: ct,

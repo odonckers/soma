@@ -972,6 +972,26 @@ async fn vex_review_regressions_durability_immutability_preview_and_live_stream(
         SomadServerFrame::Event(_)
     ));
     j.finish_run(run_live, TraceRunStatus::Failed, None).await;
+    // First frame seals the still-open step as Interrupted (unknown end timing, Partial coverage).
+    let sealed_frame = tokio::time::timeout(
+        Duration::from_secs(2),
+        recv_frame(&mut stream, &mut decoder),
+    )
+    .await
+    .expect("live sealed RunStepUpdated frame must arrive on wire");
+    match sealed_frame {
+        SomadServerFrame::Event(env) => match env.body {
+            synapse::somad::SomadEvent::RunStepUpdated { mutation, .. } => {
+                assert_eq!(mutation.op, synapse::somad::TraceMutationOp::Finish);
+                assert_eq!(
+                    mutation.span.as_ref().unwrap().status,
+                    TraceStepStatus::Interrupted
+                );
+            }
+            other => panic!("expected RunStepUpdated(Interrupted), got {other:?}"),
+        },
+        other => panic!("expected Event frame, got {other:?}"),
+    }
     let live_frame = tokio::time::timeout(
         Duration::from_secs(2),
         recv_frame(&mut stream, &mut decoder),
@@ -982,6 +1002,7 @@ async fn vex_review_regressions_durability_immutability_preview_and_live_stream(
         SomadServerFrame::Event(env) => match env.body {
             synapse::somad::SomadEvent::RunTraceSummaryUpdated { summary, .. } => {
                 assert_eq!(summary.status, TraceRunStatus::Failed);
+                assert_eq!(summary.coverage, TraceCoverage::Partial);
             }
             other => panic!("expected RunTraceSummaryUpdated, got {other:?}"),
         },

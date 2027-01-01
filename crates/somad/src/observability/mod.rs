@@ -1461,6 +1461,14 @@ impl TraceJournalManager {
             result_content_type,
             attributes: clean_attrs,
         };
+        let encoded_len = serde_json::to_vec(&record)
+            .map(|b| (b.len() + 1) as u64)
+            .unwrap_or(0);
+        if total_wal_bytes.saturating_add(encoded_len) > self.max_bytes {
+            state.coverage = TraceCoverage::Partial;
+            state.summary_revision = state.summary_revision.saturating_add(1);
+            return None;
+        }
         match self.append_wal_line(run_id, &record) {
             Ok(n) => state.wal_size_bytes = state.wal_size_bytes.saturating_add(n),
             Err(_) => {
@@ -1547,6 +1555,14 @@ impl TraceJournalManager {
             byte_offset,
             data: clean,
         };
+        let encoded_len = serde_json::to_vec(&record)
+            .map(|b| (b.len() + 1) as u64)
+            .unwrap_or(0);
+        if total_wal_bytes.saturating_add(encoded_len) > self.max_bytes {
+            state.coverage = TraceCoverage::Partial;
+            state.summary_revision = state.summary_revision.saturating_add(1);
+            return None;
+        }
         match self.append_wal_line(run_id, &record) {
             Ok(n) => state.wal_size_bytes = state.wal_size_bytes.saturating_add(n),
             Err(_) => {
@@ -1720,7 +1736,8 @@ impl TraceJournalManager {
         }
     }
 
-    /// Finalizes a run trace (`run_end`), advancing `summary_revision` even with zero new steps.
+    /// Finalizes a run trace (`run_end`), durably sealing any still-open steps as
+    /// `Interrupted` (unknown end timing, `Partial` coverage) before writing `run_end`.
     pub async fn finish_run(
         &self,
         run_id: RunId,
@@ -1729,6 +1746,46 @@ impl TraceJournalManager {
     ) -> Option<RunTraceSummary> {
         let mut runs = self.runs.write().await;
         let state = runs.get_mut(&run_id)?;
+        let open_steps: Vec<Uuid> = state
+            .steps
+            .values()
+            .filter(|s| s.span.status == TraceStepStatus::Running)
+            .map(|s| s.span.step_id)
+            .collect();
+        let mut sealed_muts = Vec::new();
+        for open_step_id in open_steps {
+            let seq = state.through_run_seq.saturating_add(1);
+            let fin_rec = TraceWalRecord::Finish {
+                schema_version: TRACE_WAL_SCHEMA_VERSION,
+                run_id,
+                step_id: open_step_id,
+                run_seq: seq,
+                source_event_id: None,
+                status: TraceStepStatus::Interrupted,
+                duration_ms: None,
+                end_time_unix_nano: None,
+                attributes: BTreeMap::new(),
+                events: Vec::new(),
+                usage: None,
+                counters: None,
+            };
+            match self.append_wal_line(run_id, &fin_rec) {
+                Ok(n) => {
+                    state.wal_size_bytes = state.wal_size_bytes.saturating_add(n);
+                    if let Some(m) = state.apply_record(&fin_rec) {
+                        sealed_muts.push(m);
+                    }
+                    state.coverage = worse_coverage(state.coverage, TraceCoverage::Partial);
+                    state.otlp_export_coverage = Some(TraceCoverage::Partial);
+                }
+                Err(_) => {
+                    state.wal_failed = true;
+                    state.coverage = TraceCoverage::Partial;
+                    state.summary_revision = state.summary_revision.saturating_add(1);
+                    return None;
+                }
+            }
+        }
         let total_ms = state
             .start_instant
             .map(|inst| u64::try_from(inst.elapsed().as_millis()).unwrap_or(u64::MAX));
@@ -1770,6 +1827,12 @@ impl TraceJournalManager {
         let through = state.through_run_seq;
         drop(runs);
         if let Some(tx) = self.channels.read().await.get(&run_id) {
+            for m in sealed_muts {
+                let _ = tx.send(TraceLiveUpdate::Step {
+                    mutation: m,
+                    summary: summary.clone(),
+                });
+            }
             let _ = tx.send(TraceLiveUpdate::Summary {
                 through_run_seq: through,
                 summary: summary.clone(),

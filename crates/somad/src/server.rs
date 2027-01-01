@@ -8860,7 +8860,7 @@ impl SomadNode {
                 .map(|(_, v)| v.clone())
                 .collect();
             let provenance = crate::observability::TraceProvenance {
-                profile_id: None,
+                profile_id: eff_profile_id,
                 workspace_id: ws_id,
                 project_id: proj_id,
                 issue_id: Some(issue_id),
@@ -9063,6 +9063,11 @@ impl SomadNode {
             for evt in store.drain_broadcasts() {
                 let _ = self.events_tx.send(evt);
             }
+            drop(store);
+            let _ = self
+                .trace_journal
+                .finish_run(run_id, synapse::somad::TraceRunStatus::Cancelled, None)
+                .await;
             return Ok(run);
         }
 
@@ -9183,6 +9188,23 @@ impl SomadNode {
                 );
                 for evt in store.drain_broadcasts() {
                     let _ = self.events_tx.send(evt);
+                }
+                drop(store);
+                let is_peer_tainted = p
+                    .taint
+                    .sensitive_tags
+                    .contains(&synapse::engram::SensitiveTag::PeerTainted);
+                if is_peer_tainted || !p.allowed_refs.is_empty() {
+                    for vref in p.allowed_refs.keys() {
+                        self.trace_journal
+                            .record_source(run_id, Some(vref.clone()), None, is_peer_tainted)
+                            .await;
+                    }
+                    if p.allowed_refs.is_empty() && is_peer_tainted {
+                        self.trace_journal
+                            .record_source(run_id, None, None, true)
+                            .await;
+                    }
                 }
                 (
                     p.assembled_prompt,
@@ -9729,9 +9751,12 @@ impl SomadNode {
                 }
                 let Some(prof) = cfg
                     .profiles
-                    .values()
-                    .find(|p| p.id == Some(run_profile_id))
-                    .cloned()
+                    .iter()
+                    .find(|(slug, p)| {
+                        p.id.unwrap_or_else(|| crate::config::derive_profile_id(cfg.host.id, slug))
+                            == run_profile_id
+                    })
+                    .map(|(_, p)| p.clone())
                 else {
                     return;
                 };
