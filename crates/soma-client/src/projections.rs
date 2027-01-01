@@ -460,6 +460,37 @@ impl ThreadProjection {
                     roster.human_members.clone_from(human_members);
                     roster.bot_participants.clone_from(bot_participants);
                 }
+                // Invalidate stale scope_summary & prune turns inadmissible under the new roster (#4).
+                if let Some(host_id) = self.session.as_ref().and_then(|s| match &s.kind {
+                    SessionKind::GroupRoom { host_id, .. } => Some(*host_id),
+                    _ => None,
+                }) {
+                    let v_now: std::collections::BTreeSet<String> = human_members
+                        .iter()
+                        .map(|m| {
+                            if m.principal.host_id == host_id {
+                                format!("person:{}", m.principal.id)
+                            } else {
+                                format!("peer:{}:person:{}", m.principal.host_id, m.principal.id)
+                            }
+                        })
+                        .collect();
+                    let is_from_join = self.session.as_ref().is_some_and(|s| {
+                        matches!(
+                            &s.kind,
+                            SessionKind::GroupRoom {
+                                history_visibility: synapse::somad::HistoryVisibilityMode::FromJoin,
+                                ..
+                            }
+                        )
+                    });
+                    if is_from_join && !v_now.is_empty() {
+                        self.turns.retain(|t| {
+                            t.conf_audience.is_empty() || v_now.is_subset(&t.conf_audience)
+                        });
+                    }
+                }
+                self.scope_summary = None;
                 if let Some(removed) = removed_principal_id {
                     self.live_presence.remove(removed);
                     self.presence_expiry.remove(removed);

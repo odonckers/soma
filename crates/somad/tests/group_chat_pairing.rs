@@ -949,6 +949,7 @@ tier = "chat"
                 cancel_token: queued_cancel.clone(),
                 peer_tainted: false,
                 state: "queued".to_owned(),
+                steer_guidance: Vec::new(),
             },
         );
     }

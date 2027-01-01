@@ -593,27 +593,19 @@ impl ConnectionInner {
             let after = match &sub.cursor {
                 Some(cursor) => {
                     let decision = if matches!(sub.target, SomadSubscriptionTarget::Thread { .. }) {
-                        let (cur_roster_rev, cur_policy_gen) = {
+                        let is_group_room = {
                             let proj = sub
                                 .projection
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            match proj.state() {
-                                ProjectionState::Thread(t) => (
-                                    t.roster.as_ref().map(|r| r.roster_revision),
-                                    cursor.policy_generation,
-                                ),
-                                _ => (None, None),
-                            }
-                        };
-                        if cur_roster_rev.is_some() || cursor.roster_revision.is_some() {
-                            synapse::replay::validate_thread_client_resume(
-                                cursor,
-                                new_hello,
-                                new_tls_fp,
-                                cur_roster_rev,
-                                cur_policy_gen,
+                            matches!(
+                                proj.state(),
+                                ProjectionState::Thread(t) if t.roster.is_some()
                             )
+                        };
+                        if is_group_room || cursor.roster_revision.is_some() {
+                            // Always fetch a fresh authoritative snapshot for GroupRoom threads (#4).
+                            ClientResumeDecision::SnapshotOnly
                         } else {
                             validate_client_resume(cursor, new_hello, new_tls_fp)
                         }

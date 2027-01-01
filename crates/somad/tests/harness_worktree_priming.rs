@@ -390,10 +390,13 @@ print(json.dumps({"type":"result","usage":{"input_tokens":20,"output_tokens":10}
     .into_iter()
     .collect();
     let narrower: BTreeSet<String> = ["person:maya".to_owned()].into_iter().collect();
-    assert!(binding.can_resume(HarnessKind::Codex, &work, &wider, 2, "fp-work"));
+    // Adding a new viewer (wider) MUST NOT resume (`INV-PAIR-02`: V_now ⊆ conf_audience).
+    assert!(!binding.can_resume(HarnessKind::Codex, &work, &wider, 2, "fp-work"));
     assert!(!binding.can_resume(HarnessKind::Codex, &work, &wider, 2, "fp-personal"));
-    assert!(!binding.can_resume(HarnessKind::Codex, &work, &narrower, 2, "fp-work"));
-    assert!(!binding.can_resume(HarnessKind::Codex, &work, &wider, 3, "fp-work"));
+    // Narrowing to a subset of the bound audience is confidentiality-safe.
+    assert!(binding.can_resume(HarnessKind::Codex, &work, &narrower, 2, "fp-work"));
+    assert!(!binding.can_resume(HarnessKind::Codex, &work, &narrower, 2, "fp-personal"));
+    assert!(!binding.can_resume(HarnessKind::Codex, &work, &narrower, 3, "fp-work"));
 
     // Secret redaction on log lines.
     let redacted = redact_secrets("token=sdt_abc123 other=sbt_xyz999");

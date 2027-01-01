@@ -79,6 +79,31 @@ pub struct PeerHandoffRequest {
     pub hops: u8,
 }
 
+/// Application-level federated `GroupRoom` chat message carried over verified mTLS 1.3 `synapse-peer/1`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerGroupChatRequest {
+    pub auth: PeerAuthProof,
+    pub sender_command_id: CommandId,
+    pub sender_id: Uuid,
+    pub sender_slug: String,
+    pub thread_id: synapse::ids::ThreadId,
+    pub text: String,
+    pub expected_roster_revision: u64,
+    pub expected_settings_revision: u64,
+    #[serde(default)]
+    pub human_only: bool,
+    #[serde(default)]
+    pub hops: u8,
+}
+
+/// Untagged inbound message union preserving backwards compatibility with `PeerHandoffRequest`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PeerInboundMessage {
+    GroupChat(PeerGroupChatRequest),
+    Handoff(PeerHandoffRequest),
+}
+
 /// Application-level receipt returned by a receiving `somad` over `synapse-peer/1`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerHandoffResponse {

@@ -39,6 +39,7 @@ pub struct ActiveRoomTurn {
     pub cancel_token: CancellationToken,
     pub peer_tainted: bool,
     pub state: String,
+    pub steer_guidance: Vec<String>,
 }
 
 impl ActiveRoomTurn {
