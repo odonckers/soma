@@ -103,6 +103,7 @@ pub enum PeerAction {
     VaultSearch,
     VaultWrite,
     VaultPrime,
+    GroupChat,
 }
 
 /// Engram lifecycle mode managed by `somad`.
@@ -156,6 +157,9 @@ pub struct SomadConfig {
     pub squads: BTreeMap<String, SquadBootstrapConfig>,
     #[serde(default)]
     pub autopilots: BTreeMap<String, AutopilotBootstrapConfig>,
+    /// Optional declarative `[rooms.<slug>]` group room templates (`ADR-0013`).
+    #[serde(default)]
+    pub rooms: BTreeMap<String, RoomBootstrapConfig>,
 }
 
 /// `[host]` configuration table.
@@ -1145,6 +1149,29 @@ pub struct AutopilotBootstrapConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
     pub target_bot: String,
+}
+
+/// Optional declarative `[rooms.<slug>]` bootstrap template (`ADR-0013`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomBootstrapConfig {
+    #[serde(default)]
+    pub id: Option<Uuid>,
+    pub title: String,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub members: Vec<String>,
+    #[serde(default)]
+    pub bots: Vec<String>,
+    #[serde(default)]
+    pub trigger_mode: Option<String>,
+    #[serde(default)]
+    pub lead_bot: Option<String>,
+    #[serde(default)]
+    pub require_distinct_approver: bool,
 }
 
 /// Persisted owner record for `mode = "personal"` (`<state_dir>/owner.json`, `0600`).

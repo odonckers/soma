@@ -7,6 +7,7 @@ pub mod config;
 pub mod engram_bridge;
 pub mod executor;
 pub mod fs_util;
+pub mod group_room;
 pub mod harness;
 pub mod invites;
 pub mod profiles_spaces;

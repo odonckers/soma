@@ -179,7 +179,7 @@ impl HarnessSessionBinding {
         self.adapter_kind == adapter_kind
             && self.cwd == cwd
             && self.policy_generation >= min_policy_generation
-            && self.audience_principals.is_subset(current_audience)
+            && current_audience.is_subset(&self.audience_principals)
             && self.provider_fingerprint == provider_fingerprint
     }
 }

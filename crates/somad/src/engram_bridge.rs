@@ -62,6 +62,10 @@ pub struct PrimeTurnInput {
     pub policy_generation: u64,
     pub peer_tainted: bool,
     pub timeout_override: Option<Duration>,
+    /// Optional session/audience discriminator for `StandingHashCache` (`INV-PAIR-02`).
+    pub session_or_audience_key: Option<String>,
+    /// When `true`, forces `standing_hash: None` so full narrowed standing instructions are primed.
+    pub force_no_standing_hash: bool,
 }
 
 /// Successful priming result with assembled prompt and provenance metadata.
@@ -303,7 +307,7 @@ fn parse_engram_toml_vault_ids(raw: &str) -> BTreeMap<String, Uuid> {
     out
 }
 
-type StandingHashCache = BTreeMap<(HostId, BotId, Option<String>), String>;
+type StandingHashCache = BTreeMap<(HostId, BotId, Option<String>, String), String>;
 
 /// Real `engram-client` SDK bridge supporting Unix socket and TLS 1.3 mTLS TCP endpoints.
 pub struct WireEngramConnector {
@@ -517,7 +521,11 @@ impl WireEngramConnector {
                 perms.iter().copied().map(local_perm_to_wire).collect();
             w_vaults.insert(vid, wperms);
         }
-        let viewers: BTreeSet<String> = channel_viewers.iter().map(format_viewer_id).collect();
+        let local_host = self.issuer_host_id.as_uuid();
+        let viewers: BTreeSet<String> = channel_viewers
+            .iter()
+            .map(|p| format_viewer_id(local_host, p))
+            .collect();
         let mut wire = WireScopeAssertion {
             assertion_id: Uuid::now_v7(),
             issuer_host_id: self.issuer_host_id,
@@ -982,15 +990,30 @@ impl EngramConnector for WireEngramConnector {
                 Err(err) => return Err(err),
             };
 
-            let cache_key = (self.issuer_host_id, input.bot_id, input.channel_id.clone());
-            let cached_standing_hash = self.standing_hashes.lock().await.get(&cache_key).cloned();
+            let local_host = self.issuer_host_id.as_uuid();
+            let session_key = input.session_or_audience_key.clone().unwrap_or_default();
+            let cache_key = (
+                self.issuer_host_id,
+                input.bot_id,
+                input.channel_id.clone(),
+                session_key,
+            );
+            let cached_standing_hash = if input.force_no_standing_hash {
+                None
+            } else {
+                self.standing_hashes.lock().await.get(&cache_key).cloned()
+            };
 
             let mut sensitive_tags = BTreeSet::new();
             if input.peer_tainted {
                 sensitive_tags.insert(SensitiveTag::PeerTainted);
             }
             let base_taint = TaintLabel {
-                conf_audience: input.channel_viewers.iter().map(format_viewer_id).collect(),
+                conf_audience: input
+                    .channel_viewers
+                    .iter()
+                    .map(|p| format_viewer_id(local_host, p))
+                    .collect(),
                 integrity_tier: IntegrityTier::T1VerifiedHuman,
                 sensitive_tags,
             };
@@ -1340,12 +1363,8 @@ pub fn contains_secret_material(text: &str) -> bool {
     MARKERS.iter().any(|m| text.contains(m))
 }
 
-fn format_viewer_id(p: &AuthPrincipal) -> String {
-    if p.kind == PrincipalKind::Bot {
-        format!("bot:{}", p.id)
-    } else {
-        format!("person:{}", p.id)
-    }
+fn format_viewer_id(local_host_id: Uuid, p: &AuthPrincipal) -> String {
+    crate::authz::canonical_viewer_id(local_host_id, p)
 }
 
 fn auth_principal_to_wire(p: &AuthPrincipal) -> Principal {

@@ -1451,6 +1451,24 @@ pub fn advance_hop_context(
     Ok(next)
 }
 
+/// Canonical viewer ID encoding preventing cross-host UUID collisions.
+///
+/// Local principals encode as `"person:<uuid>"` or `"bot:<uuid>"`.
+/// Remote `PeerTls` principals (`p.issuer != local_host_id`) encode as
+/// `"peer:<issuer_host_id>:person:<uuid>"` or `"peer:<issuer_host_id>:bot:<uuid>"`.
+pub fn canonical_viewer_id(local_host_id: Uuid, p: &AuthPrincipal) -> String {
+    let kind = if p.kind == PrincipalKind::Bot {
+        "bot"
+    } else {
+        "person"
+    };
+    if p.issuer == local_host_id {
+        format!("{kind}:{}", p.id)
+    } else {
+        format!("peer:{}:{kind}:{}", p.issuer, p.id)
+    }
+}
+
 /// Verifies a human-only approval decision (`INV-AUTH-02`).
 #[allow(clippy::too_many_arguments)]
 pub fn decide_approval(
@@ -1501,6 +1519,55 @@ pub fn decide_approval(
         if !allowed {
             return Err(ErrorCode::Forbidden);
         }
+    }
+    Ok(())
+}
+
+/// Verifies the full 6-check single-flight group-room approval authority (`INV-PAIR-06`).
+#[allow(clippy::too_many_arguments)]
+pub fn decide_group_approval(
+    policy: &CompiledPolicy,
+    approver_trust: TransportTrust,
+    approver_role: &ConnectionRole,
+    approver_principal: &AuthPrincipal,
+    initiator_principal: Option<&AuthPrincipal>,
+    require_distinct_approver: bool,
+    target_bot_slug: &str,
+    required_approver_circles: &[String],
+    bound_payload_sha256: &str,
+    supplied_payload_sha256: &str,
+    bound_policy_generation: u64,
+    bound_roster_revision: u64,
+    current_roster_revision: u64,
+) -> Result<(), ErrorCode> {
+    // Checks 1, 3, 4, payload hash, and policy_generation:
+    decide_approval(
+        policy,
+        approver_trust,
+        approver_role,
+        approver_principal,
+        target_bot_slug,
+        required_approver_circles,
+        bound_payload_sha256,
+        supplied_payload_sha256,
+        bound_policy_generation,
+    )?;
+    // Check 2: caller holds GrantTier(caller, bot) == Approve.
+    if !target_bot_slug.is_empty()
+        && policy.grant_tier(approver_principal, target_bot_slug) != BotCapTier::Approve
+    {
+        return Err(ErrorCode::Forbidden);
+    }
+    // Check 5: bound_roster_revision matches current room.roster_revision.
+    if bound_roster_revision != current_roster_revision {
+        return Err(ErrorCode::ApprovalExpired);
+    }
+    // Check 6: two-person distinct-approver rule when enabled.
+    if require_distinct_approver
+        && let Some(initiator) = initiator_principal
+        && initiator == approver_principal
+    {
+        return Err(ErrorCode::Forbidden);
     }
     Ok(())
 }
@@ -1708,14 +1775,13 @@ pub fn evaluate_effective_vault_scope(
     ctx: &AuthContext,
     candidate_vaults: &[String],
 ) -> BTreeMap<String, BTreeSet<VaultPerm>> {
+    if ctx.channel_viewers.is_empty() {
+        return BTreeMap::new();
+    }
     let mut participants: Vec<AuthPrincipal> = Vec::with_capacity(1 + ctx.delegators.len());
     participants.push(ctx.actor);
     participants.extend_from_slice(&ctx.delegators);
-    let viewers: Vec<AuthPrincipal> = if ctx.channel_viewers.is_empty() {
-        participants.clone()
-    } else {
-        ctx.channel_viewers.iter().copied().collect()
-    };
+    let viewers: Vec<AuthPrincipal> = ctx.channel_viewers.iter().copied().collect();
 
     let mut out = BTreeMap::new();
     for vref in candidate_vaults {
