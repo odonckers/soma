@@ -388,12 +388,15 @@ Graph RPCs deliberately separate **projected read-only nodes** from editable `Te
 - **`ConceptNodeRef`:** `{ "vault_id": UUID, "term_id": UUID }` — canonical node key.
 - **`ProjectedConceptNode`:** projected active concept metadata with **zero raw link fields** (`broader`, `relations`, `see_also`, and raw target notes/IDs are omitted so unadmitted stored targets can never leak via `center` or `nodes`):
   - `id: TermId`, `vault_id: VaultId`, `term: String`, `aliases: Vec<String>`, `concept_kind: ConceptKind`, `definition: String`, `properties: BTreeMap<String, ConceptPropertyValue>`, `status: TermStatus`, `provenance: TermProvenance`.
-- **`ResolvedConceptEdge`:** `{ source: ConceptNodeRef, target: ConceptNodeRef, direction: "outgoing" | "incoming", predicate: String, origin_field: "relations" | "broader" | "see_also", note?: String }` — emitted solely when both endpoints pass bilateral `admit_ontology_edge` (§3.3). `direction` is relative to `center` in `get_concept_neighborhood`, and always `"outgoing"` in `query_ontology_relations` and `project_ontology_slice`.
+- **`ResolvedConceptEdge`:** `{ source: ConceptNodeRef, target: ConceptNodeRef, direction: "outgoing" | "incoming", predicate: String, origin_field: "relations" | "broader" | "see_also", note?: String }` — emitted solely when both endpoints pass bilateral `admit_ontology_edge` (§3.3). In `query_ontology_relations` and `project_ontology_slice`, `direction` is always `"outgoing"`. In `get_concept_neighborhood`, `direction` is `"outgoing"` when `source` is at a strictly smaller BFS hop distance from `center` than `target` (e.g., hop-1 `center → v`), `"incoming"` when `target` is strictly closer (e.g., hop-1 `u → center`), and `"outgoing"` (canonical stored edge orientation) for same-hop cross-edges where both endpoints share the same distance from `center`.
 - **`OntologyDiagnostic`:** `{ kind: "taxonomy_cycle", head: ConceptNodeRef, members: Vec<ConceptNodeRef> }` — references admitted nodes only, with `head` elected as minimum `PrecedenceKey`.
 
 #### `get_concept_neighborhood`
 
-Returns the projected `center` (`ProjectedConceptNode`) and its bounded 1-hop or 2-hop neighborhood in $G_{\text{eff}}$ (or the exact shadowed-record inspection exception in §3.3 when both `vault_id` and `term_id` identify an admitted shadowed record). `limit` (`1..=100`, default `50`) bounds the number of **admitted edges** returned in deterministic priority + tie-breaker order (§4.3); `nodes` contains `center` plus distinct endpoints of returned edges; and `truncated` is `true` **iff** at least one additional **admitted** edge exists beyond `limit` (unadmitted edges never affect `truncated`).
+Returns the projected `center` (`ProjectedConceptNode`) and its bounded 1-hop or 2-hop neighborhood in $G_{\text{eff}}$ (or the exact shadowed-record inspection exception in §3.3 when both `vault_id` and `term_id` identify an admitted shadowed record).
+
+- **Hop-first (BFS) ordering & `limit`:** Traversal MUST expand strictly **hop-first** (`hop = 1` before `hop = 2`) so a bounded cutoff can never disconnect `center` (for example, on `A --owns--> B --is_a--> C` with `center = A`, `depth = 2`, `limit = 1`, `A → B` at hop 1 MUST be returned before `B → C` at hop 2). Within each hop, edges are ordered deterministically by `(direction_rank [outgoing=0, incoming=1] ASC, predicate_rank ASC, neighbor_tier_rank ASC, neighbor_glossary_priority DESC, predicate ASC, neighbor_norm_key ASC, neighbor_vault_slug ASC, neighbor_id ASC)`, where `predicate_rank` covers **every** admitted incoming and outgoing predicate: `0` = `is_a` / `part_of` (surfacing **Narrower** children when `direction == "incoming"`), `1` = `disjoint_with`, `2` = `escalates_to`, `3` = `owns`, `4` = `governed_by`, `5` = `replaces`, `6` = custom predicates (`predicate ASC`), `7` = bridged `see_also`.
+- **Self-contained `nodes` & `truncated`:** `limit` (`1..=100`, default `50`) bounds the number of **admitted edges** returned. `nodes` MUST contain `center` plus every distinct endpoint of returned edges (so every `ConceptNodeRef` in the response resolves inside `nodes`). `truncated` is `true` **iff** at least one additional **admitted** edge exists beyond `limit` (unadmitted edges never affect `truncated`).
 
 ```json
 {
@@ -443,6 +446,31 @@ Response (`EngramResponse::ConceptNeighborhood`, Work 1:1 `P0 → Incident Comma
   "is_shadowed": false,
   "nodes": [
     {
+      "id": "01950000-0000-7000-8000-00000000a001",
+      "vault_id": "01950000-0000-7000-8000-000000000010",
+      "term": "P0",
+      "aliases": ["Sev-0"],
+      "concept_kind": "policy",
+      "definition": "Critical production outage requiring immediate incident response.",
+      "properties": { "sla_minutes": 15, "pager_required": true },
+      "status": "active",
+      "provenance": {
+        "vault_id": "01950000-0000-7000-8000-000000000010",
+        "vault_slug": "ws-payments",
+        "vault_kind": "workspace_docs",
+        "glossary_tier": "workspace",
+        "glossary_priority": 100,
+        "matched_on": "term",
+        "matched_surface": "P0",
+        "location": "terminology/01950000-0000-7000-8000-00000000a001.md",
+        "classification": "internal",
+        "effective_perms": ["read", "prime"],
+        "revision": 1,
+        "updated_at": "2027-01-01T00:00:00Z",
+        "updated_by": "person:01950000-0000-7000-8000-000000000052"
+      }
+    },
+    {
       "id": "01950000-0000-7000-8000-00000000a002",
       "vault_id": "01950000-0000-7000-8000-000000000020",
       "term": "Incident Commander",
@@ -490,14 +518,14 @@ Response (`EngramResponse::ConceptNeighborhood`, Work 1:1 `P0 → Incident Comma
 
 #### `query_ontology_relations`
 
-Filters admitted edges across $G_{\text{eff}}$ with opaque key-tuple cursor pagination (`limit: 1..=200`, counting admitted edges; `nodes` carries distinct `ProjectedConceptNode` endpoints of the returned edges).
+Filters admitted edges `(u --[p]--> v)` across $G_{\text{eff}}$ with opaque key-tuple cursor pagination (`limit: 1..=200`, counting admitted edges; `nodes` carries every distinct `ProjectedConceptNode` endpoint of the returned edges). Filter fields `vault_id`, `tier`, `concept_kind`, and `property_filter` apply to the **source** concept `u` (`source_term` matches `u`; `target_term` matches `v`; `predicate` matches `p`).
 
 ```json
 {
   "method": "query_ontology_relations",
   "workspace_id": "01950000-0000-7000-8000-000000000010",
   "vault_id": null,
-  "tier": "circle_org",
+  "tier": "workspace",
   "concept_kind": "policy",
   "predicate": "escalates_to",
   "source_term": null,
@@ -530,14 +558,65 @@ Response (`EngramResponse::OntologyRelationList`):
       "note": "Page within 15 minutes."
     }
   ],
-  "nodes": [],
+  "nodes": [
+    {
+      "id": "01950000-0000-7000-8000-00000000a001",
+      "vault_id": "01950000-0000-7000-8000-000000000010",
+      "term": "P0",
+      "aliases": ["Sev-0"],
+      "concept_kind": "policy",
+      "definition": "Critical production outage requiring immediate incident response.",
+      "properties": { "sla_minutes": 15, "pager_required": true },
+      "status": "active",
+      "provenance": {
+        "vault_id": "01950000-0000-7000-8000-000000000010",
+        "vault_slug": "ws-payments",
+        "vault_kind": "workspace_docs",
+        "glossary_tier": "workspace",
+        "glossary_priority": 100,
+        "matched_on": "term",
+        "matched_surface": "P0",
+        "location": "terminology/01950000-0000-7000-8000-00000000a001.md",
+        "classification": "internal",
+        "effective_perms": ["read", "prime"],
+        "revision": 1,
+        "updated_at": "2027-01-01T00:00:00Z",
+        "updated_by": "person:01950000-0000-7000-8000-000000000052"
+      }
+    },
+    {
+      "id": "01950000-0000-7000-8000-00000000a002",
+      "vault_id": "01950000-0000-7000-8000-000000000020",
+      "term": "Incident Commander",
+      "aliases": ["IC"],
+      "concept_kind": "role",
+      "definition": "On-call SRE lead coordinating incident response.",
+      "properties": {},
+      "status": "active",
+      "provenance": {
+        "vault_id": "01950000-0000-7000-8000-000000000020",
+        "vault_slug": "org-acme",
+        "vault_kind": "shared_mind",
+        "glossary_tier": "circle_org",
+        "glossary_priority": 100,
+        "matched_on": "term",
+        "matched_surface": "Incident Commander",
+        "location": "terminology/01950000-0000-7000-8000-00000000a002.md",
+        "classification": "confidential",
+        "effective_perms": ["read", "prime"],
+        "revision": 1,
+        "updated_at": "2027-01-01T00:00:00Z",
+        "updated_by": "person:01950000-0000-7000-8000-000000000052"
+      }
+    }
+  ],
   "next_cursor": null
 }
 ```
 
 #### `project_ontology_slice`
 
-Projects a bounded subgraph suitable for **Taxonomy Tree** and graph inspection views (`max_nodes: 1..=200`, `max_edges: 1..=500`), returning `ProjectedConceptNode` entries, `ResolvedConceptEdge` entries, deterministic `taxonomy_roots: Vec<ConceptNodeRef>`, and admitted-only `OntologyDiagnostic` entries (such as `taxonomy_cycle`).
+Projects a bounded subgraph suitable for **Taxonomy Tree** and graph inspection views (`max_nodes: 1..=200`, `max_edges: 1..=500`), returning `ProjectedConceptNode` entries, `ResolvedConceptEdge` entries, deterministic `taxonomy_roots: Vec<ConceptNodeRef>` (every root MUST resolve within `nodes`), and admitted-only `OntologyDiagnostic` entries (such as `taxonomy_cycle`).
 
 ```json
 {
@@ -559,12 +638,67 @@ Response (`EngramResponse::OntologySlice`):
 ```json
 {
   "result": "ontology_slice",
-  "nodes": [],
+  "nodes": [
+    {
+      "id": "01950000-0000-7000-8000-00000000a001",
+      "vault_id": "01950000-0000-7000-8000-000000000010",
+      "term": "P0",
+      "aliases": ["Sev-0"],
+      "concept_kind": "policy",
+      "definition": "Critical production outage requiring immediate incident response.",
+      "properties": { "sla_minutes": 15, "pager_required": true },
+      "status": "active",
+      "provenance": {
+        "vault_id": "01950000-0000-7000-8000-000000000010",
+        "vault_slug": "ws-payments",
+        "vault_kind": "workspace_docs",
+        "glossary_tier": "workspace",
+        "glossary_priority": 100,
+        "matched_on": "term",
+        "matched_surface": "P0",
+        "location": "terminology/01950000-0000-7000-8000-00000000a001.md",
+        "classification": "internal",
+        "effective_perms": ["read", "prime"],
+        "revision": 1,
+        "updated_at": "2027-01-01T00:00:00Z",
+        "updated_by": "person:01950000-0000-7000-8000-000000000052"
+      }
+    },
+    {
+      "id": "01950000-0000-7000-8000-00000000a002",
+      "vault_id": "01950000-0000-7000-8000-000000000020",
+      "term": "Incident Commander",
+      "aliases": ["IC"],
+      "concept_kind": "role",
+      "definition": "On-call SRE lead coordinating incident response.",
+      "properties": {},
+      "status": "active",
+      "provenance": {
+        "vault_id": "01950000-0000-7000-8000-000000000020",
+        "vault_slug": "org-acme",
+        "vault_kind": "shared_mind",
+        "glossary_tier": "circle_org",
+        "glossary_priority": 100,
+        "matched_on": "term",
+        "matched_surface": "Incident Commander",
+        "location": "terminology/01950000-0000-7000-8000-00000000a002.md",
+        "classification": "confidential",
+        "effective_perms": ["read", "prime"],
+        "revision": 1,
+        "updated_at": "2027-01-01T00:00:00Z",
+        "updated_by": "person:01950000-0000-7000-8000-000000000052"
+      }
+    }
+  ],
   "edges": [],
   "taxonomy_roots": [
     {
       "vault_id": "01950000-0000-7000-8000-000000000010",
       "term_id": "01950000-0000-7000-8000-00000000a001"
+    },
+    {
+      "vault_id": "01950000-0000-7000-8000-000000000020",
+      "term_id": "01950000-0000-7000-8000-00000000a002"
     }
   ],
   "diagnostics": [],
@@ -626,5 +760,5 @@ Future implementation PRs across `crates/synapse`, `crates/engram`, `crates/soma
 | `INV-TERM-04` | `ENGRIDX1` v3 transparent rebuild from v2, Unicode word-boundary matching, stopword exact-case rule, unambiguous rank `0..=8` priority ordering with 6th-edge boundary test (`5` parents + same-tier `owns` + `governed_by` → `owns` selected and audited), two-file flat v1 `P0` + `postmortem` (`see_also`) fixture proving byte-identical single-line XML `context_hash` when ontology enrichment is not opted in, definition-first trimming, `150ms` deadline degradation, and 1-hop neighbor `audience`/`integrity_tier` taint attenuation + `PrimingAuditEntry` coverage | `crates/engram`, `crates/somad`, `crates/synapse` |
 | `INV-TERM-05` | `evaluate_terminology_write_gate` secret scanning across `relations[].note` and `properties`, `terminology_upsert_payload_sha256` & `CommandLedger::hash_params` coverage of all four ontology fields (attestation substitution rejection), `T4UntrustedExternal` refusal/quarantine, and `PeerTainted` refusal | `crates/engram`, `crates/somad`, `crates/synapse` |
 | `INV-TERM-06` | v1 flat frontmatter 100% backward compatibility, `ConceptPropertyValue` safe-integer `±(2^53 - 1)` & float rejection, `concept_kind == "acronym"` / `acronym == false` rejection, lossless `broader`/`see_also` bridging, `base_revision` conflict handling, and round-trip edit preservation of all v2 fields | `crates/engram`, `crates/synapse` |
-| `INV-TERM-07` | Multi-Vault bilateral `admit_ontology_edge` matrix (Work 1:1, Family GroupRoom, External Contractor) asserting the **entire serialized** contractor `get_concept_neighborhood` JSON omits both `"Incident Commander"` and `"Secret Runbook"` (including raw targets, notes, and IDs) via `ProjectedConceptNode`, per-Vault `max_classification`, exact shadowed-record inspection exception, `limit` edge-counting & post-admission `truncated` semantics, plus `proptest` property tests and `#[kani::proof]` harness verifying the pure `admit_ontology_edge` security kernel | `crates/engram` |
+| `INV-TERM-07` | Multi-Vault bilateral `admit_ontology_edge` matrix (Work 1:1, Family GroupRoom, External Contractor) asserting the **entire serialized** contractor `get_concept_neighborhood` JSON omits both `"Incident Commander"` and `"Secret Runbook"` (including raw targets, notes, and IDs) via `ProjectedConceptNode`, per-Vault `max_classification`, exact shadowed-record inspection exception, hop-first BFS `limit` cutoff (`A --owns--> B --is_a--> C` with `center = A, depth = 2, limit = 1` returning `A → B`), incoming taxonomy query (`center = C, direction = "incoming"` returning `B --is_a--> C` for **Narrower**), self-contained `nodes` resolution across all three graph RPCs, post-admission `truncated` semantics, plus `proptest` property tests and `#[kani::proof]` harness verifying the pure `admit_ontology_edge` security kernel | `crates/engram` |
 | `INV-TERM-08` | Intra-Vault `{broader, is_a, part_of}` cycle rejection on `upsert_term`, bounded traversal on hand-edited disk cycles (`depth ∈ {1, 2}` and `project_ontology_slice`), and deterministic admitted-only `OntologyDiagnostic::TaxonomyCycle` cycle-head reporting | `crates/engram` |
