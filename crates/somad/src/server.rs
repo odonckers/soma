@@ -1674,8 +1674,16 @@ impl SomadNode {
                             }));
                         }
                     }
-                    for sub_id in revoked_subs {
-                        subs.remove(&sub_id);
+                    if !revoked_subs.is_empty() {
+                        let hw = self.store.read().await.high_water();
+                        for sub_id in revoked_subs {
+                            subs.remove(&sub_id);
+                            out_frames.push(SomadServerFrame::Resync(ResyncFrame {
+                                subscription_id: sub_id,
+                                reason: ResyncReason::VisibilityRevoked,
+                                high_water: hw,
+                            }));
+                        }
                     }
                     for frame in out_frames {
                         if write_async_frame(&mut stream, &frame, MAX_FRAME_BYTES).await.is_err() {

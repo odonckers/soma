@@ -37,7 +37,9 @@ cargo run -p somad --example verify_fixture -- --mode smoke --no-engram
 Serve the canonical fixture daemon for manual inspection:
 
 ```bash
-cargo run -p somad --example verify_fixture -- --mode serve --state-dir /tmp/soma-fixture --socket /tmp/soma-fixture/somad.sock
+cargo build -p engram
+cargo build -p somad --example verify_fixture
+ENGRAM_BIN="$PWD/target/debug/engram" cargo run -p somad --example verify_fixture -- --mode serve --state-dir /tmp/soma-fixture --socket /tmp/soma-fixture/somad.sock
 ```
 
 Common flags for `scripts/verify_clients.sh`:

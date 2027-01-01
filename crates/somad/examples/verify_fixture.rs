@@ -1439,25 +1439,22 @@ async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error + Send + Sync>>
     ensure_private_dir(&state_dir)?;
     let canonical_state = std::fs::canonicalize(&state_dir)?;
     if let Some(parent) = socket_path.parent() {
-        if parent.exists() {
-            let canonical_parent = std::fs::canonicalize(parent)?;
-            if !canonical_parent.starts_with(&canonical_state) {
-                return Err(format!(
-                    "refusing to bind sockets in pre-existing external directory (keep --socket inside --state-dir): {}",
-                    canonical_parent.display()
-                )
-                .into());
-            }
-            ensure_private_dir(&canonical_parent)?;
-        } else if parent.starts_with(&state_dir) {
-            ensure_private_dir(parent)?;
-        } else {
+        let mut ancestor = parent;
+        while !ancestor.exists() {
+            ancestor = ancestor
+                .parent()
+                .ok_or("socket path has no existing ancestor directory")?;
+        }
+        let canonical_ancestor = std::fs::canonicalize(ancestor)?;
+        if !canonical_ancestor.starts_with(&canonical_state) {
             return Err(format!(
-                "refusing to bind sockets outside --state-dir: {}",
-                parent.display()
+                "refusing to bind sockets outside --state-dir (resolved ancestor {} is outside {})",
+                canonical_ancestor.display(),
+                canonical_state.display()
             )
             .into());
         }
+        ensure_private_dir(parent)?;
     }
 
     let cfg_path = state_dir.join("somad.toml");
