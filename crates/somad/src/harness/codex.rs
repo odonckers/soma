@@ -205,19 +205,65 @@ pub(crate) async fn run_jsonl_subprocess(
                                     Value::String(kind),
                                 );
                                 let ty = val.get("type").and_then(Value::as_str).unwrap_or("");
-                                if ty == "tool_use" || ty == "tool_call" {
+                                if ty == "tool_use"
+                                    || ty == "tool_call"
+                                    || matches!(status.as_str(), "completed" | "failed" | "cancelled")
+                                {
                                     let _ = sink.send(HarnessEvent::TraceObservation(
                                         super::TraceObservation::StepStart {
                                             source_event_id: Some(format!("jsonl:{call_id}:start")),
                                             native_call_id: call_id.clone(),
                                             parent_native_call_id: None,
                                             kind: synapse::somad::TraceStepKind::Tool,
-                                            name,
+                                            name: name.clone(),
                                             content_type: synapse::somad::TraceContentType::ApplicationJson,
-                                            attributes: attrs,
+                                            attributes: attrs.clone(),
                                         },
                                     )).await;
-                                } else if matches!(status.as_str(), "completed" | "failed" | "cancelled") {
+                                }
+                                if let Some(raw_in) = val.get("input").or_else(|| val.get("arguments"))
+                                    && !raw_in.is_null()
+                                {
+                                    let data = serde_json::to_string(raw_in).unwrap_or_default();
+                                    if !data.is_empty() {
+                                        let _ = sink.send(HarnessEvent::TraceObservation(
+                                            super::TraceObservation::StepChunk {
+                                                source_event_id: Some(format!("jsonl:{call_id}:{ty}:in")),
+                                                native_call_id: call_id.clone(),
+                                                field: synapse::somad::TracePayloadField::Input,
+                                                content_type: synapse::somad::TraceContentType::ApplicationJson,
+                                                data,
+                                            },
+                                        )).await;
+                                    }
+                                }
+                                if let Some(raw_out) = val
+                                    .get("output")
+                                    .or_else(|| val.get("result"))
+                                    .or_else(|| val.get("content"))
+                                    && !raw_out.is_null()
+                                {
+                                    let (ct, data) = if let Some(s) = raw_out.as_str() {
+                                        (synapse::somad::TraceContentType::TextPlain, s.to_owned())
+                                    } else {
+                                        (
+                                            synapse::somad::TraceContentType::ApplicationJson,
+                                            serde_json::to_string(raw_out).unwrap_or_default(),
+                                        )
+                                    };
+                                    if !data.is_empty() {
+                                        let _ = sink.send(HarnessEvent::TraceObservation(
+                                            super::TraceObservation::StepChunk {
+                                                source_event_id: Some(format!("jsonl:{call_id}:{ty}:out")),
+                                                native_call_id: call_id.clone(),
+                                                field: synapse::somad::TracePayloadField::Result,
+                                                content_type: ct,
+                                                data,
+                                            },
+                                        )).await;
+                                    }
+                                }
+                                if matches!(status.as_str(), "completed" | "failed" | "cancelled") {
                                     let step_status = match status.as_str() {
                                         "failed" => synapse::somad::TraceStepStatus::Failed,
                                         "cancelled" => synapse::somad::TraceStepStatus::Cancelled,

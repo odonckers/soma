@@ -413,6 +413,8 @@ struct FoldedStep {
     span: RunTraceSpan,
     input_bytes: String,
     result_bytes: String,
+    input_preview_frozen: bool,
+    result_preview_frozen: bool,
     input_scrubber: StreamingScrubber,
     result_scrubber: StreamingScrubber,
     usage: Option<StepUsageMetrics>,
@@ -887,6 +889,8 @@ impl RunTraceState {
                         span: span.clone(),
                         input_bytes: String::new(),
                         result_bytes: String::new(),
+                        input_preview_frozen: false,
+                        result_preview_frozen: false,
                         input_scrubber: StreamingScrubber::new(self.dynamic_secrets.clone()),
                         result_scrubber: StreamingScrubber::new(self.dynamic_secrets.clone()),
                         usage: None,
@@ -920,11 +924,22 @@ impl RunTraceState {
                     self.seen_source_event_ids.insert(sid.clone());
                 }
                 let folded = self.steps.get_mut(step_id)?;
-                let (buf, desc) = match field {
-                    TracePayloadField::Input => (&mut folded.input_bytes, &mut folded.span.input),
-                    TracePayloadField::Result => {
-                        (&mut folded.result_bytes, &mut folded.span.result)
-                    }
+                if folded.span.status != TraceStepStatus::Running {
+                    self.coverage = TraceCoverage::Partial;
+                    self.summary_revision = self.summary_revision.saturating_add(1);
+                    return None;
+                }
+                let (buf, desc, preview_frozen) = match field {
+                    TracePayloadField::Input => (
+                        &mut folded.input_bytes,
+                        &mut folded.span.input,
+                        &mut folded.input_preview_frozen,
+                    ),
+                    TracePayloadField::Result => (
+                        &mut folded.result_bytes,
+                        &mut folded.span.result,
+                        &mut folded.result_preview_frozen,
+                    ),
                 };
                 if *byte_offset as usize != buf.len() {
                     self.coverage = TraceCoverage::Partial;
@@ -934,13 +949,19 @@ impl RunTraceState {
                 let prev_preview_len = desc.preview.len();
                 buf.push_str(data);
                 desc.byte_length = buf.len() as u64;
-                let preview_append = if prev_preview_len < MAX_PREVIEW_BYTES {
+                // Keep preview strictly as a prefix of the sanitized payload: once a scalar
+                // cannot fit in MAX_PREVIEW_BYTES, freeze preview so later chunks cannot skip bytes.
+                let preview_append = if !*preview_frozen && prev_preview_len < MAX_PREVIEW_BYTES {
                     let remaining = MAX_PREVIEW_BYTES - prev_preview_len;
                     let take = floor_char_boundary(data, remaining);
+                    if take < data.len() {
+                        *preview_frozen = true;
+                    }
                     let slice = &data[..take];
                     desc.preview.push_str(slice);
                     (!slice.is_empty()).then(|| slice.to_owned())
                 } else {
+                    *preview_frozen = true;
                     None
                 };
                 desc.truncated = buf.len() > desc.preview.len();
@@ -1434,11 +1455,15 @@ impl TraceJournalManager {
             result_content_type,
             attributes: clean_attrs,
         };
-        if let Ok(n) = self.append_wal_line(run_id, &record) {
-            state.wal_size_bytes = state.wal_size_bytes.saturating_add(n);
-        } else {
-            state.wal_failed = true;
-            state.coverage = TraceCoverage::Partial;
+        match self.append_wal_line(run_id, &record) {
+            Ok(n) => state.wal_size_bytes = state.wal_size_bytes.saturating_add(n),
+            Err(_) => {
+                // Fail closed: never advance run_seq or publish state beyond durable WAL.
+                state.wal_failed = true;
+                state.coverage = TraceCoverage::Partial;
+                state.summary_revision = state.summary_revision.saturating_add(1);
+                return None;
+            }
         }
         let mutation = state.apply_record(&record)?;
         let summary = state.build_summary();
@@ -1469,6 +1494,20 @@ impl TraceJournalManager {
         {
             return None;
         }
+        let step_status = state.steps.get(&step_id)?.span.status;
+        if step_status != TraceStepStatus::Running {
+            state.coverage = TraceCoverage::Partial;
+            state.summary_revision = state.summary_revision.saturating_add(1);
+            let cov_rec = TraceWalRecord::Coverage {
+                schema_version: TRACE_WAL_SCHEMA_VERSION,
+                run_id,
+                coverage: TraceCoverage::Partial,
+            };
+            if let Ok(n) = self.append_wal_line(run_id, &cov_rec) {
+                state.wal_size_bytes = state.wal_size_bytes.saturating_add(n);
+            }
+            return None;
+        }
         let (clean, byte_offset) = {
             let folded = state.steps.get_mut(&step_id)?;
             let (scrubber, buf) = match field {
@@ -1496,11 +1535,15 @@ impl TraceJournalManager {
             byte_offset,
             data: clean,
         };
-        if let Ok(n) = self.append_wal_line(run_id, &record) {
-            state.wal_size_bytes = state.wal_size_bytes.saturating_add(n);
-        } else {
-            state.wal_failed = true;
-            state.coverage = TraceCoverage::Partial;
+        match self.append_wal_line(run_id, &record) {
+            Ok(n) => state.wal_size_bytes = state.wal_size_bytes.saturating_add(n),
+            Err(_) => {
+                // Fail closed: never advance run_seq or publish state beyond durable WAL.
+                state.wal_failed = true;
+                state.coverage = TraceCoverage::Partial;
+                state.summary_revision = state.summary_revision.saturating_add(1);
+                return None;
+            }
         }
         let mutation = state.apply_record(&record)?;
         let summary = state.build_summary();
@@ -1707,8 +1750,9 @@ impl TraceJournalManager {
         Some(summary)
     }
 
-    /// Reads a cloned snapshot of a run's trace state (or indicates if expired).
+    /// Reads a cloned snapshot of a run's trace state, enforcing retention at read time.
     pub async fn get_state(&self, run_id: RunId) -> Option<RunTraceState> {
+        let _ = self.enforce_retention().await;
         self.runs.read().await.get(&run_id).cloned()
     }
 
@@ -1958,7 +2002,9 @@ fn recover_single_wal(
         let _ = fs::set_permissions(&corrupt_path, fs::Permissions::from_mode(0o600));
     }
 
-    // Seal any abandoned open steps from a crashed incarnation as Interrupted with unknown end timing.
+    // Seal any abandoned open steps from a crashed incarnation as Interrupted with unknown end timing
+    // and persist the sealed records to the WAL before exposing recovered state.
+    let mut final_wal_len = valid_len as u64;
     if recovered_from_other_incarnation && !saw_run_end {
         let open_steps: Vec<Uuid> = state
             .steps
@@ -1966,6 +2012,7 @@ fn recover_single_wal(
             .filter(|s| s.span.status == TraceStepStatus::Running)
             .map(|s| s.span.step_id)
             .collect();
+        let mut wal_append_buf = Vec::new();
         for step_id in open_steps {
             let seq = state.through_run_seq.saturating_add(1);
             let rec = TraceWalRecord::Finish {
@@ -1982,6 +2029,10 @@ fn recover_single_wal(
                 usage: None,
                 counters: None,
             };
+            if let Ok(mut line) = serde_json::to_vec(&rec) {
+                line.push(b'\n');
+                wal_append_buf.extend_from_slice(&line);
+            }
             state.apply_record(&rec);
             state.coverage = TraceCoverage::Partial;
             state.otlp_export_coverage = Some(TraceCoverage::Partial);
@@ -1989,10 +2040,33 @@ fn recover_single_wal(
         if state.status == TraceRunStatus::Running {
             state.status = TraceRunStatus::Interrupted;
             state.summary_revision = state.summary_revision.saturating_add(1);
+            let end_rec = TraceWalRecord::RunEnd {
+                schema_version: TRACE_WAL_SCHEMA_VERSION,
+                run_id,
+                status: TraceRunStatus::Interrupted,
+                total_ms: state.total_ms,
+                finished_at_ms: now_unix_ms(),
+                coverage: TraceCoverage::Partial,
+                otlp_export_coverage: Some(TraceCoverage::Partial),
+                authoritative_cost_usd_micros: state.authoritative_cost_usd_micros,
+                authoritative_cost_reported: state.authoritative_cost_reported,
+            };
+            if let Ok(mut line) = serde_json::to_vec(&end_rec) {
+                line.push(b'\n');
+                wal_append_buf.extend_from_slice(&line);
+            }
+        }
+        if !wal_append_buf.is_empty()
+            && let Ok(mut f) = open_private_wal_append(path)
+        {
+            let _ = f.write_all(&wal_append_buf);
+            let _ = f.sync_all();
+            let _ = sync_dir(runs_dir);
+            final_wal_len = final_wal_len.saturating_add(wal_append_buf.len() as u64);
         }
     }
 
-    state.wal_size_bytes = valid_len as u64;
+    state.wal_size_bytes = final_wal_len;
     Ok(state)
 }
 
@@ -2138,7 +2212,7 @@ mod tests {
                 run_id,
                 status: TraceRunStatus::Succeeded,
                 total_ms: Some(110_000),
-                finished_at_ms: 110_000,
+                finished_at_ms: now_unix_ms(),
                 coverage: TraceCoverage::Complete,
                 otlp_export_coverage: None,
                 authoritative_cost_usd_micros: None,

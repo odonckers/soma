@@ -477,7 +477,9 @@ async fn handle_server_message(
                             "soma.tool.kind".to_owned(),
                             serde_json::Value::String(tkind),
                         );
-                        if kind == "tool_call" {
+                        if kind == "tool_call"
+                            || matches!(status.as_str(), "completed" | "failed" | "cancelled")
+                        {
                             let _ = sink
                                 .send(HarnessEvent::TraceObservation(
                                     super::TraceObservation::StepStart {
@@ -485,14 +487,66 @@ async fn handle_server_message(
                                         native_call_id: call_id.clone(),
                                         parent_native_call_id: None,
                                         kind: synapse::somad::TraceStepKind::Tool,
-                                        name,
+                                        name: name.clone(),
                                         content_type:
                                             synapse::somad::TraceContentType::ApplicationJson,
-                                        attributes: attrs,
+                                        attributes: attrs.clone(),
                                     },
                                 ))
                                 .await;
-                        } else if matches!(status.as_str(), "completed" | "failed" | "cancelled") {
+                        }
+                        if let Some(raw_in) = update.get("rawInput").or_else(|| update.get("input"))
+                            && !raw_in.is_null()
+                        {
+                            let data = serde_json::to_string(raw_in).unwrap_or_default();
+                            if !data.is_empty() {
+                                let _ = sink
+                                    .send(HarnessEvent::TraceObservation(
+                                        super::TraceObservation::StepChunk {
+                                            source_event_id: Some(format!(
+                                                "acp:{call_id}:{kind}:in"
+                                            )),
+                                            native_call_id: call_id.clone(),
+                                            field: synapse::somad::TracePayloadField::Input,
+                                            content_type:
+                                                synapse::somad::TraceContentType::ApplicationJson,
+                                            data,
+                                        },
+                                    ))
+                                    .await;
+                            }
+                        }
+                        if let Some(raw_out) = update
+                            .get("rawOutput")
+                            .or_else(|| update.get("output"))
+                            .or_else(|| update.get("content"))
+                            && !raw_out.is_null()
+                        {
+                            let (ct, data) = if let Some(s) = raw_out.as_str() {
+                                (synapse::somad::TraceContentType::TextPlain, s.to_owned())
+                            } else {
+                                (
+                                    synapse::somad::TraceContentType::ApplicationJson,
+                                    serde_json::to_string(raw_out).unwrap_or_default(),
+                                )
+                            };
+                            if !data.is_empty() {
+                                let _ = sink
+                                    .send(HarnessEvent::TraceObservation(
+                                        super::TraceObservation::StepChunk {
+                                            source_event_id: Some(format!(
+                                                "acp:{call_id}:{kind}:out"
+                                            )),
+                                            native_call_id: call_id.clone(),
+                                            field: synapse::somad::TracePayloadField::Result,
+                                            content_type: ct,
+                                            data,
+                                        },
+                                    ))
+                                    .await;
+                            }
+                        }
+                        if matches!(status.as_str(), "completed" | "failed" | "cancelled") {
                             let step_status = match status.as_str() {
                                 "failed" => synapse::somad::TraceStepStatus::Failed,
                                 "cancelled" => synapse::somad::TraceStepStatus::Cancelled,

@@ -1223,6 +1223,15 @@ impl ConnectionInner {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let keys: Vec<u64> = saved.keys().copied().collect();
             for key in keys {
+                // ADR-0014 §6.4: never auto-resubscribe RunTrace after VisibilityRevoked;
+                // retire it until the caller explicitly reopens with fresh authorization.
+                let is_run_trace = saved
+                    .get(&key)
+                    .is_some_and(|s| matches!(s.target, SomadSubscriptionTarget::RunTrace { .. }));
+                if is_run_trace {
+                    saved.remove(&key);
+                    continue;
+                }
                 if let Some(sub) = saved.get_mut(&key)
                     && let Some(req) = self.start_gap_resync(key, sub)
                 {

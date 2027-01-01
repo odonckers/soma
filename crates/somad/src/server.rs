@@ -568,8 +568,8 @@ impl SomadNode {
         rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut trace_cursor_key);
         let trace_journal = crate::observability::TraceJournalManager::open(
             &state_dir,
-            crate::observability::DEFAULT_RETENTION_SECS,
-            crate::observability::DEFAULT_MAX_TRACE_BYTES,
+            config.observability.retention_secs,
+            config.observability.max_bytes,
             trace_cursor_key,
         )?;
         let live_config = RwLock::new(config.clone());
@@ -995,8 +995,10 @@ impl SomadNode {
             target: SomadSubscriptionTarget,
             stream_cursor: Option<Sequence>,
             credits: CreditWindow,
+            trace_task: Option<tokio::task::JoinHandle<()>>,
         }
         let mut subs: BTreeMap<SubscriptionId, ActiveSub> = BTreeMap::new();
+        let (trace_out_tx, mut trace_out_rx) = tokio::sync::mpsc::channel::<SomadServerFrame>(256);
         let mut closed_turns: BTreeSet<TurnId> = BTreeSet::new();
         let conn_id = self
             .next_conn_id
@@ -1079,7 +1081,11 @@ impl SomadNode {
                                 }
                             }
                             SomadClientFrame::Unsubscribe { id, subscription_id } => {
-                                subs.remove(&subscription_id);
+                                if let Some(removed) = subs.remove(&subscription_id)
+                                    && let Some(handle) = removed.trace_task
+                                {
+                                    handle.abort();
+                                }
                                 let _ = write_async_frame(
                                     &mut stream,
                                     &SomadServerFrame::Unsubscribed {
@@ -1118,12 +1124,159 @@ impl SomadNode {
                                     req,
                                 )).await {
                                     Ok(cursor) => {
+                                        let trace_task = if let SomadSubscriptionTarget::RunTrace {
+                                            profile_id,
+                                            target_host_id,
+                                            run_id,
+                                            selection_generation,
+                                            ..
+                                        } = target.clone()
+                                        {
+                                            let node_tr = Arc::clone(&self);
+                                            let ctx_tr = ctx.clone();
+                                            let tx_tr = trace_out_tx.clone();
+                                            let mut seq_num = cursor.map_or(1, |s| s.0);
+                                            let sub_opt = self.trace_journal.subscribe(run_id).await;
+                                            sub_opt.map(|(_state, mut rx)| {
+                                                tokio::spawn(async move {
+                                                    while let Ok(update) = rx.recv().await {
+                                                        match update {
+                                                            crate::observability::TraceLiveUpdate::Step { mutation, summary } => {
+                                                                let prov = node_tr
+                                                                    .trace_journal
+                                                                    .get_state(run_id)
+                                                                    .await
+                                                                    .map(|s| s.provenance);
+                                                                let Some(prov) = prov else {
+                                                                    let _ = tx_tr.send(SomadServerFrame::Resync(ResyncFrame {
+                                                                        subscription_id: sub_id,
+                                                                        reason: ResyncReason::VisibilityRevoked,
+                                                                        high_water: None,
+                                                                    })).await;
+                                                                    break;
+                                                                };
+                                                                let Ok(epochs) = crate::observability::service::authorize_trace_access(
+                                                                    &node_tr,
+                                                                    &ctx_tr,
+                                                                    profile_id,
+                                                                    target_host_id,
+                                                                    &prov,
+                                                                ).await else {
+                                                                    let _ = tx_tr.send(SomadServerFrame::Resync(ResyncFrame {
+                                                                        subscription_id: sub_id,
+                                                                        reason: ResyncReason::VisibilityRevoked,
+                                                                        high_water: None,
+                                                                    })).await;
+                                                                    break;
+                                                                };
+                                                                let previous = Sequence(seq_num);
+                                                                seq_num = seq_num.saturating_add(1);
+                                                                let cur = Sequence(seq_num);
+                                                                if tx_tr.send(SomadServerFrame::Event(EventEnvelope {
+                                                                    subscription_id: sub_id,
+                                                                    sequence: cur,
+                                                                    previous: Some(previous),
+                                                                    body: synapse::somad::SomadEvent::RunStepUpdated {
+                                                                        profile_id,
+                                                                        target_host_id,
+                                                                        run_id,
+                                                                        selection_generation,
+                                                                        mutation: Box::new(mutation),
+                                                                        summary: Some(summary),
+                                                                        evaluated_epochs: epochs,
+                                                                    },
+                                                                })).await.is_err() {
+                                                                    break;
+                                                                }
+                                                            }
+                                                            crate::observability::TraceLiveUpdate::Summary { through_run_seq, summary } => {
+                                                                let prov = node_tr
+                                                                    .trace_journal
+                                                                    .get_state(run_id)
+                                                                    .await
+                                                                    .map(|s| s.provenance);
+                                                                let Some(prov) = prov else {
+                                                                    let _ = tx_tr.send(SomadServerFrame::Resync(ResyncFrame {
+                                                                        subscription_id: sub_id,
+                                                                        reason: ResyncReason::VisibilityRevoked,
+                                                                        high_water: None,
+                                                                    })).await;
+                                                                    break;
+                                                                };
+                                                                let Ok(epochs) = crate::observability::service::authorize_trace_access(
+                                                                    &node_tr,
+                                                                    &ctx_tr,
+                                                                    profile_id,
+                                                                    target_host_id,
+                                                                    &prov,
+                                                                ).await else {
+                                                                    let _ = tx_tr.send(SomadServerFrame::Resync(ResyncFrame {
+                                                                        subscription_id: sub_id,
+                                                                        reason: ResyncReason::VisibilityRevoked,
+                                                                        high_water: None,
+                                                                    })).await;
+                                                                    break;
+                                                                };
+                                                                let previous = Sequence(seq_num);
+                                                                seq_num = seq_num.saturating_add(1);
+                                                                let cur = Sequence(seq_num);
+                                                                if tx_tr.send(SomadServerFrame::Event(EventEnvelope {
+                                                                    subscription_id: sub_id,
+                                                                    sequence: cur,
+                                                                    previous: Some(previous),
+                                                                    body: synapse::somad::SomadEvent::RunTraceSummaryUpdated {
+                                                                        profile_id,
+                                                                        target_host_id,
+                                                                        run_id,
+                                                                        selection_generation,
+                                                                        through_run_seq,
+                                                                        summary,
+                                                                        evaluated_epochs: epochs,
+                                                                    },
+                                                                })).await.is_err() {
+                                                                    break;
+                                                                }
+                                                            }
+                                                            crate::observability::TraceLiveUpdate::Expired { .. }
+                                                            | crate::observability::TraceLiveUpdate::SourceAdded { .. } => {
+                                                                let prov = node_tr
+                                                                    .trace_journal
+                                                                    .get_state(run_id)
+                                                                    .await
+                                                                    .map(|s| s.provenance);
+                                                                let still_ok = match prov {
+                                                                    Some(p) => crate::observability::service::authorize_trace_access(
+                                                                        &node_tr,
+                                                                        &ctx_tr,
+                                                                        profile_id,
+                                                                        target_host_id,
+                                                                        &p,
+                                                                    ).await.is_ok(),
+                                                                    None => false,
+                                                                };
+                                                                if !still_ok {
+                                                                    let _ = tx_tr.send(SomadServerFrame::Resync(ResyncFrame {
+                                                                        subscription_id: sub_id,
+                                                                        reason: ResyncReason::VisibilityRevoked,
+                                                                        high_water: None,
+                                                                    })).await;
+                                                                    break;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                })
+                                            })
+                                        } else {
+                                            None
+                                        };
                                         subs.insert(
                                             sub_id,
                                             ActiveSub {
                                                 target,
                                                 stream_cursor: cursor,
                                                 credits: CreditWindow::new(initial_credits),
+                                                trace_task,
                                             },
                                         );
                                     }
@@ -1252,6 +1405,11 @@ impl SomadNode {
                                 }
                             }
                         }
+                    }
+                }
+                Some(frame) = trace_out_rx.recv() => {
+                    if write_async_frame(&mut stream, &frame, MAX_FRAME_BYTES).await.is_err() {
+                        break;
                     }
                 }
                 resync_thread_res = thread_resync_rx.recv() => {
@@ -1762,12 +1920,13 @@ impl SomadNode {
 
         let is_visible = Self::is_target_authorized(&policy, ctx, &actor, &store, &req.target);
         let is_group_room_sub = matches!(&req.target, SomadSubscriptionTarget::Thread { thread_id } if matches!(store.state().sessions.get(thread_id).map(|s| &s.kind), Some(SessionKind::GroupRoom { .. })));
-        let plan = if (matches!(req.target, SomadSubscriptionTarget::Catalog { .. })
-            || is_group_room_sub)
-            && is_visible
+        let plan = if matches!(req.target, SomadSubscriptionTarget::RunTrace { .. })
+            || ((matches!(req.target, SomadSubscriptionTarget::Catalog { .. })
+                || is_group_room_sub)
+                && is_visible)
         {
-            // Always send a fresh pre-filtered Catalog/GroupRoom snapshot on resume so filtered
-            // moves or visibility/roster changes are never silently skipped.
+            // Always send a fresh RunTrace/Catalog/GroupRoom snapshot on resume so trace
+            // streams never route through unrelated EventStore sequences or skip changes.
             ServerResumePlan::SnapshotAt {
                 snapshot_at: hw,
                 reason: ResyncReason::Behind,
@@ -8655,6 +8814,41 @@ impl SomadNode {
             }
         }
 
+        // Start the structured trace journal for every real attempt (Deterministic and external).
+        {
+            let (proj_id, ws_id) = {
+                let store = self.store.read().await;
+                let p_id = store.state().issues.get(&issue_id).map(|i| i.project_id);
+                let w_id =
+                    p_id.and_then(|pid| store.state().projects.get(&pid).map(|p| p.workspace_id));
+                (p_id, w_id)
+            };
+            let dynamic_secrets: Vec<String> = profile
+                .env
+                .iter()
+                .filter(|(k, v)| crate::harness::is_sensitive_env_key(k) && v.len() >= 4)
+                .map(|(_, v)| v.clone())
+                .collect();
+            let provenance = crate::observability::TraceProvenance {
+                profile_id: None,
+                workspace_id: ws_id,
+                project_id: proj_id,
+                issue_id: Some(issue_id),
+                thread_id: None,
+                receipt_id: None,
+                bot_id: Some(bot_id),
+                delegators: vec![format!("human:{caller_uuid}")],
+                viewers: vec![format!("human:{caller_uuid}")],
+                source_vaults: BTreeSet::new(),
+                peer_tainted: false,
+                turn_sequence: None,
+            };
+            let _ = self
+                .trace_journal
+                .start_run(run_id, provenance, dynamic_secrets)
+                .await;
+        }
+
         // If no external harness is configured, preserve the existing `RunExecutor` seam so
         // deterministic runs behave identically and fast.
         if profile.kind == crate::config::HarnessKindConfig::Deterministic
@@ -8671,6 +8865,12 @@ impl SomadNode {
                 for evt in store.drain_broadcasts() {
                     let _ = self.events_tx.send(evt);
                 }
+                drop(store);
+                let _ = self
+                    .trace_journal
+                    .finish_run(run_id, synapse::somad::TraceRunStatus::Cancelled, None)
+                    .await;
+                self.maybe_spawn_otlp_export(run_id);
                 return Ok(run);
             }
             let output = self
@@ -8691,6 +8891,17 @@ impl SomadNode {
             for evt in store.drain_broadcasts() {
                 let _ = self.events_tx.send(evt);
             }
+            drop(store);
+            let trace_status = if output.succeeded {
+                synapse::somad::TraceRunStatus::Succeeded
+            } else {
+                synapse::somad::TraceRunStatus::Failed
+            };
+            let _ = self
+                .trace_journal
+                .finish_run(run_id, trace_status, None)
+                .await;
+            self.maybe_spawn_otlp_export(run_id);
             return Ok(run);
         }
 
@@ -9105,6 +9316,61 @@ impl SomadNode {
                         for evt in store.drain_broadcasts() {
                             let _ = node_for_events.events_tx.send(evt);
                         }
+                        drop(store);
+                        let usage_step_id = Uuid::new_v5(&run_id.as_uuid(), b"model:usage");
+                        let mut attrs = BTreeMap::new();
+                        attrs.insert(
+                            "gen_ai.operation.name".to_owned(),
+                            serde_json::Value::String("chat".to_owned()),
+                        );
+                        attrs.insert(
+                            "gen_ai.usage.input_tokens".to_owned(),
+                            serde_json::json!(usage.input_tokens),
+                        );
+                        attrs.insert(
+                            "gen_ai.usage.output_tokens".to_owned(),
+                            serde_json::json!(usage.output_tokens),
+                        );
+                        if usage.cached_input_tokens > 0 {
+                            attrs.insert(
+                                "gen_ai.usage.cache_read.input_tokens".to_owned(),
+                                serde_json::json!(usage.cached_input_tokens),
+                            );
+                        }
+                        let _ = node_for_events
+                            .trace_journal
+                            .record_step_start(
+                                run_id,
+                                usage_step_id,
+                                Some("model:usage:start".to_owned()),
+                                None,
+                                synapse::somad::TraceStepKind::Model,
+                                "model_turn",
+                                synapse::somad::TraceContentType::ApplicationJson,
+                                synapse::somad::TraceContentType::ApplicationJson,
+                                attrs.clone(),
+                            )
+                            .await;
+                        let _ = node_for_events
+                            .trace_journal
+                            .record_step_finish(
+                                run_id,
+                                usage_step_id,
+                                Some("model:usage:finish".to_owned()),
+                                synapse::somad::TraceStepStatus::Succeeded,
+                                None,
+                                attrs,
+                                Vec::new(),
+                                Some(crate::observability::StepUsageMetrics {
+                                    tokens_in: Some(usage.input_tokens),
+                                    tokens_out: Some(usage.output_tokens),
+                                    tokens_cached: Some(usage.cached_input_tokens),
+                                    cost_usd_micros: usage.cost_usd_micros,
+                                    billable: true,
+                                }),
+                                None,
+                            )
+                            .await;
                     }
                     HarnessEvent::TraceObservation(obs) => {
                         use crate::harness::TraceObservation;
@@ -9363,7 +9629,50 @@ impl SomadNode {
         for evt in store.drain_broadcasts() {
             let _ = self.events_tx.send(evt);
         }
+        drop(store);
+        let trace_status = match final_state {
+            synapse::somad::RunState::Succeeded => synapse::somad::TraceRunStatus::Succeeded,
+            synapse::somad::RunState::Cancelled => synapse::somad::TraceRunStatus::Cancelled,
+            _ => synapse::somad::TraceRunStatus::Failed,
+        };
+        let _ = self
+            .trace_journal
+            .finish_run(run_id, trace_status, None)
+            .await;
+        self.maybe_spawn_otlp_export(run_id);
         Ok(run)
+    }
+
+    /// Dispatches a non-blocking opt-in OTLP export for a finished run if enabled by config.
+    pub(crate) fn maybe_spawn_otlp_export(self: &Arc<Self>, run_id: synapse::ids::RunId) {
+        let node = Arc::clone(self);
+        tokio::spawn(async move {
+            let (global_otlp, profile_cfg) = {
+                let cfg = node.live_config.read().await;
+                if !cfg.observability.otlp.enabled {
+                    return;
+                }
+                let prof = cfg
+                    .profiles
+                    .values()
+                    .find(|p| p.observability.otlp_enabled)
+                    .cloned();
+                let Some(prof) = prof else {
+                    return;
+                };
+                (cfg.observability.otlp.clone(), prof)
+            };
+            let Some(state) = node.trace_journal.get_state(run_id).await else {
+                return;
+            };
+            let _ = crate::observability::otlp::export_trace_otlp(
+                &global_otlp,
+                &profile_cfg,
+                &state,
+                &[],
+            )
+            .await;
+        });
     }
 
     /// Executes a serialized bot chat turn for `SendChatMessage`, streaming live credit-gated

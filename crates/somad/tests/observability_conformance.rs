@@ -42,9 +42,11 @@ struct TempNode {
 
 impl TempNode {
     fn start() -> Self {
-        let dir = std::env::temp_dir().join(format!("soma-obs-e2e-{}", Uuid::new_v4()));
+        // Keep Unix socket path short under macOS SUN_LEN (104 bytes) even without TMPDIR=/tmp.
+        let short = &Uuid::new_v4().to_string()[..12];
+        let dir = PathBuf::from("/tmp").join(format!("s-obs-{short}"));
         fs::create_dir_all(&dir).unwrap();
-        let sock_path = dir.join("somad.sock");
+        let sock_path = dir.join("s.sock");
         let host_id = Uuid::new_v4();
         let owner_id = Uuid::new_v4();
         let toml_str = format!(
@@ -71,7 +73,7 @@ default_device_role = "observer"
             while let Ok((stream, _)) = listener.accept().await {
                 let n = Arc::clone(&node_srv);
                 tokio::spawn(async move {
-                    n.serve_unix_stream(stream).await;
+                    Box::pin(n.serve_unix_stream(stream)).await;
                 });
             }
         });
@@ -218,6 +220,9 @@ async fn obs_01_dedup_crash_recovery_capability_gate() {
     assert_eq!(recovered.span_count(), 1);
     // run_seq 1 = Start, 2 = Chunk (duplicate dropped), 3 = crash-recovered Finish(Interrupted).
     assert_eq!(recovered.through_run_seq, 3);
+    // Verify recovery persisted the sealed record to WAL (no in-memory-only synthesis).
+    let recovered_wal = fs::read_to_string(&wal_path).unwrap();
+    assert!(recovered_wal.contains("\"interrupted\""));
     let span = recovered.spans_in_order()[0].clone();
     assert_eq!(span.status, TraceStepStatus::Interrupted);
     assert_eq!(span.duration_ms, None);
@@ -832,4 +837,179 @@ async fn obs_04_secret_redaction_otlp_http_loopback_and_decoupled_receipt_resolu
         .await
         .unwrap_err();
     assert_eq!(sup_err.code, ErrorCode::RevisionConflict);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn vex_review_regressions_durability_immutability_preview_and_live_stream() {
+    let tn = TempNode::start();
+    let host_id = HostId::from_uuid(tn.node.config.host.id);
+    let j = &tn.node.trace_journal;
+
+    // 1. Preview prefix freeze: 4095 ASCII + 4-byte emoji + '!' must NOT skip emoji and append '!'.
+    let run_prev = RunId::from_uuid(Uuid::new_v4());
+    let step_prev = Uuid::new_v4();
+    j.start_run(run_prev, TraceProvenance::default(), vec![])
+        .await;
+    j.record_step_start(
+        run_prev,
+        step_prev,
+        None,
+        None,
+        TraceStepKind::Tool,
+        "preview_test",
+        TraceContentType::TextPlain,
+        TraceContentType::TextPlain,
+        BTreeMap::new(),
+    )
+    .await
+    .unwrap();
+    let first = format!("{}😀", "x".repeat(4095));
+    j.record_step_chunk(
+        run_prev,
+        step_prev,
+        None,
+        TracePayloadField::Result,
+        TraceContentType::TextPlain,
+        &first,
+    )
+    .await;
+    j.record_step_chunk(
+        run_prev,
+        step_prev,
+        None,
+        TracePayloadField::Result,
+        TraceContentType::TextPlain,
+        "!",
+    )
+    .await;
+    let s = j.get_state(run_prev).await.unwrap();
+    let preview = &s.spans_in_order()[0].result.preview;
+    assert!(format!("{first}!").starts_with(preview));
+    assert_eq!(preview.len(), 4095);
+
+    // 2. Post-finish chunk must be rejected and mark coverage Partial.
+    j.record_step_finish(
+        run_prev,
+        step_prev,
+        None,
+        TraceStepStatus::Succeeded,
+        Some(10),
+        BTreeMap::new(),
+        vec![],
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let late = j
+        .record_step_chunk(
+            run_prev,
+            step_prev,
+            Some("late".to_owned()),
+            TracePayloadField::Result,
+            TraceContentType::TextPlain,
+            "late!",
+        )
+        .await;
+    assert!(late.is_none());
+    let after_late = j.get_state(run_prev).await.unwrap();
+    assert_eq!(after_late.coverage, TraceCoverage::Partial);
+    assert!(
+        !after_late
+            .get_field_payload(step_prev, TracePayloadField::Result)
+            .unwrap()
+            .2
+            .contains("late!")
+    );
+
+    // 3. Live RunTrace subscription receives terminal summary frame after initial snapshot+replay.
+    let run_live = RunId::from_uuid(Uuid::new_v4());
+    let step_live = Uuid::new_v4();
+    j.start_run(run_live, TraceProvenance::default(), vec![])
+        .await;
+    j.record_step_start(
+        run_live,
+        step_live,
+        None,
+        None,
+        TraceStepKind::Tool,
+        "live_tool",
+        TraceContentType::TextPlain,
+        TraceContentType::TextPlain,
+        BTreeMap::new(),
+    )
+    .await
+    .unwrap();
+    let (mut stream, mut decoder) = tn.connect_wire(somad_offered_capabilities()).await;
+    send_frame(
+        &mut stream,
+        &SomadClientFrame::Subscribe(SomadSubscribeRequest {
+            id: RequestId(20),
+            target: SomadSubscriptionTarget::RunTrace {
+                profile_id: Uuid::nil(),
+                target_host_id: host_id,
+                run_id: run_live,
+                selection_generation: 1,
+                after_run_seq: 0,
+                after_summary_revision: None,
+            },
+            after: Some(synapse::ids::Sequence(99)),
+            initial_credits: 0,
+        }),
+    )
+    .await;
+    assert!(matches!(
+        recv_frame(&mut stream, &mut decoder).await,
+        SomadServerFrame::Subscribed { .. }
+    ));
+    assert!(matches!(
+        recv_frame(&mut stream, &mut decoder).await,
+        SomadServerFrame::Snapshot(_)
+    ));
+    assert!(matches!(
+        recv_frame(&mut stream, &mut decoder).await,
+        SomadServerFrame::Event(_)
+    ));
+    j.finish_run(run_live, TraceRunStatus::Failed, None).await;
+    let live_frame = tokio::time::timeout(
+        Duration::from_secs(2),
+        recv_frame(&mut stream, &mut decoder),
+    )
+    .await
+    .expect("live terminal RunTraceSummaryUpdated frame must arrive on wire");
+    match live_frame {
+        SomadServerFrame::Event(env) => match env.body {
+            synapse::somad::SomadEvent::RunTraceSummaryUpdated { summary, .. } => {
+                assert_eq!(summary.status, TraceRunStatus::Failed);
+            }
+            other => panic!("expected RunTraceSummaryUpdated, got {other:?}"),
+        },
+        other => panic!("expected Event frame, got {other:?}"),
+    }
+
+    // 4. WAL write failure must not advance through_run_seq or broadcast uncommitted state.
+    let run_fail = RunId::from_uuid(Uuid::new_v4());
+    j.start_run(run_fail, TraceProvenance::default(), vec![])
+        .await;
+    let (_, mut rx) = j.subscribe(run_fail).await.unwrap();
+    fs::rename(j.runs_dir(), tn.dir.join("moved")).unwrap();
+    let failed_mut = j
+        .record_step_start(
+            run_fail,
+            Uuid::new_v4(),
+            None,
+            None,
+            TraceStepKind::Tool,
+            "unpersisted",
+            TraceContentType::TextPlain,
+            TraceContentType::TextPlain,
+            BTreeMap::new(),
+        )
+        .await;
+    assert!(failed_mut.is_none());
+    let post = j.get_state(run_fail).await.unwrap();
+    assert_eq!(post.through_run_seq, 0);
+    assert_eq!(post.coverage, TraceCoverage::Partial);
+    assert!(rx.try_recv().is_err());
 }

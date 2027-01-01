@@ -1117,44 +1117,89 @@ impl ProjectionState {
                 retention,
                 ..
             } => {
-                let mut proj = RunTraceProjection::default();
-                proj.apply_snapshot(
-                    profile_id,
-                    target_host_id,
-                    run_id,
-                    selection_generation,
-                    through_run_seq,
-                    summary,
-                    retention,
-                );
-                *self = Self::RunTrace(proj);
+                // Preserve existing RunTrace baseline when updating the same run attempt.
+                if let Self::RunTrace(existing) = self
+                    && existing.run_id == Some(run_id)
+                {
+                    existing.apply_snapshot(
+                        profile_id,
+                        target_host_id,
+                        run_id,
+                        selection_generation,
+                        through_run_seq,
+                        summary,
+                        retention,
+                    );
+                } else {
+                    let mut proj = RunTraceProjection::default();
+                    proj.apply_snapshot(
+                        profile_id,
+                        target_host_id,
+                        run_id,
+                        selection_generation,
+                        through_run_seq,
+                        summary,
+                        retention,
+                    );
+                    *self = Self::RunTrace(proj);
+                }
             }
         }
     }
 
     #[allow(clippy::missing_panics_doc, clippy::too_many_lines)]
-    pub fn apply_event(&mut self, sequence: Sequence, event: &SomadEvent) {
+    pub fn apply_event(&mut self, sequence: Sequence, event: &SomadEvent) -> bool {
         match self {
-            Self::Directory(proj) => proj.apply_event(event),
-            Self::Workspace(proj) => proj.apply_event(event),
-            Self::Project(proj) => proj.apply_event(event),
-            Self::Issue(proj) => proj.apply_event(event),
+            Self::Directory(proj) => {
+                proj.apply_event(event);
+                true
+            }
+            Self::Workspace(proj) => {
+                proj.apply_event(event);
+                true
+            }
+            Self::Project(proj) => {
+                proj.apply_event(event);
+                true
+            }
+            Self::Issue(proj) => {
+                proj.apply_event(event);
+                true
+            }
             Self::RunLog(proj) => {
                 let _ = proj.apply_event(event);
+                true
             }
-            Self::Inbox(proj) => proj.apply_event(event),
-            Self::Approvals(proj) => proj.apply_event(event),
-            Self::Catalog(proj) => proj.apply_event(sequence, event),
+            Self::Inbox(proj) => {
+                proj.apply_event(event);
+                true
+            }
+            Self::Approvals(proj) => {
+                proj.apply_event(event);
+                true
+            }
+            Self::Catalog(proj) => {
+                proj.apply_event(sequence, event);
+                true
+            }
             Self::BotInspector(proj) => {
                 let _ = proj.apply_event(event);
+                true
             }
-            Self::RunTrace(proj) => {
-                let _ = proj.apply_event(event);
+            Self::RunTrace(proj) => proj.apply_event(event),
+            Self::Thread(proj) => {
+                proj.apply_event(sequence, event);
+                true
             }
-            Self::Thread(proj) => proj.apply_event(sequence, event),
-            Self::Automation(proj) => proj.apply_event(event),
-            Self::PeerHandoffs(proj) => proj.apply_event(event),
-            Self::Empty => {}
+            Self::Automation(proj) => {
+                proj.apply_event(event);
+                true
+            }
+            Self::PeerHandoffs(proj) => {
+                proj.apply_event(event);
+                true
+            }
+            Self::Empty => true,
         }
     }
 
@@ -1351,8 +1396,11 @@ impl SubscriptionProjection {
         }
         match self.stream.on_event(previous, sequence) {
             StreamStep::Apply => {
-                self.state.apply_event(sequence, event);
-                ProjectionStep::Applied
+                if self.state.apply_event(sequence, event) {
+                    ProjectionStep::Applied
+                } else {
+                    ProjectionStep::GapResyncNeeded
+                }
             }
             StreamStep::Duplicate => ProjectionStep::Duplicate,
             StreamStep::GapResyncNeeded => ProjectionStep::GapResyncNeeded,

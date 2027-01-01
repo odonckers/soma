@@ -79,7 +79,7 @@ pub fn is_export_allowed_for_profile(
     true
 }
 
-/// Resolves configured OTLP headers strictly from environment variables (never inline TOML).
+/// Resolves configured OTLP headers strictly from environment variables or OS Keychain (never inline TOML).
 pub fn resolve_otlp_headers(
     refs: &BTreeMap<String, OtlpHeaderSecretRef>,
 ) -> Result<BTreeMap<String, String>, String> {
@@ -88,15 +88,31 @@ pub fn resolve_otlp_headers(
         let value = match secret_ref {
             OtlpHeaderSecretRef::Env { env } => std::env::var(env)
                 .map_err(|_| format!("missing env var {env} for OTLP header {name}"))?,
-            OtlpHeaderSecretRef::Keychain { keychain } => {
-                return Err(format!(
-                    "keychain secret {keychain} for OTLP header {name} is unavailable in headless env"
-                ));
-            }
+            OtlpHeaderSecretRef::Keychain { keychain } => resolve_keychain_secret(keychain)
+                .map_err(|e| format!("keychain secret {keychain} for OTLP header {name}: {e}"))?,
         };
         out.insert(name.clone(), value);
     }
     Ok(out)
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_keychain_secret(service: &str) -> Result<String, String> {
+    let output = std::process::Command::new("security")
+        .args(["find-generic-password", "-s", service, "-w"])
+        .output()
+        .map_err(|e| format!("failed to invoke security CLI: {e}"))?;
+    if !output.status.success() {
+        return Err("not found in macOS Keychain".to_owned());
+    }
+    let val = String::from_utf8(output.stdout)
+        .map_err(|_| "keychain secret is not valid UTF-8".to_owned())?;
+    Ok(val.trim_end_matches(&['\r', '\n'][..]).to_owned())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn resolve_keychain_secret(_service: &str) -> Result<String, String> {
+    Err("OS Keychain lookup is only supported on macOS".to_owned())
 }
 
 /// Filters spans eligible for OTLP export, strictly skipping spans with `end_time_unix_nano == None`

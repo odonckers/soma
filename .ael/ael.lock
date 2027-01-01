@@ -268,7 +268,7 @@
     "invariant.structured_run_observability_and_otlp_isolation": {
       "verifier_files": {
         "crates/somad/tests/observability_conformance.rs": {
-          "content_hash": "d58cabcefdc544afd05dde9518313b7120d5da4d33527ba0ad0386a2fcaa8496"
+          "content_hash": "d92fd6b9a8422a84cc4872587aa3513b7dd83e053f32dd836f12847fc0667a11"
         }
       },
       "verifier_symbols": {
