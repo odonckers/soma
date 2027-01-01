@@ -111,7 +111,7 @@ allowed_vaults = ["vault:acme-docs"]
 layout_writers = ["bot:clara"]
 
 [profiles.work.vault_ceiling]
-"vault:acme-docs" = ["read"]
+"vault:acme-docs" = ["read", "write"]
 
 [[profiles.work.spaces]]
 id = "01950000-0000-7000-8000-000000000201"
@@ -154,6 +154,9 @@ harness = "antigravity"
 [bots.clara.policy]
 lateral = ["bot:kit", "bot:vex"]
 approvers = ["circle:owner"]
+
+[bots.clara.vaults]
+"vault:acme-docs" = ["read", "write"]
 
 [bots.kit]
 id = "01950000-0000-7000-8000-000000000012"
@@ -218,13 +221,18 @@ tier = "observe"
 
 [[grants.vault]]
 subjects = ["human:owner"]
-vaults = ["vault:acme-docs", "vault:personal-notes", "vault:ops-secrets"]
+vaults = ["vault:acme-docs"]
+perms = ["read"]
+
+[[grants.vault]]
+subjects = ["human:owner"]
+vaults = ["vault:personal-notes", "vault:ops-secrets"]
 perms = ["read", "write"]
 
 [[grants.vault]]
 subjects = ["bot:clara"]
 vaults = ["vault:acme-docs"]
-perms = ["read"]
+perms = ["read", "write"]
 
 [workspaces.acme]
 id = "01950000-0000-7000-8000-00000000b001"
@@ -1060,6 +1068,21 @@ async fn run_smoke_checks(
             "vault:personal-notes".to_owned(),
         ],
     );
+    let clara_only_ctx = AuthContext {
+        actor: clara,
+        delegators: vec![clara],
+        channel_viewers: [clara].into_iter().collect(),
+        workspace_id: None,
+        profile_id: Some(work_profile_id),
+        peer_ceiling: None,
+        hops: 0,
+        worker_depth: 0,
+        workers_spawned: 0,
+        active_handoff_ancestors: Vec::new(),
+        policy_generation: 1,
+    };
+    let clara_scoped =
+        evaluate_effective_vault_scope(&policy, &clara_only_ctx, &["vault:acme-docs".to_owned()]);
     let obo_ctx = AuthContext {
         actor: clara,
         delegators: vec![owner],
@@ -1082,13 +1105,18 @@ async fn run_smoke_checks(
             "vault:personal-notes".to_owned(),
         ],
     );
+    let clara_alone_has_write = clara_scoped
+        .get("vault:acme-docs")
+        .is_some_and(|p| p.contains(&ConfigVaultPerm::Write));
     let owner_has_ops_write = owner_scoped
         .get("vault:ops-secrets")
         .is_some_and(|p| p.contains(&ConfigVaultPerm::Write));
-    let obo_ok = owner_has_ops_write
-        && scoped.get("vault:acme-docs").is_some_and(|p| {
-            p.contains(&ConfigVaultPerm::Read) && !p.contains(&ConfigVaultPerm::Write)
-        })
+    let acme_narrowed_by_delegator = scoped.get("vault:acme-docs").is_some_and(|p| {
+        p.contains(&ConfigVaultPerm::Read) && !p.contains(&ConfigVaultPerm::Write)
+    });
+    let obo_ok = clara_alone_has_write
+        && owner_has_ops_write
+        && acme_narrowed_by_delegator
         && !scoped.contains_key("vault:ops-secrets")
         && !scoped.contains_key("vault:personal-notes");
     record_check(
@@ -1096,10 +1124,7 @@ async fn run_smoke_checks(
         "obo_asymmetric_vault_intersection",
         obo_ok,
         format!(
-            "owner_ops_write={owner_has_ops_write} acme_read_only={} ops_excluded={} personal_excluded={}",
-            scoped.get("vault:acme-docs").is_some_and(
-                |p| p.contains(&ConfigVaultPerm::Read) && !p.contains(&ConfigVaultPerm::Write)
-            ),
+            "clara_write={clara_alone_has_write} owner_ops_write={owner_has_ops_write} obo_acme_read_only={acme_narrowed_by_delegator} ops_excluded={} personal_excluded={}",
             !scoped.contains_key("vault:ops-secrets"),
             !scoped.contains_key("vault:personal-notes"),
         ),
@@ -1119,7 +1144,11 @@ async fn run_smoke_checks(
         .await;
         let (engram_ok, engram_detail) = match vaults_resp {
             Ok(SomadResponse::Vaults { vaults, .. }) => {
-                (true, format!("engram_vaults={}", vaults.len()))
+                let has_acme = vaults.iter().any(|v| v.slug == "acme-docs");
+                (
+                    has_acme,
+                    format!("engram_vaults={} has_acme_docs={has_acme}", vaults.len()),
+                )
             }
             Ok(other) => (false, format!("unexpected response: {other:?}")),
             Err(err) => (false, format!("ListVaults failed: {err}")),
@@ -1151,7 +1180,17 @@ async fn run_smoke_checks(
         format!("denied={shadow_denied}"),
     );
 
-    // 11. VisibilityRevoked broadcast on GroupRoom member removal
+    // 11. VisibilityRevoked broadcast and access loss on GroupRoom member removal
+    let maya_had_access = node
+        .handle_request(
+            &maya,
+            RequestId(999_001),
+            SomadRequest::GetRoomRoster {
+                thread_id: seed.group_room_thread_id,
+            },
+        )
+        .await
+        .is_ok();
     let mut resync_rx = node.resync_tx.subscribe();
     let remove_resp = send_rpc(
         &mut stream,
@@ -1180,7 +1219,7 @@ async fn run_smoke_checks(
             break;
         }
     }
-    let maya_lost_access = node
+    let maya_after = node
         .handle_request(
             &maya,
             RequestId(1000),
@@ -1188,13 +1227,22 @@ async fn run_smoke_checks(
                 thread_id: seed.group_room_thread_id,
             },
         )
-        .await
-        .is_err();
+        .await;
+    let maya_lost_access = matches!(
+        maya_after,
+        Err(ref err)
+            if matches!(
+                err.code,
+                synapse::error::ErrorCode::Forbidden | synapse::error::ErrorCode::NotFound
+            )
+    );
     record_check(
         &mut results,
         "visibility_revoked_on_member_removal",
-        remove_ok && revoked_seen && maya_lost_access,
-        format!("removed={remove_ok} resync_revoked={revoked_seen} maya_denied={maya_lost_access}"),
+        maya_had_access && remove_ok && revoked_seen && maya_lost_access,
+        format!(
+            "maya_had_access={maya_had_access} removed={remove_ok} resync_revoked={revoked_seen} maya_denied={maya_lost_access}"
+        ),
     );
 
     let passed = results.iter().filter(|(_, ok, _)| *ok).count();
@@ -1216,14 +1264,28 @@ async fn main() -> ExitCode {
     }
 }
 
+fn create_unique_temp_dir() -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
+    for _ in 0..32 {
+        let short_id = &Uuid::new_v4().simple().to_string()[..8];
+        let candidate = PathBuf::from(format!("/tmp/sv-{short_id}"));
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Err("failed to allocate unique /tmp/sv-* directory".into())
+}
+
 #[allow(clippy::too_many_lines)]
 async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-    let auto_temp = cli.state_dir.is_none();
-    let state_dir = cli.state_dir.unwrap_or_else(|| {
-        let short_id = &Uuid::now_v7().simple().to_string()[..8];
-        PathBuf::from(format!("/tmp/sv-{short_id}"))
-    });
-    let _temp_guard = TempDirGuard(auto_temp.then(|| state_dir.clone()));
+    let (state_dir, _temp_guard) = if let Some(dir) = cli.state_dir {
+        (dir, TempDirGuard(None))
+    } else {
+        let dir = create_unique_temp_dir()?;
+        // Only arm cleanup after this process atomically created the directory.
+        (dir.clone(), TempDirGuard(Some(dir)))
+    };
 
     let socket_path = cli
         .socket
@@ -1243,12 +1305,28 @@ async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error + Send + Sync>>
         )
         .into());
     }
+    if let Some(parent) = socket_path.parent() {
+        let admin_socket = parent.join("somad-admin.sock");
+        if std::fs::symlink_metadata(&admin_socket).is_ok() {
+            return Err(format!(
+                "refusing to overwrite existing admin socket: {}",
+                admin_socket.display()
+            )
+            .into());
+        }
+    }
     ensure_private_dir(&state_dir)?;
     if let Some(parent) = socket_path.parent() {
         if parent.starts_with(&state_dir) {
             ensure_private_dir(parent)?;
         } else if !parent.exists() {
             std::fs::create_dir_all(parent)?;
+        } else {
+            return Err(format!(
+                "refusing to bind sockets in pre-existing external directory (keep --socket inside --state-dir): {}",
+                parent.display()
+            )
+            .into());
         }
     }
 

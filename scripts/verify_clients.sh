@@ -99,14 +99,20 @@ if [ "$SKIP_DESKTOP" -eq 0 ]; then
 fi
 
 FIXTURE_BIN="$ROOT/target/debug/examples/verify_fixture"
+ENGRAM_BIN_PATH="$ROOT/target/debug/engram"
 DESKTOP_BIN="$ROOT/target/debug/soma-desktop"
 TUI_BIN="$ROOT/target/debug/soma-tui"
+
+ENGRAM_ENV=()
+if [ "$NO_ENGRAM" -eq 0 ]; then
+    ENGRAM_ENV=(ENGRAM_BIN="$ENGRAM_BIN_PATH")
+fi
 
 TRACK_A_STATUS="skipped"
 TRACK_A_SUMMARY="skipped"
 if [ "$SKIP_TRACK_A" -eq 0 ]; then
     echo "==> Running Track A: protocol, OBO, and VisibilityRevoked smoke suite..."
-    if "$FIXTURE_BIN" --mode smoke ${ENGRAM_ARGS[@]+"${ENGRAM_ARGS[@]}"} > "$OUT_DIR/track-a-smoke.txt" 2>&1; then
+    if env ${ENGRAM_ENV[@]+"${ENGRAM_ENV[@]}"} "$FIXTURE_BIN" --mode smoke ${ENGRAM_ARGS[@]+"${ENGRAM_ARGS[@]}"} > "$OUT_DIR/track-a-smoke.txt" 2>&1; then
         TRACK_A_STATUS="PASS"
     else
         TRACK_A_STATUS="FAIL"
@@ -122,7 +128,7 @@ fi
 # Track B needs a live isolated fixture daemon.
 if [ "$SKIP_DESKTOP" -eq 0 ] || [ "$SKIP_TUI" -eq 0 ]; then
     echo "==> Starting isolated fixture somad daemon..."
-    "$FIXTURE_BIN" --mode serve --state-dir "$FIXTURE_STATE" --socket "$FIXTURE_SOCK" ${ENGRAM_ARGS[@]+"${ENGRAM_ARGS[@]}"} \
+    env ${ENGRAM_ENV[@]+"${ENGRAM_ENV[@]}"} "$FIXTURE_BIN" --mode serve --state-dir "$FIXTURE_STATE" --socket "$FIXTURE_SOCK" ${ENGRAM_ARGS[@]+"${ENGRAM_ARGS[@]}"} \
         > "$FIXTURE_FIFO" 2> "$FIXTURE_LOG" &
     FIXTURE_PID=$!
 
