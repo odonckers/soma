@@ -57,23 +57,42 @@ fn round17_atomic_initial_comment_attempt_and_flush_marker() {
 
     // Case 1: receipt write fails after initial POST -> pre-POST attempt marker survives reopen.
     let retry_cmd = CommandId::new_v7();
+    let retry_digest = "r17-retry-digest".to_owned();
     let attempt_key = command_map_key(owner, retry_cmd.as_uuid());
     store
         .append(StoredEvent::CommentCommandAttempted {
             principal: owner,
             command_id: retry_cmd.as_uuid(),
             in_flight: true,
+            request_digest: Some(retry_digest.clone()),
         })
         .unwrap();
     drop(store);
 
     let mut reopened = EventStore::open(&dir).unwrap();
-    assert!(
+    assert_eq!(
         reopened
             .state()
             .in_flight_comment_commands
-            .contains(&attempt_key),
-        "unresolved initial AddComment attempt must survive restart"
+            .get(&attempt_key)
+            .map(String::as_str),
+        Some(retry_digest.as_str()),
+        "unresolved initial AddComment attempt and digest must survive restart"
+    );
+    assert_eq!(
+        reopened.check_command(owner, retry_cmd, &retry_digest),
+        Err(synapse::error::ErrorCode::Unavailable),
+        "identical unresolved retry must return Unavailable"
+    );
+    assert_eq!(
+        reopened.check_command(owner, retry_cmd, "r17-changed-body-digest"),
+        Err(synapse::error::ErrorCode::CommandIdTaken),
+        "changed payload reusing unresolved AddComment ID must return CommandIdTaken"
+    );
+    assert_eq!(
+        reopened.check_command(owner, retry_cmd, "r17-sync-project-digest"),
+        Err(synapse::error::ErrorCode::CommandIdTaken),
+        "cross-RPC reuse (e.g. SyncProject) of unresolved AddComment ID must return CommandIdTaken"
     );
 
     // Case 2: lost ack commits PendingPush, receipt, cleared command attempt, and flush marker in one WAL batch.
@@ -86,6 +105,7 @@ fn round17_atomic_initial_comment_attempt_and_flush_marker() {
             principal: owner,
             command_id: lost_cmd.as_uuid(),
             in_flight: true,
+            request_digest: Some("r17-lost-digest".to_owned()),
         })
         .unwrap();
     let (comment, _) = reopened
@@ -106,6 +126,7 @@ fn round17_atomic_initial_comment_attempt_and_flush_marker() {
                         principal: owner,
                         command_id: lost_cmd.as_uuid(),
                         in_flight: false,
+                        request_digest: None,
                     },
                     StoredEvent::CommentFlushAttempted {
                         comment_id,
@@ -119,7 +140,10 @@ fn round17_atomic_initial_comment_attempt_and_flush_marker() {
 
     let after = EventStore::open(&dir).unwrap();
     assert!(
-        !after.state().in_flight_comment_commands.contains(&lost_key),
+        !after
+            .state()
+            .in_flight_comment_commands
+            .contains_key(&lost_key),
         "atomic batch must clear in-flight command attempt once comment + flush marker are durable"
     );
     assert!(

@@ -175,6 +175,8 @@ pub enum StoredEvent {
         principal: Uuid,
         command_id: Uuid,
         in_flight: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_digest: Option<String>,
     },
     /// Atomic alias merge reparenting a provisional destination issue onto the canonical source issue.
     ExternalAliasMerged {
@@ -273,9 +275,9 @@ pub struct StoreState {
     /// Comments with an in-flight or uncertain upstream delivery attempt (do not blindly repost).
     #[serde(default)]
     pub in_flight_comment_flushes: BTreeSet<ItemId>,
-    /// Initial `AddComment` commands whose upstream POST outcome is in-flight or uncertain.
+    /// Initial `AddComment` commands whose upstream POST outcome is in-flight or uncertain, mapped to `request_digest`.
     #[serde(default)]
-    pub in_flight_comment_commands: BTreeSet<String>,
+    pub in_flight_comment_commands: BTreeMap<String, String>,
     /// Forwarding tombstones after order-independent move merge (`provisional -> canonical`).
     #[serde(default)]
     pub issue_redirects: BTreeMap<IssueId, IssueId>,
@@ -364,7 +366,7 @@ impl StoreState {
             upstream_blocked_by: BTreeMap::new(),
             upstream_blocker_owners: BTreeMap::new(),
             in_flight_comment_flushes: BTreeSet::new(),
-            in_flight_comment_commands: BTreeSet::new(),
+            in_flight_comment_commands: BTreeMap::new(),
             issue_redirects: BTreeMap::new(),
             issue_upstream_versions: BTreeMap::new(),
             create_intents: BTreeMap::new(),
@@ -589,10 +591,12 @@ impl StoreState {
                 principal,
                 command_id,
                 in_flight,
+                request_digest,
             } => {
                 let key = command_map_key(principal, command_id);
                 if in_flight {
-                    self.in_flight_comment_commands.insert(key);
+                    self.in_flight_comment_commands
+                        .insert(key, request_digest.unwrap_or_default());
                 } else {
                     self.in_flight_comment_commands.remove(&key);
                 }
@@ -1855,6 +1859,12 @@ impl EventStore {
             ) {
                 return Err(ErrorCode::Unavailable);
             }
+        }
+        if let Some(saved_digest) = self.state.in_flight_comment_commands.get(&cmd_key) {
+            if !saved_digest.is_empty() && saved_digest != request_digest {
+                return Err(ErrorCode::CommandIdTaken);
+            }
+            return Err(ErrorCode::Unavailable);
         }
         Ok(None)
     }

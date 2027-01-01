@@ -2533,18 +2533,6 @@ impl SomadNode {
                 {
                     return Ok((cached, Vec::new()));
                 }
-                let cmd_attempt_key =
-                    crate::store::command_map_key(ctx.principal_uuid, command_id.as_uuid());
-                if store
-                    .state()
-                    .in_flight_comment_commands
-                    .contains(&cmd_attempt_key)
-                {
-                    return Err(map_err(
-                        ErrorCode::Unavailable,
-                        "comment delivery outcome is uncertain; refusing duplicate post",
-                    ));
-                }
                 let resolved_id = store.resolve_issue_id(issue_id);
                 let (parent_ext_id, parent_is_pending_push) = parent_comment_id
                     .and_then(|pid| {
@@ -2617,6 +2605,7 @@ impl SomadNode {
                                     principal: ctx.principal_uuid,
                                     command_id: command_id.as_uuid(),
                                     in_flight: true,
+                                    request_digest: Some(full_digest.clone()),
                                 })
                                 .map_err(|_| {
                                     map_err(
@@ -2666,6 +2655,7 @@ impl SomadNode {
                                                 principal: ctx.principal_uuid,
                                                 command_id: command_id.as_uuid(),
                                                 in_flight: false,
+                                                request_digest: None,
                                             },
                                         );
                                     }
@@ -2720,6 +2710,7 @@ impl SomadNode {
                                     principal: ctx.principal_uuid,
                                     command_id: command_id.as_uuid(),
                                     in_flight: false,
+                                    request_digest: None,
                                 });
                             }
                             if mark_initial_flush_in_flight {
