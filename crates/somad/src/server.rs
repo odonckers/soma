@@ -2621,6 +2621,33 @@ impl SomadNode {
                         Some((ctx.principal_uuid, command_id, full_digest)),
                     )
                     .map_err(|c| map_err(c, "add comment failed"))?;
+                if ext_comment_sync == synapse::tracker::IssueSyncState::PendingPush
+                    && let Some(iss) = store.state().issues.get(&resolved_id)
+                {
+                    let proj_id = iss.project_id;
+                    let mut cnt = 0u32;
+                    for pi in store.state().issues.values() {
+                        if pi.project_id == proj_id
+                            && let Some(comments) = store.state().comments.get(&pi.issue_id)
+                        {
+                            cnt = cnt.saturating_add(
+                                u32::try_from(
+                                    comments
+                                        .iter()
+                                        .filter(|c| {
+                                            c.sync_state
+                                                == synapse::tracker::IssueSyncState::PendingPush
+                                        })
+                                        .count(),
+                                )
+                                .unwrap_or(u32::MAX),
+                            );
+                        }
+                    }
+                    self.tracker_coord
+                        .set_pending_outbox_count(proj_id, cnt)
+                        .await;
+                }
                 if let Some((tracker_alias, external_comment_id, thread_id)) = pending_thread_record
                 {
                     let _ =
@@ -2768,7 +2795,6 @@ impl SomadNode {
                         let pending_comments: Vec<(
                             synapse::ids::IssueId,
                             String,
-                            Option<String>,
                             synapse::somad::IssueComment,
                         )> = {
                             let s = self.store.read().await;
@@ -2783,16 +2809,9 @@ impl SomadNode {
                                         if c.sync_state
                                             == synapse::tracker::IssueSyncState::PendingPush
                                         {
-                                            let parent_ext = c.parent_comment_id.and_then(|pid| {
-                                                comments
-                                                    .iter()
-                                                    .find(|p| p.comment_id == pid)
-                                                    .and_then(|p| p.external_comment_id.clone())
-                                            });
                                             out.push((
                                                 iss.issue_id,
                                                 ext_ref.external_id.clone(),
-                                                parent_ext,
                                                 c.clone(),
                                             ));
                                         }
@@ -2807,7 +2826,18 @@ impl SomadNode {
                             on_behalf_of_external_user_id: None,
                             effective_perms: crate::tracker_sync::perms_to_wire(&eff),
                         };
-                        for (iss_id, ext_id, parent_ext, mut cmt) in pending_comments {
+                        for (iss_id, ext_id, mut cmt) in pending_comments {
+                            let parent_ext = {
+                                let s = self.store.read().await;
+                                cmt.parent_comment_id.and_then(|pid| {
+                                    s.state().comments.get(&iss_id).and_then(|comments| {
+                                        comments
+                                            .iter()
+                                            .find(|p| p.comment_id == pid)
+                                            .and_then(|p| p.external_comment_id.clone())
+                                    })
+                                })
+                            };
                             match provider
                                 .add_comment(
                                     cmt.comment_id.as_uuid(),
@@ -2825,7 +2855,7 @@ impl SomadNode {
                                     cmt.sync_state = synapse::tracker::IssueSyncState::Synced;
                                     let mut s = self.store.write().await;
                                     let mut batch =
-                                        vec![crate::store::StoredEvent::CommentAdded(cmt)];
+                                        vec![crate::store::StoredEvent::CommentAdded(cmt.clone())];
                                     if let Some(tid) = receipt.comment.thread_id {
                                         batch.push(
                                             crate::store::StoredEvent::ExternalCommentThreadRecorded {
@@ -2837,7 +2867,8 @@ impl SomadNode {
                                             },
                                         );
                                     }
-                                    if s.append(crate::store::StoredEvent::Batch(batch)).is_err() {
+                                    let Ok(seq) = s.append(crate::store::StoredEvent::Batch(batch))
+                                    else {
                                         let msg =
                                             "failed to persist flushed comment to WAL".to_owned();
                                         drop(s);
@@ -2848,9 +2879,23 @@ impl SomadNode {
                                             )
                                             .await;
                                         return Err(map_err(ErrorCode::Internal, &msg));
+                                    };
+                                    s.record_broadcast(crate::store::BroadcastEvent {
+                                        sequence: seq,
+                                        target_hint: crate::store::EventTargetHint::Issue {
+                                            project_id,
+                                            issue_id: iss_id,
+                                        },
+                                        event: synapse::somad::SomadEvent::CommentAdded {
+                                            comment: cmt,
+                                        },
+                                        peer_tainted: false,
+                                        inbox_principal: None,
+                                    });
+                                    for evt in s.drain_broadcasts() {
+                                        let _ = self.events_tx.send(evt);
                                     }
                                     applied_events += 1;
-                                    let _ = iss_id;
                                 }
                                 Err(e) => {
                                     let redacted = crate::harness::redact_secrets(&e.message);
@@ -2991,14 +3036,11 @@ impl SomadNode {
                                                 existing.body.clone_from(&nc.body);
                                                 existing.visibility = nc.visibility;
                                                 existing.parent_comment_id = parent_local;
-                                                if store
-                                                    .append(
-                                                        crate::store::StoredEvent::CommentAdded(
-                                                            existing,
-                                                        ),
-                                                    )
-                                                    .is_err()
-                                                {
+                                                let Ok(seq) = store.append(
+                                                    crate::store::StoredEvent::CommentAdded(
+                                                        existing.clone(),
+                                                    ),
+                                                ) else {
                                                     let msg =
                                                         "failed to update synced comment in WAL"
                                                             .to_owned();
@@ -3010,7 +3052,22 @@ impl SomadNode {
                                                         )
                                                         .await;
                                                     return Err(map_err(ErrorCode::Internal, &msg));
-                                                }
+                                                };
+                                                store
+                                                    .record_broadcast(crate::store::BroadcastEvent {
+                                                    sequence: seq,
+                                                    target_hint:
+                                                        crate::store::EventTargetHint::Issue {
+                                                            project_id,
+                                                            issue_id: target_issue_id,
+                                                        },
+                                                    event:
+                                                        synapse::somad::SomadEvent::CommentAdded {
+                                                            comment: existing,
+                                                        },
+                                                    peer_tainted: false,
+                                                    inbox_principal: None,
+                                                });
                                                 applied_events += 1;
                                             }
                                         } else {
@@ -3032,7 +3089,7 @@ impl SomadNode {
                                             };
                                             let mut batch =
                                                 vec![crate::store::StoredEvent::CommentAdded(
-                                                    comment,
+                                                    comment.clone(),
                                                 )];
                                             if let Some(ref tid) = nc.thread_id {
                                                 batch.push(
@@ -3045,10 +3102,9 @@ impl SomadNode {
                                                     },
                                                 );
                                             }
-                                            if store
+                                            let Ok(seq) = store
                                                 .append(crate::store::StoredEvent::Batch(batch))
-                                                .is_err()
-                                            {
+                                            else {
                                                 let msg = "failed to persist synced comment to WAL"
                                                     .to_owned();
                                                 drop(store);
@@ -3059,7 +3115,19 @@ impl SomadNode {
                                                     )
                                                     .await;
                                                 return Err(map_err(ErrorCode::Internal, &msg));
-                                            }
+                                            };
+                                            store.record_broadcast(crate::store::BroadcastEvent {
+                                                sequence: seq,
+                                                target_hint: crate::store::EventTargetHint::Issue {
+                                                    project_id,
+                                                    issue_id: target_issue_id,
+                                                },
+                                                event: synapse::somad::SomadEvent::CommentAdded {
+                                                    comment,
+                                                },
+                                                peer_tainted: false,
+                                                inbox_principal: None,
+                                            });
                                             applied_events += 1;
                                         }
                                     }
@@ -3286,10 +3354,10 @@ impl SomadNode {
                                     }
                                     synapse::tracker::NormalizedRelationKind::Parent => {
                                         if let Some(mut child) =
-                                            store.state().issues.get(&dst_id).cloned()
-                                            && child.parent_id != Some(src_id)
+                                            store.state().issues.get(&src_id).cloned()
+                                            && child.parent_id != Some(dst_id)
                                         {
-                                            child.parent_id = Some(src_id);
+                                            child.parent_id = Some(dst_id);
                                             child.revision = child.revision.saturating_add(1);
                                             if let Ok(seq) = store.append(
                                                 crate::store::StoredEvent::IssueUpdated(
@@ -3347,6 +3415,9 @@ impl SomadNode {
                         cnt
                     };
                     if let Some((code, msg)) = flush_error {
+                        self.tracker_coord
+                            .set_offline_with_outbox(project_id, pending_outbox_count, msg.clone())
+                            .await;
                         self.tracker_coord
                             .record_sync_outcome(project_id, Err((code.clone(), msg.clone())))
                             .await;

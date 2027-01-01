@@ -457,6 +457,52 @@ impl TrackerCoordinator {
         );
     }
 
+    pub async fn set_offline_with_outbox(
+        &self,
+        project_id: ProjectId,
+        pending_outbox_count: u32,
+        diagnostic: String,
+    ) {
+        let mut map = self.health.lock().await;
+        let last_synced_at = map
+            .get(&project_id)
+            .and_then(|h| h.health.last_synced_at.clone());
+        map.insert(
+            project_id,
+            ProjectHealthState {
+                health: TrackerHealth {
+                    state: TrackerHealthState::Offline,
+                    last_synced_at,
+                    retry_after_at: None,
+                    pending_outbox_count,
+                    diagnostic: Some(diagnostic),
+                },
+                retry_after_unix: None,
+            },
+        );
+    }
+
+    pub async fn set_pending_outbox_count(&self, project_id: ProjectId, pending_outbox_count: u32) {
+        let mut map = self.health.lock().await;
+        if let Some(entry) = map.get_mut(&project_id) {
+            entry.health.pending_outbox_count = pending_outbox_count;
+        } else {
+            map.insert(
+                project_id,
+                ProjectHealthState {
+                    health: TrackerHealth {
+                        state: TrackerHealthState::Offline,
+                        last_synced_at: None,
+                        retry_after_at: None,
+                        pending_outbox_count,
+                        diagnostic: None,
+                    },
+                    retry_after_unix: None,
+                },
+            );
+        }
+    }
+
     pub async fn set_rate_limited(
         &self,
         project_id: ProjectId,

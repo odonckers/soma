@@ -139,11 +139,13 @@ impl IssueProjection {
                 self.issue = Some(issue.clone());
             }
             SomadEvent::CommentAdded { comment } => {
-                if !self
+                if let Some(existing) = self
                     .comments
-                    .iter()
-                    .any(|c| c.comment_id == comment.comment_id)
+                    .iter_mut()
+                    .find(|c| c.comment_id == comment.comment_id)
                 {
+                    *existing = comment.clone();
+                } else {
                     self.comments.push(comment.clone());
                 }
             }
