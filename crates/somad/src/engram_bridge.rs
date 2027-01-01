@@ -1338,11 +1338,7 @@ fn attenuate_taint_from_prime(mut base: TaintLabel, ans: &PrimeAnswer) -> TaintL
             .unwrap_or(IntegrityTier::T4UntrustedExternal);
         base.integrity_tier = base.integrity_tier.min(tier);
         if let Some(synapse::engram::RecordAudience::Principals { ids }) = &term.audience {
-            if base.conf_audience.is_empty() {
-                base.conf_audience.clone_from(ids);
-            } else {
-                base.conf_audience = base.conf_audience.intersection(ids).cloned().collect();
-            }
+            base.conf_audience = base.conf_audience.intersection(ids).cloned().collect();
         }
     }
     base

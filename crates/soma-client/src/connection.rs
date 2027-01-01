@@ -142,6 +142,7 @@ impl SubscriptionHandle {
 
 struct PendingSubscribe {
     local_key: u64,
+    sent_epoch: u64,
     tx: Option<oneshot::Sender<Result<(SubscriptionId, bool), ClientError>>>,
     abandoned: bool,
     retire_tx: Option<oneshot::Sender<Result<UnsubscribedAck, ClientError>>>,
@@ -263,6 +264,7 @@ pub(crate) struct ConnectionInner {
     next_ping_nonce: AtomicU64,
     conn_epoch: AtomicU64,
     client_fence_epoch: AtomicU64,
+    fence_overflowed: AtomicBool,
     closed: AtomicBool,
     shutdown: Notify,
 }
@@ -434,15 +436,22 @@ impl ConnectionInner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (hid, epoch_gen) in epochs {
-            if let Some(&prev) = known.get(hid)
-                && *epoch_gen < prev
+            if synapse::security_kernel::check_and_advance_host_generation(
+                known.get(hid).copied(),
+                *epoch_gen,
+            )
+            .is_none()
             {
                 return false;
             }
         }
         for (hid, epoch_gen) in epochs {
-            let entry = known.entry(*hid).or_insert(*epoch_gen);
-            *entry = (*entry).max(*epoch_gen);
+            if let Some(next) = synapse::security_kernel::check_and_advance_host_generation(
+                known.get(hid).copied(),
+                *epoch_gen,
+            ) {
+                known.insert(*hid, next);
+            }
         }
         true
     }
@@ -454,15 +463,22 @@ impl ConnectionInner {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for h in hosts {
-                if let Some(&prev) = known.get(&h.host_id)
-                    && h.policy_generation < prev
+                if synapse::security_kernel::check_and_advance_host_generation(
+                    known.get(&h.host_id).copied(),
+                    h.policy_generation,
+                )
+                .is_none()
                 {
                     return false;
                 }
             }
             for h in hosts {
-                let entry = known.entry(h.host_id).or_insert(h.policy_generation);
-                *entry = (*entry).max(h.policy_generation);
+                if let Some(next) = synapse::security_kernel::check_and_advance_host_generation(
+                    known.get(&h.host_id).copied(),
+                    h.policy_generation,
+                ) {
+                    known.insert(h.host_id, next);
+                }
             }
         }
         true
@@ -480,22 +496,36 @@ impl ConnectionInner {
                 host,
                 ..
             } => {
-                if let Some(&prev) = known.get(host_id)
-                    && *policy_generation < prev
+                if synapse::security_kernel::check_and_advance_host_generation(
+                    known.get(host_id).copied(),
+                    *policy_generation,
+                )
+                .is_none()
                 {
                     return false;
                 }
                 if let Some(h) = host
-                    && let Some(&prev) = known.get(&h.host_id)
-                    && h.policy_generation < prev
+                    && synapse::security_kernel::check_and_advance_host_generation(
+                        known.get(&h.host_id).copied(),
+                        h.policy_generation,
+                    )
+                    .is_none()
                 {
                     return false;
                 }
-                let entry = known.entry(*host_id).or_insert(*policy_generation);
-                *entry = (*entry).max(*policy_generation);
-                if let Some(h) = host {
-                    let e = known.entry(h.host_id).or_insert(h.policy_generation);
-                    *e = (*e).max(h.policy_generation);
+                if let Some(next) = synapse::security_kernel::check_and_advance_host_generation(
+                    known.get(host_id).copied(),
+                    *policy_generation,
+                ) {
+                    known.insert(*host_id, next);
+                }
+                if let Some(h) = host
+                    && let Some(next) = synapse::security_kernel::check_and_advance_host_generation(
+                        known.get(&h.host_id).copied(),
+                        h.policy_generation,
+                    )
+                {
+                    known.insert(h.host_id, next);
                 }
             }
             SomadEvent::CatalogEntryRemoved {
@@ -508,13 +538,13 @@ impl ConnectionInner {
                 policy_generation,
                 ..
             } => {
-                if let Some(&prev) = known.get(host_id)
-                    && *policy_generation < prev
-                {
+                let Some(next) = synapse::security_kernel::check_and_advance_host_generation(
+                    known.get(host_id).copied(),
+                    *policy_generation,
+                ) else {
                     return false;
-                }
-                let entry = known.entry(*host_id).or_insert(*policy_generation);
-                *entry = (*entry).max(*policy_generation);
+                };
+                known.insert(*host_id, next);
             }
             _ => {}
         }
@@ -629,6 +659,7 @@ impl ConnectionInner {
                 None => None,
             };
             let req_id = self.next_request_id();
+            let sent_epoch = self.client_fence_epoch.load(Ordering::Acquire);
             self.pending_subscribes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -636,6 +667,7 @@ impl ConnectionInner {
                     req_id,
                     PendingSubscribe {
                         local_key,
+                        sent_epoch,
                         tx: None,
                         abandoned: false,
                         retire_tx: None,
@@ -685,7 +717,11 @@ impl ConnectionInner {
                     .remove(&env.id)
                 {
                     let cur_epoch = self.client_fence_epoch.load(Ordering::Acquire);
-                    if sent_epoch < cur_epoch || !self.check_and_merge_epochs(&env.body) {
+                    let overflowed = self.fence_overflowed.load(Ordering::Acquire);
+                    if !synapse::security_kernel::admit_in_flight_epoch(
+                        sent_epoch, cur_epoch, overflowed,
+                    ) || !self.check_and_merge_epochs(&env.body)
+                    {
                         let _ = tx.send(Err(ClientError::RevocationFenced));
                     } else {
                         let _ = tx.send(Ok(env.body));
@@ -872,7 +908,20 @@ impl ConnectionInner {
         let Some(pending) = pending else {
             return;
         };
-        if pending.abandoned {
+        let cur_epoch = self.client_fence_epoch.load(Ordering::Acquire);
+        let overflowed = self.fence_overflowed.load(Ordering::Acquire);
+        if pending.abandoned
+            || !synapse::security_kernel::admit_in_flight_epoch(
+                pending.sent_epoch,
+                cur_epoch,
+                overflowed,
+            )
+        {
+            if !pending.abandoned
+                && let Some(tx) = pending.tx
+            {
+                let _ = tx.send(Err(ClientError::RevocationFenced));
+            }
             self.retire_unclaimed_sub(pending.local_key, ack.subscription_id, pending.retire_tx);
             return;
         }
@@ -936,6 +985,23 @@ impl ConnectionInner {
         }
     }
 
+    fn has_active_pending_subscribe(&self) -> bool {
+        let cur_epoch = self.client_fence_epoch.load(Ordering::Acquire);
+        let overflowed = self.fence_overflowed.load(Ordering::Acquire);
+        self.pending_subscribes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .any(|p| {
+                !p.abandoned
+                    && synapse::security_kernel::admit_in_flight_epoch(
+                        p.sent_epoch,
+                        cur_epoch,
+                        overflowed,
+                    )
+            })
+    }
+
     fn on_snapshot(
         &self,
         sub_id: SubscriptionId,
@@ -983,12 +1049,7 @@ impl ConnectionInner {
                     _ => None,
                 };
             }
-        } else if !self
-            .pending_subscribes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_empty()
-        {
+        } else if self.has_active_pending_subscribe() {
             self.early_frames
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1037,6 +1098,7 @@ impl ConnectionInner {
             });
         }
         let req_id = self.next_request_id();
+        let sent_epoch = self.client_fence_epoch.load(Ordering::Acquire);
         self.pending_subscribes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1044,6 +1106,7 @@ impl ConnectionInner {
                 req_id,
                 PendingSubscribe {
                     local_key: key,
+                    sent_epoch,
                     tx: None,
                     abandoned: false,
                     retire_tx: None,
@@ -1113,12 +1176,7 @@ impl ConnectionInner {
                     },
                 }
             }
-        } else if !self
-            .pending_subscribes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_empty()
-        {
+        } else if self.has_active_pending_subscribe() {
             self.early_frames
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1161,12 +1219,7 @@ impl ConnectionInner {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .on_turn_delta(&delta);
-        } else if !self
-            .pending_subscribes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_empty()
-        {
+        } else if self.has_active_pending_subscribe() {
             self.early_frames
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1186,17 +1239,50 @@ impl ConnectionInner {
     ) {
         let mut resubs = Vec::new();
         if reason == ResyncReason::VisibilityRevoked {
-            self.client_fence_epoch.fetch_add(1, Ordering::AcqRel);
+            let cur_epoch = self.client_fence_epoch.load(Ordering::Acquire);
+            let new_epoch = if let Some(next) =
+                synapse::security_kernel::bump_revocation_fence_epoch(cur_epoch)
+            {
+                self.client_fence_epoch.store(next, Ordering::Release);
+                next
+            } else {
+                self.fence_overflowed.store(true, Ordering::Release);
+                cur_epoch
+            };
+            let overflowed = self.fence_overflowed.load(Ordering::Acquire);
+            self.early_frames
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            {
+                let mut pending = self
+                    .pending_subscribes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for p in pending.values_mut() {
+                    if !synapse::security_kernel::admit_in_flight_epoch(
+                        p.sent_epoch,
+                        new_epoch,
+                        overflowed,
+                    ) {
+                        p.abandoned = true;
+                        if let Some(tx) = p.tx.take() {
+                            let _ = tx.send(Err(ClientError::RevocationFenced));
+                        }
+                    }
+                }
+            }
             let mut saved = self
                 .saved_subs
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let keys: Vec<u64> = saved.keys().copied().collect();
             for key in keys {
-                if let Some(sub) = saved.get_mut(&key)
-                    && let Some(req) = self.start_gap_resync(key, sub)
-                {
-                    resubs.push(req);
+                if let Some(sub) = saved.get_mut(&key) {
+                    sub.resync_in_flight = false;
+                    if let Some(req) = self.start_gap_resync(key, sub) {
+                        resubs.push(req);
+                    }
                 }
             }
         } else {
@@ -1274,6 +1360,7 @@ impl HostConnection {
             next_ping_nonce: AtomicU64::new(1),
             conn_epoch: AtomicU64::new(1),
             client_fence_epoch: AtomicU64::new(0),
+            fence_overflowed: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             shutdown: Notify::new(),
         });
@@ -1417,6 +1504,7 @@ impl HostConnection {
         };
 
         let (tx, rx) = oneshot::channel();
+        let sent_epoch = self.inner.client_fence_epoch.load(Ordering::Acquire);
         self.inner
             .pending_subscribes
             .lock()
@@ -1425,6 +1513,7 @@ impl HostConnection {
                 req_id,
                 PendingSubscribe {
                     local_key,
+                    sent_epoch,
                     tx: Some(tx),
                     abandoned: false,
                     retire_tx: None,

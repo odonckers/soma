@@ -859,6 +859,34 @@ impl CompiledPolicy {
             .is_some_and(|p| p.layout_writers.contains(principal))
     }
 
+    /// Computes the profile-level Vault gate for `profile_id` and `vault`.
+    fn profile_vault_gate(
+        &self,
+        profile_id: Option<Uuid>,
+        vault: &str,
+    ) -> synapse::security_kernel::ProfileVaultGate {
+        let Some(pid) = profile_id else {
+            return synapse::security_kernel::ProfileVaultGate::Unrestricted;
+        };
+        let Some(prof) = self.profiles_by_id.get(&pid) else {
+            return synapse::security_kernel::ProfileVaultGate::Denied;
+        };
+        if let Some(ref allowed) = prof.allowed_vaults
+            && !allowed.contains(vault)
+        {
+            return synapse::security_kernel::ProfileVaultGate::Denied;
+        }
+        if !prof.vault_ceiling.is_empty() {
+            let Some(ceil) = prof.vault_ceiling.get(vault) else {
+                return synapse::security_kernel::ProfileVaultGate::Denied;
+            };
+            return synapse::security_kernel::ProfileVaultGate::Clamped(vault_perm_set_from_somad(
+                ceil,
+            ));
+        }
+        synapse::security_kernel::ProfileVaultGate::Unrestricted
+    }
+
     /// Monotonically narrows `perms` by `ProfileVaultCeiling(P, vault)`.
     /// Unknown `profile_id` or omitted vault (when `allowed_vaults` or `vault_ceiling` is declared)
     /// evaluates to `∅` (fail closed).
@@ -868,24 +896,13 @@ impl CompiledPolicy {
         vault: &str,
         perms: BTreeSet<VaultPerm>,
     ) -> BTreeSet<VaultPerm> {
-        let Some(pid) = profile_id else {
-            return perms;
-        };
-        let Some(prof) = self.profiles_by_id.get(&pid) else {
-            return BTreeSet::new();
-        };
-        if let Some(ref allowed) = prof.allowed_vaults
-            && !allowed.contains(vault)
-        {
-            return BTreeSet::new();
+        match self.profile_vault_gate(profile_id, vault) {
+            synapse::security_kernel::ProfileVaultGate::Unrestricted => perms,
+            synapse::security_kernel::ProfileVaultGate::Denied => BTreeSet::new(),
+            synapse::security_kernel::ProfileVaultGate::Clamped(ceil) => {
+                somad_from_vault_perm_set(vault_perm_set_from_somad(&perms).intersect(ceil))
+            }
         }
-        if !prof.vault_ceiling.is_empty() {
-            let Some(ceil) = prof.vault_ceiling.get(vault) else {
-                return BTreeSet::new();
-            };
-            return perms.intersection(ceil).copied().collect();
-        }
-        perms
     }
 
     /// Looks up the maximum granted bot tier for `principal` targeting `bot_slug`.
@@ -916,7 +933,11 @@ impl CompiledPolicy {
                 out.extend(perms.iter().copied());
             }
         }
-        normalize_vault_perms(out, self.read_only_vaults.contains(vault))
+        normalize_vault_perms_for_subject(
+            out,
+            self.read_only_vaults.contains(vault),
+            principal.kind == PrincipalKind::Human,
+        )
     }
 
     /// Looks up a local bot by UUID.
@@ -1182,24 +1203,63 @@ fn resolve_subject_principals(
     }
 }
 
-/// Normalizes a vault permission set (`prime => read`, `admin` implies all, `read_only` clamps).
-pub fn normalize_vault_perms(
-    mut perms: BTreeSet<VaultPerm>,
+fn vault_perm_set_from_somad(
+    perms: &BTreeSet<VaultPerm>,
+) -> synapse::security_kernel::VaultPermSet {
+    use synapse::security_kernel::VaultPermSet;
+    let mut bits = 0u8;
+    for perm in perms {
+        bits |= match perm {
+            VaultPerm::Read => VaultPermSet::READ.0,
+            VaultPerm::Prime => VaultPermSet::PRIME.0,
+            VaultPerm::Write => VaultPermSet::WRITE.0,
+            VaultPerm::Admin => VaultPermSet::ADMIN.0,
+        };
+    }
+    VaultPermSet(bits)
+}
+
+fn somad_from_vault_perm_set(set: synapse::security_kernel::VaultPermSet) -> BTreeSet<VaultPerm> {
+    use synapse::security_kernel::VaultPermSet;
+    let mut out = BTreeSet::new();
+    if set.contains(VaultPermSet::READ) {
+        out.insert(VaultPerm::Read);
+    }
+    if set.contains(VaultPermSet::PRIME) {
+        out.insert(VaultPerm::Prime);
+    }
+    if set.contains(VaultPermSet::WRITE) {
+        out.insert(VaultPerm::Write);
+    }
+    if set.contains(VaultPermSet::ADMIN) {
+        out.insert(VaultPerm::Admin);
+    }
+    out
+}
+
+fn tier_from_u8(raw: u8) -> BotCapTier {
+    match raw {
+        1 => BotCapTier::Observe,
+        2 => BotCapTier::Chat,
+        3 => BotCapTier::Act,
+        4 => BotCapTier::Approve,
+        _ => BotCapTier::None,
+    }
+}
+
+/// Normalizes a vault permission set using the shared `synapse::security_kernel` rules.
+#[allow(clippy::needless_pass_by_value)]
+pub fn normalize_vault_perms_for_subject(
+    perms: BTreeSet<VaultPerm>,
     read_only: bool,
+    allow_admin: bool,
 ) -> BTreeSet<VaultPerm> {
-    if perms.contains(&VaultPerm::Admin) {
-        perms.insert(VaultPerm::Read);
-        perms.insert(VaultPerm::Prime);
-        perms.insert(VaultPerm::Write);
-    }
-    if perms.contains(&VaultPerm::Prime) && !perms.contains(&VaultPerm::Read) {
-        perms.remove(&VaultPerm::Prime);
-    }
-    if read_only {
-        perms.remove(&VaultPerm::Write);
-        perms.remove(&VaultPerm::Admin);
-    }
-    perms
+    somad_from_vault_perm_set(vault_perm_set_from_somad(&perms).normalize(read_only, allow_admin))
+}
+
+/// Normalizes a vault permission set (`prime => read`, `admin` implies all, `read_only` clamps).
+pub fn normalize_vault_perms(perms: BTreeSet<VaultPerm>, read_only: bool) -> BTreeSet<VaultPerm> {
+    normalize_vault_perms_for_subject(perms, read_only, true)
 }
 
 /// Evaluates the monotonic OBO effective scope lattice (`INV-AUTH-01`).
@@ -1229,45 +1289,43 @@ pub fn evaluate_gateway_vault_scope(
     candidate_vaults.sort();
     candidate_vaults.dedup();
 
+    let allow_admin = ctx.actor.kind == PrincipalKind::Human && ctx.peer_ceiling.is_none();
     let mut out = BTreeMap::new();
     for vault in candidate_vaults {
-        if let Some(required_ws) = policy.vault_workspaces.get(&vault)
-            && ctx.workspace_id != Some(*required_ws)
-        {
-            continue;
-        }
-        let mut eff = policy.grant_vault_perms(&ctx.actor, &vault);
-        if eff.is_empty() {
-            continue;
-        }
-        for delegator in &ctx.delegators {
-            let d_perms = policy.grant_vault_perms(delegator, &vault);
-            eff = eff.intersection(&d_perms).copied().collect();
-            if eff.is_empty() {
-                break;
-            }
-        }
-        if eff.is_empty() {
-            continue;
-        }
-        for viewer in &ctx.channel_viewers {
-            let v_perms = policy.grant_vault_perms(viewer, &vault);
-            eff = eff.intersection(&v_perms).copied().collect();
-            if eff.is_empty() {
-                break;
-            }
-        }
-        if let Some(peer_ceil) = &ctx.peer_ceiling {
-            let p_perms = peer_ceil
-                .vault_ceiling
-                .get(&vault)
-                .cloned()
-                .unwrap_or_default();
-            eff = eff.intersection(&p_perms).copied().collect();
-        }
-        eff = policy.narrow_with_profile_ceiling(ctx.profile_id, &vault, eff);
+        let ws_ok = policy
+            .vault_workspaces
+            .get(&vault)
+            .is_none_or(|required_ws| ctx.workspace_id == Some(*required_ws));
+        let actor_perms = vault_perm_set_from_somad(&policy.grant_vault_perms(&ctx.actor, &vault));
+        let delegator_perms: Vec<_> = ctx
+            .delegators
+            .iter()
+            .map(|d| vault_perm_set_from_somad(&policy.grant_vault_perms(d, &vault)))
+            .collect();
+        let viewer_perms: Vec<_> = ctx
+            .channel_viewers
+            .iter()
+            .map(|v| vault_perm_set_from_somad(&policy.grant_vault_perms(v, &vault)))
+            .collect();
+        let peer_ceil = ctx.peer_ceiling.as_ref().map(|c| {
+            c.vault_ceiling.get(&vault).map_or(
+                synapse::security_kernel::VaultPermSet::EMPTY,
+                vault_perm_set_from_somad,
+            )
+        });
+        let eff = synapse::security_kernel::evaluate_vault_obo_kernel(
+            actor_perms,
+            None,
+            &delegator_perms,
+            &viewer_perms,
+            ws_ok,
+            peer_ceil,
+            policy.profile_vault_gate(ctx.profile_id, &vault),
+            policy.read_only_vaults.contains(&vault),
+            allow_admin,
+        );
         if !eff.is_empty() {
-            out.insert(vault, eff);
+            out.insert(vault, somad_from_vault_perm_set(eff));
         }
     }
     out
@@ -1300,58 +1358,69 @@ pub fn evaluate_effective_scope(
         };
     }
 
-    let mut tier = target.tier_ceiling.min(BotCapTier::Act);
-    for delegator in &ctx.delegators {
-        tier = tier.min(policy.grant_tier(delegator, target_bot_slug));
-    }
-    for viewer in &ctx.channel_viewers {
-        tier = tier.min(policy.grant_tier(viewer, target_bot_slug));
-    }
-    if let Some(peer_ceil) = &ctx.peer_ceiling {
-        tier = tier.min(peer_ceil.max_tier.min(BotCapTier::Act));
-    }
+    let target_principal = AuthPrincipal::local_bot(policy.host_id, target.id);
+    let actor_distinct = ctx.actor != target_principal;
+    let actor_grant_if_distinct =
+        actor_distinct.then(|| policy.grant_tier(&ctx.actor, target_bot_slug) as u8);
+    let delegator_grants: Vec<u8> = ctx
+        .delegators
+        .iter()
+        .map(|d| policy.grant_tier(d, target_bot_slug) as u8)
+        .collect();
+    let viewer_grants: Vec<u8> = ctx
+        .channel_viewers
+        .iter()
+        .map(|v| policy.grant_tier(v, target_bot_slug) as u8)
+        .collect();
+    let peer_max_tier = ctx.peer_ceiling.as_ref().map(|c| c.max_tier as u8);
+    let tier = tier_from_u8(synapse::security_kernel::evaluate_tier_obo_kernel(
+        target.tier_ceiling as u8,
+        actor_grant_if_distinct,
+        &delegator_grants,
+        &viewer_grants,
+        peer_max_tier,
+    ));
 
+    let allow_admin = ctx.actor.kind == PrincipalKind::Human && ctx.peer_ceiling.is_none();
     let mut vault_perms = BTreeMap::new();
     for vault in candidate_vaults {
-        // Workspace ceiling check.
-        if let Some(required_ws) = policy.vault_workspaces.get(vault)
-            && ctx.workspace_id != Some(*required_ws)
-        {
-            continue;
-        }
-        let mut eff = policy.grant_vault_perms(&ctx.actor, vault);
-        if eff.is_empty() {
-            continue;
-        }
-        for delegator in &ctx.delegators {
-            let d_perms = policy.grant_vault_perms(delegator, vault);
-            eff = eff.intersection(&d_perms).copied().collect();
-            if eff.is_empty() {
-                break;
-            }
-        }
-        if eff.is_empty() {
-            continue;
-        }
-        for viewer in &ctx.channel_viewers {
-            let v_perms = policy.grant_vault_perms(viewer, vault);
-            eff = eff.intersection(&v_perms).copied().collect();
-            if eff.is_empty() {
-                break;
-            }
-        }
-        if let Some(peer_ceil) = &ctx.peer_ceiling {
-            let p_perms = peer_ceil
-                .vault_ceiling
-                .get(vault)
-                .cloned()
-                .unwrap_or_default();
-            eff = eff.intersection(&p_perms).copied().collect();
-        }
-        eff = policy.narrow_with_profile_ceiling(ctx.profile_id, vault, eff);
-        let normalized = normalize_vault_perms(eff, policy.read_only_vaults.contains(vault));
-        if !normalized.is_empty() {
-            vault_perms.insert(vault.clone(), normalized);
+        let ws_ok = policy
+            .vault_workspaces
+            .get(vault)
+            .is_none_or(|required_ws| ctx.workspace_id == Some(*required_ws));
+        let actor_perms = vault_perm_set_from_somad(&policy.grant_vault_perms(&ctx.actor, vault));
+        let target_perms = actor_distinct.then(|| {
+            vault_perm_set_from_somad(&policy.grant_vault_perms(&target_principal, vault))
+        });
+        let delegator_perms: Vec<_> = ctx
+            .delegators
+            .iter()
+            .map(|d| vault_perm_set_from_somad(&policy.grant_vault_perms(d, vault)))
+            .collect();
+        let viewer_perms: Vec<_> = ctx
+            .channel_viewers
+            .iter()
+            .map(|v| vault_perm_set_from_somad(&policy.grant_vault_perms(v, vault)))
+            .collect();
+        let peer_ceil = ctx.peer_ceiling.as_ref().map(|c| {
+            c.vault_ceiling.get(vault).map_or(
+                synapse::security_kernel::VaultPermSet::EMPTY,
+                vault_perm_set_from_somad,
+            )
+        });
+        let eff = synapse::security_kernel::evaluate_vault_obo_kernel(
+            actor_perms,
+            target_perms,
+            &delegator_perms,
+            &viewer_perms,
+            ws_ok,
+            peer_ceil,
+            policy.profile_vault_gate(ctx.profile_id, vault),
+            policy.read_only_vaults.contains(vault),
+            allow_admin,
+        );
+        if !eff.is_empty() {
+            vault_perms.insert(vault.clone(), somad_from_vault_perm_set(eff));
         }
     }
 
@@ -1768,8 +1837,9 @@ pub fn evaluate_bilateral_peer_action_grant(
 
 /// Evaluates effective Vault permissions for `ctx` independently of whether any bots are configured.
 ///
-/// Intersects `ctx.actor`, every `ctx.delegators`, every `ctx.channel_viewers`, and any
-/// `ctx.peer_ceiling.vault_ceiling`.
+/// Intersects `ctx.actor`, every `ctx.delegators`, every `ctx.channel_viewers`,
+/// `policy.vault_workspaces` (`WsCeiling`), any `ctx.peer_ceiling.vault_ceiling`,
+/// profile ceiling, and `policy.read_only_vaults`.
 pub fn evaluate_effective_vault_scope(
     policy: &CompiledPolicy,
     ctx: &AuthContext,
@@ -1778,32 +1848,43 @@ pub fn evaluate_effective_vault_scope(
     if ctx.channel_viewers.is_empty() {
         return BTreeMap::new();
     }
-    let mut participants: Vec<AuthPrincipal> = Vec::with_capacity(1 + ctx.delegators.len());
-    participants.push(ctx.actor);
-    participants.extend_from_slice(&ctx.delegators);
-    let viewers: Vec<AuthPrincipal> = ctx.channel_viewers.iter().copied().collect();
-
+    let allow_admin = ctx.actor.kind == PrincipalKind::Human && ctx.peer_ceiling.is_none();
     let mut out = BTreeMap::new();
     for vref in candidate_vaults {
-        let mut perms: Option<BTreeSet<VaultPerm>> = None;
-        for p in participants.iter().chain(viewers.iter()) {
-            let p_perms = policy.grant_vault_perms(p, vref);
-            perms = Some(match perms {
-                None => p_perms,
-                Some(acc) => acc.intersection(&p_perms).copied().collect(),
-            });
-        }
-        let mut effective = perms.unwrap_or_default();
-        if let Some(ceiling) = &ctx.peer_ceiling {
-            if let Some(ceil_perms) = ceiling.vault_ceiling.get(vref) {
-                effective = effective.intersection(ceil_perms).copied().collect();
-            } else {
-                effective.clear();
-            }
-        }
-        effective = policy.narrow_with_profile_ceiling(ctx.profile_id, vref, effective);
-        if !effective.is_empty() {
-            out.insert(vref.clone(), effective);
+        let ws_ok = policy
+            .vault_workspaces
+            .get(vref)
+            .is_none_or(|required_ws| ctx.workspace_id == Some(*required_ws));
+        let actor_perms = vault_perm_set_from_somad(&policy.grant_vault_perms(&ctx.actor, vref));
+        let delegator_perms: Vec<_> = ctx
+            .delegators
+            .iter()
+            .map(|d| vault_perm_set_from_somad(&policy.grant_vault_perms(d, vref)))
+            .collect();
+        let viewer_perms: Vec<_> = ctx
+            .channel_viewers
+            .iter()
+            .map(|v| vault_perm_set_from_somad(&policy.grant_vault_perms(v, vref)))
+            .collect();
+        let peer_ceil = ctx.peer_ceiling.as_ref().map(|c| {
+            c.vault_ceiling.get(vref).map_or(
+                synapse::security_kernel::VaultPermSet::EMPTY,
+                vault_perm_set_from_somad,
+            )
+        });
+        let eff = synapse::security_kernel::evaluate_vault_obo_kernel(
+            actor_perms,
+            None,
+            &delegator_perms,
+            &viewer_perms,
+            ws_ok,
+            peer_ceil,
+            policy.profile_vault_gate(ctx.profile_id, vref),
+            policy.read_only_vaults.contains(vref),
+            allow_admin,
+        );
+        if !eff.is_empty() {
+            out.insert(vref.clone(), somad_from_vault_perm_set(eff));
         }
     }
     out

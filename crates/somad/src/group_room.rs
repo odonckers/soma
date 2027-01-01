@@ -235,8 +235,15 @@ pub fn room_scope_summary(
     }
 
     let excluded: BTreeSet<String> = caller_readable
-        .intersection(&bot_readable)
-        .filter(|v| !eff_union.contains(*v))
+        .iter()
+        .filter(|v| {
+            let mask = synapse::security_kernel::excluded_caller_vaults_mask(
+                1,
+                u16::from(bot_readable.contains(*v)),
+                u16::from(eff_union.contains(*v)),
+            );
+            mask != 0
+        })
         .cloned()
         .collect();
 
@@ -272,24 +279,17 @@ pub fn is_turn_visible_to_member(
         return true;
     };
 
-    let Some(member) = human_members
+    let member = human_members
         .iter()
-        .find(|m| principal_ref_to_auth(&m.principal) == *caller)
-    else {
-        return false;
-    };
-
-    if *history_visibility == HistoryVisibilityMode::FromJoin
-        && turn.sequence.0 < member.join_sequence
-    {
-        return false;
-    }
-
-    if !turn.conf_audience.is_empty() && !v_now_ids.is_subset(&turn.conf_audience) {
-        return *history_visibility == HistoryVisibilityMode::FullRoomHistory;
-    }
-
-    true
+        .find(|m| principal_ref_to_auth(&m.principal) == *caller);
+    synapse::security_kernel::is_turn_visible_with_history_mode_kernel(
+        member.is_some(),
+        *history_visibility == HistoryVisibilityMode::FromJoin,
+        turn.sequence.0,
+        member.map_or(0, |m| m.join_sequence),
+        !turn.conf_audience.is_empty(),
+        v_now_ids.is_subset(&turn.conf_audience),
+    )
 }
 
 /// Recomputes each bot's `effective_room_tier` from the current room roster (`§2.1`).
@@ -1190,7 +1190,11 @@ pub async fn handle_request(
                 if let Some(map) = active.get_mut(&thread_id) {
                     let to_cancel: Vec<TurnId> = map
                         .iter()
-                        .filter(|(_, t)| !new_viewer_ids.is_subset(&t.conf_audience))
+                        .filter(|(_, t)| {
+                            synapse::security_kernel::should_cancel_turn_on_join_kernel(
+                                new_viewer_ids.is_subset(&t.conf_audience),
+                            )
+                        })
                         .map(|(tid, _)| *tid)
                         .collect();
                     for tid in to_cancel {
@@ -1468,7 +1472,11 @@ pub async fn handle_request(
                 if let Some(map) = active.get_mut(&thread_id) {
                     let to_cancel: Vec<TurnId> = map
                         .iter()
-                        .filter(|(_, t)| t.initiator == target_auth)
+                        .filter(|(_, t)| {
+                            synapse::security_kernel::should_cancel_turn_on_member_remove_kernel(
+                                t.initiator == target_auth,
+                            )
+                        })
                         .map(|(tid, _)| *tid)
                         .collect();
                     for tid in to_cancel {
