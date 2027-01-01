@@ -101,6 +101,41 @@ impl TrackerCacheCheckpoint {
             .join(format!("{project_id}.json"))
     }
 
+    fn scoped_path(cache_dir: &Path, project_id: ProjectId, binding_scope: &str) -> PathBuf {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(binding_scope.as_bytes());
+        let hex = format!("{:x}", hasher.finalize());
+        cache_dir
+            .join("trackers")
+            .join(format!("{project_id}-{}.json", &hex[..12]))
+    }
+
+    pub fn load_scoped(cache_dir: &Path, project_id: ProjectId, binding_scope: &str) -> Self {
+        let p = Self::scoped_path(cache_dir, project_id, binding_scope);
+        std::fs::read_to_string(&p)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_scoped(
+        &self,
+        cache_dir: &Path,
+        project_id: ProjectId,
+        binding_scope: &str,
+    ) -> std::io::Result<()> {
+        let p = Self::scoped_path(cache_dir, project_id, binding_scope);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let data = serde_json::to_vec_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let tmp = p.with_extension("json.tmp");
+        std::fs::write(&tmp, data)?;
+        std::fs::rename(tmp, p)
+    }
+
     pub fn load(cache_dir: &Path, project_id: ProjectId) -> Self {
         let p = Self::path(cache_dir, project_id);
         std::fs::read_to_string(&p)

@@ -312,11 +312,21 @@ impl TrackerProvider for GitLabProvider {
     ) -> TrackerFuture<'a, SyncDeltaPage> {
         Box::pin(async move {
             let per_page = limit.clamp(1, 100);
+            let (since_opt, page_in) = match cursor {
+                Some(c) => match c.split_once('|') {
+                    Some((ts, pg)) => (
+                        (!ts.is_empty()).then_some(ts),
+                        pg.parse::<u32>().unwrap_or(1).max(1),
+                    ),
+                    None => (Some(c), 1),
+                },
+                None => (None, 1),
+            };
             let mut path = format!(
-                "{}/issues?scope=all&order_by=updated_at&sort=asc&per_page={per_page}",
+                "{}/issues?scope=all&order_by=updated_at&sort=asc&per_page={per_page}&page={page_in}",
                 self.project_api_path()
             );
-            if let Some(after) = cursor {
+            if let Some(after) = since_opt {
                 path.push_str("&updated_after=");
                 path.push_str(&encode_path_segment(after));
             }
@@ -346,13 +356,22 @@ impl TrackerProvider for GitLabProvider {
             }
             let raw_issues: Vec<Value> = resp.json(&self.secrets)?;
             let mut tasks = Vec::new();
-            let mut next_cursor = cursor.map(str::to_owned);
+            let mut last_ts = since_opt.map(str::to_owned);
             for raw in &raw_issues {
                 let task = self.map_issue(raw, None)?;
-                next_cursor = Some(task.updated_at.clone());
+                last_ts = Some(task.updated_at.clone());
                 tasks.push(task);
             }
             let has_more = raw_issues.len() >= per_page as usize;
+            let next_cursor = if has_more {
+                Some(format!(
+                    "{}|{}",
+                    since_opt.unwrap_or(""),
+                    page_in.saturating_add(1)
+                ))
+            } else {
+                last_ts
+            };
             Ok(SyncDeltaPage {
                 not_modified: false,
                 tasks,
@@ -808,5 +827,14 @@ impl TrackerProvider for GitLabProvider {
             verified: true,
             dirty_external_ids,
         })
+    }
+
+    fn register_external_iid(&self, global_id: &str, display: &str) {
+        if let Some((_, iid)) = display.rsplit_once('#')
+            && !iid.is_empty()
+            && iid.bytes().all(|b| b.is_ascii_digit())
+        {
+            self.register_iid(global_id, iid);
+        }
     }
 }

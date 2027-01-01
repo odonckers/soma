@@ -119,6 +119,10 @@ pub trait TrackerProvider: Send + Sync {
         body_sha256: &str,
         raw_body: &str,
     ) -> Result<WebhookPoke, TrackerError>;
+
+    /// Re-seeds any provider-local durable ID mapping (e.g. GitLab global `id -> project iid`)
+    /// from an `IssueRecord.external_ref.display` string after daemon restart or policy reload.
+    fn register_external_iid(&self, _global_id: &str, _display: &str) {}
 }
 
 /// Shared handle to a [`TrackerProvider`].

@@ -1601,6 +1601,12 @@ impl EventStore {
             return Err(ErrorCode::ReservedCommandId);
         }
         let cmd_key = command_map_key(principal, command_id.as_uuid());
+        if let Some(existing) = self.state.commands.get(&cmd_key) {
+            if existing.request_digest == request_digest {
+                return Ok(Some(existing.response.clone()));
+            }
+            return Err(ErrorCode::CommandIdTaken);
+        }
         if let Some(intent_id) = self.state.create_intent_commands.get(&cmd_key)
             && let Some(intent) = self.state.create_intents.get(intent_id)
         {
@@ -1623,12 +1629,6 @@ impl EventStore {
             ) {
                 return Err(ErrorCode::Unavailable);
             }
-        }
-        if let Some(existing) = self.state.commands.get(&cmd_key) {
-            if existing.request_digest == request_digest {
-                return Ok(Some(existing.response.clone()));
-            }
-            return Err(ErrorCode::CommandIdTaken);
         }
         Ok(None)
     }
@@ -2234,6 +2234,35 @@ impl EventStore {
         humans_by_slug: &BTreeMap<String, Uuid>,
         command: Option<(Uuid, CommandId, String)>,
     ) -> Result<(IssueComment, Sequence), ErrorCode> {
+        self.add_comment_with_command_and_meta(
+            issue_id,
+            parent_comment_id,
+            origin,
+            body,
+            actions,
+            visibility,
+            None,
+            synapse::tracker::IssueSyncState::Native,
+            humans_by_slug,
+            command,
+        )
+    }
+
+    /// Adds a threaded comment persisting external ID and sync state atomically in the WAL.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_comment_with_command_and_meta(
+        &mut self,
+        issue_id: IssueId,
+        parent_comment_id: Option<ItemId>,
+        origin: Origin,
+        body: &str,
+        actions: Vec<ReplyAction>,
+        visibility: synapse::tracker::CommentVisibility,
+        external_comment_id: Option<String>,
+        sync_state: synapse::tracker::IssueSyncState,
+        humans_by_slug: &BTreeMap<String, Uuid>,
+        command: Option<(Uuid, CommandId, String)>,
+    ) -> Result<(IssueComment, Sequence), ErrorCode> {
         let issue = self
             .state
             .issues
@@ -2247,9 +2276,9 @@ impl EventStore {
             origin,
             body: body.to_owned(),
             actions,
-            external_comment_id: None,
+            external_comment_id,
             visibility,
-            sync_state: synapse::tracker::IssueSyncState::Native,
+            sync_state,
             source_integrity: synapse::engram::authz::IntegrityTier::T1VerifiedHuman,
             created_at: now_timestamp(),
         };

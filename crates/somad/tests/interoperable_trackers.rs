@@ -414,7 +414,7 @@ fn order_independent_gitlab_move_merge_and_startup_intent_recovery() {
 }
 
 #[test]
-#[allow(clippy::similar_names)]
+#[allow(clippy::similar_names, clippy::too_many_lines)]
 fn vex_regressions_legacy_wal_internal_comment_labels_and_session_merge() {
     use sha2::{Digest, Sha256};
 
@@ -500,6 +500,98 @@ fn vex_regressions_legacy_wal_internal_comment_labels_and_session_merge() {
             .contains_key(&format!("{prov_id}:{bot_id}")),
         "provisional harness session key must be removed"
     );
+
+    // Vex round-4 #8: check_command returns immutable saved CommandRecorded receipt (rev 1),
+    // not the mutated current issue (rev 2).
+    store
+        .append(somad::store::StoredEvent::ProjectUpserted(
+            synapse::somad::ProjectRecord {
+                project_id: proj_id,
+                workspace_id: synapse::ids::WorkspaceId::new_v4(),
+                key_prefix: "TST".to_owned(),
+                name: "Test".to_owned(),
+                execution_mode: synapse::somad::ExecutionMode::InPlace,
+                resources: vec![],
+                saved_views: vec![],
+                lead_thread_id: None,
+                private_chat: None,
+                tracker_binding: None,
+                tracker_health: None,
+                revision: 1,
+            },
+        ))
+        .unwrap();
+    let create_cmd = CommandId::new_v7();
+    let create_digest = "create-digest-1".to_owned();
+    let (created_issue, _) = store
+        .create_issue_with_command(
+            proj_id,
+            "probe".to_owned(),
+            "desc".to_owned(),
+            IssuePriority::Medium,
+            None,
+            None,
+            owner,
+            create_cmd,
+            create_digest.clone(),
+        )
+        .unwrap();
+    let mut edited = created_issue.clone();
+    edited.title = "edited".to_owned();
+    edited.revision = 2;
+    store
+        .append(somad::store::StoredEvent::IssueUpdated(edited))
+        .unwrap();
+    let replayed = store
+        .check_command(owner, create_cmd, &create_digest)
+        .unwrap()
+        .expect("saved receipt must be returned");
+    match replayed {
+        synapse::somad::SomadResponse::Issue { issue } => {
+            assert_eq!(issue.title, "probe");
+            assert_eq!(issue.revision, 1);
+        }
+        other => panic!("unexpected replay response: {other:?}"),
+    }
+
+    // Vex round-4 #2: add_comment_with_command_and_meta persists external_comment_id + Synced.
+    let daemon2 = synapse::ids::DaemonName::parse("soma-test").unwrap();
+    let origin2 = EventStore::local_human_origin(daemon2.as_str(), "owen", owner);
+    let (synced_comment, _) = store
+        .add_comment_with_command_and_meta(
+            created_issue.issue_id,
+            None,
+            origin2,
+            "synced body",
+            vec![],
+            synapse::tracker::CommentVisibility::Public,
+            Some("702".to_owned()),
+            synapse::tracker::IssueSyncState::Synced,
+            &BTreeMap::new(),
+            Some((owner, CommandId::new_v7(), "sync-c-digest".to_owned())),
+        )
+        .unwrap();
+    assert_eq!(synced_comment.external_comment_id.as_deref(), Some("702"));
+    assert_eq!(
+        synced_comment.sync_state,
+        synapse::tracker::IssueSyncState::Synced
+    );
+
+    // Vex round-4 #5: scoped checkpoint isolates distinct upstream bindings.
+    let ck_dir = temp_dir("scoped-ck");
+    TrackerCacheCheckpoint {
+        cursor: Some("2026-12-30T10:00:00Z".to_owned()),
+        etag: Some("\"etag-a\"".to_owned()),
+        last_synced_at: None,
+    }
+    .save_scoped(&ck_dir, proj_id, "gl:group/first")
+    .unwrap();
+    let ck_second = TrackerCacheCheckpoint::load_scoped(&ck_dir, proj_id, "gl:group/second");
+    assert!(
+        ck_second.cursor.is_none(),
+        "rebinding to a different upstream project must not reuse old cursor"
+    );
+    let _ = fs::remove_dir_all(&ck_dir);
 
     let _ = fs::remove_dir_all(&dir);
 }
