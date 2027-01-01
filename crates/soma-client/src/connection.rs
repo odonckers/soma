@@ -1079,9 +1079,21 @@ impl ConnectionInner {
                     abandoned: false,
                 },
             );
+        // When rebuilding a RunTrace projection from scratch after a gap, request from run_seq=0
+        // so the fresh projection receives every mutation starting at 1 without looping.
+        let mut resync_target = sub.target.clone();
+        if let SomadSubscriptionTarget::RunTrace {
+            after_run_seq,
+            after_summary_revision,
+            ..
+        } = &mut resync_target
+        {
+            *after_run_seq = 0;
+            *after_summary_revision = None;
+        }
         Some(SomadSubscribeRequest {
             id: req_id,
-            target: sub.target.clone(),
+            target: resync_target,
             after: None,
             initial_credits: sub.initial_credits,
         })
@@ -1229,7 +1241,24 @@ impl ConnectionInner {
                     .get(&key)
                     .is_some_and(|s| matches!(s.target, SomadSubscriptionTarget::RunTrace { .. }));
                 if is_run_trace {
-                    saved.remove(&key);
+                    if let Some(removed) = saved.remove(&key) {
+                        let old_sub_id = removed
+                            .current_sub_id
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .take();
+                        if let Some(old_id) = old_sub_id {
+                            self.active_subs
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .remove(&old_id);
+                        }
+                        removed
+                            .projection
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .reset();
+                    }
                     continue;
                 }
                 if let Some(sub) = saved.get_mut(&key)

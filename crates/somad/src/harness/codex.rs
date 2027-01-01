@@ -228,7 +228,7 @@ pub(crate) async fn run_jsonl_subprocess(
                                     if !data.is_empty() {
                                         let _ = sink.send(HarnessEvent::TraceObservation(
                                             super::TraceObservation::StepChunk {
-                                                source_event_id: Some(format!("jsonl:{call_id}:{ty}:in")),
+                                                source_event_id: None,
                                                 native_call_id: call_id.clone(),
                                                 field: synapse::somad::TracePayloadField::Input,
                                                 content_type: synapse::somad::TraceContentType::ApplicationJson,
@@ -254,7 +254,7 @@ pub(crate) async fn run_jsonl_subprocess(
                                     if !data.is_empty() {
                                         let _ = sink.send(HarnessEvent::TraceObservation(
                                             super::TraceObservation::StepChunk {
-                                                source_event_id: Some(format!("jsonl:{call_id}:{ty}:out")),
+                                                source_event_id: None,
                                                 native_call_id: call_id.clone(),
                                                 field: synapse::somad::TracePayloadField::Result,
                                                 content_type: ct,

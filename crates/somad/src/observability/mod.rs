@@ -1419,7 +1419,13 @@ impl TraceJournalManager {
         attributes: BTreeMap<String, serde_json::Value>,
     ) -> Option<RunStepMutation> {
         let mut runs = self.runs.write().await;
+        let total_wal_bytes: u64 = runs.values().map(|s| s.wal_size_bytes).sum();
         let state = runs.get_mut(&run_id)?;
+        if total_wal_bytes >= self.max_bytes {
+            state.coverage = TraceCoverage::Partial;
+            state.summary_revision = state.summary_revision.saturating_add(1);
+            return None;
+        }
         if let Some(sid) = &source_event_id
             && state.seen_source_event_ids.contains(sid)
         {
@@ -1488,7 +1494,13 @@ impl TraceJournalManager {
         raw_chunk: &str,
     ) -> Option<RunStepMutation> {
         let mut runs = self.runs.write().await;
+        let total_wal_bytes: u64 = runs.values().map(|s| s.wal_size_bytes).sum();
         let state = runs.get_mut(&run_id)?;
+        if total_wal_bytes >= self.max_bytes {
+            state.coverage = TraceCoverage::Partial;
+            state.summary_revision = state.summary_revision.saturating_add(1);
+            return None;
+        }
         if let Some(sid) = &source_event_id
             && state.seen_source_event_ids.contains(sid)
         {
@@ -1610,11 +1622,19 @@ impl TraceJournalManager {
                     byte_offset: off,
                     data,
                 };
-                if let Ok(n) = self.append_wal_line(run_id, &chunk_rec) {
-                    state.wal_size_bytes = state.wal_size_bytes.saturating_add(n);
-                }
-                if let Some(m) = state.apply_record(&chunk_rec) {
-                    emitted.push(m);
+                match self.append_wal_line(run_id, &chunk_rec) {
+                    Ok(n) => {
+                        state.wal_size_bytes = state.wal_size_bytes.saturating_add(n);
+                        if let Some(m) = state.apply_record(&chunk_rec) {
+                            emitted.push(m);
+                        }
+                    }
+                    Err(_) => {
+                        state.wal_failed = true;
+                        state.coverage = TraceCoverage::Partial;
+                        state.summary_revision = state.summary_revision.saturating_add(1);
+                        return None;
+                    }
                 }
             }
         }
@@ -1648,11 +1668,15 @@ impl TraceJournalManager {
             usage,
             counters,
         };
-        if let Ok(n) = self.append_wal_line(run_id, &record) {
-            state.wal_size_bytes = state.wal_size_bytes.saturating_add(n);
-        } else {
-            state.wal_failed = true;
-            state.coverage = TraceCoverage::Partial;
+        match self.append_wal_line(run_id, &record) {
+            Ok(n) => state.wal_size_bytes = state.wal_size_bytes.saturating_add(n),
+            Err(_) => {
+                // Fail closed: never advance run_seq or publish finish beyond durable WAL.
+                state.wal_failed = true;
+                state.coverage = TraceCoverage::Partial;
+                state.summary_revision = state.summary_revision.saturating_add(1);
+                return None;
+            }
         }
         let mutation = state.apply_record(&record)?;
         let summary = state.build_summary();
@@ -1731,11 +1755,15 @@ impl TraceJournalManager {
             authoritative_cost_usd_micros: state.authoritative_cost_usd_micros,
             authoritative_cost_reported: state.authoritative_cost_reported,
         };
-        if let Ok(n) = self.append_wal_line(run_id, &record) {
-            state.wal_size_bytes = state.wal_size_bytes.saturating_add(n);
-        } else {
-            state.wal_failed = true;
-            state.coverage = TraceCoverage::Partial;
+        match self.append_wal_line(run_id, &record) {
+            Ok(n) => state.wal_size_bytes = state.wal_size_bytes.saturating_add(n),
+            Err(_) => {
+                // Fail closed: never advance status or broadcast beyond durable WAL.
+                state.wal_failed = true;
+                state.coverage = TraceCoverage::Partial;
+                state.summary_revision = state.summary_revision.saturating_add(1);
+                return None;
+            }
         }
         state.apply_record(&record);
         let summary = state.build_summary();
@@ -1776,6 +1804,7 @@ impl TraceJournalManager {
         &self,
         run_id: RunId,
     ) -> Option<(RunTraceState, broadcast::Receiver<TraceLiveUpdate>)> {
+        let _ = self.enforce_retention().await;
         let runs = self.runs.read().await;
         let state = runs.get(&run_id)?.clone();
         let mut channels = self.channels.write().await;

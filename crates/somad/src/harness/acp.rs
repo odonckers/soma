@@ -503,9 +503,7 @@ async fn handle_server_message(
                                 let _ = sink
                                     .send(HarnessEvent::TraceObservation(
                                         super::TraceObservation::StepChunk {
-                                            source_event_id: Some(format!(
-                                                "acp:{call_id}:{kind}:in"
-                                            )),
+                                            source_event_id: None,
                                             native_call_id: call_id.clone(),
                                             field: synapse::somad::TracePayloadField::Input,
                                             content_type:
@@ -534,9 +532,7 @@ async fn handle_server_message(
                                 let _ = sink
                                     .send(HarnessEvent::TraceObservation(
                                         super::TraceObservation::StepChunk {
-                                            source_event_id: Some(format!(
-                                                "acp:{call_id}:{kind}:out"
-                                            )),
+                                            source_event_id: None,
                                             native_call_id: call_id.clone(),
                                             field: synapse::somad::TracePayloadField::Result,
                                             content_type: ct,
