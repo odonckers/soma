@@ -349,6 +349,7 @@ fn render_sidebar(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme) {
     frame.render_widget(Paragraph::new(lines), area);
 }
 
+#[allow(clippy::too_many_lines)]
 fn render_profiles_spaces_sidebar(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme) {
     use crate::profiles_spaces::{ProfilesSpacesState, SidebarRow};
     let w = usize::from(area.width);
@@ -357,8 +358,7 @@ fn render_profiles_spaces_sidebar(frame: &mut Frame<'_>, area: Rect, app: &App, 
     let ascii = theme.ascii || !theme.color;
     let ws_label = app
         .active_workspace()
-        .map(|ws| ws.slug.as_str())
-        .unwrap_or("default");
+        .map_or("default", |ws| ws.slug.as_str());
 
     let rows = app.ps.build_sidebar_rows(ws_label);
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -398,10 +398,10 @@ fn render_profiles_spaces_sidebar(frame: &mut Frame<'_>, area: Rect, app: &App, 
                 host,
                 active_workspace_label,
             } => {
-                let off = if host.availability != synapse::somad::CatalogAvailability::Online {
-                    " [OFF]"
-                } else {
+                let off = if host.availability == synapse::somad::CatalogAvailability::Online {
                     ""
+                } else {
+                    " [OFF]"
                 };
                 format!(
                     "{prefix}{} ({active_workspace_label}){off}",
@@ -523,6 +523,7 @@ fn render_main(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme, compa
     }
 
     match app.main_view {
+        MainView::Inbox if app.ps.open_bot.is_some() => render_bot_view(frame, area, app, theme),
         MainView::Inbox => render_inbox(frame, area, app, theme),
         MainView::Approvals => render_approvals_queue(frame, area, app, theme),
         MainView::ProjectChat | MainView::Chat => render_chat(frame, area, app, theme, compact),
@@ -534,7 +535,139 @@ fn render_main(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme, compa
         MainView::AgentsSquads => render_agents_squads(frame, area, app, theme),
         MainView::Autopilot => render_autopilot(frame, area, app, theme),
         MainView::Settings => render_settings(frame, area, app, theme),
+        MainView::BotView => render_bot_view(frame, area, app, theme),
+        MainView::NodePanel => render_node_panel(frame, area, app, theme),
     }
+}
+
+#[allow(clippy::too_many_lines)]
+fn render_bot_view(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme) {
+    use crate::profiles_spaces::{BotViewMode, ProfilesSpacesState};
+    let w = usize::from(area.width);
+    let Some(bot) = app.ps.open_bot_entry() else {
+        render_notice_block(
+            frame,
+            area,
+            theme,
+            "Bot",
+            "Select a bot from the sidebar",
+            false,
+        );
+        return;
+    };
+    let mode = BotViewMode::from_flags(bot.bot_role, bot.direct_chat_allowed);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    match mode {
+        BotViewMode::WorkerDirectChat => {
+            lines.push(Line::from(Span::styled(
+                theme.fit_exact(&format!("Main chat > {} [worker]", bot.display_name), w),
+                theme.header(),
+            )));
+            lines.push(Line::from(Span::styled(
+                theme.fit_exact("  Standing orchestrator thread (g o: return)", w),
+                theme.muted(),
+            )));
+            lines.push(Line::from(Span::styled(
+                theme.fit_exact(
+                    &format!(
+                        "  Waiting ({}/{}) | In progress ({}/{})",
+                        bot.waiting_count,
+                        bot.max_waiting.map_or("inf".to_owned(), |v| v.to_string()),
+                        bot.in_progress_count,
+                        bot.max_in_progress
+                            .map_or("inf".to_owned(), |v| v.to_string()),
+                    ),
+                    w,
+                ),
+                theme.base(),
+            )));
+        }
+        BotViewMode::WorkerNoChat => {
+            lines.push(Line::from(Span::styled(
+                theme.fit_exact(
+                    &format!("Tasks: {} [worker . no-chat]", bot.display_name),
+                    w,
+                ),
+                theme.header(),
+            )));
+            lines.push(Line::from(Span::styled(
+                theme.fit_exact("  Master-detail (direct chat disabled)", w),
+                theme.muted(),
+            )));
+            lines.push(Line::from(Span::styled(
+                theme.fit_exact(
+                    &format!(
+                        "  Waiting: {} | In progress: {} | Selection never starts work",
+                        bot.waiting_count, bot.in_progress_count
+                    ),
+                    w,
+                ),
+                theme.base(),
+            )));
+        }
+        BotViewMode::LeadDirectChat => {
+            lines.push(Line::from(Span::styled(
+                theme.fit_exact(&format!("Main chat > {} [lead]", bot.display_name), w),
+                theme.header(),
+            )));
+            lines.push(Line::from(Span::styled(
+                theme.fit_exact("  Squad intake & Project Sets (zero personal slots)", w),
+                theme.muted(),
+            )));
+            for receipt in &app.ps.routing_receipts {
+                let chip = ProfilesSpacesState::format_routing_receipt_chip(
+                    receipt,
+                    app.ps.fence.receipts_hidden,
+                );
+                lines.push(Line::from(Span::styled(
+                    theme.fit_exact(&format!("  {chip}"), w),
+                    theme.accent(),
+                )));
+            }
+        }
+        BotViewMode::LeadNoChat => {
+            lines.push(Line::from(Span::styled(
+                theme.fit_exact(
+                    &format!("Project Sets: {} [lead . no-chat]", bot.display_name),
+                    w,
+                ),
+                theme.header(),
+            )));
+            lines.push(Line::from(Span::styled(
+                theme.fit_exact("  Master-detail squad intake (zero personal slots)", w),
+                theme.muted(),
+            )));
+        }
+    }
+    if let Some(snap) = &app.ps.bot_inspector.snapshot {
+        let cost = ProfilesSpacesState::format_cost_usage(&snap.cost_usage);
+        lines.push(Line::from(Span::styled(
+            theme.fit_exact(&format!("  Cost: {cost}"), w),
+            theme.muted(),
+        )));
+    }
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn render_node_panel(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme) {
+    let w = usize::from(area.width);
+    let mut lines = vec![Line::from(Span::styled(
+        theme.fit_exact("Node Panel — Bots, Tasks, Projects, Autopilot & Vaults", w),
+        theme.header(),
+    ))];
+    for bot in app.ps.catalog.bots.values() {
+        lines.push(Line::from(Span::styled(
+            theme.fit_exact(
+                &format!(
+                    "  {}  W:{} R:{}",
+                    bot.display_name, bot.waiting_count, bot.in_progress_count
+                ),
+                w,
+            ),
+            theme.base(),
+        )));
+    }
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
 fn render_notice_block(

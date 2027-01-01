@@ -82,6 +82,14 @@ pub enum BridgeCommand {
     SubscribeThread {
         thread_id: ThreadId,
     },
+    ResubscribeCatalog {
+        profile_id: Option<uuid::Uuid>,
+        fence_epoch: u64,
+    },
+    RevalidateThread {
+        thread_id: ThreadId,
+        fence_epoch: u64,
+    },
     Resync,
 }
 
@@ -159,6 +167,16 @@ pub enum BridgeEvent {
         reason: String,
     },
     Reconnected(Box<ServerHello>),
+    ProfilesLoaded(Vec<synapse::somad::ProfileSummary>),
+    CatalogResnapshot {
+        fence_epoch: u64,
+        snapshot: SomadSnapshot,
+    },
+    ThreadRevalidated {
+        fence_epoch: u64,
+        thread_id: ThreadId,
+        authorized: bool,
+    },
     StateReset,
     VisibilityRevoked,
     Error(String),
@@ -385,6 +403,49 @@ async fn fetch_and_send_snapshot(
 
     if let Ok(sub) = conn
         .subscribe(SomadSubscriptionTarget::Directory, None, 0)
+        .await
+    {
+        subs.push(sub);
+    }
+
+    // Load Profiles & subscribe to Catalog when `profiles_spaces` is active (ADR-0012).
+    let mut active_profile_id: Option<uuid::Uuid> = None;
+    if let Ok(synapse::somad::SomadResponse::Profiles { profiles, .. }) = conn.list_profiles().await
+    {
+        active_profile_id = profiles.first().map(|p| p.profile_id);
+        let _ = tx.send(BridgeEvent::ProfilesLoaded(profiles));
+    }
+    if let Ok(synapse::somad::SomadResponse::Catalog {
+        catalog_revision,
+        profile_id,
+        layout_revision,
+        hosts,
+        workspaces,
+        favorites,
+        spaces,
+        squads,
+        bots,
+        vaults,
+        ..
+    }) = conn
+        .get_catalog(active_profile_id, std::collections::BTreeMap::new(), true)
+        .await
+    {
+        let _ = tx.send(BridgeEvent::LiveSnapshot(SomadSnapshot::Catalog {
+            catalog_revision,
+            profile_id,
+            layout_revision,
+            hosts,
+            workspaces,
+            favorites,
+            spaces,
+            squads,
+            bots,
+            vaults,
+        }));
+    }
+    if let Ok(sub) = conn
+        .subscribe_catalog(active_profile_id, std::collections::BTreeMap::new())
         .await
     {
         subs.push(sub);
@@ -827,6 +888,63 @@ async fn sync_and_stream(
                         {
                             e.insert(sub);
                         }
+                    }
+                    BridgeCommand::ResubscribeCatalog {
+                        profile_id,
+                        fence_epoch,
+                    } => {
+                        if let Ok(sub) = conn
+                            .subscribe_catalog(profile_id, std::collections::BTreeMap::new())
+                            .await
+                        {
+                            subs.push(sub);
+                        }
+                        if let Ok(synapse::somad::SomadResponse::Catalog {
+                            catalog_revision,
+                            profile_id,
+                            layout_revision,
+                            hosts,
+                            workspaces,
+                            favorites,
+                            spaces,
+                            squads,
+                            bots,
+                            vaults,
+                            ..
+                        }) = conn
+                            .get_catalog(profile_id, std::collections::BTreeMap::new(), true)
+                            .await
+                        {
+                            let _ = tx.send(BridgeEvent::CatalogResnapshot {
+                                fence_epoch,
+                                snapshot: SomadSnapshot::Catalog {
+                                    catalog_revision,
+                                    profile_id,
+                                    layout_revision,
+                                    hosts,
+                                    workspaces,
+                                    favorites,
+                                    spaces,
+                                    squads,
+                                    bots,
+                                    vaults,
+                                },
+                            });
+                        }
+                    }
+                    BridgeCommand::RevalidateThread {
+                        thread_id,
+                        fence_epoch,
+                    } => {
+                        let authorized = conn
+                            .get_thread_history(thread_id, None, 1)
+                            .await
+                            .is_ok();
+                        let _ = tx.send(BridgeEvent::ThreadRevalidated {
+                            fence_epoch,
+                            thread_id,
+                            authorized,
+                        });
                     }
                     BridgeCommand::Resync => {
                         synced_flag.store(false, Ordering::Release);

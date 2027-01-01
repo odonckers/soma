@@ -535,19 +535,19 @@ impl SomaDesktopApp {
                 SomadEvent::BotInspectorUpdated { .. } => {
                     let _ = self.state.ps.bot_inspector.apply_event(&ev);
                 }
-                SomadEvent::RoutingReceiptUpdated { receipt } => {
-                    if !self.state.ps.fence.receipts_hidden {
-                        if let Some(existing) = self
-                            .state
-                            .ps
-                            .routing_receipts
-                            .iter_mut()
-                            .find(|r| r.receipt_id == receipt.receipt_id)
-                        {
-                            *existing = receipt;
-                        } else {
-                            self.state.ps.routing_receipts.push(receipt);
-                        }
+                SomadEvent::RoutingReceiptUpdated { receipt }
+                    if !self.state.ps.fence.receipts_hidden =>
+                {
+                    if let Some(existing) = self
+                        .state
+                        .ps
+                        .routing_receipts
+                        .iter_mut()
+                        .find(|r| r.receipt_id == receipt.receipt_id)
+                    {
+                        *existing = receipt;
+                    } else {
+                        self.state.ps.routing_receipts.push(receipt);
                     }
                 }
                 _ => {}
@@ -696,6 +696,53 @@ impl SomaDesktopApp {
                 "Reconnected".clone_into(&mut self.state.last_synced_label);
                 self.state.status_banner = None;
             }
+            BridgeEvent::ProfilesLoaded(profiles) => {
+                if self.state.ps.active_profile_id.is_none() {
+                    self.state.ps.active_profile_id = profiles.first().map(|p| p.profile_id);
+                }
+                self.state.ps.profiles = profiles;
+            }
+            BridgeEvent::CatalogResnapshot {
+                fence_epoch,
+                snapshot,
+            } => {
+                if let SomadSnapshot::Catalog { hosts, bots, .. } = &snapshot {
+                    let visible_bots: Vec<_> = bots.iter().map(|b| (b.host_id, b.bot_id)).collect();
+                    if self
+                        .state
+                        .ps
+                        .fence
+                        .accept_resnapshot(fence_epoch, hosts, &visible_bots)
+                    {
+                        self.apply_live_snapshot(snapshot);
+                        let (revoked_bots, revoked_threads) =
+                            self.state.ps.fence.take_confirmed_revoked();
+                        for (hid, bid) in revoked_bots {
+                            self.state.ps.catalog.bots.remove(&(hid, bid));
+                        }
+                        self.state
+                            .drafts
+                            .retain(|k, _| !revoked_threads.contains(&k.thread_id));
+                    }
+                }
+            }
+            BridgeEvent::ThreadRevalidated {
+                fence_epoch,
+                thread_id,
+                authorized,
+            } => {
+                if self.state.ps.fence.record_thread_revalidation(
+                    fence_epoch,
+                    thread_id,
+                    authorized,
+                ) {
+                    let (_revoked_bots, revoked_threads) =
+                        self.state.ps.fence.take_confirmed_revoked();
+                    self.state
+                        .drafts
+                        .retain(|k, _| !revoked_threads.contains(&k.thread_id));
+                }
+            }
             BridgeEvent::StateReset => {
                 self.state.reset_for_identity_change(
                     "Host identity or policy changed — all cached state cleared and resyncing.",
@@ -705,9 +752,42 @@ impl SomaDesktopApp {
                 );
             }
             BridgeEvent::VisibilityRevoked => {
-                self.state
-                    .purge_all_docs_for_policy_change(self.state.policy_generation + 1);
-                let _ = self.send_command(BridgeCommand::Resync);
+                if !self.state.ps.catalog.hosts.is_empty() || !self.state.ps.profiles.is_empty() {
+                    let bots: Vec<(synapse::ids::HostId, synapse::ids::BotId)> =
+                        self.state.ps.catalog.bots.keys().copied().collect();
+                    let draft_threads: Vec<synapse::ids::ThreadId> =
+                        self.state.drafts.keys().map(|k| k.thread_id).collect();
+                    let fence_epoch = self
+                        .state
+                        .ps
+                        .fence
+                        .begin_revocation(bots, draft_threads.clone());
+                    self.state.ps.catalog.quarantine();
+                    self.state.ps.bot_inspector.quarantine();
+                    self.state.ps.bot_assigned_tasks = None;
+                    self.state.ps.team_assignments = None;
+                    self.state.ps.routing_receipts.clear();
+                    self.state.ps.node_panel = None;
+                    self.state.ps.bot_config = None;
+                    self.state.ps.bot_harness_config = None;
+                    self.state.status_banner = Some(
+                        "Access changed — verifying permissions; drafts quarantined".to_owned(),
+                    );
+                    let _ = self.send_command(BridgeCommand::ResubscribeCatalog {
+                        profile_id: self.state.ps.active_profile_id,
+                        fence_epoch,
+                    });
+                    for tid in draft_threads {
+                        let _ = self.send_command(BridgeCommand::RevalidateThread {
+                            thread_id: tid,
+                            fence_epoch,
+                        });
+                    }
+                } else {
+                    self.state
+                        .purge_all_docs_for_policy_change(self.state.policy_generation);
+                    let _ = self.send_command(BridgeCommand::Resync);
+                }
             }
             BridgeEvent::Error(err) => {
                 self.state.status_banner = Some(err);
@@ -802,14 +882,25 @@ impl SomaDesktopApp {
             }
             SomadSnapshot::Catalog {
                 catalog_revision,
+                profile_id,
+                layout_revision,
+                favorites,
                 hosts,
                 workspaces,
                 spaces,
                 squads,
                 bots,
                 vaults,
-                ..
             } => {
+                if let Some(pid) = profile_id {
+                    self.state.ps.catalog.profile_id = Some(pid);
+                    if self.state.ps.active_profile_id.is_none() {
+                        self.state.ps.active_profile_id = Some(pid);
+                    }
+                }
+                self.state.ps.catalog.layout_revision = layout_revision;
+                self.state.ps.layout_revision = layout_revision;
+                self.state.ps.catalog.favorites = favorites;
                 self.state.ps.catalog.apply_snapshot(
                     catalog_revision,
                     hosts,
@@ -1517,6 +1608,12 @@ impl SomaDesktopApp {
             Destination::AgentsSquads => "Agents & Squads".to_owned(),
             Destination::Autopilot => "Autopilot".to_owned(),
             Destination::Settings => "Settings".to_owned(),
+            Destination::BotView => self
+                .state
+                .ps
+                .open_bot_entry()
+                .map_or_else(|| "Bot".to_owned(), |b| b.display_name.clone()),
+            Destination::NodePanel => "Node Panel".to_owned(),
         };
         format!("{ws}  /  {dest}")
     }
@@ -1655,7 +1752,7 @@ impl SomaDesktopApp {
                 })
                 .unwrap_or("default");
             let ps_rows = self.state.ps.build_sidebar_rows(ws_label);
-            for row in ps_rows {
+            for (idx, row) in ps_rows.into_iter().enumerate() {
                 use crate::profiles_spaces::{ProfilesSpacesState, SidebarRow};
                 let label = match &row {
                     SidebarRow::SpaceHeading {
@@ -1710,43 +1807,105 @@ impl SomaDesktopApp {
                         format!("{indent}{} {badge}{off}", entry.display_name)
                     }
                 };
+                let row_el = div()
+                    .id(("ps-row", idx))
+                    .px(px(SPACE_8))
+                    .py(px(SPACE_4))
+                    .rounded(px(CONTROL_RADIUS_PT))
+                    .text_size(px(scaled_pt(TYPE_META_PT, scale)))
+                    .text_color(color(p.text))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(color(p.hover)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        match &row {
+                            SidebarRow::TeamFolder {
+                                host_id, squad_id, ..
+                            } => {
+                                // Strictly folds/expands folder without navigating away.
+                                this.state.ps.toggle_folder(*host_id, *squad_id);
+                            }
+                            SidebarRow::Bot { entry, .. } => {
+                                this.state.ps.open_bot_fresh(entry.host_id, entry.bot_id);
+                                this.state.destination = Destination::BotView;
+                            }
+                            SidebarRow::Favorite { entry, .. } => {
+                                this.state
+                                    .ps
+                                    .open_bot_fresh(entry.target_host_id, entry.bot_id);
+                                this.state.destination = Destination::BotView;
+                            }
+                            SidebarRow::NodeHeader { .. } => {
+                                this.state.destination = Destination::NodePanel;
+                            }
+                            SidebarRow::SpaceHeading { .. } => {}
+                        }
+                        cx.notify();
+                    }))
+                    .child(label);
+                nav = nav.child(row_el);
+            }
+            if self.state.ps.fence.quarantine_active {
                 nav = nav.child(
                     div()
                         .px(px(SPACE_8))
                         .py(px(SPACE_4))
-                        .rounded(px(CONTROL_RADIUS_PT))
                         .text_size(px(scaled_pt(TYPE_META_PT, scale)))
-                        .text_color(color(p.text))
-                        .child(label),
+                        .text_color(color(p.warning))
+                        .child("Verifying access…"),
                 );
             }
             let grouped = self.state.ps.spaces_grouped_by_profile();
             if !grouped.is_empty() {
-                let mut rail_parts = Vec::new();
-                for (_pid, spaces) in grouped {
-                    let group_str: Vec<String> = spaces
-                        .iter()
-                        .map(|s| {
-                            if self.state.ps.active_space_id == Some(s.space_id) {
-                                format!("[{}]", s.cue)
-                            } else {
-                                s.cue.clone()
-                            }
-                        })
-                        .collect();
-                    rail_parts.push(group_str.join(" "));
+                let mut rail = div()
+                    .mt_auto()
+                    .pt(px(SPACE_8))
+                    .border_t_1()
+                    .border_color(color(p.border))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(SPACE_4));
+                for (g_idx, (_pid, spaces)) in grouped.into_iter().enumerate() {
+                    if g_idx > 0 {
+                        rail = rail.child(
+                            div()
+                                .text_size(px(scaled_pt(TYPE_META_PT, scale)))
+                                .text_color(color(p.secondary))
+                                .child("|"),
+                        );
+                    }
+                    for s in spaces {
+                        let sid = s.space_id;
+                        let active = self.state.ps.active_space_id == Some(sid);
+                        let label = if active {
+                            format!("[{}]", s.cue)
+                        } else {
+                            s.cue.clone()
+                        };
+                        rail = rail.child(
+                            div()
+                                .id(("space-btn", sid.as_u128() as usize))
+                                .px(px(SPACE_4))
+                                .rounded(px(CONTROL_RADIUS_PT))
+                                .cursor_pointer()
+                                .bg(if active {
+                                    color(p.selection)
+                                } else {
+                                    color(p.panel)
+                                })
+                                .text_size(px(scaled_pt(TYPE_META_PT, scale)))
+                                .text_color(color(p.text))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.state.ps.switch_space(sid);
+                                    cx.notify();
+                                }))
+                                .child(label),
+                        );
+                    }
                 }
-                nav = nav.child(
-                    div()
-                        .mt_auto()
-                        .pt(px(SPACE_8))
-                        .border_t_1()
-                        .border_color(color(p.border))
-                        .text_size(px(scaled_pt(TYPE_META_PT, scale)))
-                        .text_color(color(p.secondary))
-                        .child(format!("Spaces: {}", rail_parts.join(" | "))),
-                );
+                nav = nav.child(rail);
             }
+            return nav;
         }
 
         let rows: Vec<(&str, &str, Option<usize>, Destination)> = vec![
@@ -2122,9 +2281,138 @@ impl SomaDesktopApp {
             Destination::AgentsSquads => self.render_roster(p, scale, cx).into_any_element(),
             Destination::Autopilot => self.render_autopilot(p, scale, cx).into_any_element(),
             Destination::Settings => self.render_settings(p, scale, cx).into_any_element(),
+            Destination::BotView => self.render_bot_view(p, scale).into_any_element(),
+            Destination::NodePanel => self.render_node_panel(p, scale).into_any_element(),
         };
 
         container.child(body)
+    }
+
+    fn render_bot_view(&self, p: ThemePalette, scale: f32) -> impl IntoElement {
+        use crate::profiles_spaces::{BotPaneWidths, BotViewMode, ProfilesSpacesState};
+        let Some(bot) = self.state.ps.open_bot_entry() else {
+            return div()
+                .p(px(SPACE_16))
+                .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
+                .text_color(color(p.secondary))
+                .child("Select a bot from the sidebar.");
+        };
+        let mode = BotViewMode::from_flags(bot.bot_role, bot.direct_chat_allowed);
+        let widths = BotPaneWidths::compute(self.state.window_width_pt, mode);
+        let title = match mode {
+            BotViewMode::WorkerDirectChat => format!("Main chat · {} [worker]", bot.display_name),
+            BotViewMode::WorkerNoChat => format!("Tasks · {} [worker · no-chat]", bot.display_name),
+            BotViewMode::LeadDirectChat => format!("Main chat · {} [lead]", bot.display_name),
+            BotViewMode::LeadNoChat => {
+                format!("Project Sets · {} [lead · no-chat]", bot.display_name)
+            }
+        };
+        let mut left = div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_8))
+            .p(px(SPACE_16))
+            .child(
+                div()
+                    .text_size(px(scaled_pt(TYPE_HEADING_PT, scale)))
+                    .text_color(color(p.text))
+                    .child(title),
+            );
+        if mode.is_lead() {
+            left = left.child(
+                div()
+                    .text_size(px(scaled_pt(TYPE_META_PT, scale)))
+                    .text_color(color(p.secondary))
+                    .child("Squad intake & Project Sets (zero personal worker slots)"),
+            );
+            for receipt in &self.state.ps.routing_receipts {
+                left = left.child(
+                    div()
+                        .text_size(px(scaled_pt(TYPE_META_PT, scale)))
+                        .text_color(color(p.accent))
+                        .child(ProfilesSpacesState::format_routing_receipt_chip(
+                            receipt,
+                            self.state.ps.fence.receipts_hidden,
+                        )),
+                );
+            }
+        } else {
+            left = left.child(
+                div()
+                    .text_size(px(scaled_pt(TYPE_META_PT, scale)))
+                    .text_color(color(p.secondary))
+                    .child(format!(
+                        "Waiting ({}/{}) · In progress ({}/{})",
+                        bot.waiting_count,
+                        bot.max_waiting
+                            .map_or_else(|| "∞".to_owned(), |v| v.to_string()),
+                        bot.in_progress_count,
+                        bot.max_in_progress
+                            .map_or_else(|| "∞".to_owned(), |v| v.to_string()),
+                    )),
+            );
+        }
+        if let Some(snap) = &self.state.ps.bot_inspector.snapshot {
+            left = left.child(
+                div()
+                    .text_size(px(scaled_pt(TYPE_META_PT, scale)))
+                    .text_color(color(p.secondary))
+                    .child(format!(
+                        "Cost: {}",
+                        ProfilesSpacesState::format_cost_usage(&snap.cost_usage)
+                    )),
+            );
+        }
+        let mut container = div().flex().flex_row().size_full().child(left);
+        if widths.right_pt > 0.0 {
+            let right_label = if widths.lead_kanban_split {
+                "Project Sets & Kanban (50/50 split)"
+            } else if widths.master_detail_reversed {
+                "Selected task / project detail (no direct chat)"
+            } else {
+                "Auxiliary Panel"
+            };
+            container = container.child(
+                div()
+                    .w(px(widths.right_pt))
+                    .h_full()
+                    .flex_shrink_0()
+                    .border_l_1()
+                    .border_color(color(p.border))
+                    .p(px(SPACE_16))
+                    .text_size(px(scaled_pt(TYPE_META_PT, scale)))
+                    .text_color(color(p.secondary))
+                    .child(right_label),
+            );
+        }
+        container
+    }
+
+    fn render_node_panel(&self, p: ThemePalette, scale: f32) -> impl IntoElement {
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_8))
+            .p(px(SPACE_16))
+            .child(
+                div()
+                    .text_size(px(scaled_pt(TYPE_HEADING_PT, scale)))
+                    .text_color(color(p.text))
+                    .child("Node Panel — Bots, Tasks, Projects, Autopilot & Vaults"),
+            );
+        for bot in self.state.ps.catalog.bots.values() {
+            body = body.child(
+                div()
+                    .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
+                    .text_color(color(p.text))
+                    .child(format!(
+                        "{} · W:{} R:{}",
+                        bot.display_name, bot.waiting_count, bot.in_progress_count
+                    )),
+            );
+        }
+        body
     }
 
     fn render_node_banner(

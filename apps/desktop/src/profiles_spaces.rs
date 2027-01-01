@@ -27,6 +27,7 @@ use crate::tokens::{
 pub const LEAD_SPLIT_BREAKPOINT_PT: f32 = 1280.0;
 
 /// All four `(bot_role, direct_chat_allowed)` layout modes (`OOS-49`).
+#[allow(clippy::enum_variant_names)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BotViewMode {
     /// Mode 1: `("worker", true)` — `Main chat` primary, Auxiliary right.
@@ -92,7 +93,8 @@ impl BotPaneWidths {
             };
         }
         if window_width_pt < THREE_PANE_BREAKPOINT_PT {
-            let middle = (window_width_pt - SIDEBAR_WIDTH_PT - DIVIDER_WIDTH_PT).max(MAIN_MIN_WIDTH_PT);
+            let middle =
+                (window_width_pt - SIDEBAR_WIDTH_PT - DIVIDER_WIDTH_PT).max(MAIN_MIN_WIDTH_PT);
             return Self {
                 sidebar_pt: SIDEBAR_WIDTH_PT,
                 middle_pt: middle,
@@ -147,6 +149,7 @@ pub enum SidebarRowId {
 
 /// Flattened sidebar row respecting Space placement, lead pinning, empty-folder hiding,
 /// and offline markers.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidebarRow {
     SpaceHeading {
@@ -210,6 +213,7 @@ pub enum BotAuxTarget {
 }
 
 /// Tracks the 5-step `VisibilityRevoked` recovery sequence (`Trace C`, `PS-06`, `PS-19`).
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Default)]
 pub struct RevocationFence {
     pub client_fence_epoch: u64,
@@ -436,7 +440,9 @@ impl ProfilesSpacesState {
         }
         self.active_profile_id = Some(profile_id);
         self.catalog.profile_id = Some(profile_id);
-        self.catalog.favorites.retain(|f| f.profile_id == profile_id);
+        self.catalog
+            .favorites
+            .retain(|f| f.profile_id == profile_id);
         self.active_space_id = self
             .catalog
             .spaces
@@ -508,13 +514,45 @@ impl ProfilesSpacesState {
         Some(mode)
     }
 
+    fn is_explicitly_standalone(&self, bot: &CatalogBotEntry) -> bool {
+        self.active_space_id.is_some_and(|sid| {
+            bot.space_placements
+                .iter()
+                .any(|p| p.space_id == sid && p.placement == SpacePlacementKind::Standalone)
+        })
+    }
+
+    fn same_sibling_scope(a: &SidebarRow, b: &SidebarRow) -> bool {
+        match (a, b) {
+            (
+                SidebarRow::Bot {
+                    entry: ea,
+                    in_folder: fa,
+                    ..
+                },
+                SidebarRow::Bot {
+                    entry: eb,
+                    in_folder: fb,
+                    ..
+                },
+            ) => fa == fb && ea.host_id == eb.host_id,
+            (
+                SidebarRow::TeamFolder { host_id: ha, .. },
+                SidebarRow::TeamFolder { host_id: hb, .. },
+            ) => ha == hb,
+            (SidebarRow::Favorite { .. }, SidebarRow::Favorite { .. })
+            | (SidebarRow::NodeHeader { .. }, SidebarRow::NodeHeader { .. }) => true,
+            _ => false,
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
     #[must_use]
     pub fn build_sidebar_rows(&self, active_ws_label: &str) -> Vec<SidebarRow> {
         let mut rows = Vec::new();
         let profile_name = self
             .active_profile()
-            .map(|p| p.display_name.clone())
-            .unwrap_or_else(|| "Default".to_string());
+            .map_or_else(|| "Default".to_string(), |p| p.display_name.clone());
         let (space_id, space_name, cue) = match self.active_space() {
             Some(s) => (Some(s.space_id), s.name.clone(), s.cue.clone()),
             None => (None, "No Spaces".to_string(), "--".to_string()),
@@ -588,6 +626,7 @@ impl ProfilesSpacesState {
                     let lbid = BotId::from_uuid(lq.resource_id);
                     if !self.fence.is_bot_quarantined(lq.host_id, lbid)
                         && let Some(bot) = self.catalog.bots.get(&(lq.host_id, lbid))
+                        && !self.is_explicitly_standalone(bot)
                     {
                         members.push((bot, true));
                         bots_in_folders.insert((bot.host_id, bot.bot_id));
@@ -607,7 +646,11 @@ impl ProfilesSpacesState {
                         if self.fence.is_bot_quarantined(mq.host_id, mbid) {
                             return None;
                         }
-                        self.catalog.bots.get(&(mq.host_id, mbid))
+                        let bot = self.catalog.bots.get(&(mq.host_id, mbid))?;
+                        if self.is_explicitly_standalone(bot) {
+                            return None;
+                        }
+                        Some(bot)
                     })
                     .collect();
                 non_leads.sort_by_key(|b| {
@@ -721,14 +764,17 @@ impl ProfilesSpacesState {
         let old_idx = prev_rows.iter().position(|r| r.id() == old_id);
 
         let fallback = if let Some(idx) = old_idx {
+            let old_row = &prev_rows[idx];
             prev_rows[idx + 1..]
                 .iter()
+                .filter(|r| Self::same_sibling_scope(old_row, r))
                 .map(SidebarRow::id)
                 .find(|id| new_ids.contains(id))
                 .or_else(|| {
                     prev_rows[..idx]
                         .iter()
                         .rev()
+                        .filter(|r| Self::same_sibling_scope(old_row, r))
                         .map(SidebarRow::id)
                         .find(|id| new_ids.contains(id))
                 })
@@ -738,9 +784,8 @@ impl ProfilesSpacesState {
         };
 
         self.focused_row_id.clone_from(&fallback);
-        self.last_focused_announcement = Some(format!(
-            "Focused item removed; moved focus to {fallback:?}"
-        ));
+        self.last_focused_announcement =
+            Some(format!("Focused item removed; moved focus to {fallback:?}"));
         fallback
     }
 
@@ -798,44 +843,74 @@ mod tests {
     fn desktop_bot_pane_widths_match_spec() {
         // Mode 1 (worker direct chat): 232|420|360 @1014, 232|686|360 @1280, 232|846|360 @1440
         let w1014 = BotPaneWidths::compute(1014.0, BotViewMode::WorkerDirectChat);
-        assert_eq!((w1014.sidebar_pt, w1014.middle_pt, w1014.right_pt), (232.0, 420.0, 360.0));
+        assert_eq!(
+            (w1014.sidebar_pt, w1014.middle_pt, w1014.right_pt),
+            (232.0, 420.0, 360.0)
+        );
         assert!(!w1014.overlay_drawer && !w1014.master_detail_reversed);
 
         let w1280 = BotPaneWidths::compute(1280.0, BotViewMode::WorkerDirectChat);
-        assert_eq!((w1280.sidebar_pt, w1280.middle_pt, w1280.right_pt), (232.0, 686.0, 360.0));
+        assert_eq!(
+            (w1280.sidebar_pt, w1280.middle_pt, w1280.right_pt),
+            (232.0, 686.0, 360.0)
+        );
 
         let w1440 = BotPaneWidths::compute(1440.0, BotViewMode::WorkerDirectChat);
-        assert_eq!((w1440.sidebar_pt, w1440.middle_pt, w1440.right_pt), (232.0, 846.0, 360.0));
+        assert_eq!(
+            (w1440.sidebar_pt, w1440.middle_pt, w1440.right_pt),
+            (232.0, 846.0, 360.0)
+        );
 
         // Mode 2 / 3b (no-chat master-detail): reversed 232|360|420 @1014, 232|360|686 @1280
         let m2 = BotPaneWidths::compute(1014.0, BotViewMode::WorkerNoChat);
-        assert_eq!((m2.sidebar_pt, m2.middle_pt, m2.right_pt), (232.0, 360.0, 420.0));
+        assert_eq!(
+            (m2.sidebar_pt, m2.middle_pt, m2.right_pt),
+            (232.0, 360.0, 420.0)
+        );
         assert!(m2.master_detail_reversed);
 
         let m3b = BotPaneWidths::compute(1280.0, BotViewMode::LeadNoChat);
-        assert_eq!((m3b.sidebar_pt, m3b.middle_pt, m3b.right_pt), (232.0, 360.0, 686.0));
+        assert_eq!(
+            (m3b.sidebar_pt, m3b.middle_pt, m3b.right_pt),
+            (232.0, 360.0, 686.0)
+        );
         assert!(m3b.master_detail_reversed);
 
         // Mode 3a (lead direct chat): 50/50 split at >=1280 (232|523|523 @1280, 232|603|603 @1440)
         let l1280 = BotPaneWidths::compute(1280.0, BotViewMode::LeadDirectChat);
-        assert_eq!((l1280.sidebar_pt, l1280.middle_pt, l1280.right_pt), (232.0, 523.0, 523.0));
+        assert_eq!(
+            (l1280.sidebar_pt, l1280.middle_pt, l1280.right_pt),
+            (232.0, 523.0, 523.0)
+        );
         assert!(l1280.lead_kanban_split);
 
         let l1440 = BotPaneWidths::compute(1440.0, BotViewMode::LeadDirectChat);
-        assert_eq!((l1440.sidebar_pt, l1440.middle_pt, l1440.right_pt), (232.0, 603.0, 603.0));
+        assert_eq!(
+            (l1440.sidebar_pt, l1440.middle_pt, l1440.right_pt),
+            (232.0, 603.0, 603.0)
+        );
         assert!(l1440.lead_kanban_split);
 
         let l1014 = BotPaneWidths::compute(1014.0, BotViewMode::LeadDirectChat);
-        assert_eq!((l1014.sidebar_pt, l1014.middle_pt, l1014.right_pt), (232.0, 420.0, 360.0));
+        assert_eq!(
+            (l1014.sidebar_pt, l1014.middle_pt, l1014.right_pt),
+            (232.0, 420.0, 360.0)
+        );
         assert!(!l1014.lead_kanban_split);
 
         // 653 pt: 232|420; 652 pt: overlay drawer
         let w653 = BotPaneWidths::compute(653.0, BotViewMode::WorkerDirectChat);
-        assert_eq!((w653.sidebar_pt, w653.middle_pt, w653.right_pt), (232.0, 420.0, 0.0));
+        assert_eq!(
+            (w653.sidebar_pt, w653.middle_pt, w653.right_pt),
+            (232.0, 420.0, 0.0)
+        );
         assert!(!w653.overlay_drawer);
 
         let w652 = BotPaneWidths::compute(652.0, BotViewMode::WorkerDirectChat);
-        assert_eq!((w652.sidebar_pt, w652.middle_pt, w652.right_pt), (0.0, 652.0, 0.0));
+        assert_eq!(
+            (w652.sidebar_pt, w652.middle_pt, w652.right_pt),
+            (0.0, 652.0, 0.0)
+        );
         assert!(w652.overlay_drawer);
     }
 

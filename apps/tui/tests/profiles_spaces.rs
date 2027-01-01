@@ -32,6 +32,7 @@ fn uuid_n(n: u128) -> Uuid {
     Uuid::from_u128(0x0195_0000_0000_7000_8000_0000_0000_0000 | n)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_bot(
     host_id: HostId,
     bot_id: BotId,
@@ -78,14 +79,28 @@ fn make_bot(
     }
 }
 
-fn make_fixture() -> (App, HostId, HostId, Uuid, Uuid, Uuid, BotId, BotId, BotId, BotId, SquadId) {
+#[allow(clippy::too_many_lines)]
+fn make_fixture() -> (
+    App,
+    HostId,
+    HostId,
+    Uuid,
+    Uuid,
+    Uuid,
+    BotId,
+    BotId,
+    BotId,
+    BotId,
+    SquadId,
+) {
     let mut app = App::new(
         "owen".to_string(),
         "soma@local".to_string(),
         "unix".to_string(),
         100,
     );
-    app.negotiated_capabilities.insert(Capability::ProfilesSpaces);
+    app.negotiated_capabilities
+        .insert(Capability::ProfilesSpaces);
 
     let local_host = HostId::from_uuid(uuid_n(0xa001));
     let peer_host = HostId::from_uuid(uuid_n(0xa002));
@@ -342,9 +357,9 @@ fn ps05_lead_pinned_first_empty_folder_hidden_and_folder_toggle_only() {
 
     // Empty folder must be omitted completely.
     assert!(
-        !rows
-            .iter()
-            .any(|r| matches!(r, SidebarRow::TeamFolder { name, .. } if name == "Secret Empty Squad"))
+        !rows.iter().any(
+            |r| matches!(r, SidebarRow::TeamFolder { name, .. } if name == "Secret Empty Squad")
+        )
     );
 
     // Lead bot clara pinned at index 0 inside expanded Soma Core folder.
@@ -389,10 +404,10 @@ fn ps06_ps19_five_step_revocation_fence_selective_purge_and_focus_fallback() {
     // Step 1 & 2: Begin revocation — bump client_fence_epoch (NOT policy_generation),
     // immediately hide unverified rows/receipts/assignments, suspend sends.
     let stale_epoch = app.ps.fence.client_fence_epoch;
-    let new_epoch = app.ps.fence.begin_revocation(
-        app.ps.catalog.bots.keys().copied(),
-        [private_thread],
-    );
+    let new_epoch = app
+        .ps
+        .fence
+        .begin_revocation(app.ps.catalog.bots.keys().copied(), [private_thread]);
     assert_eq!(new_epoch, stale_epoch + 1);
     assert!(app.ps.fence.quarantine_active);
     assert!(app.ps.fence.sends_suspended);
@@ -417,9 +432,21 @@ fn ps06_ps19_five_step_revocation_fence_selective_purge_and_focus_fallback() {
 
     // Step 4: Exact revalidation confirms private_thread IS STILL AUTHORIZED,
     // while peer dr-eggbot and clara are confirmed revoked.
-    assert!(app.ps.fence.record_thread_revalidation(new_epoch, private_thread, true));
-    assert!(app.ps.fence.record_bot_revalidation(new_epoch, peer_host, eggbot, false));
-    assert!(app.ps.fence.record_bot_revalidation(new_epoch, local_host, clara, false));
+    assert!(
+        app.ps
+            .fence
+            .record_thread_revalidation(new_epoch, private_thread, true)
+    );
+    assert!(
+        app.ps
+            .fence
+            .record_bot_revalidation(new_epoch, peer_host, eggbot, false)
+    );
+    assert!(
+        app.ps
+            .fence
+            .record_bot_revalidation(new_epoch, local_host, clara, false)
+    );
     assert!(!app.ps.fence.sends_suspended);
 
     // Step 5: Selective purge returns ONLY confirmed-revoked targets (private_thread preserved!).
@@ -457,8 +484,8 @@ fn ps07_ps09_workspace_switch_preserves_profile_space_and_profile_switch_clears_
     // Switching to Personal MUST immediately clear Work Favorites and receipts.
     app.ps.switch_profile(personal_profile);
     assert_eq!(app.ps.active_profile_id, Some(personal_profile));
-    assert!(app.ps.active_favorites().is_empty());
-    assert!(app.ps.routing_receipts.is_empty());
+    assert_eq!(app.ps.active_favorites(), Vec::<&FavoriteBotEntry>::new());
+    assert_eq!(app.ps.routing_receipts, Vec::<RoutingReceipt>::new());
 }
 
 #[test]
@@ -511,11 +538,15 @@ fn ps12_ps13_ps16_four_bot_modes_selection_gen_and_unreported_cost() {
         up_next: vec![IssueId::from_uuid(uuid_n(0x840))],
         active_schedules: Vec::new(),
         delegation_graph: DelegationGraph::default(),
-        evaluated_epochs: Default::default(),
+        evaluated_epochs: std::collections::BTreeMap::default(),
     };
-    assert!(!app.ps.bot_inspector.apply_event(&SomadEvent::BotInspectorUpdated {
-        snapshot: Box::new(stale_snap),
-    }));
+    assert!(
+        !app.ps
+            .bot_inspector
+            .apply_event(&SomadEvent::BotInspectorUpdated {
+                snapshot: Box::new(stale_snap),
+            })
+    );
 
     // Unreported cost != $0.00
     let unreported = InspectorCostUsage {
@@ -560,8 +591,9 @@ fn ps18_routing_receipt_chip_hides_revoked_metadata() {
         created_at: ts(),
         updated_at: ts(),
     };
-    let visible =
-        soma_tui::profiles_spaces::ProfilesSpacesState::format_routing_receipt_chip(&receipt, false);
+    let visible = soma_tui::profiles_spaces::ProfilesSpacesState::format_routing_receipt_chip(
+        &receipt, false,
+    );
     assert!(visible.contains("SecretProj"));
     assert!(visible.contains("pending_project"));
 
@@ -601,9 +633,220 @@ fn ps08_tui_pty_render_dividers_nocolor_and_breakpoints() {
             .collect::<Vec<_>>()
             .join("\n");
         if cols == 120 {
-            assert!(full.contains("[AC] Acme Core"), "missing Space cue:\n{full}");
+            assert!(
+                full.contains("[AC] Acme Core"),
+                "missing Space cue:\n{full}"
+            );
             assert!(full.contains("[lead]"), "missing ASCII lead cue:\n{full}");
-            assert!(full.contains("Sp: [AC] | HM"), "missing Space rail:\n{full}");
+            assert!(
+                full.contains("Sp: [AC] | HM"),
+                "missing Space rail:\n{full}"
+            );
         }
     }
+}
+
+#[allow(clippy::too_many_lines)]
+#[test]
+fn vex_review_all_seven_findings_fixed() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use soma_tui::apply_backend_msg;
+    use soma_tui::client::BackendMsg;
+    use soma_tui::input::handle_key;
+    use soma_tui::state::{DraftKey, MainView};
+    use synapse::ids::{Sequence, SessionId};
+    use synapse::replay::ResyncReason;
+    use synapse::somad::PlacementDeltaEntry;
+
+    let (mut app, local, peer, work, _, acme, clara, kit, vex, egg, squad) = make_fixture();
+
+    // Finding 3: Snapshot ingestion preserves profile_id, layout_revision, and favorites.
+    let c = app.ps.catalog.clone();
+    let mut fresh = App::new("owen", "soma@local", "unix", 100);
+    fresh
+        .negotiated_capabilities
+        .insert(Capability::ProfilesSpaces);
+    apply_backend_msg(
+        &mut fresh,
+        BackendMsg::Snapshot(SomadSnapshot::Catalog {
+            catalog_revision: c.catalog_revision,
+            profile_id: Some(work),
+            layout_revision: 7,
+            favorites: c.favorites,
+            hosts: c.hosts.into_values().collect(),
+            workspaces: c.workspaces,
+            spaces: c.spaces,
+            squads: c.squads.into_values().collect(),
+            bots: c.bots.into_values().collect(),
+            vaults: vec![],
+        }),
+    );
+    assert_eq!(fresh.ps.active_profile_id, Some(work));
+    assert_eq!(fresh.ps.catalog.profile_id, Some(work));
+    assert_eq!(fresh.ps.catalog.layout_revision, 7);
+    assert_eq!(fresh.ps.catalog.favorites.len(), 1);
+
+    // Finding 7: Removing last folder member vex falls back to previous sibling kit.
+    app.focus = FocusPane::Sidebar;
+    let rows = app.ps.build_sidebar_rows("oos");
+    let mut focus = app.ps.clone();
+    focus.focused_row_id = Some(SidebarRowId::Bot {
+        host_id: local,
+        bot_id: vex,
+    });
+    focus.catalog.bots.remove(&(local, vex));
+    let updated = focus.build_sidebar_rows("oos");
+    let fallback = focus.restore_focus_after_update(&rows, &updated);
+    assert_eq!(
+        fallback,
+        Some(SidebarRowId::Bot {
+            host_id: local,
+            bot_id: kit,
+        })
+    );
+
+    // Finding 5: All 4 Bot View modes render distinct 120x36 frames.
+    let (mut viewer, ..) = make_fixture();
+    viewer.cols = 120;
+    viewer.rows = 36;
+    let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+    let mut frames = Vec::new();
+    for (bot, chat) in [(kit, true), (vex, false), (clara, true), (clara, false)] {
+        viewer
+            .ps
+            .catalog
+            .bots
+            .get_mut(&(local, bot))
+            .unwrap()
+            .direct_chat_allowed = chat;
+        viewer.ps.open_bot_fresh(local, bot).unwrap();
+        viewer.main_view = MainView::BotView;
+        terminal
+            .draw(|f| render(f, &mut viewer, Theme::no_color_ascii()))
+            .unwrap();
+        let frame = terminal.backend().buffer().clone();
+        if !frames.contains(&frame) {
+            frames.push(frame);
+        }
+    }
+    assert_eq!(
+        frames.len(),
+        4,
+        "expected 4 distinct Bot View 120x36 frames"
+    );
+
+    // Finding 4: Enter on TeamFolder strictly folds/expands; never opens Docs or leaves Sidebar.
+    app.sidebar_cursor = rows
+        .iter()
+        .position(|r| matches!(r, SidebarRow::TeamFolder { .. }))
+        .unwrap();
+    let initial_view = app.main_view;
+    handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.main_view, initial_view);
+    assert!(app.ps.collapsed_folders.contains(&(local, squad)));
+    assert_eq!(app.focus, FocusPane::Sidebar);
+
+    // Finding 6: CatalogUpdated moving kit to Standalone renders kit with in_folder = None.
+    apply_backend_msg(
+        &mut app,
+        BackendMsg::Event {
+            sequence: Sequence(1042),
+            event: SomadEvent::CatalogUpdated {
+                host_id: local,
+                policy_generation: 12,
+                issuer_host_id: Some(local),
+                profile_id: Some(work),
+                space_id: Some(acme),
+                layout_revision: Some(8),
+                favorites: None,
+                spaces: None,
+                host: None,
+                bot: None,
+                squad: None,
+                vault: None,
+                changed: vec![PlacementDeltaEntry {
+                    target_host_id: local,
+                    bot_id: Some(kit),
+                    squad_id: None,
+                    placement: SpacePlacementKind::Standalone,
+                    sort_order: 10,
+                    collapsed_default: None,
+                }],
+            },
+        },
+    );
+    let kit_row = app
+        .ps
+        .build_sidebar_rows("oos")
+        .into_iter()
+        .find_map(|r| match r {
+            SidebarRow::Bot {
+                entry, in_folder, ..
+            } if entry.bot_id == kit => Some(in_folder),
+            _ => None,
+        })
+        .expect("kit visible");
+    assert_eq!(kit_row, None, "standalone kit must not stay inside folder");
+
+    // Finding 1: VisibilityRevoked preserves draft, hides peer, bumps fence, suspends sends,
+    // emits ResubscribeCatalog + RevalidateThread, and drops post-resync unverified receipt.
+    let key = DraftKey {
+        account_id: "owen".into(),
+        profile_id: Some(work),
+        host_id: local,
+        workspace_id: WorkspaceId::from_uuid(uuid_n(0xb001)),
+        session_id: SessionId::from_uuid(uuid_n(0x9990)),
+        thread_id: ThreadId::from_uuid(uuid_n(0x9991)),
+    };
+    app.drafts.insert(key, "private".into());
+    let commands = apply_backend_msg(
+        &mut app,
+        BackendMsg::Resync {
+            reason: ResyncReason::VisibilityRevoked,
+            high_water: Some(Sequence(1043)),
+        },
+    );
+    assert_eq!(app.drafts.len(), 1, "draft must survive until revalidation");
+    assert!(
+        !app.ps.build_sidebar_rows("oos").iter().any(
+            |r| matches!(r, SidebarRow::Bot { entry, .. } if entry.host_id == peer && entry.bot_id == egg)
+        ),
+        "peer bot must be hidden immediately"
+    );
+    assert_eq!(app.ps.fence.client_fence_epoch, 1);
+    assert!(app.ps.fence.sends_suspended);
+    assert!(
+        commands.len() >= 2,
+        "must emit resubscribe + revalidate commands"
+    );
+
+    let receipt = RoutingReceipt {
+        receipt_id: uuid_n(0x1201),
+        command_id: CommandId::from_client(uuid_n(0x1301)).expect("cmd"),
+        profile_id: work,
+        lead_bot_id: clara,
+        message_id: ItemId::from_uuid(uuid_n(0x1101)),
+        routing_revision: 1,
+        session_kind: "internal_routing_thread".to_string(),
+        internal_thread_id: None,
+        intake_policy_applied: IntakePolicyWire::TriageOnly,
+        project_id: None,
+        project_label: Some("SecretProj".to_string()),
+        task_id: None,
+        target_bot_id: None,
+        status: RoutingReceiptStatus::PendingProject,
+        created_at: ts(),
+        updated_at: ts(),
+    };
+    apply_backend_msg(
+        &mut app,
+        BackendMsg::Event {
+            sequence: Sequence(1044),
+            event: SomadEvent::RoutingReceiptUpdated { receipt },
+        },
+    );
+    assert!(
+        app.ps.routing_receipts.is_empty(),
+        "post-resync unverified receipt must not be cached"
+    );
 }

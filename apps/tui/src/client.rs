@@ -105,6 +105,16 @@ pub enum BackendCmd {
         epoch: u64,
         workspace_id: Option<WorkspaceId>,
     },
+    LoadProfilesSpaces,
+    ResubscribeCatalog {
+        profile_id: Option<uuid::Uuid>,
+        space_id: Option<uuid::Uuid>,
+        fence_epoch: u64,
+    },
+    RevalidateThread {
+        thread_id: ThreadId,
+        fence_epoch: u64,
+    },
     Reconnect,
 }
 
@@ -205,6 +215,18 @@ pub enum BackendMsg {
         mounts: Vec<String>,
         docs: Vec<GatewayDocSummary>,
         unavailable: Option<String>,
+    },
+    ProfilesLoaded {
+        profiles: Vec<synapse::somad::ProfileSummary>,
+    },
+    CatalogResnapshot {
+        fence_epoch: u64,
+        snapshot: SomadSnapshot,
+    },
+    ThreadRevalidated {
+        fence_epoch: u64,
+        thread_id: ThreadId,
+        authorized: bool,
     },
     Error(String),
 }
@@ -414,6 +436,46 @@ async fn bootstrap_initial(
         .subscribe(SomadSubscriptionTarget::PeerHandoffs, None, 0)
         .await;
 
+    // Load Profiles & subscribe to Catalog when `profiles_spaces` is active (ADR-0012).
+    let mut active_profile_id: Option<uuid::Uuid> = None;
+    if let Ok(synapse::somad::SomadResponse::Profiles { profiles, .. }) = conn.list_profiles().await
+    {
+        active_profile_id = profiles.first().map(|p| p.profile_id);
+        let _ = tx.send(BackendMsg::ProfilesLoaded { profiles });
+    }
+    if let Ok(synapse::somad::SomadResponse::Catalog {
+        catalog_revision,
+        profile_id,
+        layout_revision,
+        hosts,
+        workspaces,
+        favorites,
+        spaces,
+        squads,
+        bots,
+        vaults,
+        ..
+    }) = conn
+        .get_catalog(active_profile_id, std::collections::BTreeMap::new(), true)
+        .await
+    {
+        let _ = tx.send(BackendMsg::Snapshot(SomadSnapshot::Catalog {
+            catalog_revision,
+            profile_id,
+            layout_revision,
+            hosts,
+            workspaces,
+            favorites,
+            spaces,
+            squads,
+            bots,
+            vaults,
+        }));
+    }
+    let _ = conn
+        .subscribe_catalog(active_profile_id, std::collections::BTreeMap::new())
+        .await;
+
     let workspaces = match conn.list_workspaces().await {
         Ok(ws) => ws,
         Err(err) => {
@@ -555,6 +617,99 @@ async fn handle_cmd(
     match cmd {
         BackendCmd::RefreshAll { epoch } => {
             bootstrap_initial(conn, tx, epoch, reset_epoch, subs).await;
+        }
+        BackendCmd::LoadProfilesSpaces => {
+            let mut active_profile_id: Option<uuid::Uuid> = None;
+            if let Ok(synapse::somad::SomadResponse::Profiles { profiles, .. }) =
+                conn.list_profiles().await
+            {
+                active_profile_id = profiles.first().map(|p| p.profile_id);
+                let _ = tx.send(BackendMsg::ProfilesLoaded { profiles });
+            }
+            if let Ok(synapse::somad::SomadResponse::Catalog {
+                catalog_revision,
+                profile_id,
+                layout_revision,
+                hosts,
+                workspaces,
+                favorites,
+                spaces,
+                squads,
+                bots,
+                vaults,
+                ..
+            }) = conn
+                .get_catalog(active_profile_id, std::collections::BTreeMap::new(), true)
+                .await
+            {
+                let _ = tx.send(BackendMsg::Snapshot(SomadSnapshot::Catalog {
+                    catalog_revision,
+                    profile_id,
+                    layout_revision,
+                    hosts,
+                    workspaces,
+                    favorites,
+                    spaces,
+                    squads,
+                    bots,
+                    vaults,
+                }));
+            }
+            let _ = conn
+                .subscribe_catalog(active_profile_id, std::collections::BTreeMap::new())
+                .await;
+        }
+        BackendCmd::ResubscribeCatalog {
+            profile_id,
+            space_id: _,
+            fence_epoch,
+        } => {
+            let _ = conn
+                .subscribe_catalog(profile_id, std::collections::BTreeMap::new())
+                .await;
+            if let Ok(synapse::somad::SomadResponse::Catalog {
+                catalog_revision,
+                profile_id,
+                layout_revision,
+                hosts,
+                workspaces,
+                favorites,
+                spaces,
+                squads,
+                bots,
+                vaults,
+                ..
+            }) = conn
+                .get_catalog(profile_id, std::collections::BTreeMap::new(), true)
+                .await
+            {
+                let _ = tx.send(BackendMsg::CatalogResnapshot {
+                    fence_epoch,
+                    snapshot: SomadSnapshot::Catalog {
+                        catalog_revision,
+                        profile_id,
+                        layout_revision,
+                        hosts,
+                        workspaces,
+                        favorites,
+                        spaces,
+                        squads,
+                        bots,
+                        vaults,
+                    },
+                });
+            }
+        }
+        BackendCmd::RevalidateThread {
+            thread_id,
+            fence_epoch,
+        } => {
+            let authorized = conn.get_thread_history(thread_id, None, 1).await.is_ok();
+            let _ = tx.send(BackendMsg::ThreadRevalidated {
+                fence_epoch,
+                thread_id,
+                authorized,
+            });
         }
         BackendCmd::Reconnect => {
             let epoch = reset_epoch.load(Ordering::Acquire);

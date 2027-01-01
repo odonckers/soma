@@ -238,6 +238,81 @@ fn handle_browse_esc(app: &mut App) -> Vec<BackendCmd> {
 }
 
 fn handle_sidebar_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
+    if !app.ps.catalog.hosts.is_empty() || !app.ps.profiles.is_empty() {
+        use crate::profiles_spaces::SidebarRow;
+        let ws_label = app
+            .active_workspace()
+            .map_or("default", |ws| ws.slug.as_str());
+        let rows = app.ps.build_sidebar_rows(ws_label);
+        if rows.is_empty() {
+            return Vec::new();
+        }
+        if app.sidebar_cursor >= rows.len() {
+            app.sidebar_cursor = rows.len() - 1;
+        }
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                app.sidebar_cursor = app.sidebar_cursor.saturating_sub(1);
+                app.ps.focused_row_id = Some(rows[app.sidebar_cursor].id());
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if app.sidebar_cursor + 1 < rows.len() {
+                    app.sidebar_cursor += 1;
+                    app.ps.focused_row_id = Some(rows[app.sidebar_cursor].id());
+                }
+            }
+            KeyCode::Left | KeyCode::Char('h') => {
+                if let SidebarRow::TeamFolder {
+                    host_id, squad_id, ..
+                } = &rows[app.sidebar_cursor]
+                {
+                    app.ps.collapsed_folders.insert((*host_id, *squad_id));
+                }
+            }
+            KeyCode::Right | KeyCode::Char('l') => {
+                if let SidebarRow::TeamFolder {
+                    host_id, squad_id, ..
+                } = &rows[app.sidebar_cursor]
+                {
+                    app.ps.collapsed_folders.remove(&(*host_id, *squad_id));
+                }
+            }
+            KeyCode::Enter => match &rows[app.sidebar_cursor] {
+                SidebarRow::TeamFolder {
+                    host_id, squad_id, ..
+                } => {
+                    // Folder activation strictly folds/expands; never navigates away.
+                    app.ps.toggle_folder(*host_id, *squad_id);
+                }
+                SidebarRow::Bot { entry, .. } => {
+                    app.ps.open_bot_fresh(entry.host_id, entry.bot_id);
+                    app.main_view = MainView::BotView;
+                    app.focus = FocusPane::Main;
+                }
+                SidebarRow::Favorite { entry, .. } => {
+                    app.ps.open_bot_fresh(entry.target_host_id, entry.bot_id);
+                    app.main_view = MainView::BotView;
+                    app.focus = FocusPane::Main;
+                }
+                SidebarRow::NodeHeader { .. } => {
+                    app.main_view = MainView::NodePanel;
+                    app.focus = FocusPane::Main;
+                }
+                SidebarRow::SpaceHeading { .. } => {
+                    let spaces = app.ps.spaces_for_active_profile();
+                    if let Some(pos) = spaces
+                        .iter()
+                        .position(|s| Some(s.space_id) == app.ps.active_space_id)
+                    {
+                        let next = spaces[(pos + 1) % spaces.len()].space_id;
+                        app.ps.switch_space(next);
+                    }
+                }
+            },
+            _ => {}
+        }
+        return Vec::new();
+    }
     match key.code {
         KeyCode::Up | KeyCode::Char('k') => {
             app.sidebar_cursor = app.sidebar_cursor.saturating_sub(1);
@@ -349,7 +424,7 @@ fn handle_main_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
             }
             Vec::new()
         }
-        MainView::Settings => Vec::new(),
+        MainView::Settings | MainView::BotView | MainView::NodePanel => Vec::new(),
     }
 }
 

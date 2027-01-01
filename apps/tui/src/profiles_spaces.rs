@@ -64,6 +64,7 @@ pub enum SidebarRowId {
 
 /// Flattened, display-ready sidebar row respecting Space placement, lead pinning,
 /// empty-folder hiding, and offline markers.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidebarRow {
     SpaceHeading {
@@ -126,6 +127,7 @@ pub enum BotAuxTarget {
 }
 
 /// Tracks the 5-step `VisibilityRevoked` recovery sequence (`Trace C`, `PS-06`, `PS-19`).
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Default)]
 pub struct RevocationFence {
     /// Client-local epoch bumped on every `ResyncFrame { reason: VisibilityRevoked }`.
@@ -356,11 +358,7 @@ impl ProfilesSpacesState {
             .favorites
             .iter()
             .filter(|f| pid.is_none_or(|p| f.profile_id == p))
-            .filter(|f| {
-                !self
-                    .fence
-                    .is_bot_quarantined(f.target_host_id, f.bot_id)
-            })
+            .filter(|f| !self.fence.is_bot_quarantined(f.target_host_id, f.bot_id))
             .collect();
         out.sort_by_key(|f| (f.sort_order, f.target_host_id, f.bot_id));
         out
@@ -374,7 +372,9 @@ impl ProfilesSpacesState {
         }
         self.active_profile_id = Some(profile_id);
         self.catalog.profile_id = Some(profile_id);
-        self.catalog.favorites.retain(|f| f.profile_id == profile_id);
+        self.catalog
+            .favorites
+            .retain(|f| f.profile_id == profile_id);
         self.active_space_id = self
             .catalog
             .spaces
@@ -449,18 +449,50 @@ impl ProfilesSpacesState {
         Some(mode)
     }
 
+    fn is_explicitly_standalone(&self, bot: &CatalogBotEntry) -> bool {
+        self.active_space_id.is_some_and(|sid| {
+            bot.space_placements
+                .iter()
+                .any(|p| p.space_id == sid && p.placement == SpacePlacementKind::Standalone)
+        })
+    }
+
+    fn same_sibling_scope(a: &SidebarRow, b: &SidebarRow) -> bool {
+        match (a, b) {
+            (
+                SidebarRow::Bot {
+                    entry: ea,
+                    in_folder: fa,
+                    ..
+                },
+                SidebarRow::Bot {
+                    entry: eb,
+                    in_folder: fb,
+                    ..
+                },
+            ) => fa == fb && ea.host_id == eb.host_id,
+            (
+                SidebarRow::TeamFolder { host_id: ha, .. },
+                SidebarRow::TeamFolder { host_id: hb, .. },
+            ) => ha == hb,
+            (SidebarRow::Favorite { .. }, SidebarRow::Favorite { .. })
+            | (SidebarRow::NodeHeader { .. }, SidebarRow::NodeHeader { .. }) => true,
+            _ => false,
+        }
+    }
+
     /// Builds the flattened, ordered sidebar rows for the active Profile and Space.
     /// - Profile-wide Favorites (bots only, `Bot` + `node` subtitle)
     /// - Node groups sorted by `(is_local desc, daemon_name, host_id)`
     /// - Empty `TeamFolder`s are strictly hidden (zero existence oracle)
     /// - Visible `lead_bot_id` is pinned at index 0 inside its expanded folder
     /// - Standalone bots sit cleanly beside folders with workload chips
+    #[allow(clippy::too_many_lines)]
     pub fn build_sidebar_rows(&self, active_ws_label: &str) -> Vec<SidebarRow> {
         let mut rows = Vec::new();
         let profile_name = self
             .active_profile()
-            .map(|p| p.display_name.clone())
-            .unwrap_or_else(|| "Default".to_string());
+            .map_or_else(|| "Default".to_string(), |p| p.display_name.clone());
         let (space_id, space_name, cue) = match self.active_space() {
             Some(s) => (Some(s.space_id), s.name.clone(), s.cue.clone()),
             None => (None, "No Spaces".to_string(), "--".to_string()),
@@ -483,8 +515,7 @@ impl ProfilesSpacesState {
                 .catalog
                 .bots
                 .get(&(fav.target_host_id, fav.bot_id))
-                .map(|b| b.availability)
-                .unwrap_or(CatalogAvailability::Offline);
+                .map_or(CatalogAvailability::Offline, |b| b.availability);
             rows.push(SidebarRow::Favorite {
                 entry: fav.clone(),
                 availability,
@@ -534,11 +565,12 @@ impl ProfilesSpacesState {
                 let mut members: Vec<(&CatalogBotEntry, bool)> = Vec::new();
                 let lead_qid = squad.visible_lead_bot_id.as_ref();
 
-                // Lead bot pinned first if visible and not quarantined.
+                // Lead bot pinned first if visible, not quarantined, and not placed standalone.
                 if let Some(lq) = lead_qid {
                     let lbid = BotId::from_uuid(lq.resource_id);
                     if !self.fence.is_bot_quarantined(lq.host_id, lbid)
                         && let Some(bot) = self.catalog.bots.get(&(lq.host_id, lbid))
+                        && !self.is_explicitly_standalone(bot)
                     {
                         members.push((bot, true));
                         bots_in_folders.insert((bot.host_id, bot.bot_id));
@@ -559,7 +591,11 @@ impl ProfilesSpacesState {
                         if self.fence.is_bot_quarantined(mq.host_id, mbid) {
                             return None;
                         }
-                        self.catalog.bots.get(&(mq.host_id, mbid))
+                        let bot = self.catalog.bots.get(&(mq.host_id, mbid))?;
+                        if self.is_explicitly_standalone(bot) {
+                            return None;
+                        }
+                        Some(bot)
                     })
                     .collect();
                 non_leads.sort_by_key(|b| {
@@ -680,16 +716,19 @@ impl ProfilesSpacesState {
         let old_idx = prev_rows.iter().position(|r| r.id() == old_id);
 
         let fallback = if let Some(idx) = old_idx {
-            // Next visible sibling
+            let old_row = &prev_rows[idx];
+            // Next visible sibling (same parent scope)
             prev_rows[idx + 1..]
                 .iter()
+                .filter(|r| Self::same_sibling_scope(old_row, r))
                 .map(SidebarRow::id)
                 .find(|id| new_ids.contains(id))
-                // Previous visible sibling
+                // Previous visible sibling (same parent scope)
                 .or_else(|| {
                     prev_rows[..idx]
                         .iter()
                         .rev()
+                        .filter(|r| Self::same_sibling_scope(old_row, r))
                         .map(SidebarRow::id)
                         .find(|id| new_ids.contains(id))
                 })
@@ -700,10 +739,8 @@ impl ProfilesSpacesState {
         };
 
         self.focused_row_id.clone_from(&fallback);
-        self.last_focused_announcement = Some(format!(
-            "Focused item removed; moved focus to {:?}",
-            fallback
-        ));
+        self.last_focused_announcement =
+            Some(format!("Focused item removed; moved focus to {fallback:?}"));
         fallback
     }
 
@@ -729,10 +766,7 @@ impl ProfilesSpacesState {
         if hidden || matches!(receipt.status, RoutingReceiptStatus::Revoked) {
             return "[Routing unavailable]".to_string();
         }
-        let target = receipt
-            .project_label
-            .as_deref()
-            .unwrap_or("unassigned");
+        let target = receipt.project_label.as_deref().unwrap_or("unassigned");
         let status = match receipt.status {
             RoutingReceiptStatus::PendingProject => "pending_project",
             RoutingReceiptStatus::Triaged => "triaged",

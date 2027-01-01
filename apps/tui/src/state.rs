@@ -86,6 +86,8 @@ pub enum MainView {
     AgentsSquads,
     Autopilot,
     Settings,
+    BotView,
+    NodePanel,
 }
 
 impl MainView {
@@ -102,6 +104,8 @@ impl MainView {
             Self::AgentsSquads => "Agents & Squads",
             Self::Autopilot => "Autopilot",
             Self::Settings => "Settings",
+            Self::BotView => "Bot",
+            Self::NodePanel => "Node Panel",
         }
     }
 }
@@ -1564,14 +1568,25 @@ impl App {
             }
             SomadSnapshot::Catalog {
                 catalog_revision,
+                profile_id,
+                layout_revision,
+                favorites,
                 hosts,
                 workspaces,
                 spaces,
                 squads,
                 bots,
                 vaults,
-                ..
             } => {
+                if let Some(pid) = profile_id {
+                    self.ps.catalog.profile_id = Some(pid);
+                    if self.ps.active_profile_id.is_none() {
+                        self.ps.active_profile_id = Some(pid);
+                    }
+                }
+                self.ps.catalog.layout_revision = layout_revision;
+                self.ps.layout_revision = layout_revision;
+                self.ps.catalog.favorites = favorites;
                 self.ps.catalog.apply_snapshot(
                     catalog_revision,
                     hosts,
@@ -1798,10 +1813,41 @@ impl App {
             .push_str(&delta.text_delta);
     }
 
-    /// Handles `ResyncReason::VisibilityRevoked` by purging cached data immediately (§6.9 & §10.3).
+    /// True when Profiles/Spaces Catalog state or capability is active.
+    pub fn has_profiles_spaces(&self) -> bool {
+        self.negotiated_capabilities
+            .contains(&Capability::ProfilesSpaces)
+            || !self.ps.catalog.hosts.is_empty()
+            || !self.ps.profiles.is_empty()
+    }
+
+    /// Handles `ResyncReason::VisibilityRevoked`:
+    /// - When Profiles/Spaces is active, runs the 5-step `Trace C` / `PS-06` / `PS-19`
+    ///   revocation fence (bumping `client_fence_epoch`, hiding unverified rows/receipts/
+    ///   assignments, suspending sends, and preserving drafts until exact revalidation).
+    /// - Otherwise runs the legacy immediate purge for non-Catalog tests.
     pub fn apply_resync(&mut self, reason: ResyncReason, high_water: Option<Sequence>) {
         if reason == ResyncReason::VisibilityRevoked {
-            self.purge_cached_content("Access revoked; cached data purged");
+            if self.has_profiles_spaces() {
+                let bots: Vec<(HostId, BotId)> = self.ps.catalog.bots.keys().copied().collect();
+                let draft_threads: Vec<ThreadId> =
+                    self.drafts.keys().map(|k| k.thread_id).collect();
+                self.ps.fence.begin_revocation(bots, draft_threads);
+                self.ps.catalog.quarantine();
+                self.ps.bot_inspector.quarantine();
+                self.ps.bot_assigned_tasks = None;
+                self.ps.team_assignments = None;
+                self.ps.routing_receipts.clear();
+                self.ps.node_panel = None;
+                self.ps.bot_config = None;
+                self.ps.bot_harness_config = None;
+                self.set_banner(
+                    "Access changed — verifying permissions; drafts quarantined",
+                    true,
+                );
+            } else {
+                self.purge_cached_content("Access revoked; cached data purged");
+            }
             return;
         }
         let hw = high_water.map_or("?".to_owned(), |s| s.0.to_string());

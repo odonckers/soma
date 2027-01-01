@@ -30,6 +30,8 @@ pub enum Destination {
     AgentsSquads,
     Autopilot,
     Settings,
+    BotView,
+    NodePanel,
 }
 
 /// Settings sub-sections (`docs/design/soma-clients.md` §6.12).
