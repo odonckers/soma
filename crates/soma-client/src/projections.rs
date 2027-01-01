@@ -795,6 +795,149 @@ pub enum ProjectionState {
     PeerHandoffs(PeerHandoffsProjection),
     Catalog(CatalogProjection),
     BotInspector(BotInspectorProjection),
+    RunTrace(RunTraceProjection),
+}
+
+/// Live structured run trace projection with independent dense `run_seq` gap tracking
+/// and monotonic `summary_revision` updates (`ADR-0014`, `OBS-03`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunTraceProjection {
+    pub profile_id: Option<uuid::Uuid>,
+    pub target_host_id: Option<HostId>,
+    pub run_id: Option<RunId>,
+    pub selection_generation: u64,
+    pub client_fence_epoch: u64,
+    pub through_run_seq: u64,
+    pub contiguous_run_seq: u64,
+    pub summary: Option<synapse::somad::RunTraceSummary>,
+    pub retention: Option<synapse::somad::TraceRetentionInfo>,
+    pub spans: BTreeMap<uuid::Uuid, synapse::somad::RunTraceSpan>,
+    pub missing_ranges: Vec<(u64, u64)>,
+}
+
+impl RunTraceProjection {
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_snapshot(
+        &mut self,
+        profile_id: uuid::Uuid,
+        target_host_id: HostId,
+        run_id: RunId,
+        selection_generation: u64,
+        through_run_seq: u64,
+        summary: synapse::somad::RunTraceSummary,
+        retention: synapse::somad::TraceRetentionInfo,
+    ) {
+        self.profile_id = Some(profile_id);
+        self.target_host_id = Some(target_host_id);
+        self.run_id = Some(run_id);
+        self.selection_generation = selection_generation;
+        self.through_run_seq = self.through_run_seq.max(through_run_seq);
+        if self
+            .summary
+            .as_ref()
+            .is_none_or(|s| summary.summary_revision >= s.summary_revision)
+        {
+            self.summary = Some(summary);
+        }
+        self.retention = Some(retention);
+    }
+
+    /// Applies an event, returning `false` if a gap was detected and application paused.
+    pub fn apply_event(&mut self, event: &SomadEvent) -> bool {
+        match event {
+            SomadEvent::RunStepUpdated {
+                run_id,
+                selection_generation,
+                mutation,
+                summary,
+                ..
+            } => {
+                if self.run_id.is_some_and(|r| r != *run_id)
+                    || *selection_generation < self.selection_generation
+                {
+                    return true;
+                }
+                if mutation.run_seq <= self.contiguous_run_seq {
+                    // Duplicate already applied.
+                    return true;
+                }
+                if mutation.run_seq > self.contiguous_run_seq.saturating_add(1) {
+                    let gap = (
+                        self.contiguous_run_seq.saturating_add(1),
+                        mutation.run_seq - 1,
+                    );
+                    if !self.missing_ranges.contains(&gap) {
+                        self.missing_ranges.push(gap);
+                    }
+                    return false;
+                }
+                self.contiguous_run_seq = mutation.run_seq;
+                self.through_run_seq = self.through_run_seq.max(mutation.run_seq);
+                if let Some(span) = &mutation.span {
+                    self.spans.insert(span.step_id, span.clone());
+                } else if let Some(existing) = self.spans.get_mut(&mutation.step_id)
+                    && let Some(desc) = &mutation.descriptor
+                {
+                    match mutation.chunk_field {
+                        Some(synapse::somad::TracePayloadField::Input) => {
+                            existing.input = desc.clone();
+                        }
+                        Some(synapse::somad::TracePayloadField::Result) => {
+                            existing.result = desc.clone();
+                        }
+                        None => {}
+                    }
+                    existing.latest_run_seq = mutation.run_seq;
+                }
+                if let Some(s) = summary
+                    && self
+                        .summary
+                        .as_ref()
+                        .is_none_or(|cur| s.summary_revision >= cur.summary_revision)
+                {
+                    self.summary = Some(s.clone());
+                }
+                true
+            }
+            SomadEvent::RunTraceSummaryUpdated {
+                run_id,
+                selection_generation,
+                through_run_seq,
+                summary,
+                ..
+            } => {
+                if self.run_id.is_some_and(|r| r != *run_id)
+                    || *selection_generation < self.selection_generation
+                {
+                    return true;
+                }
+                self.through_run_seq = self.through_run_seq.max(*through_run_seq);
+                if self
+                    .summary
+                    .as_ref()
+                    .is_none_or(|cur| summary.summary_revision >= cur.summary_revision)
+                {
+                    self.summary = Some(summary.clone());
+                }
+                true
+            }
+            _ => true,
+        }
+    }
+
+    /// Purges all cached spans, summaries, and watermarks and advances `client_fence_epoch`.
+    pub fn purge(&mut self) {
+        self.client_fence_epoch = self.client_fence_epoch.saturating_add(1);
+        self.profile_id = None;
+        self.target_host_id = None;
+        self.run_id = None;
+        self.through_run_seq = 0;
+        self.contiguous_run_seq = 0;
+        self.summary = None;
+        self.retention = None;
+        self.spans.clear();
+        self.missing_ranges.clear();
+    }
 }
 
 /// Live Bot Inspector projection with monotonic `selection_generation` drop guard
@@ -964,6 +1107,28 @@ impl ProjectionState {
                 proj.apply_snapshot(snapshot);
                 *self = Self::BotInspector(proj);
             }
+            SomadSnapshot::RunTrace {
+                profile_id,
+                target_host_id,
+                run_id,
+                selection_generation,
+                through_run_seq,
+                summary,
+                retention,
+                ..
+            } => {
+                let mut proj = RunTraceProjection::default();
+                proj.apply_snapshot(
+                    profile_id,
+                    target_host_id,
+                    run_id,
+                    selection_generation,
+                    through_run_seq,
+                    summary,
+                    retention,
+                );
+                *self = Self::RunTrace(proj);
+            }
         }
     }
 
@@ -981,6 +1146,9 @@ impl ProjectionState {
             Self::Approvals(proj) => proj.apply_event(event),
             Self::Catalog(proj) => proj.apply_event(sequence, event),
             Self::BotInspector(proj) => {
+                let _ = proj.apply_event(event);
+            }
+            Self::RunTrace(proj) => {
                 let _ = proj.apply_event(event);
             }
             Self::Thread(proj) => proj.apply_event(sequence, event),

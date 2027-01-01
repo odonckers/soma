@@ -76,6 +76,7 @@ pub enum Capability {
     ExternalTrackers,
     ProfilesSpaces,
     GroupChatPairing,
+    RunObservability,
     /// Forward-compatible unknown capability from a newer client or server.
     Other(String),
 }
@@ -119,6 +120,7 @@ impl Capability {
         ("external_trackers", Self::ExternalTrackers),
         ("profiles_spaces", Self::ProfilesSpaces),
         ("group_chat_pairing", Self::GroupChatPairing),
+        ("run_observability", Self::RunObservability),
     ];
 
     /// Returns the wire string representation.
@@ -161,6 +163,7 @@ impl Capability {
             Self::ExternalTrackers => "external_trackers",
             Self::ProfilesSpaces => "profiles_spaces",
             Self::GroupChatPairing => "group_chat_pairing",
+            Self::RunObservability => "run_observability",
             Self::Other(s) => s.as_str(),
         }
     }

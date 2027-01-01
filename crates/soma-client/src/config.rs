@@ -240,6 +240,7 @@ pub fn default_somad_capabilities() -> BTreeSet<Capability> {
         Capability::ExternalTrackers,
         Capability::ProfilesSpaces,
         Capability::GroupChatPairing,
+        Capability::RunObservability,
     ]
     .into_iter()
     .collect()

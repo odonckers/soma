@@ -219,6 +219,38 @@ pub enum HarnessEvent {
         status: String,
     },
     Usage(HarnessUsage),
+    /// Structured OpenTelemetry-aligned observation emitted at the harness boundary (`ADR-0014`).
+    TraceObservation(TraceObservation),
+}
+
+/// Structured trace observation emitted by harness adapters (`ADR-0014` §2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TraceObservation {
+    StepStart {
+        source_event_id: Option<String>,
+        native_call_id: String,
+        parent_native_call_id: Option<String>,
+        kind: synapse::somad::TraceStepKind,
+        name: String,
+        content_type: synapse::somad::TraceContentType,
+        attributes: BTreeMap<String, serde_json::Value>,
+    },
+    StepChunk {
+        source_event_id: Option<String>,
+        native_call_id: String,
+        field: synapse::somad::TracePayloadField,
+        content_type: synapse::somad::TraceContentType,
+        data: String,
+    },
+    StepFinish {
+        source_event_id: Option<String>,
+        native_call_id: String,
+        status: synapse::somad::TraceStepStatus,
+        attributes: BTreeMap<String, serde_json::Value>,
+        usage: Option<crate::observability::StepUsageMetrics>,
+        counters: Option<crate::observability::StepWorkCounters>,
+    },
+    ConsoleOnlyObserved,
 }
 
 /// Permission request raised by a harness adapter during tool execution.
@@ -479,7 +511,7 @@ pub async fn terminate_process_group(child: &mut Child) {
     let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
 }
 
-fn is_sensitive_env_key(key: &str) -> bool {
+pub(crate) fn is_sensitive_env_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     [
         "KEY",

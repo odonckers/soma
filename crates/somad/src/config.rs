@@ -160,6 +160,111 @@ pub struct SomadConfig {
     /// Optional declarative `[rooms.<slug>]` group room templates (`ADR-0013`).
     #[serde(default)]
     pub rooms: BTreeMap<String, RoomBootstrapConfig>,
+    /// Optional `[observability]` retention and opt-in OTLP export configuration (`ADR-0014`).
+    #[serde(default)]
+    pub observability: ObservabilityConfig,
+}
+
+/// Top-level `[observability]` configuration table (`ADR-0014`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservabilityConfig {
+    #[serde(default = "default_trace_retention_secs")]
+    pub retention_secs: u64,
+    #[serde(default = "default_trace_max_bytes")]
+    pub max_bytes: u64,
+    #[serde(default)]
+    pub otlp: OtlpExportConfig,
+}
+
+impl Default for ObservabilityConfig {
+    fn default() -> Self {
+        Self {
+            retention_secs: default_trace_retention_secs(),
+            max_bytes: default_trace_max_bytes(),
+            otlp: OtlpExportConfig::default(),
+        }
+    }
+}
+
+fn default_trace_retention_secs() -> u64 {
+    crate::observability::DEFAULT_RETENTION_SECS
+}
+
+fn default_trace_max_bytes() -> u64 {
+    crate::observability::DEFAULT_MAX_TRACE_BYTES
+}
+
+/// Wire protocol for opt-in OTLP export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OtlpProtocolConfig {
+    #[default]
+    HttpProtobuf,
+    HttpJson,
+    Grpc,
+}
+
+/// Secret reference for an OTLP request header — inline plaintext strings are rejected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum OtlpHeaderSecretRef {
+    Env { env: String },
+    Keychain { keychain: String },
+}
+
+/// `[observability.otlp]` opt-in exporter settings (off by default).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OtlpExportConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub protocol: OtlpProtocolConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default = "default_otlp_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_ca_cert: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, OtlpHeaderSecretRef>,
+}
+
+impl Default for OtlpExportConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            protocol: OtlpProtocolConfig::default(),
+            endpoint: None,
+            timeout_ms: default_otlp_timeout_ms(),
+            tls_ca_cert: None,
+            headers: BTreeMap::new(),
+        }
+    }
+}
+
+fn default_otlp_timeout_ms() -> u64 {
+    5_000
+}
+
+/// Payload export mode for per-Profile OTLP export (`ADR-0014` §5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OtlpPayloadModeConfig {
+    #[default]
+    MetadataOnly,
+    RedactedPayloads,
+}
+
+/// Per-Profile `[profiles.<slug>.observability]` opt-in toggle.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileObservabilityConfig {
+    #[serde(default)]
+    pub otlp_enabled: bool,
+    #[serde(default)]
+    pub payload_mode: OtlpPayloadModeConfig,
 }
 
 /// `[host]` configuration table.
@@ -552,6 +657,8 @@ pub struct ProfileDefaultsConfig {
     pub spaces: Vec<SpaceConfig>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub bots: BTreeMap<String, ProfileBotRoutingConfig>,
+    #[serde(default)]
+    pub observability: ProfileObservabilityConfig,
 }
 
 /// `[harnesses]` top-level section.

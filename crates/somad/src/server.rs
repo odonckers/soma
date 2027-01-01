@@ -101,6 +101,7 @@ pub fn somad_offered_capabilities() -> BTreeSet<Capability> {
         Capability::ExternalTrackers,
         Capability::ProfilesSpaces,
         Capability::GroupChatPairing,
+        Capability::RunObservability,
     ]
     .into_iter()
     .collect()
@@ -413,6 +414,7 @@ pub struct SomadNode {
     pub invites: Mutex<crate::invites::InviteStore>,
     pub tracker_coord: Arc<crate::tracker_sync::TrackerCoordinator>,
     pub secret_broker: Arc<dyn crate::tracker_secrets::SecretBroker>,
+    pub trace_journal: Arc<crate::observability::TraceJournalManager>,
 }
 
 impl SomadNode {
@@ -562,6 +564,14 @@ impl SomadNode {
             }
             tracker_coord.set_pending_outbox_count_sync(*project_id, cnt);
         }
+        let mut trace_cursor_key = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut trace_cursor_key);
+        let trace_journal = crate::observability::TraceJournalManager::open(
+            &state_dir,
+            crate::observability::DEFAULT_RETENTION_SECS,
+            crate::observability::DEFAULT_MAX_TRACE_BYTES,
+            trace_cursor_key,
+        )?;
         let live_config = RwLock::new(config.clone());
         Ok(Arc::new(Self {
             state_dir,
@@ -602,6 +612,7 @@ impl SomadNode {
             active_peer_conns: Mutex::new(BTreeMap::new()),
             tracker_coord,
             secret_broker,
+            trace_journal,
         }))
     }
 
@@ -1170,6 +1181,15 @@ impl SomadNode {
                                             .contains(&Capability::GroupChatPairing) =>
                                     {
                                         Some("group_chat_pairing capability required")
+                                    }
+                                    SomadRequest::GetRunTrace { .. }
+                                    | SomadRequest::GetRunStepPayload { .. }
+                                    | SomadRequest::SearchRunTrace { .. }
+                                    | SomadRequest::ResolveRoutingReceiptTrace { .. }
+                                        if !negotiated_caps
+                                            .contains(&Capability::RunObservability) =>
+                                    {
+                                        Some("run_observability capability required")
                                     }
                                     _ => None,
                                 };
@@ -1888,6 +1908,142 @@ impl SomadNode {
                             ));
                         }
                     }
+                } else if let SomadSubscriptionTarget::RunTrace {
+                    profile_id,
+                    target_host_id,
+                    run_id,
+                    selection_generation,
+                    after_run_seq,
+                    after_summary_revision,
+                } = req.target
+                {
+                    drop(store);
+                    if !ctx.capabilities.contains(&Capability::RunObservability) {
+                        return Err(ErrorFrame::request(
+                            req.id,
+                            ErrorCode::UnsupportedCapability,
+                            "run_observability capability required",
+                            false,
+                        ));
+                    }
+                    let (maybe_state, _rx) = match self.trace_journal.subscribe(run_id).await {
+                        Some((s, rx)) => (Some(s), Some(rx)),
+                        None => (None, None),
+                    };
+                    let (summary, retention, through_run_seq, evaluated_epochs, replay_muts) =
+                        if let Some(state) = maybe_state {
+                            let epochs = crate::observability::service::authorize_trace_access(
+                                self,
+                                ctx,
+                                profile_id,
+                                target_host_id,
+                                &state.provenance,
+                            )
+                            .await
+                            .map_err(|e| ErrorFrame::request(req.id, e.code, &e.message, false))?;
+                            let muts = state.mutations_after(after_run_seq);
+                            (
+                                state.build_summary(),
+                                self.trace_journal.retention_info(false).await,
+                                state.through_run_seq,
+                                epochs,
+                                muts,
+                            )
+                        } else {
+                            let Some((prov, _trace_id, _gen)) =
+                                self.trace_journal.get_expired_tombstone(run_id).await
+                            else {
+                                return Err(ErrorFrame::request(
+                                    req.id,
+                                    ErrorCode::NotFound,
+                                    "trace not found",
+                                    false,
+                                ));
+                            };
+                            let epochs = crate::observability::service::authorize_trace_access(
+                                self,
+                                ctx,
+                                profile_id,
+                                target_host_id,
+                                &prov,
+                            )
+                            .await
+                            .map_err(|e| ErrorFrame::request(req.id, e.code, &e.message, false))?;
+                            (
+                                synapse::somad::RunTraceSummary {
+                                    summary_revision: 1,
+                                    coverage: synapse::somad::TraceCoverage::Unavailable,
+                                    otlp_export_coverage: None,
+                                    status: synapse::somad::TraceRunStatus::Expired,
+                                    total_ms: None,
+                                    model_ms: None,
+                                    tools_ms: None,
+                                    slowest_step_id: None,
+                                    step_count: 0,
+                                    files_changed: None,
+                                    lines_added: None,
+                                    lines_removed: None,
+                                    commands_count: None,
+                                    tokens_in: None,
+                                    tokens_out: None,
+                                    tokens_cached: None,
+                                    total_tokens: None,
+                                    cached_percent: None,
+                                    cost_status: synapse::somad::CostStatusWire::Unreported,
+                                    cost_usd: None,
+                                },
+                                self.trace_journal.retention_info(true).await,
+                                0,
+                                epochs,
+                                Vec::new(),
+                            )
+                        };
+                    let resumed = after_run_seq > 0 || after_summary_revision.is_some();
+                    let ack = SomadServerFrame::Subscribed {
+                        id: req.id,
+                        ack: SubscribedAck {
+                            subscription_id,
+                            resumed,
+                        },
+                    };
+                    let _ = write_async_frame(stream, &ack, MAX_FRAME_BYTES).await;
+                    let snap_frame = SomadServerFrame::Snapshot(SnapshotEnvelope {
+                        subscription_id,
+                        at_sequence: Some(Sequence(1)),
+                        body: SomadSnapshot::RunTrace {
+                            profile_id,
+                            target_host_id,
+                            run_id,
+                            selection_generation,
+                            through_run_seq,
+                            summary: summary.clone(),
+                            retention,
+                            evaluated_epochs: evaluated_epochs.clone(),
+                        },
+                    });
+                    let _ = write_async_frame(stream, &snap_frame, MAX_FRAME_BYTES).await;
+                    let mut seq_num = 1u64;
+                    for mutation in replay_muts {
+                        let prev = Sequence(seq_num);
+                        seq_num = seq_num.saturating_add(1);
+                        let cur = Sequence(seq_num);
+                        let evt = SomadServerFrame::Event(EventEnvelope {
+                            subscription_id,
+                            sequence: cur,
+                            previous: Some(prev),
+                            body: synapse::somad::SomadEvent::RunStepUpdated {
+                                profile_id,
+                                target_host_id,
+                                run_id,
+                                selection_generation,
+                                mutation: Box::new(mutation),
+                                summary: Some(summary.clone()),
+                                evaluated_epochs: evaluated_epochs.clone(),
+                            },
+                        });
+                        let _ = write_async_frame(stream, &evt, MAX_FRAME_BYTES).await;
+                    }
+                    return Ok(Some(Sequence(seq_num)));
                 } else if let SomadSubscriptionTarget::BotInspector {
                     profile_id,
                     target_host_id,
@@ -2157,6 +2313,113 @@ impl SomadNode {
             .await
             .map_err(|(code, msg)| map_err(code, &msg))?;
             return Ok((resp, Vec::new()));
+        }
+
+        match &req {
+            SomadRequest::GetRunTrace {
+                profile_id,
+                target_host_id,
+                run_id,
+                selection_generation,
+                anchor_step_id,
+                expected_through_run_seq,
+                cursor,
+            } => {
+                let resp = crate::observability::service::handle_get_run_trace(
+                    self,
+                    ctx,
+                    id,
+                    *profile_id,
+                    *target_host_id,
+                    *run_id,
+                    *selection_generation,
+                    *anchor_step_id,
+                    *expected_through_run_seq,
+                    cursor.clone(),
+                )
+                .await
+                .map_err(|e| map_err(e.code, &e.message))?;
+                return Ok((resp, Vec::new()));
+            }
+            SomadRequest::GetRunStepPayload {
+                profile_id,
+                target_host_id,
+                run_id,
+                selection_generation,
+                step_id,
+                field,
+                start_byte,
+                expected_through_run_seq,
+                cursor,
+            } => {
+                let resp = crate::observability::service::handle_get_run_step_payload(
+                    self,
+                    ctx,
+                    id,
+                    *profile_id,
+                    *target_host_id,
+                    *run_id,
+                    *selection_generation,
+                    *step_id,
+                    *field,
+                    *start_byte,
+                    *expected_through_run_seq,
+                    cursor.clone(),
+                )
+                .await
+                .map_err(|e| map_err(e.code, &e.message))?;
+                return Ok((resp, Vec::new()));
+            }
+            SomadRequest::SearchRunTrace {
+                profile_id,
+                target_host_id,
+                run_id,
+                selection_generation,
+                query,
+                kinds,
+                statuses,
+                expected_through_run_seq,
+                cursor,
+            } => {
+                let resp = crate::observability::service::handle_search_run_trace(
+                    self,
+                    ctx,
+                    id,
+                    *profile_id,
+                    *target_host_id,
+                    *run_id,
+                    *selection_generation,
+                    query.clone(),
+                    kinds.clone(),
+                    statuses.clone(),
+                    *expected_through_run_seq,
+                    cursor.clone(),
+                )
+                .await
+                .map_err(|e| map_err(e.code, &e.message))?;
+                return Ok((resp, Vec::new()));
+            }
+            SomadRequest::ResolveRoutingReceiptTrace {
+                profile_id,
+                target_host_id,
+                selection_generation,
+                receipt_id,
+                routing_revision,
+            } => {
+                let resp = crate::observability::service::handle_resolve_routing_receipt_trace(
+                    self,
+                    ctx,
+                    *profile_id,
+                    *target_host_id,
+                    *selection_generation,
+                    *receipt_id,
+                    *routing_revision,
+                )
+                .await
+                .map_err(|e| map_err(e.code, &e.message))?;
+                return Ok((resp, Vec::new()));
+            }
+            _ => {}
         }
 
         match req {
@@ -8797,13 +9060,17 @@ impl SomadNode {
         let bot_slug_for_log = bot_slug.clone();
         let profile_env_for_log = profile.env.clone();
         let log_task = tokio::spawn(async move {
+            let mut call_steps: BTreeMap<String, Uuid> = BTreeMap::new();
             while let Some(ev) = ev_rx.recv().await {
-                let mut store = node_for_events.store.write().await;
                 match ev {
                     HarnessEvent::LogLine { stream, text } => {
+                        let mut store = node_for_events.store.write().await;
                         let redacted =
                             crate::harness::redact_secrets_with_env(&text, &profile_env_for_log);
                         let _ = store.append_run_log(run_id, &stream, redacted);
+                        for evt in store.drain_broadcasts() {
+                            let _ = node_for_events.events_tx.send(evt);
+                        }
                     }
                     HarnessEvent::ToolActivity {
                         call_id,
@@ -8811,12 +9078,17 @@ impl SomadNode {
                         kind,
                         status,
                     } => {
+                        let mut store = node_for_events.store.write().await;
                         let line = format!("{call_id} {kind} {name} [{status}]");
                         let redacted =
                             crate::harness::redact_secrets_with_env(&line, &profile_env_for_log);
                         let _ = store.append_run_log(run_id, "tool", redacted);
+                        for evt in store.drain_broadcasts() {
+                            let _ = node_for_events.events_tx.send(evt);
+                        }
                     }
                     HarnessEvent::Usage(usage) => {
+                        let mut store = node_for_events.store.write().await;
                         if let Ok(json) = serde_json::to_string(&usage) {
                             let redacted = crate::harness::redact_secrets_with_env(
                                 &json,
@@ -8830,11 +9102,116 @@ impl SomadNode {
                             );
                             let _ = store.append_activity(origin, "harness.usage", redacted);
                         }
+                        for evt in store.drain_broadcasts() {
+                            let _ = node_for_events.events_tx.send(evt);
+                        }
+                    }
+                    HarnessEvent::TraceObservation(obs) => {
+                        use crate::harness::TraceObservation;
+                        match obs {
+                            TraceObservation::StepStart {
+                                source_event_id,
+                                native_call_id,
+                                parent_native_call_id,
+                                kind,
+                                name,
+                                content_type,
+                                attributes,
+                            } => {
+                                let step_id =
+                                    Uuid::new_v5(&run_id.as_uuid(), native_call_id.as_bytes());
+                                let parent_step_id = parent_native_call_id
+                                    .and_then(|pid| call_steps.get(&pid).copied());
+                                call_steps.insert(native_call_id, step_id);
+                                node_for_events
+                                    .trace_journal
+                                    .record_step_start(
+                                        run_id,
+                                        step_id,
+                                        source_event_id,
+                                        parent_step_id,
+                                        kind,
+                                        &name,
+                                        content_type,
+                                        content_type,
+                                        attributes,
+                                    )
+                                    .await;
+                            }
+                            TraceObservation::StepChunk {
+                                source_event_id,
+                                native_call_id,
+                                field,
+                                content_type,
+                                data,
+                            } => {
+                                if let Some(&step_id) = call_steps.get(&native_call_id) {
+                                    node_for_events
+                                        .trace_journal
+                                        .record_step_chunk(
+                                            run_id,
+                                            step_id,
+                                            source_event_id,
+                                            field,
+                                            content_type,
+                                            &data,
+                                        )
+                                        .await;
+                                } else {
+                                    node_for_events
+                                        .trace_journal
+                                        .mark_coverage(
+                                            run_id,
+                                            synapse::somad::TraceCoverage::Partial,
+                                        )
+                                        .await;
+                                }
+                            }
+                            TraceObservation::StepFinish {
+                                source_event_id,
+                                native_call_id,
+                                status,
+                                attributes,
+                                usage,
+                                counters,
+                            } => {
+                                if let Some(&step_id) = call_steps.get(&native_call_id) {
+                                    node_for_events
+                                        .trace_journal
+                                        .record_step_finish(
+                                            run_id,
+                                            step_id,
+                                            source_event_id,
+                                            status,
+                                            None,
+                                            attributes,
+                                            Vec::new(),
+                                            usage,
+                                            counters,
+                                        )
+                                        .await;
+                                } else {
+                                    node_for_events
+                                        .trace_journal
+                                        .mark_coverage(
+                                            run_id,
+                                            synapse::somad::TraceCoverage::Partial,
+                                        )
+                                        .await;
+                                }
+                            }
+                            TraceObservation::ConsoleOnlyObserved => {
+                                node_for_events
+                                    .trace_journal
+                                    .mark_coverage(
+                                        run_id,
+                                        synapse::somad::TraceCoverage::Unavailable,
+                                    )
+                                    .await;
+                            }
+                        }
                     }
                     HarnessEvent::SessionEstablished { .. } | HarnessEvent::TextDelta { .. } => {}
-                }
-                for evt in store.drain_broadcasts() {
-                    let _ = node_for_events.events_tx.send(evt);
                 }
             }
         });
