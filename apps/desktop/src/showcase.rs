@@ -120,6 +120,24 @@ impl ShowcaseApp {
         }
     }
 
+    fn focused_field(&self, window: &Window) -> ActiveField {
+        if self
+            .search_focus
+            .as_ref()
+            .is_some_and(|h| h.is_focused(window))
+        {
+            ActiveField::Search
+        } else if self
+            .composer_focus
+            .as_ref()
+            .is_some_and(|h| h.is_focused(window))
+        {
+            ActiveField::Composer
+        } else {
+            ActiveField::None
+        }
+    }
+
     fn set_active_field(&mut self, field: ActiveField, window: &mut Window) {
         self.active_field = field;
         let handle = match field {
@@ -174,8 +192,11 @@ impl ShowcaseApp {
             return;
         }
 
+        let focused = self.focused_field(window);
+        self.active_field = focused;
+
         if key == "tab" {
-            let next = match (self.active_field, event.keystroke.modifiers.shift) {
+            let next = match (focused, event.keystroke.modifiers.shift) {
                 (ActiveField::None, false) | (ActiveField::Composer, true) => ActiveField::Search,
                 (ActiveField::Search, false) | (ActiveField::None, true) => ActiveField::Composer,
                 (ActiveField::Composer, false) | (ActiveField::Search, true) => ActiveField::None,
@@ -186,11 +207,11 @@ impl ShowcaseApp {
             return;
         }
 
-        if self.active_field == ActiveField::None {
+        if focused == ActiveField::None {
             return;
         }
 
-        let target = match self.active_field {
+        let target = match focused {
             ActiveField::Search => &mut self.search_draft,
             ActiveField::Composer => &mut self.composer_draft,
             ActiveField::None => return,
@@ -361,9 +382,7 @@ impl ShowcaseApp {
                 .debug_selector(move || format!("showcase-sec-{}", sec.label()))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.section = sec;
-                    if !sec.shows(GallerySection::Controls) {
-                        this.set_active_field(ActiveField::None, window);
-                    }
+                    this.set_active_field(ActiveField::None, window);
                     cx.notify();
                 })),
             );
@@ -1334,6 +1353,42 @@ mod tests {
             assert!(!app.sheet_open);
         });
 
+        // Switching from Controls -> All blurs the composer and ignores subsequent keys.
+        click(vcx, "showcase-sec-Controls");
+        click(vcx, "showcase-composer");
+        vcx.simulate_event(KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                key: "a".into(),
+                key_char: Some("a".into()),
+                modifiers: gpui::Modifiers::default(),
+            },
+            is_held: false,
+        });
+        vcx.run_until_parked();
+        click(vcx, "showcase-sec-All");
+        vcx.simulate_event(KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                key: "b".into(),
+                key_char: Some("b".into()),
+                modifiers: gpui::Modifiers::default(),
+            },
+            is_held: false,
+        });
+        vcx.simulate_event(KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                key: "enter".into(),
+                key_char: None,
+                modifiers: gpui::Modifiers::default(),
+            },
+            is_held: false,
+        });
+        vcx.run_until_parked();
+        view.read_with(vcx, |app, _| {
+            assert_eq!(app.composer_draft, "a");
+            assert_eq!(app.submitted_messages.len(), 2);
+            assert_eq!(app.active_field, ActiveField::None);
+        });
+
         // Leaving Controls clears active_field so typing cannot mutate a hidden draft.
         click(vcx, "showcase-sec-Domain Rows");
         vcx.simulate_event(KeyDownEvent {
@@ -1346,20 +1401,31 @@ mod tests {
         });
         vcx.run_until_parked();
         view.read_with(vcx, |app, _| {
-            assert_eq!(app.composer_draft, "");
+            assert_eq!(app.composer_draft, "a");
             assert_eq!(app.active_field, ActiveField::None);
         });
 
-        // Chrome & Layout keeps space rail rendered across every breakpoint including 1-pane.
+        // Chrome & Layout keeps space rail live and clickable across every breakpoint including 1-pane.
         click(vcx, "showcase-sec-Chrome & Layout");
-        for width in [
+        for (idx, width) in [
             1440.0_f32, 1014.0_f32, 800.0_f32, 653.0_f32, 652.0_f32, 500.0_f32,
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             vcx.simulate_resize(gpui::size(px(width), px(900.0)));
             vcx.run_until_parked();
-            assert!(
-                vcx.debug_bounds("showcase-rail-0").is_some(),
-                "space rail missing at width {width}"
+            let target_space = (idx + 1) % 2;
+            let selector = if target_space == 0 {
+                "showcase-rail-0"
+            } else {
+                "showcase-rail-1"
+            };
+            click(vcx, selector);
+            let actual = view.read_with(vcx, |app, _| app.selected_space);
+            assert_eq!(
+                actual, target_space,
+                "space rail click failed at width {width}"
             );
         }
     }
