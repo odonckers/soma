@@ -299,7 +299,8 @@
             "policy_epoch_fence",
             "external_trackers",
             "profiles_spaces",
-            "group_chat_pairing"
+            "group_chat_pairing",
+            "run_observability"
           ]
         },
         {
@@ -4480,6 +4481,223 @@
             "thread_id",
             "activity"
           ]
+        },
+        {
+          "description": "Fetches a consistent paginated snapshot of a run's structured OTel-aligned trace (`ADR-0014`).",
+          "type": "object",
+          "properties": {
+            "anchor_step_id": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "uuid"
+            },
+            "cursor": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "expected_through_run_seq": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "method": {
+              "type": "string",
+              "const": "get_run_trace"
+            },
+            "profile_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "run_id": {
+              "$ref": "#/$defs/RunId"
+            },
+            "selection_generation": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "target_host_id": {
+              "$ref": "#/$defs/HostId"
+            }
+          },
+          "required": [
+            "method",
+            "profile_id",
+            "target_host_id",
+            "run_id",
+            "selection_generation"
+          ]
+        },
+        {
+          "description": "Fetches a scalar-aligned page (<= 64 KiB) of a sanitized span payload field (`ADR-0014`).",
+          "type": "object",
+          "properties": {
+            "cursor": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "expected_through_run_seq": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "field": {
+              "$ref": "#/$defs/TracePayloadField"
+            },
+            "method": {
+              "type": "string",
+              "const": "get_run_step_payload"
+            },
+            "profile_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "run_id": {
+              "$ref": "#/$defs/RunId"
+            },
+            "selection_generation": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "start_byte": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "step_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "target_host_id": {
+              "$ref": "#/$defs/HostId"
+            }
+          },
+          "required": [
+            "method",
+            "profile_id",
+            "target_host_id",
+            "run_id",
+            "selection_generation",
+            "step_id",
+            "field"
+          ]
+        },
+        {
+          "description": "Searches a run trace across names, commands, inputs, results, and reasoning (`ADR-0014`).",
+          "type": "object",
+          "properties": {
+            "cursor": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "expected_through_run_seq": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "kinds": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/TraceStepKind"
+              }
+            },
+            "method": {
+              "type": "string",
+              "const": "search_run_trace"
+            },
+            "profile_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "query": {
+              "type": "string"
+            },
+            "run_id": {
+              "$ref": "#/$defs/RunId"
+            },
+            "selection_generation": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "statuses": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/TraceStepStatus"
+              }
+            },
+            "target_host_id": {
+              "$ref": "#/$defs/HostId"
+            }
+          },
+          "required": [
+            "method",
+            "profile_id",
+            "target_host_id",
+            "run_id",
+            "selection_generation",
+            "query"
+          ]
+        },
+        {
+          "description": "Resolves a routing receipt revision to its bound attempt without requiring `run_id` (`ADR-0014`).",
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "resolve_routing_receipt_trace"
+            },
+            "profile_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "receipt_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "routing_revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "selection_generation": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "target_host_id": {
+              "$ref": "#/$defs/HostId"
+            }
+          },
+          "required": [
+            "method",
+            "profile_id",
+            "target_host_id",
+            "selection_generation",
+            "receipt_id",
+            "routing_revision"
+          ]
         }
       ]
     },
@@ -4737,6 +4955,52 @@
             "selection_generation",
             "selection"
           ]
+        },
+        {
+          "description": "Structured run trace subscription fenced by `selection_generation`, with independent\n`after_run_seq` and optional `after_summary_revision` cursors (`ADR-0014`).",
+          "type": "object",
+          "properties": {
+            "after_run_seq": {
+              "type": "integer",
+              "format": "uint64",
+              "default": 0,
+              "minimum": 0
+            },
+            "after_summary_revision": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "profile_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "run_id": {
+              "$ref": "#/$defs/RunId"
+            },
+            "selection_generation": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "target": {
+              "type": "string",
+              "const": "run_trace"
+            },
+            "target_host_id": {
+              "$ref": "#/$defs/HostId"
+            }
+          },
+          "required": [
+            "target",
+            "profile_id",
+            "target_host_id",
+            "run_id",
+            "selection_generation"
+          ]
         }
       ]
     },
@@ -4772,6 +5036,37 @@
     "Timestamp": {
       "description": "RFC 3339 UTC timestamp string (for example, `2026-12-29T20:00:00Z`).",
       "type": "string"
+    },
+    "TracePayloadField": {
+      "description": "Payload field belonging to a trace span.",
+      "type": "string",
+      "enum": [
+        "input",
+        "result"
+      ]
+    },
+    "TraceStepKind": {
+      "description": "Semantic kind of a normalized trace span.",
+      "type": "string",
+      "enum": [
+        "model",
+        "tool",
+        "reasoning",
+        "subagent",
+        "approval",
+        "error"
+      ]
+    },
+    "TraceStepStatus": {
+      "description": "Lifecycle status of a trace span.",
+      "type": "string",
+      "enum": [
+        "running",
+        "succeeded",
+        "failed",
+        "cancelled",
+        "interrupted"
+      ]
     },
     "TurnId": {
       "description": "Identifies a single turn within a session or thread.",

@@ -757,6 +757,322 @@ fn prime_request_and_answer_round_trip() {
 }
 
 #[test]
+fn run_observability_frames_round_trip() {
+    use synapse::envelopes::{EventEnvelope, RequestEnvelope, ResponseEnvelope, SnapshotEnvelope};
+    use synapse::ids::{HostId, RequestId, RunId, Sequence, SubscriptionId, ThreadId};
+    use synapse::somad::{
+        CostStatusWire, OtelSpanEvent, OtelSpanStatusCode, RoutingReceiptTraceResolution,
+        RunStepMutation, RunTraceSpan, RunTraceSummary, SomadClientFrame, SomadEvent, SomadRequest,
+        SomadResponse, SomadServerFrame, SomadSnapshot, SomadSubscribeRequest,
+        SomadSubscriptionTarget, SpanPayloadDescriptor, TraceContentType, TraceCoverage,
+        TraceMutationOp, TracePayloadField, TraceRetentionInfo, TraceRunStatus, TraceSearchField,
+        TraceSearchHit, TraceStepKind, TraceStepStatus,
+    };
+
+    let profile_id = Uuid::nil();
+    let host_id = HostId::from_uuid(Uuid::from_u128(0x9999));
+    let run_id = RunId::from_uuid(Uuid::from_u128(0x7777));
+    let step_id = Uuid::from_u128(0x1111);
+    let receipt_id = Uuid::from_u128(0x2222);
+    let thread_id = ThreadId::from_uuid(Uuid::from_u128(0x3333));
+
+    assert_eq!(
+        Capability::from_wire("run_observability"),
+        Capability::RunObservability
+    );
+    assert_eq!(Capability::RunObservability.as_str(), "run_observability");
+
+    let summary = RunTraceSummary {
+        summary_revision: 3,
+        coverage: TraceCoverage::Partial,
+        otlp_export_coverage: Some(TraceCoverage::Partial),
+        status: TraceRunStatus::Failed,
+        total_ms: Some(110_000),
+        model_ms: Some(50_000),
+        tools_ms: Some(60_000),
+        slowest_step_id: Some(step_id),
+        step_count: 3,
+        files_changed: Some(2),
+        lines_added: Some(10),
+        lines_removed: Some(4),
+        commands_count: Some(1),
+        tokens_in: Some(1000),
+        tokens_out: Some(200),
+        tokens_cached: Some(970),
+        total_tokens: Some(1200),
+        cached_percent: Some(97),
+        cost_status: CostStatusWire::Reported,
+        cost_usd: Some("0.000000".to_owned()),
+    };
+
+    let retention = TraceRetentionInfo {
+        retention_secs: 604_800,
+        max_bytes: 512 * 1024 * 1024,
+        retention_generation: 1,
+        expired: false,
+    };
+
+    let span = RunTraceSpan {
+        step_id,
+        parent_step_id: None,
+        trace_id: "00000000000000000000000000007777".to_owned(),
+        span_id: "0000000000001111".to_owned(),
+        parent_span_id: None,
+        start_run_seq: 1,
+        latest_run_seq: 2,
+        kind: TraceStepKind::Tool,
+        name: "exec_command".to_owned(),
+        started_at_ms: 1_800_000_030_000,
+        offset_ms: 30_000,
+        duration_ms: Some(50_000),
+        start_time_unix_nano: 1_800_000_030_000_000_000,
+        end_time_unix_nano: Some(1_800_000_080_000_000_000),
+        status: TraceStepStatus::Succeeded,
+        otel_status: OtelSpanStatusCode::Ok,
+        attributes: BTreeMap::from([(
+            "gen_ai.tool.name".to_owned(),
+            serde_json::json!("exec_command"),
+        )]),
+        events: vec![OtelSpanEvent {
+            name: "tool.output".to_owned(),
+            time_unix_nano: 1_800_000_040_000_000_000,
+            attributes: BTreeMap::new(),
+        }],
+        input: SpanPayloadDescriptor {
+            content_type: TraceContentType::ApplicationJson,
+            byte_length: 12,
+            preview: "{\"cmd\":\"ls\"}".to_owned(),
+            truncated: false,
+            complete: true,
+        },
+        result: SpanPayloadDescriptor {
+            content_type: TraceContentType::TextPlain,
+            byte_length: 4,
+            preview: "ok\n\n".to_owned(),
+            truncated: false,
+            complete: true,
+        },
+    };
+
+    let client_frames = vec![
+        SomadClientFrame::Subscribe(SomadSubscribeRequest {
+            id: RequestId(1),
+            target: SomadSubscriptionTarget::RunTrace {
+                profile_id,
+                target_host_id: host_id,
+                run_id,
+                selection_generation: 5,
+                after_run_seq: 2,
+                after_summary_revision: Some(1),
+            },
+            after: None,
+            initial_credits: 0,
+        }),
+        SomadClientFrame::Request(RequestEnvelope {
+            id: RequestId(2),
+            body: SomadRequest::GetRunTrace {
+                profile_id,
+                target_host_id: host_id,
+                run_id,
+                selection_generation: 5,
+                anchor_step_id: Some(step_id),
+                expected_through_run_seq: None,
+                cursor: None,
+            },
+        }),
+        SomadClientFrame::Request(RequestEnvelope {
+            id: RequestId(3),
+            body: SomadRequest::GetRunStepPayload {
+                profile_id,
+                target_host_id: host_id,
+                run_id,
+                selection_generation: 5,
+                step_id,
+                field: TracePayloadField::Result,
+                start_byte: Some(0),
+                expected_through_run_seq: Some(2),
+                cursor: None,
+            },
+        }),
+        SomadClientFrame::Request(RequestEnvelope {
+            id: RequestId(4),
+            body: SomadRequest::SearchRunTrace {
+                profile_id,
+                target_host_id: host_id,
+                run_id,
+                selection_generation: 5,
+                query: "exec".to_owned(),
+                kinds: vec![TraceStepKind::Tool],
+                statuses: vec![TraceStepStatus::Succeeded],
+                expected_through_run_seq: Some(2),
+                cursor: None,
+            },
+        }),
+        SomadClientFrame::Request(RequestEnvelope {
+            id: RequestId(5),
+            body: SomadRequest::ResolveRoutingReceiptTrace {
+                profile_id,
+                target_host_id: host_id,
+                selection_generation: 5,
+                receipt_id,
+                routing_revision: 2,
+            },
+        }),
+    ];
+    for frame in client_frames {
+        let json = serde_json::to_string(&frame).unwrap();
+        let decoded: SomadClientFrame = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, frame);
+    }
+
+    let server_frames = vec![
+        SomadServerFrame::Response(ResponseEnvelope {
+            id: RequestId(2),
+            body: SomadResponse::RunTrace {
+                profile_id,
+                target_host_id: host_id,
+                run_id,
+                selection_generation: 5,
+                through_run_seq: 2,
+                summary: summary.clone(),
+                retention: retention.clone(),
+                spans: vec![span.clone()],
+                prev_cursor: None,
+                next_cursor: None,
+                evaluated_epochs: BTreeMap::new(),
+            },
+        }),
+        SomadServerFrame::Response(ResponseEnvelope {
+            id: RequestId(3),
+            body: SomadResponse::RunStepPayload {
+                profile_id,
+                target_host_id: host_id,
+                run_id,
+                selection_generation: 5,
+                step_id,
+                field: TracePayloadField::Result,
+                content_type: TraceContentType::TextPlain,
+                through_run_seq: 2,
+                byte_offset: 0,
+                total_byte_length: 4,
+                data: "ok\n\n".to_owned(),
+                complete: true,
+                next_cursor: None,
+                evaluated_epochs: BTreeMap::new(),
+            },
+        }),
+        SomadServerFrame::Response(ResponseEnvelope {
+            id: RequestId(4),
+            body: SomadResponse::RunTraceSearch {
+                profile_id,
+                target_host_id: host_id,
+                run_id,
+                selection_generation: 5,
+                through_run_seq: 2,
+                hits: vec![TraceSearchHit {
+                    step_id,
+                    start_run_seq: 1,
+                    kind: TraceStepKind::Tool,
+                    status: TraceStepStatus::Succeeded,
+                    field: TraceSearchField::Name,
+                    byte_offset: 0,
+                    match_byte_len: 4,
+                    snippet: "exec_command".to_owned(),
+                    through_run_seq: 2,
+                }],
+                next_cursor: None,
+                evaluated_epochs: BTreeMap::new(),
+            },
+        }),
+        SomadServerFrame::Response(ResponseEnvelope {
+            id: RequestId(5),
+            body: SomadResponse::RoutingReceiptTrace {
+                profile_id,
+                target_host_id: host_id,
+                selection_generation: 5,
+                receipt_id,
+                routing_revision: 2,
+                outcome: RoutingReceiptTraceResolution::Bound {
+                    run_id,
+                    internal_thread_id: thread_id,
+                },
+                evaluated_epochs: BTreeMap::new(),
+            },
+        }),
+        SomadServerFrame::Response(ResponseEnvelope {
+            id: RequestId(6),
+            body: SomadResponse::RoutingReceiptTrace {
+                profile_id,
+                target_host_id: host_id,
+                selection_generation: 5,
+                receipt_id,
+                routing_revision: 2,
+                outcome: RoutingReceiptTraceResolution::NoRun {
+                    internal_thread_id: None,
+                },
+                evaluated_epochs: BTreeMap::new(),
+            },
+        }),
+        SomadServerFrame::Snapshot(SnapshotEnvelope {
+            subscription_id: SubscriptionId(1),
+            at_sequence: Some(Sequence(1)),
+            body: SomadSnapshot::RunTrace {
+                profile_id,
+                target_host_id: host_id,
+                run_id,
+                selection_generation: 5,
+                through_run_seq: 2,
+                summary: summary.clone(),
+                retention,
+                evaluated_epochs: BTreeMap::new(),
+            },
+        }),
+        SomadServerFrame::Event(EventEnvelope {
+            subscription_id: SubscriptionId(1),
+            sequence: Sequence(2),
+            previous: Some(Sequence(1)),
+            body: SomadEvent::RunStepUpdated {
+                profile_id,
+                target_host_id: host_id,
+                run_id,
+                selection_generation: 5,
+                mutation: RunStepMutation {
+                    run_seq: 1,
+                    step_id,
+                    op: TraceMutationOp::Start,
+                    span: Some(span),
+                    chunk_field: None,
+                    byte_offset: None,
+                    preview_append: None,
+                    descriptor: None,
+                },
+                summary: Some(summary.clone()),
+                evaluated_epochs: BTreeMap::new(),
+            },
+        }),
+        SomadServerFrame::Event(EventEnvelope {
+            subscription_id: SubscriptionId(1),
+            sequence: Sequence(3),
+            previous: Some(Sequence(2)),
+            body: SomadEvent::RunTraceSummaryUpdated {
+                profile_id,
+                target_host_id: host_id,
+                run_id,
+                selection_generation: 5,
+                through_run_seq: 2,
+                summary,
+                evaluated_epochs: BTreeMap::new(),
+            },
+        }),
+    ];
+    for frame in server_frames {
+        let json = serde_json::to_string(&frame).unwrap();
+        let decoded: SomadServerFrame = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, frame);
+    }
+}
+
+#[test]
 fn checked_in_schemas_match_generators_byte_for_byte() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("schema");
     let expected = [

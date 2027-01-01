@@ -220,7 +220,8 @@
             "policy_epoch_fence",
             "external_trackers",
             "profiles_spaces",
-            "group_chat_pairing"
+            "group_chat_pairing",
+            "run_observability"
           ]
         },
         {

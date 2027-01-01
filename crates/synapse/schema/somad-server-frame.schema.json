@@ -886,7 +886,8 @@
             "policy_epoch_fence",
             "external_trackers",
             "profiles_spaces",
-            "group_chat_pairing"
+            "group_chat_pairing",
+            "run_observability"
           ]
         },
         {
@@ -2615,6 +2616,40 @@
         "via"
       ]
     },
+    "OtelSpanEvent": {
+      "description": "OpenTelemetry event attached to a span.",
+      "type": "object",
+      "properties": {
+        "attributes": {
+          "description": "Optional structured event attributes (`gen_ai.*` / `soma.*`).",
+          "type": "object",
+          "additionalProperties": true
+        },
+        "name": {
+          "description": "Event name.",
+          "type": "string"
+        },
+        "time_unix_nano": {
+          "description": "Timestamp in nanoseconds since the Unix epoch.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "name",
+        "time_unix_nano"
+      ]
+    },
+    "OtelSpanStatusCode": {
+      "description": "OpenTelemetry span status code.",
+      "type": "string",
+      "enum": [
+        "UNSET",
+        "OK",
+        "ERROR"
+      ]
+    },
     "PairedDevice": {
       "description": "Pairing confirmation returned when `ClientAuth::Pair` succeeds.",
       "type": "object",
@@ -3843,6 +3878,55 @@
         "revoked"
       ]
     },
+    "RoutingReceiptTraceResolution": {
+      "description": "Resolution result of `resolve_routing_receipt_trace`.",
+      "oneOf": [
+        {
+          "description": "Receipt revision is bound to a specific execution attempt.",
+          "type": "object",
+          "properties": {
+            "internal_thread_id": {
+              "$ref": "#/$defs/ThreadId"
+            },
+            "resolution": {
+              "type": "string",
+              "const": "bound"
+            },
+            "run_id": {
+              "$ref": "#/$defs/RunId"
+            }
+          },
+          "required": [
+            "resolution",
+            "run_id",
+            "internal_thread_id"
+          ]
+        },
+        {
+          "description": "Receipt revision produced no execution attempt (rule-only or pending project).",
+          "type": "object",
+          "properties": {
+            "internal_thread_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ThreadId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "resolution": {
+              "type": "string",
+              "const": "no_run"
+            }
+          },
+          "required": [
+            "resolution"
+          ]
+        }
+      ]
+    },
     "RunId": {
       "description": "Identifies a single agent execution run.",
       "type": "string",
@@ -3887,6 +3971,342 @@
         "succeeded",
         "failed",
         "cancelled"
+      ]
+    },
+    "RunStepMutation": {
+      "description": "Incremental mutation delivered on a `RunTrace` subscription stream.",
+      "type": "object",
+      "properties": {
+        "byte_offset": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "chunk_field": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TracePayloadField"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "descriptor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SpanPayloadDescriptor"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "op": {
+          "$ref": "#/$defs/TraceMutationOp"
+        },
+        "preview_append": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_seq": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "span": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunTraceSpan"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "step_id": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "required": [
+        "run_seq",
+        "step_id",
+        "op"
+      ]
+    },
+    "RunTraceSpan": {
+      "description": "Folded OpenTelemetry-aligned span for a single step within a run attempt.",
+      "type": "object",
+      "properties": {
+        "attributes": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "duration_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "end_time_unix_nano": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/OtelSpanEvent"
+          }
+        },
+        "input": {
+          "$ref": "#/$defs/SpanPayloadDescriptor"
+        },
+        "kind": {
+          "$ref": "#/$defs/TraceStepKind"
+        },
+        "latest_run_seq": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "name": {
+          "type": "string"
+        },
+        "offset_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "otel_status": {
+          "$ref": "#/$defs/OtelSpanStatusCode"
+        },
+        "parent_span_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "parent_step_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "result": {
+          "$ref": "#/$defs/SpanPayloadDescriptor"
+        },
+        "span_id": {
+          "description": "Deterministic 64-bit lowercase hex span ID (16 chars).",
+          "type": "string"
+        },
+        "start_run_seq": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "start_time_unix_nano": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "started_at_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "status": {
+          "$ref": "#/$defs/TraceStepStatus"
+        },
+        "step_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "trace_id": {
+          "description": "Deterministic 128-bit lowercase hex trace ID (32 chars).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "step_id",
+        "trace_id",
+        "span_id",
+        "start_run_seq",
+        "latest_run_seq",
+        "kind",
+        "name",
+        "started_at_ms",
+        "offset_ms",
+        "start_time_unix_nano",
+        "status",
+        "otel_status",
+        "input",
+        "result"
+      ]
+    },
+    "RunTraceSummary": {
+      "description": "Authoritative derived summary metrics for a run attempt.",
+      "type": "object",
+      "properties": {
+        "cached_percent": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0
+        },
+        "commands_count": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "cost_status": {
+          "$ref": "#/$defs/CostStatusWire"
+        },
+        "cost_usd": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "coverage": {
+          "$ref": "#/$defs/TraceCoverage"
+        },
+        "files_changed": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "lines_added": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "lines_removed": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "model_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "otlp_export_coverage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TraceCoverage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "slowest_step_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "status": {
+          "$ref": "#/$defs/TraceRunStatus"
+        },
+        "step_count": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "summary_revision": {
+          "description": "Monotonic summary revision per attempt, independent of `run_seq`.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "tokens_cached": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "tokens_in": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "tokens_out": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "tools_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "total_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "total_tokens": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "summary_revision",
+        "coverage",
+        "status",
+        "step_count",
+        "cost_status"
       ]
     },
     "SavedView": {
@@ -4974,6 +5394,108 @@
             "thread_id",
             "turn_id",
             "reason"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "evaluated_epochs": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              }
+            },
+            "event": {
+              "type": "string",
+              "const": "run_step_updated"
+            },
+            "mutation": {
+              "$ref": "#/$defs/RunStepMutation"
+            },
+            "profile_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "run_id": {
+              "$ref": "#/$defs/RunId"
+            },
+            "selection_generation": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "summary": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RunTraceSummary"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "target_host_id": {
+              "$ref": "#/$defs/HostId"
+            }
+          },
+          "required": [
+            "event",
+            "profile_id",
+            "target_host_id",
+            "run_id",
+            "selection_generation",
+            "mutation"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "evaluated_epochs": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              }
+            },
+            "event": {
+              "type": "string",
+              "const": "run_trace_summary_updated"
+            },
+            "profile_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "run_id": {
+              "$ref": "#/$defs/RunId"
+            },
+            "selection_generation": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "summary": {
+              "$ref": "#/$defs/RunTraceSummary"
+            },
+            "target_host_id": {
+              "$ref": "#/$defs/HostId"
+            },
+            "through_run_seq": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "event",
+            "profile_id",
+            "target_host_id",
+            "run_id",
+            "selection_generation",
+            "through_run_seq",
+            "summary"
           ]
         }
       ]
@@ -6428,6 +6950,270 @@
             "thread_id",
             "expires_in_ms"
           ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "evaluated_epochs": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              }
+            },
+            "next_cursor": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "prev_cursor": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "profile_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "result": {
+              "type": "string",
+              "const": "run_trace"
+            },
+            "retention": {
+              "$ref": "#/$defs/TraceRetentionInfo"
+            },
+            "run_id": {
+              "$ref": "#/$defs/RunId"
+            },
+            "selection_generation": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "spans": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/RunTraceSpan"
+              }
+            },
+            "summary": {
+              "$ref": "#/$defs/RunTraceSummary"
+            },
+            "target_host_id": {
+              "$ref": "#/$defs/HostId"
+            },
+            "through_run_seq": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "result",
+            "profile_id",
+            "target_host_id",
+            "run_id",
+            "selection_generation",
+            "through_run_seq",
+            "summary",
+            "retention"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "byte_offset": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "complete": {
+              "type": "boolean"
+            },
+            "content_type": {
+              "$ref": "#/$defs/TraceContentType"
+            },
+            "data": {
+              "type": "string"
+            },
+            "evaluated_epochs": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              }
+            },
+            "field": {
+              "$ref": "#/$defs/TracePayloadField"
+            },
+            "next_cursor": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "profile_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "result": {
+              "type": "string",
+              "const": "run_step_payload"
+            },
+            "run_id": {
+              "$ref": "#/$defs/RunId"
+            },
+            "selection_generation": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "step_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "target_host_id": {
+              "$ref": "#/$defs/HostId"
+            },
+            "through_run_seq": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "total_byte_length": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "result",
+            "profile_id",
+            "target_host_id",
+            "run_id",
+            "selection_generation",
+            "step_id",
+            "field",
+            "content_type",
+            "through_run_seq",
+            "byte_offset",
+            "total_byte_length",
+            "data",
+            "complete"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "evaluated_epochs": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              }
+            },
+            "hits": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/TraceSearchHit"
+              }
+            },
+            "next_cursor": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "profile_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "result": {
+              "type": "string",
+              "const": "run_trace_search"
+            },
+            "run_id": {
+              "$ref": "#/$defs/RunId"
+            },
+            "selection_generation": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "target_host_id": {
+              "$ref": "#/$defs/HostId"
+            },
+            "through_run_seq": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "result",
+            "profile_id",
+            "target_host_id",
+            "run_id",
+            "selection_generation",
+            "through_run_seq"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "evaluated_epochs": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              }
+            },
+            "outcome": {
+              "$ref": "#/$defs/RoutingReceiptTraceResolution"
+            },
+            "profile_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "receipt_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "result": {
+              "type": "string",
+              "const": "routing_receipt_trace"
+            },
+            "routing_revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "selection_generation": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "target_host_id": {
+              "$ref": "#/$defs/HostId"
+            }
+          },
+          "required": [
+            "result",
+            "profile_id",
+            "target_host_id",
+            "selection_generation",
+            "receipt_id",
+            "routing_revision",
+            "outcome"
+          ]
         }
       ]
     },
@@ -6802,6 +7588,59 @@
             "kind",
             "snapshot"
           ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "evaluated_epochs": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              }
+            },
+            "kind": {
+              "type": "string",
+              "const": "run_trace"
+            },
+            "profile_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "retention": {
+              "$ref": "#/$defs/TraceRetentionInfo"
+            },
+            "run_id": {
+              "$ref": "#/$defs/RunId"
+            },
+            "selection_generation": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "summary": {
+              "$ref": "#/$defs/RunTraceSummary"
+            },
+            "target_host_id": {
+              "$ref": "#/$defs/HostId"
+            },
+            "through_run_seq": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "kind",
+            "profile_id",
+            "target_host_id",
+            "run_id",
+            "selection_generation",
+            "through_run_seq",
+            "summary",
+            "retention"
+          ]
         }
       ]
     },
@@ -6887,6 +7726,41 @@
         "profile_id",
         "space_id",
         "name"
+      ]
+    },
+    "SpanPayloadDescriptor": {
+      "description": "Bounded preview and completeness metadata for a sanitized span payload field.",
+      "type": "object",
+      "properties": {
+        "byte_length": {
+          "description": "Total sanitized UTF-8 byte length committed so far.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "complete": {
+          "description": "True once the span has finished and no further chunks will arrive.",
+          "type": "boolean"
+        },
+        "content_type": {
+          "description": "Serialized media type (`application/json` or `text/plain`).",
+          "$ref": "#/$defs/TraceContentType"
+        },
+        "preview": {
+          "description": "Bounded UTF-8 preview (at most 4096 bytes, cut on a scalar boundary).",
+          "type": "string"
+        },
+        "truncated": {
+          "description": "True when `byte_length` exceeds `preview.len()`.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "content_type",
+        "byte_length",
+        "preview",
+        "truncated",
+        "complete"
       ]
     },
     "SquadId": {
@@ -7546,6 +8420,181 @@
     "Timestamp": {
       "description": "RFC 3339 UTC timestamp string (for example, `2026-12-29T20:00:00Z`).",
       "type": "string"
+    },
+    "TraceContentType": {
+      "description": "Content type of a sanitized span payload.",
+      "type": "string",
+      "enum": [
+        "application/json",
+        "text/plain"
+      ]
+    },
+    "TraceCoverage": {
+      "description": "Completeness of a structured trace or OTLP export.",
+      "oneOf": [
+        {
+          "description": "Every expected lifecycle event and span payload was recorded cleanly.",
+          "type": "string",
+          "const": "complete"
+        },
+        {
+          "description": "Some events, timings, or spans were missing, truncated, interrupted, or quarantined.",
+          "type": "string",
+          "const": "partial"
+        },
+        {
+          "description": "Only console lines exist or structured capture was unavailable for this attempt.",
+          "type": "string",
+          "const": "unavailable"
+        }
+      ]
+    },
+    "TraceMutationOp": {
+      "description": "Mutation operation committed to a run trace journal.",
+      "type": "string",
+      "enum": [
+        "start",
+        "chunk",
+        "finish"
+      ]
+    },
+    "TracePayloadField": {
+      "description": "Payload field belonging to a trace span.",
+      "type": "string",
+      "enum": [
+        "input",
+        "result"
+      ]
+    },
+    "TraceRetentionInfo": {
+      "description": "Effective retention window, byte budget, and expiry status for a trace.",
+      "type": "object",
+      "properties": {
+        "expired": {
+          "type": "boolean"
+        },
+        "max_bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "retention_generation": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "retention_secs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "retention_secs",
+        "max_bytes",
+        "retention_generation",
+        "expired"
+      ]
+    },
+    "TraceRunStatus": {
+      "description": "Overall run status reflected in [`RunTraceSummary`].",
+      "type": "string",
+      "enum": [
+        "queued",
+        "running",
+        "succeeded",
+        "failed",
+        "cancelled",
+        "interrupted",
+        "expired"
+      ]
+    },
+    "TraceSearchField": {
+      "description": "Field matched by a `search_run_trace` query hit.",
+      "type": "string",
+      "enum": [
+        "name",
+        "command",
+        "input",
+        "result",
+        "reasoning"
+      ]
+    },
+    "TraceSearchHit": {
+      "description": "Search match returned by `search_run_trace`.",
+      "type": "object",
+      "properties": {
+        "byte_offset": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "field": {
+          "$ref": "#/$defs/TraceSearchField"
+        },
+        "kind": {
+          "$ref": "#/$defs/TraceStepKind"
+        },
+        "match_byte_len": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "snippet": {
+          "type": "string"
+        },
+        "start_run_seq": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "status": {
+          "$ref": "#/$defs/TraceStepStatus"
+        },
+        "step_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "through_run_seq": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "step_id",
+        "start_run_seq",
+        "kind",
+        "status",
+        "field",
+        "byte_offset",
+        "match_byte_len",
+        "snippet",
+        "through_run_seq"
+      ]
+    },
+    "TraceStepKind": {
+      "description": "Semantic kind of a normalized trace span.",
+      "type": "string",
+      "enum": [
+        "model",
+        "tool",
+        "reasoning",
+        "subagent",
+        "approval",
+        "error"
+      ]
+    },
+    "TraceStepStatus": {
+      "description": "Lifecycle status of a trace span.",
+      "type": "string",
+      "enum": [
+        "running",
+        "succeeded",
+        "failed",
+        "cancelled",
+        "interrupted"
+      ]
     },
     "TrackerCapabilities": {
       "description": "Explicit capability bitset negotiated by every tracker provider during `describe`.",

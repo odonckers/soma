@@ -7,6 +7,15 @@
 //! squads, autopilots, device pairing, activity log queries, and a stateless
 //! `EngramDocGateway` proxy envelope. It stores zero Markdown docs or memories.
 
+pub mod observability;
+
+pub use observability::{
+    OtelSpanEvent, OtelSpanStatusCode, RoutingReceiptTraceResolution, RunStepMutation,
+    RunTraceSpan, RunTraceSummary, SpanPayloadDescriptor, TraceContentType, TraceCoverage,
+    TraceMutationOp, TracePayloadField, TraceRetentionInfo, TraceRunStatus, TraceSearchField,
+    TraceSearchHit, TraceStepKind, TraceStepStatus,
+};
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use schemars::JsonSchema;
@@ -132,6 +141,18 @@ pub enum SomadSubscriptionTarget {
         bot_id: BotId,
         selection_generation: u64,
         selection: InspectorSelection,
+    },
+    /// Structured run trace subscription fenced by `selection_generation`, with independent
+    /// `after_run_seq` and optional `after_summary_revision` cursors (`ADR-0014`).
+    RunTrace {
+        profile_id: Uuid,
+        target_host_id: HostId,
+        run_id: RunId,
+        selection_generation: u64,
+        #[serde(default)]
+        after_run_seq: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_summary_revision: Option<u64>,
     },
 }
 
@@ -2463,6 +2484,58 @@ pub enum SomadRequest {
         thread_id: ThreadId,
         activity: RoomPresenceActivity,
     },
+    /// Fetches a consistent paginated snapshot of a run's structured OTel-aligned trace (`ADR-0014`).
+    GetRunTrace {
+        profile_id: Uuid,
+        target_host_id: HostId,
+        run_id: RunId,
+        selection_generation: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anchor_step_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_through_run_seq: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
+    },
+    /// Fetches a scalar-aligned page (<= 64 KiB) of a sanitized span payload field (`ADR-0014`).
+    GetRunStepPayload {
+        profile_id: Uuid,
+        target_host_id: HostId,
+        run_id: RunId,
+        selection_generation: u64,
+        step_id: Uuid,
+        field: TracePayloadField,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_byte: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_through_run_seq: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
+    },
+    /// Searches a run trace across names, commands, inputs, results, and reasoning (`ADR-0014`).
+    SearchRunTrace {
+        profile_id: Uuid,
+        target_host_id: HostId,
+        run_id: RunId,
+        selection_generation: u64,
+        query: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        kinds: Vec<TraceStepKind>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        statuses: Vec<TraceStepStatus>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_through_run_seq: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
+    },
+    /// Resolves a routing receipt revision to its bound attempt without requiring `run_id` (`ADR-0014`).
+    ResolveRoutingReceiptTrace {
+        profile_id: Uuid,
+        target_host_id: HostId,
+        selection_generation: u64,
+        receipt_id: Uuid,
+        routing_revision: u64,
+    },
 }
 
 /// Typed RPC responses returned by `somad`.
@@ -2751,6 +2824,64 @@ pub enum SomadResponse {
         thread_id: ThreadId,
         expires_in_ms: u64,
     },
+    RunTrace {
+        profile_id: Uuid,
+        target_host_id: HostId,
+        run_id: RunId,
+        selection_generation: u64,
+        through_run_seq: u64,
+        summary: RunTraceSummary,
+        retention: TraceRetentionInfo,
+        #[serde(default)]
+        spans: Vec<RunTraceSpan>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prev_cursor: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_cursor: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        evaluated_epochs: BTreeMap<HostId, u64>,
+    },
+    RunStepPayload {
+        profile_id: Uuid,
+        target_host_id: HostId,
+        run_id: RunId,
+        selection_generation: u64,
+        step_id: Uuid,
+        field: TracePayloadField,
+        content_type: TraceContentType,
+        through_run_seq: u64,
+        byte_offset: u64,
+        total_byte_length: u64,
+        data: String,
+        complete: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_cursor: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        evaluated_epochs: BTreeMap<HostId, u64>,
+    },
+    RunTraceSearch {
+        profile_id: Uuid,
+        target_host_id: HostId,
+        run_id: RunId,
+        selection_generation: u64,
+        through_run_seq: u64,
+        #[serde(default)]
+        hits: Vec<TraceSearchHit>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_cursor: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        evaluated_epochs: BTreeMap<HostId, u64>,
+    },
+    RoutingReceiptTrace {
+        profile_id: Uuid,
+        target_host_id: HostId,
+        selection_generation: u64,
+        receipt_id: Uuid,
+        routing_revision: u64,
+        outcome: RoutingReceiptTraceResolution,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        evaluated_epochs: BTreeMap<HostId, u64>,
+    },
 }
 
 /// Authoritative snapshot payloads emitted by `somad` subscriptions.
@@ -2829,6 +2960,17 @@ pub enum SomadSnapshot {
     },
     BotInspector {
         snapshot: BotInspectorSnapshotData,
+    },
+    RunTrace {
+        profile_id: Uuid,
+        target_host_id: HostId,
+        run_id: RunId,
+        selection_generation: u64,
+        through_run_seq: u64,
+        summary: RunTraceSummary,
+        retention: TraceRetentionInfo,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        evaluated_epochs: BTreeMap<HostId, u64>,
     },
 }
 
@@ -2980,5 +3122,26 @@ pub enum SomadEvent {
         thread_id: ThreadId,
         turn_id: TurnId,
         reason: RoomTurnCancelReason,
+    },
+    RunStepUpdated {
+        profile_id: Uuid,
+        target_host_id: HostId,
+        run_id: RunId,
+        selection_generation: u64,
+        mutation: RunStepMutation,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<RunTraceSummary>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        evaluated_epochs: BTreeMap<HostId, u64>,
+    },
+    RunTraceSummaryUpdated {
+        profile_id: Uuid,
+        target_host_id: HostId,
+        run_id: RunId,
+        selection_generation: u64,
+        through_run_seq: u64,
+        summary: RunTraceSummary,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        evaluated_epochs: BTreeMap<HostId, u64>,
     },
 }
