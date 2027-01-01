@@ -1619,3 +1619,196 @@ async fn reconnect_drains_resubscriptions_beyond_outbox_capacity() {
     conn.close();
     let _ = std::fs::remove_file(sock);
 }
+
+#[allow(clippy::too_many_lines)]
+#[tokio::test]
+async fn unsubscribe_during_delayed_resync_retires_pending_catalog() {
+    use tokio::sync::Notify;
+
+    let path = unique_unix_path("catalog-resync-race");
+    let listener = UnixListener::bind(&path).expect("bind unix socket");
+    let start = Arc::new(Notify::new());
+    let pending = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let live: Arc<Mutex<std::collections::BTreeMap<u64, u128>>> =
+        Arc::new(Mutex::new(std::collections::BTreeMap::new()));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let state = MockState::new("catalog-race");
+
+    let start_s = Arc::clone(&start);
+    let pending_s = Arc::clone(&pending);
+    let release_s = Arc::clone(&release);
+    let live_s = Arc::clone(&live);
+    let requests_s = Arc::clone(&requests);
+
+    tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let (mut reader, mut writer) = tokio::io::split(stream);
+
+        let Some(SomadClientFrame::Hello(client_hello)) =
+            read_one_frame(&mut reader, MAX_HELLO_BYTES).await
+        else {
+            return;
+        };
+        let offered: BTreeSet<Capability> = [
+            Capability::SomadCore,
+            Capability::FederatedCatalog,
+            Capability::PolicyEpochFence,
+        ]
+        .into_iter()
+        .collect();
+        let hello = ServerHello {
+            wire_version: WIRE_MAJOR,
+            protocol_version: synapse::PROTOCOL_VERSION.to_owned(),
+            service: ServiceKind::Somad,
+            server: ServerIdentity {
+                host_id: state.host_id,
+                server_name: DaemonName::parse(&state.server_name).expect("valid daemon name"),
+                instance_id: "inst-1".to_owned(),
+            },
+            log_id: *state.log_id.lock().await,
+            high_water: *state.high_water.lock().await,
+            role: ConnectionRole::Operator,
+            visibility: VisibilityGrantSummary {
+                principal_id: "person:owen".to_owned(),
+                mounted_docs: true,
+                allowed_minds: BTreeSet::new(),
+            },
+            capabilities: negotiate_capabilities(&client_hello.requested_capabilities, &offered),
+            limits: FrameLimits {
+                max_frame_bytes: u32::try_from(MAX_FRAME_BYTES).expect("fits u32"),
+                heartbeat_ms: state.heartbeat_ms,
+            },
+            paired: None,
+        };
+        let _ = write_one_frame(
+            &mut writer,
+            &SomadServerFrame::Hello(hello),
+            MAX_HELLO_BYTES,
+        )
+        .await;
+
+        while let Some(frame) = read_one_frame(&mut reader, MAX_FRAME_BYTES).await {
+            match frame {
+                SomadClientFrame::Unsubscribe {
+                    id,
+                    subscription_id,
+                } => {
+                    assert!(
+                        live_s.lock().await.remove(&subscription_id.0).is_some(),
+                        "unexpected unsubscribe for {subscription_id:?}"
+                    );
+                    assert!(
+                        write_one_frame(
+                            &mut writer,
+                            &SomadServerFrame::Unsubscribed {
+                                id,
+                                ack: UnsubscribedAck { subscription_id },
+                            },
+                            MAX_FRAME_BYTES,
+                        )
+                        .await
+                    );
+                }
+                SomadClientFrame::Subscribe(sub) => {
+                    let SomadSubscriptionTarget::Catalog { profile_id, .. } = sub.target else {
+                        panic!("expected catalog target");
+                    };
+                    let n = requests_s.fetch_add(1, Ordering::SeqCst) + 1;
+                    let subscription_id = SubscriptionId(n as u64);
+                    if n == 2 {
+                        pending_s.notify_one();
+                        release_s.notified().await;
+                    }
+                    live_s
+                        .lock()
+                        .await
+                        .insert(subscription_id.0, profile_id.unwrap().as_u128());
+                    assert!(
+                        write_one_frame(
+                            &mut writer,
+                            &SomadServerFrame::Subscribed {
+                                id: sub.id,
+                                ack: SubscribedAck {
+                                    subscription_id,
+                                    resumed: false,
+                                },
+                            },
+                            MAX_FRAME_BYTES,
+                        )
+                        .await
+                    );
+                    if n == 1 {
+                        start_s.notify_one();
+                        assert!(
+                            write_one_frame(
+                                &mut writer,
+                                &SomadServerFrame::Resync(synapse::envelopes::ResyncFrame {
+                                    subscription_id,
+                                    reason: synapse::replay::ResyncReason::VisibilityRevoked,
+                                    high_water: Some(Sequence(2)),
+                                }),
+                                MAX_FRAME_BYTES,
+                            )
+                            .await
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let conn = HostConnection::connect(HostEndpoint::new(
+        "catalog-race",
+        TransportConfig::Unix { path: path.clone() },
+    ))
+    .await
+    .unwrap();
+    let mut events = conn.subscribe_events();
+    let mut catalog_sub = Some(
+        conn.subscribe_catalog(Some(uuid::Uuid::from_u128(1)), BTreeMap::new())
+            .await
+            .unwrap(),
+    );
+    start.notify_one();
+    while !matches!(events.recv().await.unwrap(), ConnectionEvent::Resync { .. }) {}
+    pending.notified().await;
+    assert!(
+        catalog_sub
+            .as_ref()
+            .unwrap()
+            .current_subscription_id()
+            .is_none()
+    );
+
+    let release_task = Arc::clone(&release);
+    tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        release_task.notify_one();
+    });
+
+    for p in [1u128, 2] {
+        if let Some(old) = catalog_sub.take() {
+            let _ = old.unsubscribe().await;
+        }
+        catalog_sub = Some(
+            conn.subscribe_catalog(Some(uuid::Uuid::from_u128(p)), BTreeMap::new())
+                .await
+                .unwrap(),
+        );
+        let active: Vec<u128> = live.lock().await.values().copied().collect();
+        assert_eq!(
+            active,
+            vec![p],
+            "expected single live catalog for profile {p}"
+        );
+    }
+
+    catalog_sub.take().unwrap().unsubscribe().await.unwrap();
+    assert!(live.lock().await.is_empty(), "expected zero live catalogs");
+    conn.close();
+    let _ = std::fs::remove_file(path);
+}
