@@ -239,6 +239,10 @@ pub enum TraceWalRecord {
         usage: Option<StepUsageMetrics>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         counters: Option<StepWorkCounters>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        input_dropped: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        result_dropped: bool,
     },
     Coverage {
         schema_version: u32,
@@ -1004,12 +1008,16 @@ impl RunTraceState {
                 events,
                 usage,
                 counters,
+                input_dropped,
+                result_dropped,
                 ..
             } => {
                 if let Some(sid) = source_event_id {
                     self.seen_source_event_ids.insert(sid.clone());
                 }
                 let folded = self.steps.get_mut(step_id)?;
+                folded.input_dropped |= *input_dropped;
+                folded.result_dropped |= *result_dropped;
                 folded.span.status = *status;
                 folded.span.otel_status = match status {
                     TraceStepStatus::Succeeded => OtelSpanStatusCode::Ok,
@@ -1026,12 +1034,8 @@ impl RunTraceState {
                     folded.span.attributes.insert(k.clone(), v.clone());
                 }
                 folded.span.events.extend(events.clone());
-                if !folded.input_dropped {
-                    folded.span.input.complete = true;
-                }
-                if !folded.result_dropped {
-                    folded.span.result.complete = true;
-                }
+                folded.span.input.complete = !folded.input_dropped;
+                folded.span.result.complete = !folded.result_dropped;
                 if folded.span.input.content_type == TraceContentType::ApplicationJson
                     && !folded.input_bytes.is_empty()
                     && serde_json::from_str::<serde_json::Value>(&folded.input_bytes).is_err()
@@ -1614,19 +1618,41 @@ impl TraceJournalManager {
             .reserve_wal_space(&mut runs, encoded_len.saturating_add(headroom))
             .await
         {
-            let update = runs.get_mut(&run_id).map(|state| {
-                state.coverage = TraceCoverage::Partial;
-                state.summary_revision = state.summary_revision.saturating_add(1);
-                (state.through_run_seq, state.build_summary())
-            });
-            drop(runs);
-            if let Some((through_run_seq, summary)) = update
-                && let Some(tx) = self.channels.read().await.get(&run_id)
-            {
-                let _ = tx.send(TraceLiveUpdate::Summary {
-                    through_run_seq,
-                    summary,
+            let update = runs
+                .get(&run_id)
+                .and_then(|state| (state.coverage != TraceCoverage::Partial).then_some(()));
+            if update.is_some() {
+                let cov_rec = TraceWalRecord::Coverage {
+                    schema_version: TRACE_WAL_SCHEMA_VERSION,
+                    run_id,
+                    coverage: TraceCoverage::Partial,
+                };
+                let cov_len = serde_json::to_vec(&cov_rec)
+                    .map(|b| (b.len() + 1) as u64)
+                    .unwrap_or(0);
+                let cov_headroom = live_terminal_headroom(&runs);
+                if self
+                    .reserve_wal_space(&mut runs, cov_len.saturating_add(cov_headroom))
+                    .await
+                    && let Some(state) = runs.get_mut(&run_id)
+                    && let Ok(n) = self.append_wal_line(run_id, &cov_rec)
+                {
+                    state.wal_size_bytes = state.wal_size_bytes.saturating_add(n);
+                }
+                let summary_update = runs.get_mut(&run_id).map(|state| {
+                    state.coverage = TraceCoverage::Partial;
+                    state.summary_revision = state.summary_revision.saturating_add(1);
+                    (state.through_run_seq, state.build_summary())
                 });
+                drop(runs);
+                if let Some((through_run_seq, summary)) = summary_update
+                    && let Some(tx) = self.channels.read().await.get(&run_id)
+                {
+                    let _ = tx.send(TraceLiveUpdate::Summary {
+                        through_run_seq,
+                        summary,
+                    });
+                }
             }
             return None;
         }
@@ -1832,18 +1858,41 @@ impl TraceJournalManager {
         if state.steps.get(&step_id)?.span.status != TraceStepStatus::Running {
             return None;
         }
-        // Flush pending scrubber tails before sealing.
-        let (flushed_in, flushed_res, in_ct, res_ct, in_off, res_off, start_ns, offset_ms) = {
+        // Flush pending scrubber tails before sealing (discarding tails on dropped fields).
+        let (
+            flushed_in,
+            flushed_res,
+            in_ct,
+            res_ct,
+            in_off,
+            res_off,
+            start_ns,
+            offset_ms,
+            in_dropped,
+            res_dropped,
+        ) = {
             let folded = state.steps.get_mut(&step_id)?;
+            let fi = if folded.input_dropped {
+                String::new()
+            } else {
+                folded.input_scrubber.finish()
+            };
+            let fr = if folded.result_dropped {
+                String::new()
+            } else {
+                folded.result_scrubber.finish()
+            };
             (
-                folded.input_scrubber.finish(),
-                folded.result_scrubber.finish(),
+                fi,
+                fr,
                 folded.span.input.content_type,
                 folded.span.result.content_type,
                 folded.input_bytes.len() as u64,
                 folded.result_bytes.len() as u64,
                 folded.span.start_time_unix_nano,
                 folded.span.offset_ms,
+                folded.input_dropped,
+                folded.result_dropped,
             )
         };
         let mut emitted = Vec::new();
@@ -1937,6 +1986,8 @@ impl TraceJournalManager {
             events,
             usage,
             counters,
+            input_dropped: in_dropped,
+            result_dropped: res_dropped,
         };
         let encoded_len = serde_json::to_vec(&record)
             .map(|b| (b.len() + 1) as u64)
@@ -1947,12 +1998,16 @@ impl TraceJournalManager {
             .reserve_wal_space(&mut runs, encoded_len.saturating_add(other_headroom))
             .await
         {
-            // Fall back to a compact Finish record (dropping optional attributes/events) so the
-            // step seals durably without exceeding max_bytes.
+            // Fall back to a compact Finish record (dropping optional attributes, events, and
+            // variable-length source_event_id) so the step preserves its known status durably.
             if let TraceWalRecord::Finish {
-                attributes, events, ..
+                source_event_id,
+                attributes,
+                events,
+                ..
             } = &mut record
             {
+                *source_event_id = None;
                 attributes.clear();
                 events.clear();
             }
@@ -2075,18 +2130,31 @@ impl TraceJournalManager {
             .collect();
         let mut sealed_muts = Vec::new();
         for open_step_id in open_steps {
-            // Flush any buffered scrubber tails before sealing the interrupted step.
-            let (flushed_in, flushed_res, in_ct, res_ct, in_off, res_off) = {
+            // Flush any buffered scrubber tails before sealing the interrupted step
+            // (discarding buffered bytes for any field that already dropped a chunk).
+            let (flushed_in, flushed_res, in_ct, res_ct, in_off, res_off, in_dropped, res_dropped) = {
                 let Some(folded) = runs.get_mut(&run_id)?.steps.get_mut(&open_step_id) else {
                     continue;
                 };
+                let fi = if folded.input_dropped {
+                    String::new()
+                } else {
+                    folded.input_scrubber.finish()
+                };
+                let fr = if folded.result_dropped {
+                    String::new()
+                } else {
+                    folded.result_scrubber.finish()
+                };
                 (
-                    folded.input_scrubber.finish(),
-                    folded.result_scrubber.finish(),
+                    fi,
+                    fr,
                     folded.span.input.content_type,
                     folded.span.result.content_type,
                     folded.input_bytes.len() as u64,
                     folded.result_bytes.len() as u64,
+                    folded.input_dropped,
+                    folded.result_dropped,
                 )
             };
             for (field, ct, off, data) in [
@@ -2156,6 +2224,8 @@ impl TraceJournalManager {
                 events: Vec::new(),
                 usage: None,
                 counters: None,
+                input_dropped: in_dropped,
+                result_dropped: res_dropped,
             };
             let encoded_len = serde_json::to_vec(&fin_rec)
                 .map(|b| (b.len() + 1) as u64)
@@ -2670,6 +2740,8 @@ fn recover_single_wal(
                 events: Vec::new(),
                 usage: None,
                 counters: None,
+                input_dropped: false,
+                result_dropped: false,
             };
             if let Ok(mut line) = serde_json::to_vec(&rec) {
                 line.push(b'\n');
@@ -2680,8 +2752,6 @@ fn recover_single_wal(
             state.otlp_export_coverage = Some(TraceCoverage::Partial);
         }
         if state.status == TraceRunStatus::Running {
-            state.status = TraceRunStatus::Interrupted;
-            state.summary_revision = state.summary_revision.saturating_add(1);
             let end_rec = TraceWalRecord::RunEnd {
                 schema_version: TRACE_WAL_SCHEMA_VERSION,
                 run_id,
@@ -2692,12 +2762,13 @@ fn recover_single_wal(
                 otlp_export_coverage: Some(TraceCoverage::Partial),
                 authoritative_cost_usd_micros: state.authoritative_cost_usd_micros,
                 authoritative_cost_reported: state.authoritative_cost_reported,
-                summary_revision: Some(state.summary_revision),
+                summary_revision: Some(state.summary_revision.saturating_add(1)),
             };
             if let Ok(mut line) = serde_json::to_vec(&end_rec) {
                 line.push(b'\n');
                 wal_append_buf.extend_from_slice(&line);
             }
+            state.apply_record(&end_rec);
         }
         if !wal_append_buf.is_empty()
             && let Ok(mut f) = open_private_wal_append(path)
@@ -2789,6 +2860,8 @@ mod tests {
                     billable: true,
                 }),
                 counters: None,
+                input_dropped: false,
+                result_dropped: false,
             });
             state.apply_record(&TraceWalRecord::Start {
                 schema_version: 1,
@@ -2819,6 +2892,8 @@ mod tests {
                 events: Vec::new(),
                 usage: None,
                 counters: None,
+                input_dropped: false,
+                result_dropped: false,
             });
             state.apply_record(&TraceWalRecord::Start {
                 schema_version: 1,
@@ -2849,6 +2924,8 @@ mod tests {
                 events: Vec::new(),
                 usage: None,
                 counters: None,
+                input_dropped: false,
+                result_dropped: false,
             });
             state.apply_record(&TraceWalRecord::RunEnd {
                 schema_version: 1,

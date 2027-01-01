@@ -771,6 +771,8 @@ mod tests {
             events: Vec::new(),
             usage: None,
             counters: None,
+            input_dropped: false,
+            result_dropped: false,
         });
         state.apply_record(&TraceWalRecord::Start {
             schema_version: 1,
@@ -801,6 +803,8 @@ mod tests {
             events: Vec::new(),
             usage: None,
             counters: None,
+            input_dropped: false,
+            result_dropped: false,
         });
 
         let (exportable, skipped, cov) = select_exportable_spans(&state);
