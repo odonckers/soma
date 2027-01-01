@@ -239,9 +239,13 @@ pub enum TraceWalRecord {
         usage: Option<StepUsageMetrics>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         counters: Option<StepWorkCounters>,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[serde(rename = "in_gap", default, skip_serializing_if = "std::ops::Not::not")]
         input_dropped: bool,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[serde(
+            rename = "out_gap",
+            default,
+            skip_serializing_if = "std::ops::Not::not"
+        )]
         result_dropped: bool,
     },
     Coverage {
@@ -257,13 +261,13 @@ pub enum TraceWalRecord {
         total_ms: Option<u64>,
         finished_at_ms: u64,
         coverage: TraceCoverage,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "otlp_cov", default, skip_serializing_if = "Option::is_none")]
         otlp_export_coverage: Option<TraceCoverage>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         authoritative_cost_usd_micros: Option<u64>,
         #[serde(default)]
         authoritative_cost_reported: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "srev", default, skip_serializing_if = "Option::is_none")]
         summary_revision: Option<u64>,
     },
 }
@@ -1517,19 +1521,46 @@ impl TraceJournalManager {
             .reserve_wal_space(&mut runs, encoded_len.saturating_add(headroom))
             .await
         {
-            let update = runs.get_mut(&run_id).map(|state| {
-                state.coverage = TraceCoverage::Partial;
-                state.summary_revision = state.summary_revision.saturating_add(1);
-                (state.through_run_seq, state.build_summary())
-            });
-            drop(runs);
-            if let Some((through_run_seq, summary)) = update
-                && let Some(tx) = self.channels.read().await.get(&run_id)
-            {
-                let _ = tx.send(TraceLiveUpdate::Summary {
-                    through_run_seq,
-                    summary,
+            let needs_transition = runs
+                .get(&run_id)
+                .is_some_and(|s| s.coverage != TraceCoverage::Partial);
+            if needs_transition {
+                let cov_rec = TraceWalRecord::Coverage {
+                    schema_version: TRACE_WAL_SCHEMA_VERSION,
+                    run_id,
+                    coverage: TraceCoverage::Partial,
+                };
+                let cov_len = serde_json::to_vec(&cov_rec)
+                    .map(|b| (b.len() + 1) as u64)
+                    .unwrap_or(0);
+                let cov_headroom = live_terminal_headroom(&runs);
+                let persisted_cov = if self
+                    .reserve_wal_space(&mut runs, cov_len.saturating_add(cov_headroom))
+                    .await
+                    && let Some(state) = runs.get_mut(&run_id)
+                    && let Ok(n) = self.append_wal_line(run_id, &cov_rec)
+                {
+                    state.wal_size_bytes = state.wal_size_bytes.saturating_add(n);
+                    true
+                } else {
+                    false
+                };
+                let update = runs.get_mut(&run_id).map(|state| {
+                    state.coverage = TraceCoverage::Partial;
+                    if persisted_cov {
+                        state.summary_revision = state.summary_revision.saturating_add(1);
+                    }
+                    (state.through_run_seq, state.build_summary())
                 });
+                drop(runs);
+                if let Some((through_run_seq, summary)) = update
+                    && let Some(tx) = self.channels.read().await.get(&run_id)
+                {
+                    let _ = tx.send(TraceLiveUpdate::Summary {
+                        through_run_seq,
+                        summary,
+                    });
+                }
             }
             return;
         }
@@ -1613,7 +1644,7 @@ impl TraceJournalManager {
             .map(|b| (b.len() + 1) as u64)
             .unwrap_or(0);
         // Reserve headroom for all live runs' closing records plus this new step's Finish.
-        let headroom = live_terminal_headroom(&runs).saturating_add(225);
+        let headroom = live_terminal_headroom(&runs).saturating_add(FINISH_RESERVE_BYTES);
         if !self
             .reserve_wal_space(&mut runs, encoded_len.saturating_add(headroom))
             .await
@@ -1631,17 +1662,22 @@ impl TraceJournalManager {
                     .map(|b| (b.len() + 1) as u64)
                     .unwrap_or(0);
                 let cov_headroom = live_terminal_headroom(&runs);
-                if self
+                let persisted_cov = if self
                     .reserve_wal_space(&mut runs, cov_len.saturating_add(cov_headroom))
                     .await
                     && let Some(state) = runs.get_mut(&run_id)
                     && let Ok(n) = self.append_wal_line(run_id, &cov_rec)
                 {
                     state.wal_size_bytes = state.wal_size_bytes.saturating_add(n);
-                }
+                    true
+                } else {
+                    false
+                };
                 let summary_update = runs.get_mut(&run_id).map(|state| {
                     state.coverage = TraceCoverage::Partial;
-                    state.summary_revision = state.summary_revision.saturating_add(1);
+                    if persisted_cov {
+                        state.summary_revision = state.summary_revision.saturating_add(1);
+                    }
                     (state.through_run_seq, state.build_summary())
                 });
                 drop(runs);
@@ -1780,7 +1816,7 @@ impl TraceJournalManager {
             .reserve_wal_space(&mut runs, encoded_len.saturating_add(headroom))
             .await
         {
-            let update = runs.get_mut(&run_id).map(|state| {
+            let needs_transition = runs.get_mut(&run_id).is_some_and(|state| {
                 if let Some(folded) = state.steps.get_mut(&step_id) {
                     match field {
                         TracePayloadField::Input => {
@@ -1793,18 +1829,45 @@ impl TraceJournalManager {
                         }
                     }
                 }
-                state.coverage = TraceCoverage::Partial;
-                state.summary_revision = state.summary_revision.saturating_add(1);
-                (state.through_run_seq, state.build_summary())
+                state.coverage != TraceCoverage::Partial
             });
-            drop(runs);
-            if let Some((through_run_seq, summary)) = update
-                && let Some(tx) = self.channels.read().await.get(&run_id)
-            {
-                let _ = tx.send(TraceLiveUpdate::Summary {
-                    through_run_seq,
-                    summary,
+            if needs_transition {
+                let cov_rec = TraceWalRecord::Coverage {
+                    schema_version: TRACE_WAL_SCHEMA_VERSION,
+                    run_id,
+                    coverage: TraceCoverage::Partial,
+                };
+                let cov_len = serde_json::to_vec(&cov_rec)
+                    .map(|b| (b.len() + 1) as u64)
+                    .unwrap_or(0);
+                let cov_headroom = live_terminal_headroom(&runs);
+                let persisted_cov = if self
+                    .reserve_wal_space(&mut runs, cov_len.saturating_add(cov_headroom))
+                    .await
+                    && let Some(state) = runs.get_mut(&run_id)
+                    && let Ok(n) = self.append_wal_line(run_id, &cov_rec)
+                {
+                    state.wal_size_bytes = state.wal_size_bytes.saturating_add(n);
+                    true
+                } else {
+                    false
+                };
+                let update = runs.get_mut(&run_id).map(|state| {
+                    state.coverage = TraceCoverage::Partial;
+                    if persisted_cov {
+                        state.summary_revision = state.summary_revision.saturating_add(1);
+                    }
+                    (state.through_run_seq, state.build_summary())
                 });
+                drop(runs);
+                if let Some((through_run_seq, summary)) = update
+                    && let Some(tx) = self.channels.read().await.get(&run_id)
+                {
+                    let _ = tx.send(TraceLiveUpdate::Summary {
+                        through_run_seq,
+                        summary,
+                    });
+                }
             }
             return None;
         }
@@ -1934,8 +1997,10 @@ impl TraceJournalManager {
                                 }
                             }
                         }
-                        state.coverage = TraceCoverage::Partial;
-                        state.summary_revision = state.summary_revision.saturating_add(1);
+                        if state.coverage != TraceCoverage::Partial {
+                            state.coverage = TraceCoverage::Partial;
+                            state.summary_revision = state.summary_revision.saturating_add(1);
+                        }
                     }
                     continue;
                 }
@@ -1957,6 +2022,13 @@ impl TraceJournalManager {
             }
         }
         let state = runs.get_mut(&run_id)?;
+        // Re-read gap flags after flushing tails so a rejected tail is persisted as dropped.
+        let (in_dropped, res_dropped) = state
+            .steps
+            .get(&step_id)
+            .map_or((in_dropped, res_dropped), |f| {
+                (f.input_dropped, f.result_dropped)
+            });
         let duration_ms = match explicit_duration_ms {
             Some(d) => Some(d),
             None if status == TraceStepStatus::Interrupted => None,
@@ -1992,8 +2064,8 @@ impl TraceJournalManager {
         let encoded_len = serde_json::to_vec(&record)
             .map(|b| (b.len() + 1) as u64)
             .unwrap_or(0);
-        // Reserve room for other live runs' closing records (minus this step's own 225 B reserve).
-        let other_headroom = live_terminal_headroom(&runs).saturating_sub(225);
+        // Reserve room for other live runs' closing records (minus this step's own Finish reserve).
+        let other_headroom = live_terminal_headroom(&runs).saturating_sub(FINISH_RESERVE_BYTES);
         if !self
             .reserve_wal_space(&mut runs, encoded_len.saturating_add(other_headroom))
             .await
@@ -2210,6 +2282,13 @@ impl TraceJournalManager {
                 }
             }
             let state = runs.get_mut(&run_id)?;
+            // Re-read gap flags after flushing tails so a rejected tail is persisted as dropped.
+            let (in_dropped, res_dropped) = state
+                .steps
+                .get(&open_step_id)
+                .map_or((in_dropped, res_dropped), |f| {
+                    (f.input_dropped, f.result_dropped)
+                });
             let seq = state.through_run_seq.saturating_add(1);
             let fin_rec = TraceWalRecord::Finish {
                 schema_version: TRACE_WAL_SCHEMA_VERSION,
@@ -2230,7 +2309,7 @@ impl TraceJournalManager {
             let encoded_len = serde_json::to_vec(&fin_rec)
                 .map(|b| (b.len() + 1) as u64)
                 .unwrap_or(0);
-            let other_headroom = live_terminal_headroom(&runs).saturating_sub(225);
+            let other_headroom = live_terminal_headroom(&runs).saturating_sub(FINISH_RESERVE_BYTES);
             if !self
                 .reserve_wal_space(&mut runs, encoded_len.saturating_add(other_headroom))
                 .await
@@ -2551,7 +2630,8 @@ impl TraceJournalManager {
     }
 }
 
-const RUN_END_RESERVE_BYTES: u64 = 235;
+const FINISH_RESERVE_BYTES: u64 = 254;
+const RUN_END_RESERVE_BYTES: u64 = 240;
 
 fn live_terminal_headroom(runs: &BTreeMap<RunId, RunTraceState>) -> u64 {
     runs.values()
@@ -2563,7 +2643,7 @@ fn live_terminal_headroom(runs: &BTreeMap<RunId, RunTraceState>) -> u64 {
                 .filter(|st| st.span.status == TraceStepStatus::Running)
                 .count() as u64;
             open_steps
-                .saturating_mul(225)
+                .saturating_mul(FINISH_RESERVE_BYTES)
                 .saturating_add(RUN_END_RESERVE_BYTES)
         })
         .sum()
@@ -2740,8 +2820,8 @@ fn recover_single_wal(
                 events: Vec::new(),
                 usage: None,
                 counters: None,
-                input_dropped: false,
-                result_dropped: false,
+                input_dropped: true,
+                result_dropped: true,
             };
             if let Ok(mut line) = serde_json::to_vec(&rec) {
                 line.push(b'\n');
