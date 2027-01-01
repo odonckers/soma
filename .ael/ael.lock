@@ -6,7 +6,7 @@
           "content_hash": "14634af8d08c9e80bd9386770ae02b7de09c0d6fbde768bb977dbdf1c8e13952"
         },
         "crates/soma-client/tests/proptest_revocation_fencing.rs": {
-          "content_hash": "8d3aec9d68de10f5af6df9e0e55a53c819c1ac17752e633b132d4d05f5d19f88"
+          "content_hash": "2277f1a64c35a3ab2c433475b8a74b7398fbde8807ed816550ba63e39e0d8ccc"
         },
         "crates/somad/tests/wire_and_store.rs": {
           "content_hash": "0d54d100a0cd51a9b9b398364122b56a891854b9ab214ae6c609db2b8750c071"
@@ -166,7 +166,7 @@
         "crates::engram::src::authz::evaluate_writeback_gate": {
           "file": "crates/engram/src/authz.rs",
           "signature_hash": "2e05810378d6def70ca647b143b04708e06ff1815e27ce1a8ab9fe8004b7678e",
-          "body_hash": "f4e0ada97d4d18bca76ff93e969a56f37ce00f108dae1de0d596bd1936b1a5ce"
+          "body_hash": "97ad77120c995b4a852e4da06ce180cfbd9c8f241724f7db44de45dc138135d6"
         },
         "crates::somad::src::authz::evaluate_promotion_gate": {
           "file": "crates/somad/src/authz.rs",
@@ -178,7 +178,7 @@
     "invariant.obo_monotonic_intersection": {
       "verifier_files": {
         "crates/engram/tests/proptest_authz_kernel.rs": {
-          "content_hash": "4a1ad3c16313c16ab93eb0e0814c055048be6f3402d28e5a458a70e4c2ca9889"
+          "content_hash": "6981d77d6c84dd8600b7dd2b1475d7ead384cccb07f681ce84fc36197e54112e"
         },
         "crates/engram/tests/security_and_authz.rs": {
           "content_hash": "14634af8d08c9e80bd9386770ae02b7de09c0d6fbde768bb977dbdf1c8e13952"
@@ -187,17 +187,17 @@
           "content_hash": "42cc9eb68b2169631682bab024ab5a0fbf6fc7a9f665f41b06be4c44003aa2ea"
         },
         "crates/somad/tests/proptest_security_kernel.rs": {
-          "content_hash": "51e5a2ff22a89d1f7ca9974bc12bce29ce6f655b4f42c4b2f3f51c91d11e6169"
+          "content_hash": "6a54af4446083ff010cfc57f9c2f0da2c16321ba5ae010110d9dc0a5aacbbf96"
         },
         "crates/synapse/tests/proptest_kernel.rs": {
-          "content_hash": "d96befe9f26f3482c8e11e2c1a7c27ac35be1e8b47fc2897d71503c6c990ba07"
+          "content_hash": "56bb13242e23ae96ea054d93dc0b24e9b2fe5804920df30ff8baffde05e8a9b3"
         }
       },
       "verifier_symbols": {
         "crates::engram::src::authz::intersect_vault_scope": {
           "file": "crates/engram/src/authz.rs",
           "signature_hash": "636af67d2271efb0c4d3574b664e50bbb76622618ad7e418a52c3033f8504c53",
-          "body_hash": "59fc9d0bf76471e24d6f86f3fdebcd7651e0e1507e647f224db4ab713f7bf6e8"
+          "body_hash": "530f4b9310d805d785cb2c0b7093bc923451c8c24a8a357da9ba96f774cb3825"
         },
         "crates::somad::src::authz::evaluate_effective_scope": {
           "file": "crates/somad/src/authz.rs",

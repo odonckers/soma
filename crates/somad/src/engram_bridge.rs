@@ -1313,7 +1313,7 @@ fn collect_allowed_refs(ans: &PrimeAnswer) -> BTreeMap<String, MemoryId> {
     out
 }
 
-fn attenuate_taint_from_prime(mut base: TaintLabel, ans: &PrimeAnswer) -> TaintLabel {
+pub fn attenuate_taint_from_prime(mut base: TaintLabel, ans: &PrimeAnswer) -> TaintLabel {
     let mut observe = |items: &[PrimeItem]| {
         for item in items {
             let tier = match item.source.source_trust.as_str() {
@@ -1338,7 +1338,28 @@ fn attenuate_taint_from_prime(mut base: TaintLabel, ans: &PrimeAnswer) -> TaintL
             .unwrap_or(IntegrityTier::T4UntrustedExternal);
         base.integrity_tier = base.integrity_tier.min(tier);
         if let Some(synapse::engram::RecordAudience::Principals { ids }) = &term.audience {
-            base.conf_audience = base.conf_audience.intersection(ids).cloned().collect();
+            let universe: Vec<String> = base.conf_audience.union(ids).cloned().collect();
+            if universe.len() <= 16 {
+                let mut cur_mask = 0u16;
+                let mut obs_mask = 0u16;
+                for (bit, id) in universe.iter().enumerate() {
+                    if base.conf_audience.contains(id) {
+                        cur_mask |= 1u16 << bit;
+                    }
+                    if ids.contains(id) {
+                        obs_mask |= 1u16 << bit;
+                    }
+                }
+                let next_mask = synapse::security_kernel::narrow_audience_mask(cur_mask, obs_mask);
+                base.conf_audience = universe
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(bit, _)| (next_mask & (1u16 << bit)) != 0)
+                    .map(|(_, id)| id)
+                    .collect();
+            } else {
+                base.conf_audience = base.conf_audience.intersection(ids).cloned().collect();
+            }
         }
     }
     base

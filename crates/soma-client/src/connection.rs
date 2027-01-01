@@ -256,6 +256,7 @@ pub(crate) struct ConnectionInner {
     pending_unsubscribes:
         Mutex<HashMap<RequestId, oneshot::Sender<Result<UnsubscribedAck, ClientError>>>>,
     active_subs: Mutex<HashMap<SubscriptionId, ActiveSubscription>>,
+    retired_subs: Mutex<std::collections::BTreeSet<SubscriptionId>>,
     early_frames: Mutex<HashMap<SubscriptionId, Vec<EarlySubFrame>>>,
     saved_subs: Mutex<HashMap<u64, SavedSubscription>>,
     last_hello: Mutex<Option<(ServerHello, Option<CertFingerprint>)>>,
@@ -862,9 +863,8 @@ impl ConnectionInner {
         });
     }
 
-    fn retire_unclaimed_sub(
+    fn retire_stale_wire_sub(
         &self,
-        local_key: u64,
         sub_id: SubscriptionId,
         retire_tx: Option<oneshot::Sender<Result<UnsubscribedAck, ClientError>>>,
     ) {
@@ -876,16 +876,10 @@ impl ConnectionInner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&sub_id);
-        if let Some(sub) = self
-            .saved_subs
+        self.retired_subs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&local_key)
-        {
-            *sub.current_sub_id
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        }
+            .insert(sub_id);
         let req_id = self.next_request_id();
         if let Some(tx) = retire_tx {
             self.pending_unsubscribes
@@ -897,6 +891,25 @@ impl ConnectionInner {
             id: req_id,
             subscription_id: sub_id,
         });
+    }
+
+    fn retire_unclaimed_sub(
+        &self,
+        local_key: u64,
+        sub_id: SubscriptionId,
+        retire_tx: Option<oneshot::Sender<Result<UnsubscribedAck, ClientError>>>,
+    ) {
+        if let Some(sub) = self
+            .saved_subs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&local_key)
+        {
+            *sub.current_sub_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+        self.retire_stale_wire_sub(sub_id, retire_tx);
     }
 
     fn on_subscribed(&self, req_id: RequestId, ack: SubscribedAck) {
@@ -922,7 +935,7 @@ impl ConnectionInner {
             {
                 let _ = tx.send(Err(ClientError::RevocationFenced));
             }
-            self.retire_unclaimed_sub(pending.local_key, ack.subscription_id, pending.retire_tx);
+            self.retire_stale_wire_sub(ack.subscription_id, pending.retire_tx);
             return;
         }
         let has_saved = {
@@ -945,7 +958,7 @@ impl ConnectionInner {
             }
         };
         if !has_saved {
-            self.retire_unclaimed_sub(pending.local_key, ack.subscription_id, pending.retire_tx);
+            self.retire_stale_wire_sub(ack.subscription_id, pending.retire_tx);
             return;
         }
         self.active_subs
@@ -1002,12 +1015,22 @@ impl ConnectionInner {
             })
     }
 
+    fn is_retired_sub(&self, sub_id: SubscriptionId) -> bool {
+        self.retired_subs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&sub_id)
+    }
+
     fn on_snapshot(
         &self,
         sub_id: SubscriptionId,
         at_sequence: Option<Sequence>,
         snapshot: SomadSnapshot,
     ) {
+        if self.is_retired_sub(sub_id) {
+            return;
+        }
         if !self.merge_snapshot_epochs(&snapshot) {
             return;
         }
@@ -1060,6 +1083,8 @@ impl ConnectionInner {
                     snapshot,
                 });
             return;
+        } else {
+            return;
         }
         let _ = self.events_tx.send(ConnectionEvent::Snapshot {
             subscription_id: sub_id,
@@ -1092,6 +1117,14 @@ impl ConnectionInner {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&old_id);
+            self.early_frames
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&old_id);
+            self.retired_subs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(old_id);
             self.send_internal_frame(SomadClientFrame::Unsubscribe {
                 id: self.next_request_id(),
                 subscription_id: old_id,
@@ -1127,6 +1160,9 @@ impl ConnectionInner {
         sequence: Sequence,
         event: SomadEvent,
     ) {
+        if self.is_retired_sub(sub_id) {
+            return;
+        }
         if !self.merge_event_epochs(&event) {
             return;
         }
@@ -1188,6 +1224,8 @@ impl ConnectionInner {
                     event,
                 });
             return;
+        } else {
+            return;
         }
         if let Some(resub) = need_resync {
             self.send_internal_frame(SomadClientFrame::Subscribe(resub));
@@ -1202,6 +1240,9 @@ impl ConnectionInner {
     }
 
     fn on_turn_delta(&self, delta: TurnDeltaFrame) {
+        if self.is_retired_sub(delta.subscription_id) {
+            return;
+        }
         let local_key = self
             .active_subs
             .lock()
@@ -1226,6 +1267,8 @@ impl ConnectionInner {
                 .entry(delta.subscription_id)
                 .or_default()
                 .push(EarlySubFrame::TurnDelta(delta));
+            return;
+        } else {
             return;
         }
         let _ = self.events_tx.send(ConnectionEvent::TurnDelta(delta));
@@ -1352,6 +1395,7 @@ impl HostConnection {
             pending_subscribes: Mutex::new(HashMap::new()),
             pending_unsubscribes: Mutex::new(HashMap::new()),
             active_subs: Mutex::new(HashMap::new()),
+            retired_subs: Mutex::new(std::collections::BTreeSet::new()),
             early_frames: Mutex::new(HashMap::new()),
             saved_subs: Mutex::new(HashMap::new()),
             last_hello: Mutex::new(Some((hello.clone(), peer_fp))),

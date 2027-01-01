@@ -99,6 +99,31 @@ proptest! {
             matches!(decision, WritebackDecision::QuarantineCandidate | WritebackDecision::Deny { .. }),
             "empty non-owner conf_audience must not auto-allow widened writeback: {decision:?}"
         );
+
+        // Non-owner T2 bot with empty target_audience (VaultDefault fallback) must also be held.
+        let default_scope = EffectiveScope {
+            channel_viewers: BTreeSet::new(),
+            taint: TaintLabel {
+                conf_audience: BTreeSet::new(),
+                integrity_tier: IntegrityTier::T2Agent,
+                sensitive_tags: BTreeSet::new(),
+            },
+            ..scope
+        };
+        let default_decision = evaluate_writeback_gate(
+            &cfg,
+            &default_scope,
+            vault_id,
+            "episode",
+            "00".repeat(32).as_str(),
+            &BTreeSet::new(),
+            &[],
+            "clean non-secret memory",
+        );
+        prop_assert!(
+            matches!(default_decision, WritebackDecision::Deny { .. }),
+            "empty non-owner bot target_audience must not allow VaultDefault writeback: {default_decision:?}"
+        );
     }
 
     #[test]

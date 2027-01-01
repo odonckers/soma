@@ -1847,6 +1847,45 @@ fn validate_pinned_remote(
 
 /// Validates that `[circles]` forms a cycle-free DAG with depth `<= MAX_CIRCLE_DAG_DEPTH`.
 fn validate_circle_dag(circles: &BTreeMap<String, CircleConfig>) -> Result<(), ConfigError> {
+    if circles.len() <= 16 {
+        let slugs: Vec<&str> = circles.keys().map(String::as_str).collect();
+        let mut index = BTreeMap::new();
+        for (i, s) in slugs.iter().enumerate() {
+            index.insert(*s, i);
+        }
+        let mut direct_members = [0u16; 16];
+        let mut includes_mask = [0u16; 16];
+        for (i, slug) in slugs.iter().enumerate() {
+            if let Some(cfg) = circles.get(*slug) {
+                direct_members[i] = 1u16 << i;
+                for inc in &cfg.includes {
+                    let child = inc.strip_prefix("circle:").unwrap_or(inc.as_str());
+                    if let Some(&j) = index.get(child) {
+                        includes_mask[i] |= 1u16 << j;
+                    }
+                }
+            }
+        }
+        return match synapse::security_kernel::validate_and_expand_circle_dag_u16(
+            &direct_members,
+            &includes_mask,
+        ) {
+            Ok(_) => Ok(()),
+            Err(synapse::security_kernel::CircleDagError::CycleDetected) => Err(
+                ConfigError::Validation("circle inclusion cycle detected".to_owned()),
+            ),
+            Err(synapse::security_kernel::CircleDagError::DepthExceeded) => {
+                Err(ConfigError::Validation(format!(
+                    "circle DAG depth exceeds maximum {MAX_CIRCLE_DAG_DEPTH}"
+                )))
+            }
+            Err(synapse::security_kernel::CircleDagError::TooManyCircles) => {
+                unreachable!("circles.len() <= 16")
+            }
+        };
+    }
+
+    #[allow(clippy::items_after_statements)]
     fn dfs(
         slug: &str,
         circles: &BTreeMap<String, CircleConfig>,

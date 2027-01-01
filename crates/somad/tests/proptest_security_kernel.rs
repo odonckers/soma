@@ -263,6 +263,27 @@ proptest! {
             false,
         );
         prop_assert!(bot_admin_only.is_empty());
+
+        // Compiled bot grants with Admin-only must yield empty perms (no pre-expansion leak).
+        let (admin_pol, admin_human, _b, admin_bot, _ws) = build_policy(
+            BotCapTier::Act,
+            BotCapTier::Act,
+            &[VaultPerm::Admin],
+            &[VaultPerm::Admin],
+            &[VaultPerm::Admin],
+            false,
+            false,
+        );
+        prop_assert!(
+            admin_pol
+                .grant_vault_perms(&admin_bot, "vault:shared")
+                .is_empty()
+        );
+        prop_assert!(
+            !admin_pol
+                .grant_vault_perms(&admin_human, "vault:shared")
+                .is_empty()
+        );
     }
 
     #[test]
@@ -382,14 +403,56 @@ proptest! {
     fn prime_taint_attenuation_never_resurrects_empty_audience(
         extra_ids in prop::collection::btree_set("[a-z]{1,4}", 1..4),
     ) {
-        let mut base = TaintLabel {
-            conf_audience: BTreeSet::new(),
+        let base = TaintLabel {
+            conf_audience: BTreeSet::from(["person:a".to_owned()]),
             integrity_tier: IntegrityTier::T1VerifiedHuman,
             sensitive_tags: BTreeSet::new(),
         };
-        let next = synapse::security_kernel::narrow_audience_mask(0, 0xFFFF);
-        prop_assert_eq!(next, 0);
-        base.conf_audience = base.conf_audience.intersection(&extra_ids).cloned().collect();
-        prop_assert!(base.conf_audience.is_empty());
+        let make_term = |ids: BTreeSet<String>| synapse::engram::priming::PrimedTermItem {
+            id: synapse::ids::TermId::new_v4(),
+            term: "acme".to_owned(),
+            vault_slug: "shared".to_owned(),
+            glossary_tier: synapse::engram::GlossaryTier::Workspace,
+            matched_on: synapse::engram::TermMatchKind::Term,
+            definition: "def".to_owned(),
+            tokens: 4,
+            integrity_tier: Some(IntegrityTier::T1VerifiedHuman),
+            audience: Some(synapse::engram::RecordAudience::Principals { ids }),
+        };
+        let ans = synapse::engram::priming::PrimeAnswer {
+            standing: synapse::engram::priming::StandingLayer {
+                hash: String::new(),
+                unchanged: false,
+                text: None,
+                items: None,
+            },
+            cued: synapse::engram::priming::RenderedLayer {
+                text: String::new(),
+                items: vec![],
+            },
+            recent: synapse::engram::priming::RenderedLayer {
+                text: String::new(),
+                items: vec![],
+            },
+            terminology: synapse::engram::priming::RenderedTerminologyLayer {
+                text: String::new(),
+                items: vec![
+                    make_term(BTreeSet::from(["person:b".to_owned()])),
+                    make_term(extra_ids),
+                ],
+            },
+            left_out: synapse::engram::priming::LeftOutCounts {
+                standing: 0,
+                cued: 0,
+                recent: 0,
+                terminology: 0,
+            },
+            token_estimate: "0".to_owned(),
+            decision_id: synapse::ids::DecisionId::new_v4(),
+            context_hash: String::new(),
+            policy_version: "1".to_owned(),
+        };
+        let out = somad::engram_bridge::attenuate_taint_from_prime(base, &ans);
+        prop_assert!(out.conf_audience.is_empty());
     }
 }

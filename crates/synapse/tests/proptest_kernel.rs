@@ -171,6 +171,10 @@ proptest! {
             validate_and_expand_circle_dag_u16(&members, &chain),
             Err(CircleDagError::DepthExceeded)
         );
+        prop_assert_eq!(
+            validate_and_expand_circle_dag_u16(&[0u16; 17], &[0u16; 17]),
+            Err(CircleDagError::TooManyCircles)
+        );
     }
 
     #[test]

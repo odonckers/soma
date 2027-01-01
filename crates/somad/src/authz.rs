@@ -358,7 +358,11 @@ impl CompiledPolicy {
                     .map(|(k, v)| {
                         (
                             k.clone(),
-                            normalize_vault_perms(v.iter().copied().collect(), false),
+                            normalize_vault_perms_for_subject(
+                                v.iter().copied().collect(),
+                                false,
+                                false,
+                            ),
                         )
                     })
                     .collect();
@@ -480,7 +484,11 @@ impl CompiledPolicy {
                 .map(|(v, perms)| {
                     (
                         v.clone(),
-                        normalize_vault_perms(perms.iter().copied().collect(), false),
+                        normalize_vault_perms_for_subject(
+                            perms.iter().copied().collect(),
+                            false,
+                            false,
+                        ),
                     )
                 })
                 .collect();
@@ -552,7 +560,7 @@ impl CompiledPolicy {
                 resolve_subject_principals(s, &cfg, &circles, &peers_by_alias, &mut subjects);
             }
             let vaults: BTreeSet<String> = g.vaults.iter().cloned().collect();
-            let perms = normalize_vault_perms(g.perms.iter().copied().collect(), false);
+            let perms: BTreeSet<VaultPerm> = g.perms.iter().copied().collect();
             vault_grants.push((subjects, vaults, perms));
         }
 

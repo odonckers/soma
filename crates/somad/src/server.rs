@@ -9235,7 +9235,8 @@ impl SomadNode {
         let session_or_audience_key = resume_session_id
             .clone()
             .unwrap_or_else(|| aud_hash.clone());
-        let force_no_standing_hash = resume_session_id.is_none();
+        let force_no_standing_hash =
+            synapse::security_kernel::must_reset_standing_hash_kernel(resume_session_id.is_some());
 
         let turn_id = pre_turn_id.unwrap_or_else(TurnId::new_v4);
         if cancel_token.is_cancelled() {

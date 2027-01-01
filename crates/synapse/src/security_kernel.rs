@@ -126,17 +126,22 @@ pub enum CircleDagError {
     CycleDetected,
     /// A Circle `includes` chain exceeds [`MAX_CIRCLE_DAG_DEPTH`].
     DepthExceeded,
+    /// More than 16 Circles were passed to the `u16` bitmask validator.
+    TooManyCircles,
 }
 
 /// Validates a bounded Circle inclusion DAG and computes transitive member masks.
 ///
 /// Each index `u` in `0..N` represents a Circle with direct member mask
 /// `direct_members[u]` and outgoing `includes` bitmask `includes_mask[u]`.
-/// Bits `>= N` are ignored.
+/// Bits `>= N` are ignored. Returns [`CircleDagError::TooManyCircles`] when `N > 16`.
 pub fn validate_and_expand_circle_dag_u16<const N: usize>(
     direct_members: &[u16; N],
     includes_mask: &[u16; N],
 ) -> Result<[u16; N], CircleDagError> {
+    if N > 16 {
+        return Err(CircleDagError::TooManyCircles);
+    }
     let mut expanded = *direct_members;
     let mut depth = [0usize; N];
 

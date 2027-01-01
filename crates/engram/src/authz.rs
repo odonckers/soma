@@ -14,6 +14,7 @@ use std::path::Path;
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
+use synapse::engram::authz::normalize_vault_perms_for_subject;
 use synapse::engram::{
     ApprovalAttestation, DataClassification, IntegrityTier, ScopeAssertion, SensitiveTag,
     SourceRef, TaintLabel, TermStatus, VaultId, VaultKind, VaultPerm, normalize_vault_perms,
@@ -137,7 +138,11 @@ impl EffectiveScope {
                 continue;
             };
             let ro = grant.read_only || vcfg.read_only;
-            let norm = normalize_vault_perms(perms, ro);
+            let norm = normalize_vault_perms_for_subject(
+                perms,
+                ro,
+                grant.principal_id.starts_with("person:"),
+            );
             if !norm.is_empty() {
                 vault_perms.insert(*vid, norm);
             }
@@ -381,7 +386,12 @@ pub fn intersect_vault_list_scope(
             {
                 continue;
             }
-            let norm = normalize_vault_perms(asserted_perms, vcfg.read_only);
+            let allow_admin = matches!(
+                assertion.actor.subject,
+                synapse::visibility::PrincipalSubject::Person { .. }
+            );
+            let norm =
+                normalize_vault_perms_for_subject(asserted_perms, vcfg.read_only, allow_admin);
             if !norm.is_empty() {
                 scope.vault_perms.insert(*vault_id, norm);
             }
@@ -481,7 +491,11 @@ pub fn intersect_vault_scope(
         if vcfg.kind == VaultKind::WorkspaceDocs && assertion.workspace_id != vcfg.workspace_id {
             continue;
         }
-        let norm = normalize_vault_perms(asserted_perms, vcfg.read_only);
+        let allow_admin = matches!(
+            assertion.actor.subject,
+            synapse::visibility::PrincipalSubject::Person { .. }
+        );
+        let norm = normalize_vault_perms_for_subject(asserted_perms, vcfg.read_only, allow_admin);
         if !norm.is_empty() {
             vault_perms.insert(*vault_id, norm);
         }
@@ -927,6 +941,8 @@ pub fn evaluate_writeback_gate(
     let is_skill_or_trait = target_kind == "skill" || target_kind == "trait";
     let widening = if scope.is_local_owner && scope.taint.conf_audience.is_empty() {
         false
+    } else if !scope.is_direct_person && target_audience.is_empty() {
+        true
     } else if scope.taint.conf_audience.is_empty() {
         !target_audience.is_empty()
     } else {
