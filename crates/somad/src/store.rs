@@ -170,6 +170,12 @@ pub enum StoredEvent {
         comment_id: ItemId,
         in_flight: bool,
     },
+    /// Tracks an in-flight/uncertain initial `AddComment` POST keyed by `(principal, command_id)`.
+    CommentCommandAttempted {
+        principal: Uuid,
+        command_id: Uuid,
+        in_flight: bool,
+    },
     /// Atomic alias merge reparenting a provisional destination issue onto the canonical source issue.
     ExternalAliasMerged {
         provisional_issue_id: IssueId,
@@ -267,6 +273,9 @@ pub struct StoreState {
     /// Comments with an in-flight or uncertain upstream delivery attempt (do not blindly repost).
     #[serde(default)]
     pub in_flight_comment_flushes: BTreeSet<ItemId>,
+    /// Initial `AddComment` commands whose upstream POST outcome is in-flight or uncertain.
+    #[serde(default)]
+    pub in_flight_comment_commands: BTreeSet<String>,
     /// Forwarding tombstones after order-independent move merge (`provisional -> canonical`).
     #[serde(default)]
     pub issue_redirects: BTreeMap<IssueId, IssueId>,
@@ -355,6 +364,7 @@ impl StoreState {
             upstream_blocked_by: BTreeMap::new(),
             upstream_blocker_owners: BTreeMap::new(),
             in_flight_comment_flushes: BTreeSet::new(),
+            in_flight_comment_commands: BTreeSet::new(),
             issue_redirects: BTreeMap::new(),
             issue_upstream_versions: BTreeMap::new(),
             create_intents: BTreeMap::new(),
@@ -573,6 +583,18 @@ impl StoreState {
                     self.in_flight_comment_flushes.insert(comment_id);
                 } else {
                     self.in_flight_comment_flushes.remove(&comment_id);
+                }
+            }
+            StoredEvent::CommentCommandAttempted {
+                principal,
+                command_id,
+                in_flight,
+            } => {
+                let key = command_map_key(principal, command_id);
+                if in_flight {
+                    self.in_flight_comment_commands.insert(key);
+                } else {
+                    self.in_flight_comment_commands.remove(&key);
                 }
             }
             StoredEvent::ExternalAliasMerged {
@@ -2467,6 +2489,37 @@ impl EventStore {
         humans_by_slug: &BTreeMap<String, Uuid>,
         command: Option<(Uuid, CommandId, String)>,
     ) -> Result<(IssueComment, Sequence), ErrorCode> {
+        self.add_comment_with_command_and_extras(
+            issue_id,
+            parent_comment_id,
+            origin,
+            body,
+            actions,
+            visibility,
+            external_comment_id,
+            sync_state,
+            humans_by_slug,
+            command,
+            |_| Vec::new(),
+        )
+    }
+
+    /// Adds a threaded comment with extra WAL events committed atomically in the same batch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_comment_with_command_and_extras(
+        &mut self,
+        issue_id: IssueId,
+        parent_comment_id: Option<ItemId>,
+        origin: Origin,
+        body: &str,
+        actions: Vec<ReplyAction>,
+        visibility: synapse::tracker::CommentVisibility,
+        external_comment_id: Option<String>,
+        sync_state: synapse::tracker::IssueSyncState,
+        humans_by_slug: &BTreeMap<String, Uuid>,
+        command: Option<(Uuid, CommandId, String)>,
+        build_extras: impl FnOnce(ItemId) -> Vec<StoredEvent>,
+    ) -> Result<(IssueComment, Sequence), ErrorCode> {
         let issue = self
             .state
             .issues
@@ -2530,6 +2583,7 @@ impl EventStore {
                 },
             });
         }
+        batch.extend(build_extras(comment.comment_id));
         let seq = self
             .append_with_span(StoredEvent::Batch(batch), offset)
             .map_err(|_| ErrorCode::Internal)?;

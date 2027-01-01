@@ -1,0 +1,133 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use somad::store::{EventStore, StoredEvent, command_map_key};
+use synapse::ids::{CommandId, IssueId, ProjectId};
+use synapse::somad::{IssuePriority, ProjectRecord};
+use synapse::tracker::{CommentVisibility, IssueSyncState};
+use uuid::Uuid;
+
+fn temp_dir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("soma-{label}-{}", Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn setup_store_and_issue(dir: &Path) -> (EventStore, Uuid, IssueId) {
+    let mut store = EventStore::open(dir).unwrap();
+    let owner = Uuid::new_v4();
+    let proj_id = ProjectId::new_v4();
+    store
+        .append(StoredEvent::ProjectUpserted(ProjectRecord {
+            project_id: proj_id,
+            workspace_id: synapse::ids::WorkspaceId::new_v4(),
+            key_prefix: "R17".to_owned(),
+            name: "Round 17".to_owned(),
+            execution_mode: synapse::somad::ExecutionMode::InPlace,
+            resources: vec![],
+            saved_views: vec![],
+            lead_thread_id: None,
+            private_chat: None,
+            tracker_binding: None,
+            tracker_health: None,
+            revision: 1,
+        }))
+        .unwrap();
+    let (issue, _) = store
+        .create_issue_with_command(
+            proj_id,
+            "reply target".to_owned(),
+            "desc".to_owned(),
+            IssuePriority::Medium,
+            None,
+            None,
+            owner,
+            CommandId::new_v7(),
+            "r17-issue-digest".to_owned(),
+        )
+        .unwrap();
+    (store, owner, issue.issue_id)
+}
+
+#[test]
+fn round17_atomic_initial_comment_attempt_and_flush_marker() {
+    let dir = temp_dir("round17-atomic");
+    let (mut store, owner, issue_id) = setup_store_and_issue(&dir);
+
+    // Case 1: receipt write fails after initial POST -> pre-POST attempt marker survives reopen.
+    let retry_cmd = CommandId::new_v7();
+    let attempt_key = command_map_key(owner, retry_cmd.as_uuid());
+    store
+        .append(StoredEvent::CommentCommandAttempted {
+            principal: owner,
+            command_id: retry_cmd.as_uuid(),
+            in_flight: true,
+        })
+        .unwrap();
+    drop(store);
+
+    let mut reopened = EventStore::open(&dir).unwrap();
+    assert!(
+        reopened
+            .state()
+            .in_flight_comment_commands
+            .contains(&attempt_key),
+        "unresolved initial AddComment attempt must survive restart"
+    );
+
+    // Case 2: lost ack commits PendingPush, receipt, cleared command attempt, and flush marker in one WAL batch.
+    let daemon = synapse::ids::DaemonName::parse("soma-r17").unwrap();
+    let origin = EventStore::local_human_origin(daemon.as_str(), "owen", owner);
+    let lost_cmd = CommandId::new_v7();
+    let lost_key = command_map_key(owner, lost_cmd.as_uuid());
+    reopened
+        .append(StoredEvent::CommentCommandAttempted {
+            principal: owner,
+            command_id: lost_cmd.as_uuid(),
+            in_flight: true,
+        })
+        .unwrap();
+    let (comment, _) = reopened
+        .add_comment_with_command_and_extras(
+            issue_id,
+            None,
+            origin,
+            "uncertain reply",
+            vec![],
+            CommentVisibility::Public,
+            None,
+            IssueSyncState::PendingPush,
+            &BTreeMap::new(),
+            Some((owner, lost_cmd, "r17-lost-digest".to_owned())),
+            |comment_id| {
+                vec![
+                    StoredEvent::CommentCommandAttempted {
+                        principal: owner,
+                        command_id: lost_cmd.as_uuid(),
+                        in_flight: false,
+                    },
+                    StoredEvent::CommentFlushAttempted {
+                        comment_id,
+                        in_flight: true,
+                    },
+                ]
+            },
+        )
+        .unwrap();
+    drop(reopened);
+
+    let after = EventStore::open(&dir).unwrap();
+    assert!(
+        !after.state().in_flight_comment_commands.contains(&lost_key),
+        "atomic batch must clear in-flight command attempt once comment + flush marker are durable"
+    );
+    assert!(
+        after
+            .state()
+            .in_flight_comment_flushes
+            .contains(&comment.comment_id),
+        "atomic batch must keep CommentFlushAttempted in_flight=true with PendingPush"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

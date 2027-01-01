@@ -2533,6 +2533,18 @@ impl SomadNode {
                 {
                     return Ok((cached, Vec::new()));
                 }
+                let cmd_attempt_key =
+                    crate::store::command_map_key(ctx.principal_uuid, command_id.as_uuid());
+                if store
+                    .state()
+                    .in_flight_comment_commands
+                    .contains(&cmd_attempt_key)
+                {
+                    return Err(map_err(
+                        ErrorCode::Unavailable,
+                        "comment delivery outcome is uncertain; refusing duplicate post",
+                    ));
+                }
                 let resolved_id = store.resolve_issue_id(issue_id);
                 let (parent_ext_id, parent_is_pending_push) = parent_comment_id
                     .and_then(|pid| {
@@ -2550,6 +2562,7 @@ impl SomadNode {
                 let mut ext_comment_sync = synapse::tracker::IssueSyncState::Native;
                 let mut pending_thread_record: Option<(String, String, String)> = None;
                 let mut mark_initial_flush_in_flight = false;
+                let mut recorded_command_attempt = false;
                 if let Some(issue) = store.state().issues.get(&resolved_id)
                     && let Some(binding) = policy.project_trackers.get(&issue.project_id)
                 {
@@ -2599,6 +2612,19 @@ impl SomadNode {
                                 on_behalf_of_external_user_id: None,
                                 effective_perms: crate::tracker_sync::perms_to_wire(&eff),
                             };
+                            store
+                                .append(crate::store::StoredEvent::CommentCommandAttempted {
+                                    principal: ctx.principal_uuid,
+                                    command_id: command_id.as_uuid(),
+                                    in_flight: true,
+                                })
+                                .map_err(|_| {
+                                    map_err(
+                                        ErrorCode::Internal,
+                                        "failed to persist comment delivery attempt",
+                                    )
+                                })?;
+                            recorded_command_attempt = true;
                             drop(store);
                             drop(inv_guard);
                             match provider
@@ -2633,6 +2659,16 @@ impl SomadNode {
                                         synapse::tracker::IssueSyncState::PendingPush;
                                 }
                                 Err(e) => {
+                                    if !e.outcome_unknown {
+                                        let mut s = self.store.write().await;
+                                        let _ = s.append(
+                                            crate::store::StoredEvent::CommentCommandAttempted {
+                                                principal: ctx.principal_uuid,
+                                                command_id: command_id.as_uuid(),
+                                                in_flight: false,
+                                            },
+                                        );
+                                    }
                                     return Err(map_err(
                                         e.code,
                                         &crate::harness::redact_secrets(&e.message),
@@ -2666,7 +2702,7 @@ impl SomadNode {
                     )
                 };
                 let (comment, _) = store
-                    .add_comment_with_command_and_meta(
+                    .add_comment_with_command_and_extras(
                         resolved_id,
                         parent_comment_id,
                         origin,
@@ -2677,6 +2713,34 @@ impl SomadNode {
                         ext_comment_sync,
                         &humans_by_slug,
                         Some((ctx.principal_uuid, command_id, full_digest)),
+                        |comment_id| {
+                            let mut extras = Vec::new();
+                            if recorded_command_attempt {
+                                extras.push(crate::store::StoredEvent::CommentCommandAttempted {
+                                    principal: ctx.principal_uuid,
+                                    command_id: command_id.as_uuid(),
+                                    in_flight: false,
+                                });
+                            }
+                            if mark_initial_flush_in_flight {
+                                extras.push(crate::store::StoredEvent::CommentFlushAttempted {
+                                    comment_id,
+                                    in_flight: true,
+                                });
+                            }
+                            if let Some((tracker_alias, external_comment_id, thread_id)) =
+                                pending_thread_record.take()
+                            {
+                                extras.push(
+                                    crate::store::StoredEvent::ExternalCommentThreadRecorded {
+                                        tracker_alias,
+                                        external_comment_id,
+                                        thread_id,
+                                    },
+                                );
+                            }
+                            extras
+                        },
                     )
                     .map_err(|c| map_err(c, "add comment failed"))?;
                 if ext_comment_sync == synapse::tracker::IssueSyncState::PendingPush
@@ -2705,21 +2769,6 @@ impl SomadNode {
                     self.tracker_coord
                         .set_pending_outbox_count(proj_id, cnt)
                         .await;
-                }
-                if mark_initial_flush_in_flight {
-                    let _ = store.append(crate::store::StoredEvent::CommentFlushAttempted {
-                        comment_id: comment.comment_id,
-                        in_flight: true,
-                    });
-                }
-                if let Some((tracker_alias, external_comment_id, thread_id)) = pending_thread_record
-                {
-                    let _ =
-                        store.append(crate::store::StoredEvent::ExternalCommentThreadRecorded {
-                            tracker_alias,
-                            external_comment_id,
-                            thread_id,
-                        });
                 }
                 for evt in store.drain_broadcasts() {
                     let _ = self.events_tx.send(evt);
