@@ -215,7 +215,7 @@
     "invariant.tracker_obo_monotonic_intersection": {
       "verifier_files": {
         "crates/somad/tests/interoperable_trackers.rs": {
-          "content_hash": "078a74b98ec11ea5ef7b3c11f3621afaf29c4c75f84e0b751e236c07aa25fc8f"
+          "content_hash": "a1ddcbd23abe93128584b0294584eee8b7588a74014bcb588f752635eeaca710"
         }
       },
       "verifier_symbols": {
@@ -229,7 +229,7 @@
     "invariant.tracker_secret_hygiene": {
       "verifier_files": {
         "crates/somad/tests/interoperable_trackers.rs": {
-          "content_hash": "078a74b98ec11ea5ef7b3c11f3621afaf29c4c75f84e0b751e236c07aa25fc8f"
+          "content_hash": "a1ddcbd23abe93128584b0294584eee8b7588a74014bcb588f752635eeaca710"
         }
       },
       "verifier_symbols": {
@@ -248,7 +248,7 @@
     "invariant.tracker_untrusted_external_taint": {
       "verifier_files": {
         "crates/somad/tests/interoperable_trackers.rs": {
-          "content_hash": "078a74b98ec11ea5ef7b3c11f3621afaf29c4c75f84e0b751e236c07aa25fc8f"
+          "content_hash": "a1ddcbd23abe93128584b0294584eee8b7588a74014bcb588f752635eeaca710"
         }
       },
       "verifier_symbols": {
@@ -424,7 +424,7 @@
       },
       "verifier_files": {
         "crates/soma-trackers/tests/adapters.rs": {
-          "content_hash": "2b20599f4dbca6572e3779358c5faeea4f04295c5f16c37b9cdd8e4a0779dfff"
+          "content_hash": "99fd6a6b53c163101732d3bea856e7146fae8118459364c23e24601c9e1d3b76"
         }
       }
     },

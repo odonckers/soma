@@ -1476,16 +1476,13 @@
           ]
         },
         "source_integrity": {
-          "$ref": "#/$defs/IntegrityTier",
-          "default": "t1_verified_human"
+          "$ref": "#/$defs/IntegrityTier"
         },
         "sync_state": {
-          "$ref": "#/$defs/IssueSyncState",
-          "default": "native"
+          "$ref": "#/$defs/IssueSyncState"
         },
         "visibility": {
-          "$ref": "#/$defs/CommentVisibility",
-          "default": "public"
+          "$ref": "#/$defs/CommentVisibility"
         }
       },
       "required": [
@@ -1552,7 +1549,6 @@
         },
         "human_assignees": {
           "type": "array",
-          "default": [],
           "items": {
             "$ref": "#/$defs/PersonId"
           }
@@ -1565,7 +1561,6 @@
         },
         "labels": {
           "type": "array",
-          "default": [],
           "items": {
             "type": "string"
           }
@@ -1599,8 +1594,7 @@
           "minimum": 0
         },
         "source_integrity": {
-          "$ref": "#/$defs/IntegrityTier",
-          "default": "t1_verified_human"
+          "$ref": "#/$defs/IntegrityTier"
         },
         "stage": {
           "type": [
@@ -1614,8 +1608,7 @@
           "type": "string"
         },
         "sync_state": {
-          "$ref": "#/$defs/IssueSyncState",
-          "default": "native"
+          "$ref": "#/$defs/IssueSyncState"
         },
         "title": {
           "type": "string"

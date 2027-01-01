@@ -308,7 +308,7 @@ async fn gitlab_free_and_premium_modes_discussions_internal_notes_and_webhooks()
             return (StatusCode::OK, vec![], body);
         }
         if req.method == "POST"
-            && req.path_and_query == "/api/v4/projects/group%2Fproj/issues/101/discussions"
+            && req.path_and_query == "/api/v4/projects/group%2Fproj/issues/7/discussions"
         {
             let v: Value = serde_json::from_str(&req.body).unwrap();
             let body = json!({
@@ -324,7 +324,7 @@ async fn gitlab_free_and_premium_modes_discussions_internal_notes_and_webhooks()
             .to_string();
             return (StatusCode::CREATED, vec![], body);
         }
-        if req.method == "PUT" && req.path_and_query == "/api/v4/projects/group%2Fproj/issues/101" {
+        if req.method == "PUT" && req.path_and_query == "/api/v4/projects/group%2Fproj/issues/7" {
             let body = json!({
                 "id": 101,
                 "iid": 7,

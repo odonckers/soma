@@ -306,22 +306,40 @@ pub struct IssueRecord {
     pub properties: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_ref: Option<ExternalIssueRef>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub human_assignees: Vec<PersonId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_assignee: Option<BotId>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default_sync_state")]
     pub sync_state: IssueSyncState,
-    #[serde(default = "default_source_integrity_human")]
+    #[serde(
+        default = "default_source_integrity_human",
+        skip_serializing_if = "is_default_source_integrity_human"
+    )]
     pub source_integrity: IntegrityTier,
     pub revision: u64,
     pub updated_at: Timestamp,
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_default_sync_state(state: &IssueSyncState) -> bool {
+    *state == IssueSyncState::Native
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_default_comment_visibility(vis: &CommentVisibility) -> bool {
+    *vis == CommentVisibility::Public
+}
+
 fn default_source_integrity_human() -> IntegrityTier {
     IntegrityTier::T1VerifiedHuman
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_default_source_integrity_human(tier: &IntegrityTier) -> bool {
+    *tier == IntegrityTier::T1VerifiedHuman
 }
 
 /// One-click reply action attached to an issue comment.
@@ -347,11 +365,14 @@ pub struct IssueComment {
     pub actions: Vec<ReplyAction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_comment_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default_comment_visibility")]
     pub visibility: CommentVisibility,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default_sync_state")]
     pub sync_state: IssueSyncState,
-    #[serde(default = "default_source_integrity_human")]
+    #[serde(
+        default = "default_source_integrity_human",
+        skip_serializing_if = "is_default_source_integrity_human"
+    )]
     pub source_integrity: IntegrityTier,
     pub created_at: Timestamp,
 }

@@ -8,9 +8,8 @@ use serde_json::{Value, json};
 use sha2::Sha256;
 use synapse::tracker::{
     CommentReceipt, CommentVisibility, ExternalAuthor, MutationReceipt, NormalizedComment,
-    NormalizedRelation, NormalizedRelationKind, NormalizedStatusTarget, NormalizedTask,
-    NormalizedTaskDraft, NormalizedTaskPatch, NormalizedTaskState, OboProvenance,
-    ProviderDescriptor, RateLimitPolicy, RelationReceipt, StateReason, StatusMode, SyncDeltaPage,
+    NormalizedStatusTarget, NormalizedTask, NormalizedTaskDraft, NormalizedTaskPatch,
+    NormalizedTaskState, OboProvenance, ProviderDescriptor, RateLimitPolicy, RelationReceipt, StateReason, StatusMode, SyncDeltaPage,
     TaskFetchResult, TrackerCapabilities, TrackerProviderKind, WebhookPoke, embed_intent_marker,
     extract_intent_marker, extract_parent_comment_marker, format_flat_reply, validate_external_url,
 };
@@ -363,14 +362,17 @@ impl TrackerProvider for GitHubProvider {
             let mut tasks = Vec::new();
             let mut next_cursor = cursor.map(str::to_owned);
             for raw in &raw_issues {
+                if let Some(ts) = raw.get("updated_at").and_then(Value::as_str) {
+                    next_cursor = Some(ts.to_owned());
+                }
                 if raw.get("pull_request").is_some() {
                     continue;
                 }
                 let task = self.map_issue(raw, None)?;
-                next_cursor = Some(task.updated_at.clone());
                 tasks.push(task);
             }
-            let has_more = raw_issues.len() >= per_page as usize;
+            let made_progress = next_cursor.as_deref() != cursor;
+            let has_more = raw_issues.len() >= per_page as usize && made_progress;
             Ok(SyncDeltaPage {
                 not_modified: false,
                 tasks,
@@ -755,30 +757,18 @@ impl TrackerProvider for GitHubProvider {
     fn set_relations<'a>(
         &'a self,
         _idempotency_key: Uuid,
-        external_id: &'a str,
+        _external_id: &'a str,
         parent_external_id: Option<&'a str>,
         blocked_by_external_ids: &'a [String],
     ) -> TrackerFuture<'a, RelationReceipt> {
         Box::pin(async move {
-            let mut relations = Vec::new();
-            if let Some(parent_id) = parent_external_id {
-                relations.push(NormalizedRelation {
-                    source_external_id: external_id.to_owned(),
-                    target_external_id: parent_id.to_owned(),
-                    kind: NormalizedRelationKind::Parent,
-                    note: None,
-                });
-            }
-            for blocker in blocked_by_external_ids {
-                relations.push(NormalizedRelation {
-                    source_external_id: external_id.to_owned(),
-                    target_external_id: blocker.clone(),
-                    kind: NormalizedRelationKind::BlockedBy,
-                    note: None,
-                });
+            if parent_external_id.is_some() || !blocked_by_external_ids.is_empty() {
+                return Err(TrackerError::unsupported(
+                    "GitHub relation writes are not supported by REST v3 adapter; keep relations in somad local overlay",
+                ));
             }
             Ok(RelationReceipt {
-                relations,
+                relations: Vec::new(),
                 rate_limit: synapse::tracker::RateLimitSnapshot::default(),
             })
         })

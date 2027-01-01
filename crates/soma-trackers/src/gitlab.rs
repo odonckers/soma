@@ -51,6 +51,7 @@ pub struct GitLabProvider {
     cfg: GitLabConfig,
     token: Zeroizing<String>,
     secrets: Vec<String>,
+    id_to_iid: std::sync::Mutex<BTreeMap<String, String>>,
 }
 
 impl GitLabProvider {
@@ -65,7 +66,22 @@ impl GitLabProvider {
             cfg,
             token: Zeroizing::new(token),
             secrets,
+            id_to_iid: std::sync::Mutex::new(BTreeMap::new()),
         })
+    }
+
+    fn record_iid(&self, global_id: &str, iid: &str) {
+        if let Ok(mut map) = self.id_to_iid.lock() {
+            map.insert(global_id.to_owned(), iid.to_owned());
+        }
+    }
+
+    fn resolve_iid(&self, external_id: &str) -> String {
+        self.id_to_iid
+            .lock()
+            .ok()
+            .and_then(|map| map.get(external_id).cloned())
+            .unwrap_or_else(|| external_id.to_owned())
     }
 
     fn auth_headers(&self) -> BTreeMap<String, String> {
@@ -104,6 +120,7 @@ impl GitLabProvider {
                     .or_else(|| v.as_str().map(str::to_owned))
             })
             .unwrap_or_else(|| external_id.clone());
+        self.record_iid(&external_id, &iid);
         let title = raw
             .get("title")
             .and_then(Value::as_str)
@@ -351,10 +368,11 @@ impl TrackerProvider for GitLabProvider {
         if_none_match: Option<&'a str>,
     ) -> TrackerFuture<'a, TaskFetchResult> {
         Box::pin(async move {
+            let iid = self.resolve_iid(external_id);
             let issue_path = format!(
                 "{}/issues/{}",
                 self.project_api_path(),
-                encode_path_segment(external_id)
+                encode_path_segment(&iid)
             );
             let headers = self.auth_headers();
             let resp = self
@@ -457,10 +475,11 @@ impl TrackerProvider for GitLabProvider {
         _obo: &'a OboProvenance,
     ) -> TrackerFuture<'a, MutationReceipt> {
         Box::pin(async move {
+            let iid = self.resolve_iid(external_id);
             let issue_path = format!(
                 "{}/issues/{}",
                 self.project_api_path(),
-                encode_path_segment(external_id)
+                encode_path_segment(&iid)
             );
             let mut obj = serde_json::Map::new();
             if let Some(t) = &patch.title {
@@ -514,10 +533,11 @@ impl TrackerProvider for GitLabProvider {
         _obo: &'a OboProvenance,
     ) -> TrackerFuture<'a, MutationReceipt> {
         Box::pin(async move {
+            let iid = self.resolve_iid(external_id);
             let issue_path = format!(
                 "{}/issues/{}",
                 self.project_api_path(),
-                encode_path_segment(external_id)
+                encode_path_segment(&iid)
             );
             let mut obj = serde_json::Map::new();
             // Always use targeted add_labels/remove_labels (never full `labels` replacement).
@@ -594,18 +614,19 @@ impl TrackerProvider for GitLabProvider {
     ) -> TrackerFuture<'a, CommentReceipt> {
         Box::pin(async move {
             let internal = visibility == CommentVisibility::Internal;
+            let iid = self.resolve_iid(external_id);
             let path = if let Some(discussion_id) = parent_external_comment_id {
                 format!(
                     "{}/issues/{}/discussions/{}/notes",
                     self.project_api_path(),
-                    encode_path_segment(external_id),
+                    encode_path_segment(&iid),
                     encode_path_segment(discussion_id)
                 )
             } else {
                 format!(
                     "{}/issues/{}/discussions",
                     self.project_api_path(),
-                    encode_path_segment(external_id)
+                    encode_path_segment(&iid)
                 )
             };
             let payload = json!({
@@ -695,16 +716,43 @@ impl TrackerProvider for GitLabProvider {
         blocked_by_external_ids: &'a [String],
     ) -> TrackerFuture<'a, RelationReceipt> {
         Box::pin(async move {
-            let mut relations = Vec::new();
-            if let Some(parent_id) = parent_external_id {
-                relations.push(NormalizedRelation {
-                    source_external_id: external_id.to_owned(),
-                    target_external_id: parent_id.to_owned(),
-                    kind: NormalizedRelationKind::Parent,
-                    note: None,
-                });
+            if parent_external_id.is_some() {
+                return Err(TrackerError::unsupported(
+                    "GitLab parent Work Item relation writes require GraphQL; keep parent in somad local overlay",
+                ));
             }
+            let iid = self.resolve_iid(external_id);
+            let headers = self.auth_headers();
+            let mut relations = Vec::new();
+            let mut last_rl = synapse::tracker::RateLimitSnapshot::default();
             for blocker in blocked_by_external_ids {
+                let target_iid = self.resolve_iid(blocker);
+                let path = format!(
+                    "{}/issues/{}/links",
+                    self.project_api_path(),
+                    encode_path_segment(&iid)
+                );
+                let payload = json!({
+                    "target_project_id": self.cfg.project_path,
+                    "target_issue_iid": target_iid,
+                    "link_type": "is_blocked_by",
+                });
+                let resp = self
+                    .client
+                    .send(
+                        Method::POST,
+                        &path,
+                        &headers,
+                        None,
+                        Some(&payload),
+                        MUTATION_TIMEOUT,
+                        &self.secrets,
+                    )
+                    .await?;
+                if !resp.status.is_success() {
+                    return Err(map_http_error(&resp, &self.secrets, "gitlab set_relations"));
+                }
+                last_rl = resp.rate_limit;
                 relations.push(NormalizedRelation {
                     source_external_id: external_id.to_owned(),
                     target_external_id: blocker.clone(),
@@ -714,7 +762,7 @@ impl TrackerProvider for GitLabProvider {
             }
             Ok(RelationReceipt {
                 relations,
-                rate_limit: synapse::tracker::RateLimitSnapshot::default(),
+                rate_limit: last_rl,
             })
         })
     }

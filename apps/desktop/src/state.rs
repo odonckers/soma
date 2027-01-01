@@ -1713,6 +1713,12 @@ mod tests {
             revision: 1,
             updated_at: Timestamp::parse("2026-12-30T00:00:00Z").expect("ts"),
             properties: BTreeMap::new(),
+            external_ref: None,
+            human_assignees: Vec::new(),
+            bot_assignee: None,
+            labels: Vec::new(),
+            sync_state: synapse::tracker::IssueSyncState::Native,
+            source_integrity: synapse::engram::authz::IntegrityTier::T1VerifiedHuman,
         };
         assert_eq!(project_progress_percent(&[&cancelled], None), None);
 
@@ -1819,6 +1825,12 @@ mod tests {
             revision: 1,
             updated_at: Timestamp::parse("2026-12-30T00:00:00Z").expect("ts"),
             properties: BTreeMap::new(),
+            external_ref: None,
+            human_assignees: Vec::new(),
+            bot_assignee: None,
+            labels: Vec::new(),
+            sync_state: synapse::tracker::IssueSyncState::Native,
+            source_integrity: synapse::engram::authz::IntegrityTier::T1VerifiedHuman,
         };
         state.issues.insert(issue.issue_id, issue);
         state.doc_cache.insert(doc_id, "secret".to_owned());

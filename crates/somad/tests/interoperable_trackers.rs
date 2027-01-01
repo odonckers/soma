@@ -406,5 +406,100 @@ fn order_independent_gitlab_move_merge_and_startup_intent_recovery() {
     let intent = reopened.state().create_intents.get(&intent_id).unwrap();
     assert_eq!(intent.state, ExternalCreateIntentState::UnknownOutcome);
 
+    // Vex #4: check_command enforces ExternalCreateIntent reservation across commands.
+    let err = reopened.check_command(owner, cmd_id, "different-digest");
+    assert_eq!(err, Err(synapse::error::ErrorCode::CommandIdTaken));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[allow(clippy::similar_names)]
+fn vex_regressions_legacy_wal_internal_comment_labels_and_session_merge() {
+    use sha2::{Digest, Sha256};
+
+    // Vex #1: Pre-upgrade WAL entry without ADR-0010 fields must NOT be truncated.
+    let dir = temp_dir("legacy-wal");
+    let proj_id = ProjectId::new_v4();
+    let issue_id = IssueId::new_v4();
+    let legacy_event = format!(
+        r#"{{"IssueCreated":{{"issue_id":"{issue_id}","key":"ALPHA-1","project_id":"{proj_id}","title":"Legacy issue","description":"pre-upgrade","status":"todo","priority":"medium","parent_id":null,"stage":null,"blocked_by":[],"properties":{{}},"revision":1,"updated_at":"2026-12-30T15:00:00Z"}}}}"#
+    );
+    let hash = format!("{:x}", Sha256::digest(legacy_event.as_bytes()));
+    let wal_line = format!(r#"{{"sequence":1,"event":{legacy_event},"sha256":"{hash}"}}"#);
+    fs::write(dir.join("events.wal.jsonl"), format!("{wal_line}\n")).unwrap();
+
+    let mut store = EventStore::open(&dir).unwrap();
+    assert!(
+        store.state().issues.contains_key(&issue_id),
+        "valid pre-upgrade WAL entry must survive EventStore::open"
+    );
+
+    // Vex #2: add_comment_with_command persists CommentVisibility::Internal atomically.
+    let owner = Uuid::now_v7();
+    let daemon = synapse::ids::DaemonName::parse("soma-test").unwrap();
+    let origin = EventStore::local_human_origin(daemon.as_str(), "owen", owner);
+    let (comment, _) = store
+        .add_comment_with_command(
+            issue_id,
+            None,
+            origin,
+            "secret note",
+            vec![],
+            synapse::tracker::CommentVisibility::Internal,
+            &BTreeMap::new(),
+            Some((owner, CommandId::new_v7(), "c-digest".to_owned())),
+        )
+        .unwrap();
+    assert_eq!(
+        comment.visibility,
+        synapse::tracker::CommentVisibility::Internal
+    );
+    assert_eq!(
+        store.state().comments.get(&issue_id).unwrap()[0].visibility,
+        synapse::tracker::CommentVisibility::Internal
+    );
+
+    // Vex #11: Destination-first move merge moves harness_sessions onto canonical_issue_id.
+    let prov_id = IssueId::new_v4();
+    let bot_id = Uuid::now_v7();
+    let tracker_uuid = synapse::ids::derive_tracker_uuid(HostId::new_v4(), "gl");
+    store
+        .append(somad::store::StoredEvent::ExternalAliasRecorded {
+            alias_key: EventStore::external_alias_key(tracker_uuid, "202"),
+            canonical_issue_id: prov_id,
+        })
+        .unwrap();
+    store
+        .append(somad::store::StoredEvent::HarnessSessionBound {
+            key: format!("{prov_id}:{bot_id}"),
+            binding: somad::harness::HarnessSessionBinding {
+                external_session_id: "sess-1".to_owned(),
+                adapter_kind: somad::harness::HarnessKind::Deterministic,
+                cwd: std::path::PathBuf::from("/tmp/ws"),
+                audience_principals: BTreeSet::new(),
+                policy_generation: 1,
+                provider_fingerprint: "fp-1".to_owned(),
+            },
+        })
+        .unwrap();
+    let canon = store
+        .reconcile_external_move(tracker_uuid, "101", "202")
+        .unwrap();
+    assert!(
+        store
+            .state()
+            .harness_sessions
+            .contains_key(&format!("{canon}:{bot_id}")),
+        "harness session must follow canonical issue id on move merge"
+    );
+    assert!(
+        !store
+            .state()
+            .harness_sessions
+            .contains_key(&format!("{prov_id}:{bot_id}")),
+        "provisional harness session key must be removed"
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }

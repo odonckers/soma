@@ -45,6 +45,31 @@ struct WalLine {
     sha256: String,
 }
 
+/// Raw WAL envelope used to verify the SHA-256 over the exact on-disk `event` JSON bytes
+/// before typed deserialization, preserving checksum validity across additive `#[serde(default)]`
+/// field upgrades.
+#[derive(Deserialize)]
+struct RawWalLine<'a> {
+    sequence: u64,
+    #[serde(default)]
+    end_sequence: Option<u64>,
+    #[serde(borrow)]
+    event: &'a serde_json::value::RawValue,
+    sha256: String,
+}
+
+fn verify_and_parse_wal_line(s: &str) -> Option<(u64, Option<u64>, StoredEvent, bool)> {
+    let raw = serde_json::from_str::<RawWalLine<'_>>(s).ok()?;
+    let raw_match = sha256_hex(raw.event.get().as_bytes()) == raw.sha256;
+    let event = serde_json::from_str::<StoredEvent>(raw.event.get()).ok()?;
+    let checksum_ok = if raw_match {
+        true
+    } else {
+        serde_json::to_vec(&event).is_ok_and(|payload| sha256_hex(&payload) == raw.sha256)
+    };
+    Some((raw.sequence, raw.end_sequence, event, checksum_ok))
+}
+
 /// Internal durable event union persisted in the WAL.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -497,7 +522,23 @@ impl StoreState {
                         self.issue_hops.entry(canon_key.clone()).or_insert(h);
                     }
                     if let Some(a) = self.issue_ancestors.remove(&prov_key) {
-                        self.issue_ancestors.entry(canon_key).or_insert(a);
+                        self.issue_ancestors.entry(canon_key.clone()).or_insert(a);
+                    }
+                    // Reparent harness_sessions keyed by "{provisional_issue_id}:{bot_id}"
+                    let prov_prefix = format!("{provisional_issue_id}:");
+                    let moved_sessions: Vec<(String, crate::harness::HarnessSessionBinding)> = self
+                        .harness_sessions
+                        .keys()
+                        .filter(|k| k.starts_with(&prov_prefix))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .filter_map(|k| self.harness_sessions.remove(&k).map(|v| (k, v)))
+                        .collect();
+                    for (old_key, binding) in moved_sessions {
+                        let suffix = &old_key[prov_prefix.len()..];
+                        let new_key = format!("{canonical_issue_id}:{suffix}");
+                        self.harness_sessions.entry(new_key).or_insert(binding);
                     }
                     // Remove provisional duplicate if canonical already exists
                     if self.issues.contains_key(&canonical_issue_id) {
@@ -731,8 +772,8 @@ impl EventStore {
                 }
                 let parsed_opt = std::str::from_utf8(trimmed)
                     .ok()
-                    .and_then(|s| serde_json::from_str::<WalLine>(s).ok());
-                let Some(parsed) = parsed_opt else {
+                    .and_then(verify_and_parse_wal_line);
+                let Some((sequence, end_sequence, event, checksum_ok)) = parsed_opt else {
                     if Self::has_valid_line_after(&mut reader)? {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
@@ -742,10 +783,7 @@ impl EventStore {
                     truncated = true;
                     break;
                 };
-                let payload = serde_json::to_vec(&parsed.event)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-                let computed = sha256_hex(&payload);
-                if computed != parsed.sha256 {
+                if !checksum_ok {
                     if Self::has_valid_line_after(&mut reader)? {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
@@ -755,9 +793,9 @@ impl EventStore {
                     truncated = true;
                     break;
                 }
-                if parsed.sequence > snap_seq {
-                    let final_seq = parsed.end_sequence.unwrap_or(parsed.sequence);
-                    state.apply(final_seq, parsed.event);
+                if sequence > snap_seq {
+                    let final_seq = end_sequence.unwrap_or(sequence);
+                    state.apply(final_seq, event);
                     wal_entries_since_compact += 1;
                 }
                 valid_len += bytes_read as u64;
@@ -835,9 +873,7 @@ impl EventStore {
                 trimmed = &trimmed[..trimmed.len() - 1];
             }
             if let Ok(s) = std::str::from_utf8(trimmed)
-                && let Ok(parsed) = serde_json::from_str::<WalLine>(s)
-                && let Ok(payload) = serde_json::to_vec(&parsed.event)
-                && sha256_hex(&payload) == parsed.sha256
+                && let Some((_, _, _, true)) = verify_and_parse_wal_line(s)
             {
                 return Ok(true);
             }
@@ -1368,11 +1404,22 @@ impl EventStore {
         if command_id.is_server_reserved() {
             return Err(ErrorCode::ReservedCommandId);
         }
-        if let Some(existing) = self
-            .state
-            .commands
-            .get(&command_map_key(principal, command_id.as_uuid()))
+        let cmd_key = command_map_key(principal, command_id.as_uuid());
+        if let Some(intent_id) = self.state.create_intent_commands.get(&cmd_key)
+            && let Some(intent) = self.state.create_intents.get(intent_id)
         {
+            if intent.request_digest != request_digest {
+                return Err(ErrorCode::CommandIdTaken);
+            }
+            if matches!(
+                intent.state,
+                synapse::tracker::ExternalCreateIntentState::InFlight
+                    | synapse::tracker::ExternalCreateIntentState::UnknownOutcome
+            ) {
+                return Err(ErrorCode::Unavailable);
+            }
+        }
+        if let Some(existing) = self.state.commands.get(&cmd_key) {
             if existing.request_digest == request_digest {
                 return Ok(Some(existing.response.clone()));
             }
@@ -1690,6 +1737,39 @@ impl EventStore {
         command_id: CommandId,
         request_digest: String,
     ) -> Result<(IssueRecord, Sequence), ErrorCode> {
+        self.create_issue_with_command_and_fields(
+            project_id,
+            title,
+            description,
+            priority,
+            parent_id,
+            stage,
+            Vec::new(),
+            Vec::new(),
+            None,
+            owner_principal,
+            command_id,
+            request_digest,
+        )
+    }
+
+    /// Creates an issue with full tracker fields, inbox item, and `CommandRecorded` atomically.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_issue_with_command_and_fields(
+        &mut self,
+        project_id: ProjectId,
+        title: String,
+        description: String,
+        priority: IssuePriority,
+        parent_id: Option<IssueId>,
+        stage: Option<u32>,
+        labels: Vec<String>,
+        human_assignees: Vec<synapse::ids::PersonId>,
+        bot_assignee: Option<BotId>,
+        owner_principal: Uuid,
+        command_id: CommandId,
+        request_digest: String,
+    ) -> Result<(IssueRecord, Sequence), ErrorCode> {
         let project = self
             .state
             .projects
@@ -1724,9 +1804,9 @@ impl EventStore {
             blocked_by: Vec::new(),
             properties: BTreeMap::new(),
             external_ref: None,
-            human_assignees: Vec::new(),
-            bot_assignee: None,
-            labels: Vec::new(),
+            human_assignees,
+            bot_assignee,
+            labels,
             sync_state: synapse::tracker::IssueSyncState::Native,
             source_integrity: synapse::engram::authz::IntegrityTier::T1VerifiedHuman,
             revision: 1,
@@ -1945,6 +2025,7 @@ impl EventStore {
         origin: Origin,
         body: &str,
         actions: Vec<ReplyAction>,
+        visibility: synapse::tracker::CommentVisibility,
         humans_by_slug: &BTreeMap<String, Uuid>,
         command: Option<(Uuid, CommandId, String)>,
     ) -> Result<(IssueComment, Sequence), ErrorCode> {
@@ -1962,7 +2043,7 @@ impl EventStore {
             body: body.to_owned(),
             actions,
             external_comment_id: None,
-            visibility: synapse::tracker::CommentVisibility::Public,
+            visibility,
             sync_state: synapse::tracker::IssueSyncState::Native,
             source_integrity: synapse::engram::authz::IntegrityTier::T1VerifiedHuman,
             created_at: now_timestamp(),

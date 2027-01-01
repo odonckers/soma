@@ -377,11 +377,18 @@ impl TrackerProvider for RedmineProvider {
     ) -> TrackerFuture<'a, SyncDeltaPage> {
         Box::pin(async move {
             let per_page = limit.clamp(1, 100);
+            let (since_opt, offset_in) = match cursor {
+                Some(c) => match c.split_once('|') {
+                    Some((ts, off)) => (Some(ts), off.parse::<u32>().unwrap_or(0)),
+                    None => (Some(c), 0),
+                },
+                None => (None, 0),
+            };
             let mut path = format!(
-                "/issues.json?project_id={}&status_id=*&sort=updated_on:asc&limit={per_page}",
+                "/issues.json?project_id={}&status_id=*&sort=updated_on:asc&limit={per_page}&offset={offset_in}",
                 encode_path_segment(&self.cfg.project_identifier)
             );
-            if let Some(since) = cursor {
+            if let Some(since) = since_opt {
                 path.push_str("&updated_on=");
                 path.push_str(&encode_path_segment(&format!(">={since}")));
             }
@@ -418,15 +425,29 @@ impl TrackerProvider for RedmineProvider {
             let mut tasks = Vec::new();
             let mut comments = Vec::new();
             let mut relations = Vec::new();
-            let mut next_cursor = cursor.map(str::to_owned);
+            let mut last_ts = since_opt.map(str::to_owned);
             for raw in &raw_issues {
                 let (task, c, r) = self.map_issue(raw)?;
-                next_cursor = Some(task.updated_at.clone());
+                last_ts = Some(task.updated_at.clone());
                 tasks.push(task);
                 comments.extend(c);
                 relations.extend(r);
             }
             let has_more = raw_issues.len() >= per_page as usize;
+            let next_cursor = if has_more {
+                if let Some(ref ts) = last_ts {
+                    if Some(ts.as_str()) == since_opt {
+                        Some(format!("{ts}|{}", offset_in.saturating_add(per_page)))
+                    } else {
+                        let tied = tasks.iter().filter(|t| &t.updated_at == ts).count();
+                        Some(format!("{ts}|{tied}"))
+                    }
+                } else {
+                    None
+                }
+            } else {
+                last_ts
+            };
             Ok(SyncDeltaPage {
                 not_modified: false,
                 tasks,
@@ -722,8 +743,35 @@ impl TrackerProvider for RedmineProvider {
         blocked_by_external_ids: &'a [String],
     ) -> TrackerFuture<'a, RelationReceipt> {
         Box::pin(async move {
+            let headers = self.auth_headers(None);
             let mut relations = Vec::new();
+            let mut last_rl = synapse::tracker::RateLimitSnapshot::default();
             if let Some(parent_id) = parent_external_id {
+                let parent_num = parent_id.parse::<u64>().map_err(|_| {
+                    TrackerError::malformed(format!("invalid Redmine parent_issue_id: {parent_id}"))
+                })?;
+                let path = format!("/issues/{}.json", encode_path_segment(external_id));
+                let payload = json!({ "issue": { "parent_issue_id": parent_num } });
+                let resp = self
+                    .client
+                    .send(
+                        Method::PUT,
+                        &path,
+                        &headers,
+                        None,
+                        Some(&payload),
+                        MUTATION_TIMEOUT,
+                        &self.secrets,
+                    )
+                    .await?;
+                if !resp.status.is_success() {
+                    return Err(map_http_error(
+                        &resp,
+                        &self.secrets,
+                        "redmine set parent relation",
+                    ));
+                }
+                last_rl = resp.rate_limit;
                 relations.push(NormalizedRelation {
                     source_external_id: external_id.to_owned(),
                     target_external_id: parent_id.to_owned(),
@@ -732,6 +780,39 @@ impl TrackerProvider for RedmineProvider {
                 });
             }
             for blocker in blocked_by_external_ids {
+                let blocker_num = blocker.parse::<u64>().map_err(|_| {
+                    TrackerError::malformed(format!("invalid Redmine blocker issue id: {blocker}"))
+                })?;
+                let path = format!(
+                    "/issues/{}/relations.json",
+                    encode_path_segment(external_id)
+                );
+                let payload = json!({
+                    "relation": {
+                        "issue_to_id": blocker_num,
+                        "relation_type": "blocked",
+                    }
+                });
+                let resp = self
+                    .client
+                    .send(
+                        Method::POST,
+                        &path,
+                        &headers,
+                        None,
+                        Some(&payload),
+                        MUTATION_TIMEOUT,
+                        &self.secrets,
+                    )
+                    .await?;
+                if !resp.status.is_success() {
+                    return Err(map_http_error(
+                        &resp,
+                        &self.secrets,
+                        "redmine set_relations",
+                    ));
+                }
+                last_rl = resp.rate_limit;
                 relations.push(NormalizedRelation {
                     source_external_id: external_id.to_owned(),
                     target_external_id: blocker.clone(),
@@ -741,7 +822,7 @@ impl TrackerProvider for RedmineProvider {
             }
             Ok(RelationReceipt {
                 relations,
-                rate_limit: synapse::tracker::RateLimitSnapshot::default(),
+                rate_limit: last_rl,
             })
         })
     }
