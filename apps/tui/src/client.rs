@@ -428,6 +428,7 @@ pub fn spawn_backend(
 #[derive(Default)]
 struct ActiveSubs {
     preferred_workspace: Option<String>,
+    selected_profile_id: Option<uuid::Uuid>,
     selected_workspace_id: Option<WorkspaceId>,
     selected_project_id: Option<ProjectId>,
     workspace: Option<SubscriptionHandle>,
@@ -479,7 +480,11 @@ async fn bootstrap_initial(
     let mut active_profile_id: Option<uuid::Uuid> = None;
     if let Ok(synapse::somad::SomadResponse::Profiles { profiles, .. }) = conn.list_profiles().await
     {
-        active_profile_id = profiles.first().map(|p| p.profile_id);
+        active_profile_id = subs
+            .selected_profile_id
+            .filter(|id| profiles.iter().any(|p| p.profile_id == *id))
+            .or_else(|| profiles.first().map(|p| p.profile_id));
+        subs.selected_profile_id = active_profile_id;
         let mut all_spaces = Vec::new();
         for p in &profiles {
             if let Ok(synapse::somad::SomadResponse::Spaces { spaces, .. }) =
@@ -750,6 +755,7 @@ async fn handle_cmd(
             space_id: _,
             fence_epoch,
         } => {
+            subs.selected_profile_id = profile_id;
             let _ = conn
                 .subscribe_catalog(profile_id, std::collections::BTreeMap::new())
                 .await;

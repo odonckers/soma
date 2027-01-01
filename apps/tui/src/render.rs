@@ -657,10 +657,10 @@ fn render_bot_view(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme) {
         )));
     }
     if mode.allows_direct_chat() {
-        lines.push(Line::from(Span::styled(
-            theme.divider_row(w, &[]),
-            theme.divider(app.compose_active),
-        )));
+        let h = usize::from(area.height);
+        let composer_h = 3usize.min(h.saturating_sub(lines.len() + 1));
+        let transcript_h = h.saturating_sub(lines.len() + 1 + composer_h);
+        let mut transcript: Vec<String> = Vec::new();
         if let Some(session) = app.active_session() {
             let turns = app
                 .turns_by_thread
@@ -669,30 +669,47 @@ fn render_bot_view(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme) {
             for turn in turns {
                 let who = App::format_origin(&turn.origin);
                 for l in wrap_lines(&format!("{who}: {}", turn.text), w.saturating_sub(2)) {
-                    lines.push(Line::from(Span::styled(
-                        theme.fit_exact(&format!(" {l}"), w),
-                        theme.base(),
-                    )));
+                    transcript.push(format!(" {l}"));
                 }
             }
         }
-        let draft_line = if app.is_active_draft_quarantined() {
-            " [Verifying access — sends suspended]".to_owned()
+        let t_start = transcript.len().saturating_sub(transcript_h);
+        for l in &transcript[t_start..] {
+            lines.push(Line::from(Span::styled(
+                theme.fit_exact(l, w),
+                theme.base(),
+            )));
+        }
+        lines.push(Line::from(Span::styled(
+            theme.divider_row(w, &[]),
+            theme.divider(app.compose_active),
+        )));
+        let draft_lines: Vec<String> = if app.is_active_draft_quarantined() {
+            vec![" [Verifying access — sends suspended]".to_owned()]
         } else if app.current_draft().is_empty() {
             if app.compose_active {
-                " [COMPOSE] _".to_owned()
+                vec![" [COMPOSE] _".to_owned()]
             } else {
-                " (press e to compose, Ctrl-G to send)".to_owned()
+                vec![" (press e to compose, Ctrl-G to send)".to_owned()]
             }
-        } else if app.compose_active {
-            format!(" [COMPOSE] {}_", app.current_draft())
         } else {
-            format!(" {}", app.current_draft())
+            let raw = if app.compose_active {
+                format!("[COMPOSE] {}_", app.current_draft())
+            } else {
+                app.current_draft().to_owned()
+            };
+            wrap_lines(&raw, w.saturating_sub(2))
+                .into_iter()
+                .map(|l| format!(" {l}"))
+                .collect()
         };
-        lines.push(Line::from(Span::styled(
-            theme.fit_exact(&draft_line, w),
-            theme.accent(),
-        )));
+        let d_start = draft_lines.len().saturating_sub(composer_h.max(1));
+        for l in &draft_lines[d_start..] {
+            lines.push(Line::from(Span::styled(
+                theme.fit_exact(l, w),
+                theme.accent(),
+            )));
+        }
     }
     frame.render_widget(Paragraph::new(lines), area);
 }

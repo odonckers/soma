@@ -987,6 +987,12 @@ impl SomaDesktopApp {
                 bots,
                 vaults,
             } => {
+                if let (Some(active_pid), Some(snap_pid)) =
+                    (self.state.ps.active_profile_id, profile_id)
+                    && active_pid != snap_pid
+                {
+                    return;
+                }
                 if let Some(pid) = profile_id {
                     self.state.ps.catalog.profile_id = Some(pid);
                     if self.state.ps.active_profile_id.is_none() {
@@ -1426,7 +1432,13 @@ impl SomaDesktopApp {
                 self.state.destination,
                 Destination::Project(pid) if self.state.project_chat_composer_visible(pid)
             );
-            let chat_visible = standalone_chat_visible || project_chat_visible;
+            let quarantined = self.state.ps.fence.quarantine_active
+                || self.state.ps.fence.sends_suspended
+                || self
+                    .state
+                    .active_chat_target()
+                    .is_some_and(|(_, tid)| self.state.ps.fence.is_thread_quarantined(tid));
+            let chat_visible = (standalone_chat_visible || project_chat_visible) && !quarantined;
             let strict_compose =
                 standalone_chat_visible || (project_chat_visible && self.state.compose_focused);
             if project_chat_visible
@@ -3235,6 +3247,7 @@ impl SomaDesktopApp {
                 .map_or_else(HostId::new_v4, |h| h.host_id);
             let key = DraftKey {
                 account_id: self.state.account_id.clone(),
+                profile_id: self.state.ps.active_profile_id,
                 host_id,
                 workspace_id: self.state.active_workspace_id,
                 session_id: session.session_id,
@@ -3866,6 +3879,7 @@ impl SomaDesktopApp {
                     .map_or_else(HostId::new_v4, |h| h.host_id);
                 let draft_key = DraftKey {
                     account_id: self.state.account_id.clone(),
+                    profile_id: self.state.ps.active_profile_id,
                     host_id,
                     workspace_id: Some(binding.workspace_id),
                     session_id: binding.session_id,
@@ -3898,12 +3912,15 @@ impl SomaDesktopApp {
                         ) => reason.as_str(),
                     }
                 };
-                let turns: Vec<_> = self
-                    .state
-                    .thread_turns
-                    .get(&thread_id)
-                    .cloned()
-                    .unwrap_or_default();
+                let turns: Vec<_> = if quarantined {
+                    Vec::new()
+                } else {
+                    self.state
+                        .thread_turns
+                        .get(&thread_id)
+                        .cloned()
+                        .unwrap_or_default()
+                };
                 let mut transcript = div()
                     .id("proj-chat-transcript")
                     .flex()
@@ -3912,7 +3929,14 @@ impl SomaDesktopApp {
                     .min_h_0()
                     .overflow_y_scroll()
                     .gap(px(SPACE_8));
-                if turns.is_empty() {
+                if quarantined {
+                    transcript = transcript.child(info_card(
+                        "Verifying access",
+                        "Project chat hidden until permissions are rechecked.",
+                        p,
+                        scale,
+                    ));
+                } else if turns.is_empty() {
                     transcript = transcript.child(info_card(
                         &audience,
                         "No messages yet. Start a private thread with this project's lead agent.",
@@ -4088,6 +4112,7 @@ impl SomaDesktopApp {
                     .map_or_else(HostId::new_v4, |h| h.host_id);
                 let draft_key = DraftKey {
                     account_id: self.state.account_id.clone(),
+                    profile_id: self.state.ps.active_profile_id,
                     host_id,
                     workspace_id: Some(binding.workspace_id),
                     session_id: binding.session_id,

@@ -135,11 +135,12 @@ pub struct ViewStateKey {
     pub object_id: String,
 }
 
-/// Key for isolating unsent drafts by account, origin host, workspace, session, and thread.
+/// Key for isolating unsent drafts by account, profile, origin host, workspace, session, and thread.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[allow(clippy::struct_field_names)]
 pub struct DraftKey {
     pub account_id: String,
+    pub profile_id: Option<uuid::Uuid>,
     pub host_id: HostId,
     pub workspace_id: Option<WorkspaceId>,
     pub session_id: SessionId,
@@ -1073,6 +1074,7 @@ impl DesktopState {
                 Some((
                     DraftKey {
                         account_id: self.account_id.clone(),
+                        profile_id: self.ps.active_profile_id,
                         host_id,
                         workspace_id: self.active_workspace_id,
                         session_id: session.session_id,
@@ -1090,6 +1092,7 @@ impl DesktopState {
                 Some((
                     DraftKey {
                         account_id: self.account_id.clone(),
+                        profile_id: self.ps.active_profile_id,
                         host_id,
                         workspace_id: Some(binding.workspace_id),
                         session_id: binding.session_id,
@@ -1586,6 +1589,7 @@ mod tests {
 
         let key_a = DraftKey {
             account_id: "alice".to_owned(),
+            profile_id: None,
             host_id: host,
             workspace_id: Some(ws),
             session_id: sess,

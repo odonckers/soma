@@ -1615,6 +1615,11 @@ impl App {
                 bots,
                 vaults,
             } => {
+                if let (Some(active_pid), Some(snap_pid)) = (self.ps.active_profile_id, profile_id)
+                    && active_pid != snap_pid
+                {
+                    return;
+                }
                 if let Some(pid) = profile_id {
                     self.ps.catalog.profile_id = Some(pid);
                     if self.ps.active_profile_id.is_none() {

@@ -1561,3 +1561,168 @@ fn vex_fifth_review_findings_fixed() {
     assert!(bapp.ps.catalog.hosts.is_empty());
     assert_eq!(bapp.ps.active_favorites(), Vec::<&FavoriteBotEntry>::new());
 }
+
+#[allow(clippy::too_many_lines)]
+#[test]
+fn vex_sixth_review_findings_fixed() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use soma_tui::apply_backend_msg;
+    use soma_tui::client::{BackendCmd, BackendMsg};
+    use soma_tui::input::handle_key;
+    use soma_tui::state::MainView;
+    use synapse::ids::{Sequence, SessionId};
+    use synapse::somad::{MainThreadBinding, SessionKind, SessionRecord, TurnRecord};
+    use synapse::visibility::Origin;
+
+    // Finding 2: Mismatched-Profile Catalog snapshot is discarded when Personal is active.
+    let (mut app, _local, _peer, work, personal, _acme, _clara, _kit, _vex, _egg, _squad) =
+        make_fixture();
+    let work_hosts: Vec<_> = app.ps.catalog.hosts.values().cloned().collect();
+    let work_bots: Vec<_> = app.ps.catalog.bots.values().cloned().collect();
+    app.ps.switch_profile(personal);
+    let epoch = app.ps.fence.client_fence_epoch;
+    let _ = apply_backend_msg(
+        &mut app,
+        BackendMsg::CatalogResnapshot {
+            fence_epoch: epoch,
+            snapshot: SomadSnapshot::Catalog {
+                catalog_revision: 9999,
+                profile_id: Some(work),
+                layout_revision: 12,
+                hosts: work_hosts,
+                workspaces: Vec::new(),
+                favorites: Vec::new(),
+                spaces: Vec::new(),
+                squads: Vec::new(),
+                bots: work_bots,
+                vaults: Vec::new(),
+            },
+        },
+    );
+    assert_eq!(app.ps.active_profile_id, Some(personal));
+    assert!(app.ps.catalog.bots.is_empty());
+
+    // Finding 4: Bot View keeps tail of long transcript AND END_MARKER of draft visible.
+    let (mut bapp, local2, _p2, work2, _pr2, _a2, _c2, kit2, _v2, _e2, _s2) = make_fixture();
+    let ws_oos = WorkspaceId::from_uuid(uuid_n(0xb001));
+    bapp.workspaces.push(synapse::somad::WorkspaceRecord {
+        workspace_id: ws_oos,
+        slug: "oos".to_string(),
+        display_name: "OOS".to_string(),
+        revision: 1,
+    });
+    bapp.active_workspace_id = Some(ws_oos);
+    bapp.cols = 120;
+    bapp.rows = 36;
+    let sid = SessionId::from_uuid(uuid_n(0x4440));
+    let tid = ThreadId::from_uuid(uuid_n(0x4441));
+    bapp.sessions.push(SessionRecord {
+        session_id: sid,
+        thread_id: tid,
+        kind: SessionKind::Standing { bot_id: Some(kit2) },
+        title: "Kit".to_string(),
+        peer_tainted: false,
+        latest_sequence: Sequence(40),
+    });
+    let mut turns = Vec::new();
+    for i in 1..=40u64 {
+        turns.push(TurnRecord {
+            turn_id: synapse::ids::TurnId::from_uuid(uuid_n(0x3000 + u128::from(i))),
+            thread_id: tid,
+            item_id: ItemId::from_uuid(uuid_n(0x4000 + u128::from(i))),
+            origin: Origin {
+                author: "owen".to_string(),
+                principal: synapse::visibility::Principal {
+                    subject: synapse::visibility::PrincipalSubject::Person {
+                        id: synapse::ids::PersonId::from_uuid(uuid_n(0x0001)),
+                    },
+                    display_name: None,
+                },
+                via: DaemonName::parse("soma-local").unwrap(),
+                on_behalf_of: Vec::new(),
+            },
+            text: format!("turn-{i}"),
+            sequence: Sequence(i),
+            created_at: ts(),
+        });
+    }
+    bapp.turns_by_thread.insert(tid, turns);
+    bapp.ps.open_bot_fresh(local2, kit2);
+    bapp.main_view = MainView::BotView;
+    bapp.focus = FocusPane::Main;
+
+    // Finding 5: BotViewLoaded with verified main_thread_binding emits SelectThread.
+    let sel_gen = bapp.ps.bot_inspector.active_selection_generation;
+    let b_epoch = bapp.ps.fence.client_fence_epoch;
+    let load_cmds = apply_backend_msg(
+        &mut bapp,
+        BackendMsg::BotViewLoaded {
+            fence_epoch: b_epoch,
+            inspector: Some(BotInspectorSnapshotData {
+                profile_id: work2,
+                target_host_id: local2,
+                bot_id: kit2,
+                bot_role: BotRoleWire::Worker,
+                direct_chat_allowed: true,
+                selection_generation: sel_gen,
+                selection: InspectorSelection::MainThread {
+                    thread_id: Some(tid),
+                },
+                main_thread_binding: Some(MainThreadBinding {
+                    session_id: sid,
+                    thread_id: tid,
+                    label: "Main chat".to_string(),
+                }),
+                active_run_id: None,
+                cost_usage: InspectorCostUsage {
+                    cost_status: CostStatusWire::Unreported,
+                    amount_micros: None,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                },
+                activity: Vec::new(),
+                up_next: Vec::new(),
+                active_schedules: Vec::new(),
+                delegation_graph: DelegationGraph::default(),
+                evaluated_epochs: std::collections::BTreeMap::default(),
+            }),
+            assigned_tasks: None,
+            config: None,
+        },
+    );
+    assert!(
+        load_cmds
+            .iter()
+            .any(|c| matches!(c, BackendCmd::SelectThread { thread_id } if *thread_id == tid)),
+        "expected SelectThread for verified main_thread_binding"
+    );
+    assert_eq!(bapp.active_thread_id, Some(tid));
+
+    handle_key(
+        &mut bapp,
+        KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+    );
+    let long_draft = format!("{}END_MARKER", "a".repeat(80));
+    for ch in long_draft.chars() {
+        handle_key(
+            &mut bapp,
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+        );
+    }
+    let mut term = Terminal::new(TestBackend::new(120, 36)).unwrap();
+    term.draw(|f| render(f, &mut bapp, Theme::no_color_ascii()))
+        .unwrap();
+    let frame: String = (0..36)
+        .map(|y| {
+            (0..120)
+                .map(|x| term.backend().buffer()[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(frame.contains("turn-40"), "latest turn missing:\n{frame}");
+    assert!(
+        frame.contains("END_MARKER"),
+        "draft tail END_MARKER must remain visible:\n{frame}"
+    );
+}

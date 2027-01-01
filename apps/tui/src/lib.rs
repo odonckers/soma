@@ -429,7 +429,17 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
             if !app.ps.fence.accepts(fence_epoch) {
                 return Vec::new();
             }
+            let mut cmds = Vec::new();
             if let Some(snap) = inspector {
+                if let Some(binding) = &snap.main_thread_binding
+                    && app.ps.open_bot == Some((snap.target_host_id, snap.bot_id))
+                    && snap.direct_chat_allowed
+                {
+                    app.active_thread_id = Some(binding.thread_id);
+                    cmds.push(BackendCmd::SelectThread {
+                        thread_id: binding.thread_id,
+                    });
+                }
                 app.ps.bot_inspector.apply_snapshot(snap);
             }
             if let Some(tasks) = assigned_tasks {
@@ -438,6 +448,7 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
             if let Some(cfg) = config {
                 app.ps.bot_config = Some(cfg);
             }
+            return cmds;
         }
         BackendMsg::NodePanelLoaded { fence_epoch, panel } => {
             if !app.ps.fence.accepts(fence_epoch) {
@@ -449,7 +460,18 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
             fence_epoch,
             snapshot,
         } => {
-            if let synapse::somad::SomadSnapshot::Catalog { hosts, bots, .. } = &snapshot {
+            if let synapse::somad::SomadSnapshot::Catalog {
+                profile_id,
+                hosts,
+                bots,
+                ..
+            } = &snapshot
+            {
+                if let (Some(active_pid), Some(snap_pid)) = (app.ps.active_profile_id, *profile_id)
+                    && active_pid != snap_pid
+                {
+                    return Vec::new();
+                }
                 let visible_bots: Vec<_> = bots.iter().map(|b| (b.host_id, b.bot_id)).collect();
                 if app
                     .ps
