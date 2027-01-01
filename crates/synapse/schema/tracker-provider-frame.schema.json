@@ -1,0 +1,1258 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TrackerProviderFrame",
+  "description": "Top-level frame exchanged over `tracker-provider-frame` stdio pipes.",
+  "oneOf": [
+    {
+      "description": "Request operations spoken by `TrackerProvider` and Stage 2 stdio plugins.",
+      "type": "object",
+      "properties": {
+        "frame": {
+          "type": "string",
+          "const": "tracker_request"
+        },
+        "id": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "auth": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TrackerAuthPayload"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "config": {
+              "type": "object",
+              "additionalProperties": true
+            },
+            "op": {
+              "type": "string",
+              "const": "describe"
+            },
+            "protocol_version": {
+              "type": "string"
+            },
+            "tracker_alias": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "protocol_version",
+            "tracker_alias",
+            "config"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "cursor": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "if_none_match": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "limit": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "op": {
+              "type": "string",
+              "const": "pull_delta"
+            }
+          },
+          "required": [
+            "op",
+            "limit"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "external_id": {
+              "type": "string"
+            },
+            "if_none_match": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "op": {
+              "type": "string",
+              "const": "get_task"
+            }
+          },
+          "required": [
+            "op",
+            "external_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "correlation_marker": {
+              "type": "string"
+            },
+            "draft": {
+              "$ref": "#/$defs/NormalizedTaskDraft"
+            },
+            "idempotency_key": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "obo": {
+              "$ref": "#/$defs/OboProvenance"
+            },
+            "op": {
+              "type": "string",
+              "const": "create_task"
+            }
+          },
+          "required": [
+            "op",
+            "idempotency_key",
+            "correlation_marker",
+            "draft",
+            "obo"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "expected_version": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "external_id": {
+              "type": "string"
+            },
+            "idempotency_key": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "obo": {
+              "$ref": "#/$defs/OboProvenance"
+            },
+            "op": {
+              "type": "string",
+              "const": "update_task"
+            },
+            "patch": {
+              "$ref": "#/$defs/NormalizedTaskPatch"
+            }
+          },
+          "required": [
+            "op",
+            "idempotency_key",
+            "external_id",
+            "patch",
+            "obo"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "expected_version": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "external_id": {
+              "type": "string"
+            },
+            "idempotency_key": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "obo": {
+              "$ref": "#/$defs/OboProvenance"
+            },
+            "op": {
+              "type": "string",
+              "const": "transition_task"
+            },
+            "target_status": {
+              "$ref": "#/$defs/NormalizedStatusTarget"
+            }
+          },
+          "required": [
+            "op",
+            "idempotency_key",
+            "external_id",
+            "target_status",
+            "obo"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "type": "string"
+            },
+            "external_id": {
+              "type": "string"
+            },
+            "idempotency_key": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "obo": {
+              "$ref": "#/$defs/OboProvenance"
+            },
+            "op": {
+              "type": "string",
+              "const": "add_comment"
+            },
+            "parent_external_comment_id": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "visibility": {
+              "$ref": "#/$defs/CommentVisibility"
+            }
+          },
+          "required": [
+            "op",
+            "idempotency_key",
+            "external_id",
+            "body",
+            "visibility",
+            "obo"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "blocked_by_external_ids": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string"
+              }
+            },
+            "external_id": {
+              "type": "string"
+            },
+            "idempotency_key": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "op": {
+              "type": "string",
+              "const": "set_relations"
+            },
+            "parent_external_id": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            }
+          },
+          "required": [
+            "op",
+            "idempotency_key",
+            "external_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body_sha256": {
+              "type": "string"
+            },
+            "headers": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {}
+            },
+            "op": {
+              "type": "string",
+              "const": "verify_webhook"
+            },
+            "raw_body": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "body_sha256",
+            "raw_body"
+          ]
+        }
+      ],
+      "required": [
+        "frame",
+        "id"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "error": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TrackerProviderError"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "frame": {
+          "type": "string",
+          "const": "tracker_response"
+        },
+        "id": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "result": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TrackerProviderResult"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "frame",
+        "id",
+        "ok"
+      ]
+    }
+  ],
+  "$defs": {
+    "CommentReceipt": {
+      "description": "Receipt returned by `add_comment`.",
+      "type": "object",
+      "properties": {
+        "comment": {
+          "$ref": "#/$defs/NormalizedComment"
+        },
+        "rate_limit": {
+          "$ref": "#/$defs/RateLimitSnapshot",
+          "default": {
+            "remaining": null,
+            "reset_at": null
+          }
+        }
+      },
+      "required": [
+        "comment"
+      ]
+    },
+    "CommentVisibility": {
+      "description": "Visibility of an issue comment.",
+      "type": "string",
+      "enum": [
+        "public",
+        "internal"
+      ]
+    },
+    "ErrorCode": {
+      "anyOf": [
+        {
+          "type": "string",
+          "enum": [
+            "hello_required",
+            "version_mismatch",
+            "wrong_service",
+            "unauthenticated",
+            "invalid_pairing_code",
+            "frame_too_large",
+            "unknown_method",
+            "unsupported_capability",
+            "forbidden",
+            "not_found",
+            "revision_conflict",
+            "command_id_taken",
+            "reserved_command_id",
+            "approval_expired",
+            "scope_mismatch",
+            "mount_read_only",
+            "engram_unavailable",
+            "unavailable",
+            "timed_out",
+            "malformed",
+            "internal"
+          ]
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "ExternalAuthor": {
+      "description": "Author identity returned by an external tracker.",
+      "type": "object",
+      "properties": {
+        "display_name": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "external_user_id": {
+          "type": "string"
+        },
+        "is_bot": {
+          "type": "boolean",
+          "default": false
+        },
+        "username": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "external_user_id",
+        "username"
+      ]
+    },
+    "MutationReceipt": {
+      "description": "Receipt returned by `create_task`, `update_task`, and `transition_task`.",
+      "type": "object",
+      "properties": {
+        "rate_limit": {
+          "$ref": "#/$defs/RateLimitSnapshot",
+          "default": {
+            "remaining": null,
+            "reset_at": null
+          }
+        },
+        "task": {
+          "$ref": "#/$defs/NormalizedTask"
+        },
+        "upstream_version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "task",
+        "upstream_version"
+      ]
+    },
+    "NormalizedChangeEvent": {
+      "description": "Per-field attributed upstream change event for independent taint/authz evaluation.",
+      "type": "object",
+      "properties": {
+        "author": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExternalAuthor"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "change_id": {
+          "type": "string"
+        },
+        "changed_at": {
+          "type": "string"
+        },
+        "field": {
+          "$ref": "#/$defs/NormalizedChangeField"
+        },
+        "from_value": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "to_value": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "change_id",
+        "field",
+        "changed_at"
+      ]
+    },
+    "NormalizedChangeField": {
+      "description": "Field changed in a [`NormalizedChangeEvent`].",
+      "type": "string",
+      "enum": [
+        "created",
+        "title",
+        "body",
+        "status",
+        "labels",
+        "assignees",
+        "other"
+      ]
+    },
+    "NormalizedComment": {
+      "description": "Normalized comment/note/journal entry.",
+      "type": "object",
+      "properties": {
+        "author": {
+          "$ref": "#/$defs/ExternalAuthor"
+        },
+        "body": {
+          "type": "string"
+        },
+        "created_at": {
+          "type": "string"
+        },
+        "external_comment_id": {
+          "type": "string"
+        },
+        "parent_external_comment_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "task_external_id": {
+          "type": "string"
+        },
+        "thread_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "updated_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "visibility": {
+          "$ref": "#/$defs/CommentVisibility"
+        }
+      },
+      "required": [
+        "external_comment_id",
+        "task_external_id",
+        "body",
+        "visibility",
+        "author",
+        "created_at"
+      ]
+    },
+    "NormalizedRelation": {
+      "description": "Directed edge between upstream task IDs.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/NormalizedRelationKind"
+        },
+        "note": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "source_external_id": {
+          "type": "string"
+        },
+        "target_external_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "source_external_id",
+        "target_external_id",
+        "kind"
+      ]
+    },
+    "NormalizedRelationKind": {
+      "description": "Kind of directed relation between upstream tasks.",
+      "type": "string",
+      "enum": [
+        "parent",
+        "blocks",
+        "blocked_by"
+      ]
+    },
+    "NormalizedStatusTarget": {
+      "description": "Target status for `create_task` and `transition_task`.",
+      "type": "object",
+      "properties": {
+        "remove_status_labels": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "state": {
+          "$ref": "#/$defs/NormalizedTaskState"
+        },
+        "state_reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StateReason"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "status_key": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "state",
+        "status_key"
+      ]
+    },
+    "NormalizedTask": {
+      "description": "Normalized task returned by `pull_delta`, `get_task`, and mutation receipts.",
+      "type": "object",
+      "properties": {
+        "assignee_ids": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "author": {
+          "$ref": "#/$defs/ExternalAuthor"
+        },
+        "body": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "changes": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/NormalizedChangeEvent"
+          }
+        },
+        "correlation_marker": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "display": {
+          "type": "string"
+        },
+        "external_id": {
+          "type": "string"
+        },
+        "labels": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "moved_to_external_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "priority": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "state": {
+          "$ref": "#/$defs/NormalizedTaskState"
+        },
+        "status_conflict": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "type": "string"
+          }
+        },
+        "status_key": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "updated_at": {
+          "type": "string"
+        },
+        "upstream_version": {
+          "type": "string"
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "external_id",
+        "display",
+        "title",
+        "state",
+        "status_key",
+        "author",
+        "updated_at",
+        "upstream_version"
+      ]
+    },
+    "NormalizedTaskDraft": {
+      "description": "Outbound draft payload for `create_task`.",
+      "type": "object",
+      "properties": {
+        "assignee_ids": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "body": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "labels": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "priority": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "status": {
+          "$ref": "#/$defs/NormalizedStatusTarget"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "title",
+        "status"
+      ]
+    },
+    "NormalizedTaskPatch": {
+      "description": "Sparse outbound patch for `update_task`.",
+      "type": "object",
+      "properties": {
+        "add_labels": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "assignee_ids": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "type": "string"
+          }
+        },
+        "body": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "priority": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "remove_labels": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      }
+    },
+    "NormalizedTaskState": {
+      "description": "Canonical upstream task state.",
+      "type": "string",
+      "enum": [
+        "open",
+        "closed"
+      ]
+    },
+    "OboProvenance": {
+      "description": "On-behalf-of audit provenance forwarded on outbound tracker mutations.",
+      "type": "object",
+      "properties": {
+        "actor_principal_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "delegators": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        "effective_perms": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/TrackerPermWire"
+          }
+        },
+        "on_behalf_of_external_user_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "actor_principal_id"
+      ]
+    },
+    "ProviderDescriptor": {
+      "description": "Descriptor returned by `describe`.",
+      "type": "object",
+      "properties": {
+        "capabilities": {
+          "$ref": "#/$defs/TrackerCapabilities"
+        },
+        "display_target": {
+          "type": "string"
+        },
+        "provider_kind": {
+          "$ref": "#/$defs/TrackerProviderKind"
+        },
+        "rate_limit_policy": {
+          "$ref": "#/$defs/RateLimitPolicy"
+        }
+      },
+      "required": [
+        "provider_kind",
+        "display_target",
+        "capabilities",
+        "rate_limit_policy"
+      ]
+    },
+    "RateLimitPolicy": {
+      "description": "Default polling cadence advertised by a provider.",
+      "type": "object",
+      "properties": {
+        "default_poll_active_secs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "default_poll_idle_secs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "default_poll_active_secs",
+        "default_poll_idle_secs"
+      ]
+    },
+    "RateLimitSnapshot": {
+      "description": "Observed upstream rate-limit state returned with provider responses.",
+      "type": "object",
+      "properties": {
+        "remaining": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "minimum": 0
+        },
+        "reset_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      }
+    },
+    "RelationReceipt": {
+      "description": "Receipt returned by `set_relations`.",
+      "type": "object",
+      "properties": {
+        "rate_limit": {
+          "$ref": "#/$defs/RateLimitSnapshot",
+          "default": {
+            "remaining": null,
+            "reset_at": null
+          }
+        },
+        "relations": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/NormalizedRelation"
+          }
+        }
+      }
+    },
+    "StateReason": {
+      "description": "Reason a task entered the `closed` state.",
+      "type": "string",
+      "enum": [
+        "completed",
+        "not_planned",
+        "duplicate"
+      ]
+    },
+    "StatusMode": {
+      "description": "How workflow columns map onto upstream status representation.",
+      "type": "string",
+      "enum": [
+        "native_fields",
+        "native_scoped_labels",
+        "emulated_labels",
+        "binary_only"
+      ]
+    },
+    "SyncDeltaPage": {
+      "description": "Result of `pull_delta`.",
+      "type": "object",
+      "properties": {
+        "comments": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/NormalizedComment"
+          }
+        },
+        "etag": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "has_more": {
+          "type": "boolean",
+          "default": false
+        },
+        "next_cursor": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "not_modified": {
+          "type": "boolean"
+        },
+        "rate_limit": {
+          "$ref": "#/$defs/RateLimitSnapshot",
+          "default": {
+            "remaining": null,
+            "reset_at": null
+          }
+        },
+        "relations": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/NormalizedRelation"
+          }
+        },
+        "tasks": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/NormalizedTask"
+          }
+        },
+        "tombstones": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "not_modified"
+      ]
+    },
+    "TaskFetchResult": {
+      "description": "Result of `get_task`.",
+      "type": "object",
+      "properties": {
+        "not_modified": {
+          "type": "boolean"
+        },
+        "rate_limit": {
+          "$ref": "#/$defs/RateLimitSnapshot",
+          "default": {
+            "remaining": null,
+            "reset_at": null
+          }
+        },
+        "task": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NormalizedTask"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "not_modified"
+      ]
+    },
+    "TrackerAuthPayload": {
+      "description": "Credential payload passed once inside the `describe` stdin frame for Stage 2 plugins.\n\nCustom `Debug` masks `secret` as `\"[REDACTED]\"`.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "secret": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "secret"
+      ]
+    },
+    "TrackerCapabilities": {
+      "description": "Explicit capability bitset negotiated by every tracker provider during `describe`.",
+      "type": "object",
+      "properties": {
+        "blocking_relations": {
+          "type": "boolean"
+        },
+        "custom_statuses": {
+          "type": "boolean"
+        },
+        "native_threads": {
+          "type": "boolean"
+        },
+        "optimistic_lock": {
+          "type": "boolean"
+        },
+        "private_notes": {
+          "type": "boolean"
+        },
+        "scoped_labels": {
+          "type": "boolean"
+        },
+        "status_mode": {
+          "$ref": "#/$defs/StatusMode"
+        },
+        "sub_issues": {
+          "type": "boolean"
+        },
+        "webhooks": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "status_mode",
+        "native_threads",
+        "scoped_labels",
+        "custom_statuses",
+        "sub_issues",
+        "blocking_relations",
+        "private_notes",
+        "optimistic_lock",
+        "webhooks"
+      ]
+    },
+    "TrackerPermWire": {
+      "description": "Wire representation of `TrackerPerm` used in `OboProvenance`.",
+      "type": "string",
+      "enum": [
+        "read",
+        "comment",
+        "write",
+        "admin"
+      ]
+    },
+    "TrackerProviderError": {
+      "description": "Error payload carried on `tracker_response` when `ok == false`.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/ErrorCode"
+        },
+        "message": {
+          "type": "string"
+        },
+        "retry_after_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        },
+        "upstream_version": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ]
+    },
+    "TrackerProviderKind": {
+      "description": "Identifier for a tracker provider kind.",
+      "type": "string",
+      "enum": [
+        "soma",
+        "github",
+        "gitlab",
+        "redmine",
+        "plugin"
+      ]
+    },
+    "TrackerProviderResult": {
+      "description": "Top-level response payload for `tracker_response`.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ProviderDescriptor"
+        },
+        {
+          "$ref": "#/$defs/SyncDeltaPage"
+        },
+        {
+          "$ref": "#/$defs/TaskFetchResult"
+        },
+        {
+          "$ref": "#/$defs/MutationReceipt"
+        },
+        {
+          "$ref": "#/$defs/CommentReceipt"
+        },
+        {
+          "$ref": "#/$defs/RelationReceipt"
+        },
+        {
+          "$ref": "#/$defs/WebhookPoke"
+        }
+      ]
+    },
+    "WebhookPoke": {
+      "description": "Result of `verify_webhook` (wakeup hints only; never state truth).",
+      "type": "object",
+      "properties": {
+        "dirty_external_ids": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "verified": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "verified"
+      ]
+    }
+  }
+}

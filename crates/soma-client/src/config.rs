@@ -237,6 +237,7 @@ pub fn default_somad_capabilities() -> BTreeSet<Capability> {
         Capability::FederatedCatalog,
         Capability::VaultOwnershipQuery,
         Capability::PolicyEpochFence,
+        Capability::ExternalTrackers,
     ]
     .into_iter()
     .collect()

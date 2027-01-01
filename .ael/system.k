@@ -947,3 +947,45 @@ impl.Bind(ref.invariant("shared_terminology_obo_and_priming_isolation")) {
         impl.file("crates/engram/tests/terminology.rs"),
     ]
 }
+
+impl.Bind(ref.component("soma_trackers")) {
+    owns = [impl.glob("crates/soma-trackers/src/**", purpose = "Leaf interoperable tracker protocol and Stage 1 adapters")]
+    code = [
+        impl.symbol("TrackerProvider", file = "crates/soma-trackers/src/lib.rs", purpose = "Universal common tracker provider trait"),
+    ]
+    verified_by = [
+        impl.file("crates/soma-trackers/tests/adapters.rs", purpose = "Contract suite across Built-in, GitHub, GitLab, Redmine, and Plugin stub"),
+    ]
+}
+
+impl.Bind(ref.interface("tracker_provider_protocol")) {
+    code = [
+        impl.symbol("TrackerProviderFrame", file = "crates/synapse/src/tracker.rs", purpose = "Common tracker provider wire frame contract"),
+    ]
+    verified_by = [
+        impl.file("crates/synapse/schema/tracker-provider-frame.schema.json", purpose = "Checked-in Draft 2020-12 JSON Schema for tracker-provider-frame"),
+    ]
+}
+
+impl.Bind(ref.invariant("tracker_obo_monotonic_intersection")) {
+    verified_by = [
+        impl.symbol("evaluate_effective_tracker_perms", file = "crates/somad/src/tracker_sync.rs"),
+        impl.file("crates/somad/tests/interoperable_trackers.rs"),
+    ]
+}
+
+impl.Bind(ref.invariant("tracker_secret_hygiene")) {
+    verified_by = [
+        impl.symbol("load_owner_only_secret_file", file = "crates/somad/src/tracker_secrets.rs"),
+        impl.symbol("redact_secrets", file = "crates/somad/src/harness/mod.rs"),
+        impl.file("crates/somad/tests/interoperable_trackers.rs"),
+    ]
+}
+
+impl.Bind(ref.invariant("tracker_untrusted_external_taint")) {
+    verified_by = [
+        impl.symbol("classify_external_author", file = "crates/somad/src/tracker_sync.rs"),
+        impl.symbol("fold_issue_taint", file = "crates/somad/src/tracker_sync.rs"),
+        impl.file("crates/somad/tests/interoperable_trackers.rs"),
+    ]
+}

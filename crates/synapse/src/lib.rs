@@ -15,6 +15,7 @@ pub mod ids;
 pub mod replay;
 pub mod schema;
 pub mod somad;
+pub mod tracker;
 pub mod visibility;
 
 /// Current Synapse wire protocol version identifier.

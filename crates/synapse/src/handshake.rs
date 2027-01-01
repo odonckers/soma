@@ -73,6 +73,7 @@ pub enum Capability {
     FederatedCatalog,
     VaultOwnershipQuery,
     PolicyEpochFence,
+    ExternalTrackers,
     /// Forward-compatible unknown capability from a newer client or server.
     Other(String),
 }
@@ -113,6 +114,7 @@ impl Capability {
         ("federated_catalog", Self::FederatedCatalog),
         ("vault_ownership_query", Self::VaultOwnershipQuery),
         ("policy_epoch_fence", Self::PolicyEpochFence),
+        ("external_trackers", Self::ExternalTrackers),
     ];
 
     /// Returns the wire string representation.
@@ -152,6 +154,7 @@ impl Capability {
             Self::FederatedCatalog => "federated_catalog",
             Self::VaultOwnershipQuery => "vault_ownership_query",
             Self::PolicyEpochFence => "policy_epoch_fence",
+            Self::ExternalTrackers => "external_trackers",
             Self::Other(s) => s.as_str(),
         }
     }

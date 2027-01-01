@@ -301,7 +301,7 @@ All fields below use backward-compatible defaults (`None` / `"native"` / empty) 
 
 Triggers an immediate conditional delta pull (`If-None-Match` / `updated_after` / `updated_on`) and outbox flush for `project_id`. Callers MUST hold `TrackerPerm::Read ∈ EffTrackerPerms(t)` (`not_found` otherwise). Concurrent `sync_project` calls for the same `project_id` coalesce into one single-flight upstream poll; when `tracker_health.state == "rate_limited"` and `now < retry_after_at`, `somad` MUST NOT hammer the upstream API and instead returns the authoritative `tracker_health` window.
 
-```json
+```synapse-json:somad_client
 {
   "frame": "request",
   "id": 21,
@@ -313,7 +313,7 @@ Triggers an immediate conditional delta pull (`If-None-Match` / `updated_after` 
 }
 ```
 
-```json
+```synapse-json:somad_server
 {
   "frame": "response",
   "id": 21,
@@ -342,7 +342,7 @@ Exposes pending `ExternalCreateIntent` records over Synapse so clients never hol
   - `confirm_not_created_and_retry` — atomically commits one WAL batch **before** posting upstream containing: (a) the prior intent marked `state: "discarded"` with `superseded_by_intent_id`, (b) **one** successor `ExternalCreateIntent` in `state: "in_flight"` with a fresh `intent_id`, fresh `command_id`, fresh `correlation_marker`, and the copied durable `draft`, and (c) `CommandRecorded`; then issues `create_task` using the successor's `draft` and returns `{ result: "create_intent_resolved", intent_id, state: "discarded", issue_id: null, successor_intent_id }`.
   - `discard` — atomically marks the intent `state: "discarded"` + `CommandRecorded` without posting upstream, returning `{ result: "create_intent_resolved", intent_id, state: "discarded", issue_id: null, successor_intent_id: null }`.
 
-```json
+```synapse-json:somad_client
 {
   "frame": "request",
   "id": 22,
@@ -358,7 +358,7 @@ Exposes pending `ExternalCreateIntent` records over Synapse so clients never hol
 }
 ```
 
-```json
+```synapse-json:somad_server
 {
   "frame": "response",
   "id": 22,

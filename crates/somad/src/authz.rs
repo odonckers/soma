@@ -144,6 +144,8 @@ pub struct PeerCeiling {
     pub max_tier: BotCapTier,
     pub max_hops: u8,
     pub vault_ceiling: BTreeMap<String, BTreeSet<VaultPerm>>,
+    #[serde(default)]
+    pub tracker_ceiling: BTreeMap<String, BTreeSet<crate::config::TrackerPerm>>,
 }
 
 /// Authoritative, untruncated server-constructed `AuthContext` (`docs/architecture/authorization.md` §3.1).
@@ -198,6 +200,7 @@ pub struct CompiledInboundGrant {
     pub max_tier: BotCapTier,
     pub max_hops: u8,
     pub vault_ceiling: BTreeMap<String, BTreeSet<VaultPerm>>,
+    pub tracker_ceiling: BTreeMap<String, BTreeSet<crate::config::TrackerPerm>>,
     pub expires_at_unix: Option<i64>,
 }
 
@@ -263,6 +266,22 @@ pub struct CompiledPolicy {
     /// Current declared non-internal squad leader per workspace (compiled from `cfg.squads`,
     /// never from stale WAL-retained squad records).
     pub workspace_squad_leaders: BTreeMap<WorkspaceId, Option<String>>,
+    /// Compiled `[[grants.tracker]]` rules.
+    pub tracker_grants: Vec<(
+        BTreeSet<AuthPrincipal>,
+        BTreeSet<String>,
+        BTreeSet<crate::config::TrackerPerm>,
+    )>,
+    /// Per-tracker credential ceilings (`tracker_alias -> max perms`).
+    pub tracker_credential_ceilings: BTreeMap<String, BTreeSet<crate::config::TrackerPerm>>,
+    /// Per-tracker circles permitted to read `CommentVisibility::Internal` notes.
+    pub tracker_private_notes_circles: BTreeMap<String, Vec<String>>,
+    /// Immutable `(tracker_alias, external_user_id) -> AuthPrincipal` map (`INV-TRACKER-UNTRUSTED-TAINT`).
+    pub external_identities: BTreeMap<(String, String), AuthPrincipal>,
+    /// Project-to-tracker binding table.
+    pub project_trackers: BTreeMap<ProjectId, crate::config::ProjectTrackerBindingConfig>,
+    /// Raw tracker definitions (non-secret metadata + `SecretRef`s, never inline tokens).
+    pub trackers: BTreeMap<String, crate::config::TrackerConfig>,
 }
 
 impl CompiledPolicy {
@@ -328,6 +347,16 @@ impl CompiledPolicy {
                         )
                     })
                     .collect();
+                let tracker_ceiling = g
+                    .tracker_ceiling
+                    .iter()
+                    .map(|(k, v)| {
+                        let mut s: BTreeSet<crate::config::TrackerPerm> =
+                            v.iter().copied().collect();
+                        s.remove(&crate::config::TrackerPerm::Admin);
+                        (k.clone(), s)
+                    })
+                    .collect();
                 let expires_at_unix = g
                     .expires_at
                     .as_ref()
@@ -340,6 +369,7 @@ impl CompiledPolicy {
                     max_tier: g.max_tier,
                     max_hops: g.max_hops,
                     vault_ceiling,
+                    tracker_ceiling,
                     expires_at_unix,
                 });
             }
@@ -585,6 +615,87 @@ impl CompiledPolicy {
             })
             .collect();
 
+        let mut tracker_grants = Vec::new();
+        for g in &cfg.grants.tracker {
+            let mut subjects = BTreeSet::new();
+            for s in &g.subjects {
+                resolve_subject_principals(s, &cfg, &circles, &peers_by_alias, &mut subjects);
+            }
+            let trackers: BTreeSet<String> = g.trackers.iter().cloned().collect();
+            let perms: BTreeSet<crate::config::TrackerPerm> = g.perms.iter().copied().collect();
+            tracker_grants.push((subjects, trackers, perms));
+        }
+        // Bot-local `[bots.<slug>].trackers` grants (never Admin).
+        for (slug, bot) in &cfg.bots {
+            let bot_principal = AuthPrincipal::local_bot(host_id, bot.id);
+            let _ = slug;
+            for (tracker_alias, perms) in &bot.trackers {
+                let mut set: BTreeSet<crate::config::TrackerPerm> = perms.iter().copied().collect();
+                set.remove(&crate::config::TrackerPerm::Admin);
+                if !set.is_empty() {
+                    tracker_grants.push((
+                        BTreeSet::from([bot_principal]),
+                        BTreeSet::from([tracker_alias.clone()]),
+                        set,
+                    ));
+                }
+            }
+        }
+        // Personal mode: grant owner full tracker permissions on all configured trackers.
+        if cfg.mode == DeploymentMode::Personal
+            && let Some(owner_rec) = owner
+        {
+            let owner_principal = AuthPrincipal::local_human(host_id, owner_rec.owner_id);
+            let all_trackers: BTreeSet<String> = cfg.trackers.keys().cloned().collect();
+            if !all_trackers.is_empty() {
+                tracker_grants.push((
+                    BTreeSet::from([owner_principal]),
+                    all_trackers,
+                    BTreeSet::from([
+                        crate::config::TrackerPerm::Read,
+                        crate::config::TrackerPerm::Comment,
+                        crate::config::TrackerPerm::Write,
+                        crate::config::TrackerPerm::Admin,
+                    ]),
+                ));
+            }
+        }
+
+        let mut tracker_credential_ceilings = BTreeMap::new();
+        let mut tracker_private_notes_circles = BTreeMap::new();
+        for (alias, tc) in &cfg.trackers {
+            if !tc.credential_ceiling.is_empty() {
+                tracker_credential_ceilings.insert(
+                    alias.clone(),
+                    tc.credential_ceiling.iter().copied().collect(),
+                );
+            }
+            if !tc.private_notes_circles.is_empty() {
+                tracker_private_notes_circles
+                    .insert(alias.clone(), tc.private_notes_circles.clone());
+            }
+        }
+
+        let mut external_identities = BTreeMap::new();
+        for (slug, p) in &cfg.principals {
+            if let Some(principal) = principals_by_slug.get(slug) {
+                for (tracker_alias, ext_id) in &p.external {
+                    external_identities.insert((tracker_alias.clone(), ext_id.clone()), *principal);
+                }
+            }
+        }
+
+        let mut project_trackers = BTreeMap::new();
+        for (slug, proj) in &cfg.projects {
+            let proj_id = ProjectId::from_uuid(
+                proj.id
+                    .unwrap_or_else(|| Uuid::new_v5(&host_id, format!("proj:{slug}").as_bytes())),
+            );
+            if let Some(binding) = &proj.tracker {
+                project_trackers.insert(proj_id, binding.clone());
+            }
+        }
+
         Ok(Self {
             policy_generation,
             host_id,
@@ -611,7 +722,30 @@ impl CompiledPolicy {
             project_viewers,
             project_lead_bots,
             workspace_squad_leaders,
+            tracker_grants,
+            tracker_credential_ceilings,
+            tracker_private_notes_circles,
+            external_identities,
+            project_trackers,
+            trackers: cfg.trackers,
         })
+    }
+
+    /// Returns the union of raw tracker permissions granted directly to `principal` for `tracker_alias`.
+    pub fn raw_tracker_perms(
+        &self,
+        principal: &AuthPrincipal,
+        tracker_alias: &str,
+    ) -> BTreeSet<crate::config::TrackerPerm> {
+        let mut out = BTreeSet::new();
+        for (subjects, trackers, perms) in &self.tracker_grants {
+            if subjects.contains(principal)
+                && (trackers.contains(tracker_alias) || trackers.contains("*"))
+            {
+                out.extend(perms.iter().copied());
+            }
+        }
+        out
     }
 
     /// Looks up the maximum granted bot tier for `principal` targeting `bot_slug`.
@@ -1416,6 +1550,7 @@ pub fn evaluate_bilateral_peer_action_grant(
             max_tier: grant.max_tier.min(BotCapTier::Act),
             max_hops: grant.max_hops,
             vault_ceiling: grant.vault_ceiling.clone(),
+            tracker_ceiling: grant.tracker_ceiling.clone(),
         });
     }
     Err(ErrorCode::Forbidden)
@@ -1515,6 +1650,7 @@ pub fn evaluate_bilateral_peer_grant(
             max_tier: grant.max_tier.min(BotCapTier::Act),
             max_hops: grant.max_hops,
             vault_ceiling: grant.vault_ceiling.clone(),
+            tracker_ceiling: grant.tracker_ceiling.clone(),
         });
     }
     Err(ErrorCode::Forbidden)

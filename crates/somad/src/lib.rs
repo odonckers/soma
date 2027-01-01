@@ -11,6 +11,8 @@ pub mod harness;
 pub mod invites;
 pub mod server;
 pub mod store;
+pub mod tracker_secrets;
+pub mod tracker_sync;
 pub mod transport;
 pub mod worktree;
 

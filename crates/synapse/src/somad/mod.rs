@@ -13,7 +13,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::engram::authz::{DataClassification, RecordAudience, VaultId};
+use crate::engram::authz::{DataClassification, IntegrityTier, RecordAudience, VaultId};
 use crate::engram::terminology::{
     DEFAULT_TERMINOLOGY_LIST_LIMIT, GlossaryTier, TermConflictDiagnostic, TermRecord, TermStatus,
     TermSummary,
@@ -30,6 +30,11 @@ use crate::ids::{
     IssueId, IssueKey, ItemId, MountId, PersonId, ProjectId, QualifiedAddress, RelativeDocPath,
     RequestId, RunId, Sequence, SessionId, SquadId, SubscriptionId, TermId, ThreadId, Timestamp,
     TurnId, WorkspaceId,
+};
+use crate::tracker::{
+    CommentVisibility, CreateIntentResolution, ExternalCreateIntentState,
+    ExternalCreateIntentSummary, ExternalIssueRef, IssueSyncState, ProjectTrackerSummary,
+    TrackerHealth,
 };
 use crate::visibility::{ContactVisibility, DocumentScope, Origin};
 
@@ -216,6 +221,10 @@ pub struct ProjectRecord {
     pub lead_thread_id: Option<ThreadId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub private_chat: Option<ProjectChatBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracker_binding: Option<ProjectTrackerSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracker_health: Option<TrackerHealth>,
     pub revision: u64,
 }
 
@@ -295,8 +304,42 @@ pub struct IssueRecord {
     pub blocked_by: Vec<IssueId>,
     #[serde(default)]
     pub properties: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_ref: Option<ExternalIssueRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub human_assignees: Vec<PersonId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_assignee: Option<BotId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_default_sync_state")]
+    pub sync_state: IssueSyncState,
+    #[serde(
+        default = "default_source_integrity_human",
+        skip_serializing_if = "is_default_source_integrity_human"
+    )]
+    pub source_integrity: IntegrityTier,
     pub revision: u64,
     pub updated_at: Timestamp,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_default_sync_state(state: &IssueSyncState) -> bool {
+    *state == IssueSyncState::Native
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_default_comment_visibility(vis: &CommentVisibility) -> bool {
+    *vis == CommentVisibility::Public
+}
+
+fn default_source_integrity_human() -> IntegrityTier {
+    IntegrityTier::T1VerifiedHuman
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_default_source_integrity_human(tier: &IntegrityTier) -> bool {
+    *tier == IntegrityTier::T1VerifiedHuman
 }
 
 /// One-click reply action attached to an issue comment.
@@ -320,6 +363,17 @@ pub struct IssueComment {
     pub body: String,
     #[serde(default)]
     pub actions: Vec<ReplyAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_comment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "is_default_comment_visibility")]
+    pub visibility: CommentVisibility,
+    #[serde(default, skip_serializing_if = "is_default_sync_state")]
+    pub sync_state: IssueSyncState,
+    #[serde(
+        default = "default_source_integrity_human",
+        skip_serializing_if = "is_default_source_integrity_human"
+    )]
+    pub source_integrity: IntegrityTier,
     pub created_at: Timestamp,
 }
 
@@ -989,6 +1043,37 @@ pub enum SomadRequest {
         parent_id: Option<IssueId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stage: Option<u32>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        labels: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        human_assignees: Vec<PersonId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bot_assignee: Option<BotId>,
+    },
+    UpdateIssue {
+        command_id: CommandId,
+        issue_id: IssueId,
+        base_revision: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        priority: Option<IssuePriority>,
+        #[serde(default)]
+        add_labels: Vec<String>,
+        #[serde(default)]
+        remove_labels: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        human_assignees: Option<Vec<PersonId>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bot_assignee: Option<BotId>,
+        #[serde(default)]
+        clear_bot_assignee: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_id: Option<IssueId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        blocked_by: Option<Vec<IssueId>>,
     },
     TransitionIssue {
         command_id: CommandId,
@@ -1004,6 +1089,20 @@ pub enum SomadRequest {
         body: String,
         #[serde(default)]
         actions: Vec<ReplyAction>,
+        #[serde(default, skip_serializing_if = "is_default_comment_visibility")]
+        visibility: CommentVisibility,
+    },
+    SyncProject {
+        command_id: CommandId,
+        project_id: ProjectId,
+    },
+    ListCreateIntents {
+        project_id: ProjectId,
+    },
+    ResolveCreateIntent {
+        command_id: CommandId,
+        intent_id: Uuid,
+        resolution: CreateIntentResolution,
     },
     StartRun {
         command_id: CommandId,
@@ -1195,6 +1294,22 @@ pub enum SomadResponse {
     },
     Comment {
         comment: IssueComment,
+    },
+    ProjectSynced {
+        project_id: ProjectId,
+        applied_events: u64,
+        tracker_health: TrackerHealth,
+    },
+    CreateIntents {
+        create_intents: Vec<ExternalCreateIntentSummary>,
+    },
+    CreateIntentResolved {
+        intent_id: Uuid,
+        state: ExternalCreateIntentState,
+        #[serde(default)]
+        issue_id: Option<IssueId>,
+        #[serde(default)]
+        successor_intent_id: Option<Uuid>,
     },
     Run {
         run: TaskRunRecord,

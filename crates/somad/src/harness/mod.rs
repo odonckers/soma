@@ -489,10 +489,25 @@ fn is_sensitive_env_key(key: &str) -> bool {
     .any(|needle| upper.contains(needle))
 }
 
-/// Redacts known secret prefixes (`sdt_`, `sbt_`, `spt_`, `sk-ant-`, `sk-`) before persisting
-/// log lines or diagnostics.
+/// Redacts known secret prefixes (`sdt_`, `sbt_`, `spt_`, `sk-ant-`, `sk-`,
+/// `github_pat_`, `ghp_`, `ghs_`, `gho_`, `ghu_`, `glpat-`, `gloas-`, `gldt-`)
+/// before persisting log lines, tracker diagnostics, WAL events, or error frames.
 pub fn redact_secrets(input: &str) -> String {
-    const PREFIXES: &[&str] = &["sdt_", "sbt_", "spt_", "sk-ant-", "sk-"];
+    const PREFIXES: &[&str] = &[
+        "sdt_",
+        "sbt_",
+        "spt_",
+        "sk-ant-",
+        "sk-",
+        "github_pat_",
+        "ghp_",
+        "ghs_",
+        "gho_",
+        "ghu_",
+        "glpat-",
+        "gloas-",
+        "gldt-",
+    ];
     let mut out = input.to_owned();
     for prefix in PREFIXES {
         let mut search_from = 0;
