@@ -4732,7 +4732,9 @@ pub async fn handle_request(
                             "allowed",
                         ),
                     ));
-                    let wal_span = 1 + evicted_bots.len() as u64;
+                    let issue_span = u64::from(updated_issue_opt.is_some());
+                    let run_span = u64::from(started_run.is_some());
+                    let wal_span = issue_span + run_span + 1 + evicted_bots.len() as u64;
                     let seq = store
                         .append_atomic_batch_with_span(batch, wal_span)
                         .map_err(|e| {
@@ -4741,18 +4743,26 @@ pub async fn handle_request(
                                 format!("slot assign atomic WAL write failed: {e}"),
                             )
                         })?;
+                    let mut next_seq = seq.0;
                     if let Some(issue) = updated_issue_opt {
+                        let issue_seq = synapse::ids::Sequence(next_seq);
+                        next_seq += 1;
                         store.push_broadcast(crate::store::BroadcastEvent {
-                            sequence: seq,
-                            target_hint: crate::store::EventTargetHint::Project(issue.project_id),
+                            sequence: issue_seq,
+                            target_hint: crate::store::EventTargetHint::Issue {
+                                project_id: issue.project_id,
+                                issue_id: issue.issue_id,
+                            },
                             event: SomadEvent::IssueUpdated { issue },
                             peer_tainted: false,
                             inbox_principal: None,
                         });
                     }
                     if let Some((run, issue_project_id)) = started_run {
+                        let run_seq = synapse::ids::Sequence(next_seq);
+                        next_seq += 1;
                         store.push_broadcast(crate::store::BroadcastEvent {
-                            sequence: seq,
+                            sequence: run_seq,
                             target_hint: crate::store::EventTargetHint::Issue {
                                 project_id: issue_project_id,
                                 issue_id: *issue_id,
@@ -4762,8 +4772,10 @@ pub async fn handle_request(
                             inbox_principal: None,
                         });
                     }
+                    let catalog_seq = synapse::ids::Sequence(next_seq);
+                    next_seq += 1;
                     store.push_broadcast(crate::store::BroadcastEvent {
-                        sequence: seq,
+                        sequence: catalog_seq,
                         target_hint: crate::store::EventTargetHint::Catalog,
                         event: SomadEvent::CatalogUpdated {
                             host_id: HostId::from_uuid(Uuid::nil()),
@@ -4792,7 +4804,7 @@ pub async fn handle_request(
                     });
                     for (idx, other_bid) in evicted_bots.into_iter().enumerate() {
                         store.push_broadcast(crate::store::BroadcastEvent {
-                            sequence: synapse::ids::Sequence(seq.0 + 1 + idx as u64),
+                            sequence: synapse::ids::Sequence(next_seq + idx as u64),
                             target_hint: crate::store::EventTargetHint::Catalog,
                             event: SomadEvent::CatalogUpdated {
                                 host_id: HostId::from_uuid(Uuid::nil()),
