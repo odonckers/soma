@@ -2082,6 +2082,10 @@ impl SomadNode {
                 {
                     return Ok((cached, Vec::new()));
                 }
+                let _cmd_res = self
+                    .tracker_coord
+                    .reserve_command(ctx.principal_uuid, command_id, &full_digest)
+                    .map_err(|c| map_err(c, "command id check failed"))?;
                 let resolved_id = store.resolve_issue_id(issue_id);
                 let mut issue = store
                     .state()
@@ -2308,6 +2312,10 @@ impl SomadNode {
                 {
                     return Ok((cached, Vec::new()));
                 }
+                let _cmd_res = self
+                    .tracker_coord
+                    .reserve_command(ctx.principal_uuid, command_id, &full_digest)
+                    .map_err(|c| map_err(c, "command id check failed"))?;
                 let resolved_id = store.resolve_issue_id(issue_id);
                 let mut ext_transition: Option<ExtTransition> = None;
                 if let Some(existing) = store.state().issues.get(&resolved_id)
@@ -2533,6 +2541,10 @@ impl SomadNode {
                 {
                     return Ok((cached, Vec::new()));
                 }
+                let _cmd_res = self
+                    .tracker_coord
+                    .reserve_command(ctx.principal_uuid, command_id, &full_digest)
+                    .map_err(|c| map_err(c, "command id check failed"))?;
                 let resolved_id = store.resolve_issue_id(issue_id);
                 let (parent_ext_id, parent_is_pending_push) = parent_comment_id
                     .and_then(|pid| {
@@ -2784,7 +2796,7 @@ impl SomadNode {
                     if !eff.contains(&crate::config::TrackerPerm::Read) {
                         return Err(map_err(ErrorCode::NotFound, "project not found"));
                     }
-                    {
+                    let _cmd_res = {
                         let s = self.store.read().await;
                         if let Some(cached) = s
                             .check_command(ctx.principal_uuid, command_id, &full_digest)
@@ -2792,7 +2804,10 @@ impl SomadNode {
                         {
                             return Ok((cached, Vec::new()));
                         }
-                    }
+                        self.tracker_coord
+                            .reserve_command(ctx.principal_uuid, command_id, &full_digest)
+                            .map_err(|c| map_err(c, "command id check failed"))?
+                    };
                     if let Some(rl) = self.tracker_coord.active_rate_limit(project_id).await {
                         return Ok((
                             SomadResponse::ProjectSynced {

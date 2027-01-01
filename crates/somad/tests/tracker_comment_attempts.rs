@@ -155,3 +155,70 @@ fn round17_atomic_initial_comment_attempt_and_flush_marker() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn round19_concurrent_command_reservation_and_receipt_immutability() {
+    use somad::tracker_sync::TrackerCoordinator;
+    use synapse::error::ErrorCode;
+
+    let coord = TrackerCoordinator::new();
+    let principal = Uuid::new_v4();
+    let cmd = CommandId::new_v7();
+    let guard = coord
+        .reserve_command(principal, cmd, "digest-first")
+        .expect("first reservation must succeed");
+    assert_eq!(
+        coord.reserve_command(principal, cmd, "digest-second").err(),
+        Some(ErrorCode::CommandIdTaken),
+        "concurrent conflicting RPC reusing command ID must fail with CommandIdTaken"
+    );
+    assert_eq!(
+        coord.reserve_command(principal, cmd, "digest-first").err(),
+        Some(ErrorCode::Unavailable),
+        "concurrent identical RPC while first is in flight must return Unavailable"
+    );
+    let other = CommandId::new_v7();
+    assert!(
+        coord
+            .reserve_command(principal, other, "digest-second")
+            .is_ok(),
+        "distinct command IDs must run concurrently"
+    );
+    drop(guard);
+    assert!(
+        coord
+            .reserve_command(principal, cmd, "digest-first")
+            .is_ok(),
+        "dropping reservation guard must release the command ID"
+    );
+
+    // Defense-in-depth: CommandRecorded never overwrites an existing receipt.
+    let dir = temp_dir("round19-receipt");
+    let (mut store, owner, _) = setup_store_and_issue(&dir);
+    let rcmd = CommandId::new_v7();
+    store
+        .record_command(
+            owner,
+            rcmd,
+            "digest-a".to_owned(),
+            synapse::somad::SomadResponse::Hosts { hosts: vec![] },
+        )
+        .unwrap();
+    store
+        .record_command(
+            owner,
+            rcmd,
+            "digest-b".to_owned(),
+            synapse::somad::SomadResponse::Bots { bots: vec![] },
+        )
+        .unwrap();
+    assert_eq!(
+        store.check_command(owner, rcmd, "digest-a").unwrap(),
+        Some(synapse::somad::SomadResponse::Hosts { hosts: vec![] })
+    );
+    assert_eq!(
+        store.check_command(owner, rcmd, "digest-b"),
+        Err(ErrorCode::CommandIdTaken)
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

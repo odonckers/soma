@@ -472,13 +472,12 @@ impl StoreState {
                 request_digest,
                 response,
             } => {
-                self.commands.insert(
-                    command_map_key(principal, command_id),
-                    CommandRecord {
+                self.commands
+                    .entry(command_map_key(principal, command_id))
+                    .or_insert(CommandRecord {
                         request_digest,
                         response,
-                    },
-                );
+                    });
             }
             StoredEvent::Batch(events) => {
                 for inner in events {
