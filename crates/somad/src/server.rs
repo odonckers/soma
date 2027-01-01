@@ -5543,6 +5543,17 @@ impl SomadNode {
                                 target.delegators.push(actor);
                             }
                             target.steer_guidance.push(text.clone());
+                            let resume_sid = target.external_session_id.clone().or_else(|| {
+                                store
+                                    .get_harness_session(&thread_id.to_string(), target.bot_id)
+                                    .map(|b| b.external_session_id.clone())
+                            });
+                            let Some(steer_sid) = resume_sid else {
+                                return Err(map_err(
+                                    ErrorCode::RevisionConflict,
+                                    "cannot steer turn before harness session is established",
+                                ));
+                            };
                             let (
                                 steered_bot_id,
                                 steered_delegators,
@@ -5583,8 +5594,52 @@ impl SomadNode {
                                     state: "queued".to_owned(),
                                     steer_guidance: vec![text.clone()],
                                     prompt_text: steered_prompt.clone(),
+                                    external_session_id: Some(steer_sid.clone()),
                                 },
                             );
+                            // Persist the live session binding before respawning so the steered
+                            // turn deterministically resumes the established session (#1).
+                            if store
+                                .get_harness_session(&thread_id.to_string(), steered_bot_id)
+                                .is_none()
+                                && let Some(bot_cfg) = policy
+                                    .bots_by_slug
+                                    .values()
+                                    .find(|b| b.id == steered_bot_id.as_uuid())
+                            {
+                                let live_cfg = self.live_config.read().await.clone();
+                                let profile = crate::config::resolve_scoped_bot_harness_profile(
+                                    &live_cfg,
+                                    &bot_cfg.slug,
+                                    None,
+                                    None,
+                                    false,
+                                );
+                                let adapter = adapter_for_profile(&profile);
+                                let provider_fp = crate::harness::compute_provider_fingerprint(
+                                    adapter.kind(),
+                                    &profile,
+                                );
+                                let aud_hash = crate::group_room::audience_hash(&conf_audience);
+                                let cwd = crate::group_room::group_room_sandbox_cwd(
+                                    self.worktrees.sandboxes_root(),
+                                    thread_id,
+                                    steered_bot_id,
+                                    &aud_hash,
+                                );
+                                let _ = store.bind_harness_session(
+                                    &thread_id.to_string(),
+                                    steered_bot_id,
+                                    HarnessSessionBinding {
+                                        adapter_kind: adapter.kind(),
+                                        external_session_id: steer_sid,
+                                        cwd,
+                                        audience_principals: conf_audience.clone(),
+                                        policy_generation: policy.policy_generation,
+                                        provider_fingerprint: provider_fp,
+                                    },
+                                );
+                            }
                             let queue: Vec<_> = active
                                 .get(&thread_id)
                                 .map(|m| m.values().map(|t| t.to_wire(policy.host_id)).collect())
@@ -5861,6 +5916,7 @@ impl SomadNode {
                                     state: "queued".to_owned(),
                                     steer_guidance: Vec::new(),
                                     prompt_text: text.clone(),
+                                    external_session_id: None,
                                 },
                             );
                             scheduled.push((bot_id, bot_turn_id, cancel_token));
@@ -8955,6 +9011,9 @@ impl SomadNode {
             (p, c)
         };
         let Some(bot) = policy.bot_by_id(bot_id).cloned() else {
+            if let Some(tid) = pre_turn_id {
+                self.cleanup_room_turn(thread_id, tid, policy.host_id).await;
+            }
             return;
         };
         let (eff_profile_id, eff_workspace_id, proj_slug_hint, is_internal_routing) = {
@@ -9020,6 +9079,9 @@ impl SomadNode {
             [caller].into_iter().collect()
         };
         if viewers.is_empty() {
+            if let Some(tid) = pre_turn_id {
+                self.cleanup_room_turn(thread_id, tid, policy.host_id).await;
+            }
             return;
         }
         let viewer_strs: BTreeSet<String> = viewers
@@ -9031,6 +9093,9 @@ impl SomadNode {
         if let Some(ref adm_aud) = admission_aud_opt
             && !viewer_strs.is_subset(adm_aud)
         {
+            if let Some(tid) = pre_turn_id {
+                self.cleanup_room_turn(thread_id, tid, policy.host_id).await;
+            }
             return;
         }
         let auth_ctx = AuthContext {
@@ -9061,6 +9126,9 @@ impl SomadNode {
         let eff_scope =
             evaluate_effective_scope(&policy, &auth_ctx, &bot.slug, &candidate_vaults, None);
         if is_group_room && eff_scope.tier == crate::config::BotCapTier::None {
+            if let Some(tid) = pre_turn_id {
+                self.cleanup_room_turn(thread_id, tid, policy.host_id).await;
+            }
             return;
         }
 
@@ -9193,12 +9261,30 @@ impl SomadNode {
         let (ev_tx, mut ev_rx) = tokio::sync::mpsc::channel::<HarnessEvent>(128);
         let tx_deltas = self.turn_deltas_tx.clone();
         let delta_bot_id = Some(bot_id);
+        let delta_node = Arc::clone(self);
         let delta_task = tokio::spawn(async move {
             let mut idx = 0u32;
             while let Some(ev) = ev_rx.recv().await {
-                if let HarnessEvent::TextDelta { text } = ev {
-                    let _ = tx_deltas.send((thread_id, turn_id, item_id, delta_bot_id, idx, text));
-                    idx = idx.saturating_add(1);
+                match ev {
+                    HarnessEvent::SessionEstablished {
+                        external_session_id,
+                    } => {
+                        if let Some(t) = delta_node
+                            .active_room_turns
+                            .lock()
+                            .await
+                            .get_mut(&thread_id)
+                            .and_then(|m| m.get_mut(&turn_id))
+                        {
+                            t.external_session_id = Some(external_session_id);
+                        }
+                    }
+                    HarnessEvent::TextDelta { text } => {
+                        let _ =
+                            tx_deltas.send((thread_id, turn_id, item_id, delta_bot_id, idx, text));
+                        idx = idx.saturating_add(1);
+                    }
+                    _ => {}
                 }
             }
             idx > 0
@@ -9261,6 +9347,7 @@ impl SomadNode {
                         state: "running".to_owned(),
                         steer_guidance: Vec::new(),
                         prompt_text: prompt_text.clone(),
+                        external_session_id: None,
                     },
                 );
             }
@@ -9434,7 +9521,7 @@ impl SomadNode {
                     }
                     return;
                 }
-                let _ = store.commit_group_room_turn_with_ids(
+                let commit_res = store.commit_group_room_turn_with_ids(
                     thread_id,
                     turn_id,
                     item_id,
@@ -9450,8 +9537,22 @@ impl SomadNode {
                     None,
                     None,
                 );
+                if commit_res.is_err() {
+                    for evt in store.drain_broadcasts() {
+                        let _ = self.events_tx.send(evt);
+                    }
+                    drop(store);
+                    let mut failed = self.failed_turns.write().await;
+                    if failed.len() > 1024 {
+                        failed.clear();
+                    }
+                    failed.insert(turn_id);
+                    drop(failed);
+                    let _ = self.thread_resync_tx.send((thread_id, turn_id));
+                    return;
+                }
             } else {
-                let _ = store.commit_turn_with_ids(
+                let commit_res = store.commit_turn_with_ids(
                     thread_id,
                     turn_id,
                     item_id,
@@ -9460,6 +9561,20 @@ impl SomadNode {
                     peer_tainted,
                     None,
                 );
+                if commit_res.is_err() {
+                    for evt in store.drain_broadcasts() {
+                        let _ = self.events_tx.send(evt);
+                    }
+                    drop(store);
+                    let mut failed = self.failed_turns.write().await;
+                    if failed.len() > 1024 {
+                        failed.clear();
+                    }
+                    failed.insert(turn_id);
+                    drop(failed);
+                    let _ = self.thread_resync_tx.send((thread_id, turn_id));
+                    return;
+                }
             }
             if let Some(sid) = outcome.external_session_id {
                 let _ = store.bind_harness_session(
@@ -9562,6 +9677,86 @@ impl SomadNode {
 
     /// Sends an accepted cross-server handoff over mTLS 1.3 `PeerTls` (`ALPN synapse-peer/1`)
     /// with RFC 9266 `EXPORTER-Channel-Binding` Ed25519 transcript proof.
+    /// Sends a federated `GroupRoom` chat message to a pinned peer over mTLS 1.3 `synapse-peer/1`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_outbound_peer_group_chat(
+        &self,
+        peer: &crate::authz::CompiledPeer,
+        command_id: synapse::ids::CommandId,
+        sender_id: Uuid,
+        sender_slug: String,
+        thread_id: ThreadId,
+        text: String,
+        expected_roster_revision: u64,
+        expected_settings_revision: u64,
+        human_only: bool,
+        hops: u8,
+    ) -> Result<crate::transport::peer_tls::PeerHandoffResponse, ErrorCode> {
+        const PEER_DELIVERY_DEADLINE: Duration = Duration::from_secs(2);
+        let client_cfg = crate::transport::peer_tls::build_peer_client_config(
+            &self.tls_identity,
+            peer.tls_spki_sha256.clone(),
+        )
+        .map_err(|_| ErrorCode::Unavailable)?;
+        let raw = tokio::time::timeout(
+            PEER_DELIVERY_DEADLINE,
+            tokio::net::TcpStream::connect(&peer.endpoint),
+        )
+        .await
+        .map_err(|_| ErrorCode::Unavailable)?
+        .map_err(|_| ErrorCode::Unavailable)?;
+        let domain = rustls_pki_types::ServerName::try_from(peer.daemon_name.clone())
+            .map_err(|_| ErrorCode::Malformed)?;
+        let connector = tokio_rustls::TlsConnector::from(client_cfg);
+        let mut tls_stream =
+            tokio::time::timeout(PEER_DELIVERY_DEADLINE, connector.connect(domain, raw))
+                .await
+                .map_err(|_| ErrorCode::Unavailable)?
+                .map_err(|_| ErrorCode::Unavailable)?;
+        let (_, conn) = tls_stream.get_ref();
+        let cb = crate::transport::peer_tls::export_channel_binding(conn)
+            .map_err(|_| ErrorCode::Unauthenticated)?;
+        let auth = crate::transport::peer_tls::build_peer_auth_proof(
+            self.config.host.id,
+            &self.config.host.name,
+            peer.enrollment_id,
+            &self.signing_key,
+            &cb,
+            peer.spt_secret.as_deref().unwrap_or(""),
+        );
+        let req = crate::transport::peer_tls::PeerGroupChatRequest {
+            auth,
+            sender_command_id: command_id,
+            sender_id,
+            sender_slug,
+            thread_id,
+            text,
+            expected_roster_revision,
+            expected_settings_revision,
+            human_only,
+            hops,
+        };
+        write_async_frame(&mut tls_stream, &req, MAX_FRAME_BYTES)
+            .await
+            .map_err(|_| ErrorCode::Unavailable)?;
+        let mut dec = pre_auth_decoder();
+        let mut buf = [0u8; 4096];
+        loop {
+            if let Ok(Some(resp)) =
+                dec.try_next::<crate::transport::peer_tls::PeerHandoffResponse>()
+            {
+                return Ok(resp);
+            }
+            let n = tokio::time::timeout(PEER_DELIVERY_DEADLINE, tls_stream.read(&mut buf))
+                .await
+                .map_err(|_| ErrorCode::Unavailable)?
+                .map_err(|_| ErrorCode::Unavailable)?;
+            if n == 0 || dec.push(&buf[..n]).is_err() {
+                return Err(ErrorCode::Unavailable);
+            }
+        }
+    }
+
     pub async fn send_outbound_peer_handoff(
         &self,
         peer: &crate::authz::CompiledPeer,

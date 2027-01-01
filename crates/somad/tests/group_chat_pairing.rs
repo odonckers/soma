@@ -951,6 +951,7 @@ tier = "chat"
                 state: "queued".to_owned(),
                 steer_guidance: Vec::new(),
                 prompt_text: String::new(),
+                external_session_id: None,
             },
         );
     }
