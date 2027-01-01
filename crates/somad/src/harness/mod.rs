@@ -479,7 +479,7 @@ pub async fn terminate_process_group(child: &mut Child) {
     let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
 }
 
-fn is_sensitive_env_key(key: &str) -> bool {
+pub(crate) fn is_sensitive_env_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     [
         "KEY",

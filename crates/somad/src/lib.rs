@@ -10,6 +10,7 @@ pub mod fs_util;
 pub mod group_room;
 pub mod harness;
 pub mod invites;
+pub mod observability;
 pub mod profiles_spaces;
 pub mod server;
 pub mod store;

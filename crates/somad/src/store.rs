@@ -2697,6 +2697,48 @@ impl EventStore {
                     evaluated_epochs: BTreeMap::new(),
                 },
             }),
+            SomadSubscriptionTarget::RunTrace {
+                profile_id,
+                target_host_id,
+                run_id,
+                selection_generation,
+                ..
+            } => Ok(SomadSnapshot::RunTrace {
+                profile_id: *profile_id,
+                target_host_id: *target_host_id,
+                run_id: *run_id,
+                selection_generation: *selection_generation,
+                through_run_seq: 0,
+                summary: synapse::somad::RunTraceSummary {
+                    summary_revision: 0,
+                    coverage: synapse::somad::TraceCoverage::Unavailable,
+                    otlp_export_coverage: None,
+                    status: synapse::somad::TraceRunStatus::Queued,
+                    total_ms: None,
+                    model_ms: None,
+                    tools_ms: None,
+                    slowest_step_id: None,
+                    step_count: 0,
+                    files_changed: None,
+                    lines_added: None,
+                    lines_removed: None,
+                    commands_count: None,
+                    tokens_in: None,
+                    tokens_out: None,
+                    tokens_cached: None,
+                    total_tokens: None,
+                    cached_percent: None,
+                    cost_status: synapse::somad::CostStatusWire::Unreported,
+                    cost_usd: None,
+                },
+                retention: synapse::somad::TraceRetentionInfo {
+                    retention_secs: crate::observability::DEFAULT_RETENTION_SECS,
+                    max_bytes: crate::observability::DEFAULT_MAX_TRACE_BYTES,
+                    retention_generation: 1,
+                    expired: false,
+                },
+                evaluated_epochs: BTreeMap::new(),
+            }),
         }
     }
 
