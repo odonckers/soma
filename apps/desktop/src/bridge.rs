@@ -451,6 +451,10 @@ async fn fetch_and_send_snapshot(
             let _ = tx.send(BridgeEvent::LiveSnapshot(SomadSnapshot::Thread {
                 session,
                 turns,
+                roster: None,
+                scope_summary: None,
+                live_presence: Vec::new(),
+                turn_queue: Vec::new(),
             }));
         }
         if let Ok(sub) = conn
@@ -481,6 +485,10 @@ async fn fetch_and_send_snapshot(
                 let _ = tx.send(BridgeEvent::LiveSnapshot(SomadSnapshot::Thread {
                     session: hist_session,
                     turns,
+                    roster: None,
+                    scope_summary: None,
+                    live_presence: Vec::new(),
+                    turn_queue: Vec::new(),
                 }));
             }
             thread_subs.insert(binding.thread_id, sub);
@@ -805,6 +813,10 @@ async fn sync_and_stream(
                             let _ = tx.send(BridgeEvent::LiveSnapshot(SomadSnapshot::Thread {
                                 session,
                                 turns,
+                                roster: None,
+                                scope_summary: None,
+                                live_presence: Vec::new(),
+                                turn_queue: Vec::new(),
                             }));
                         }
                         if let std::collections::btree_map::Entry::Vacant(e) =
@@ -897,6 +909,10 @@ async fn sync_and_stream(
                                 let _ = tx.send(BridgeEvent::LiveSnapshot(SomadSnapshot::Thread {
                                     session,
                                     turns,
+                                    roster: None,
+                                    scope_summary: None,
+                                    live_presence: Vec::new(),
+                                    turn_queue: Vec::new(),
                                 }));
                             }
                         }
@@ -980,6 +996,10 @@ async fn sync_and_stream(
                                         SomadSnapshot::Thread {
                                             session: hist_session,
                                             turns,
+                                            roster: None,
+                                            scope_summary: None,
+                                            live_presence: Vec::new(),
+                                            turn_queue: Vec::new(),
                                         },
                                     ));
                                 }

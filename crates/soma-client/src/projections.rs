@@ -8,10 +8,11 @@ use synapse::ids::{
 };
 use synapse::replay::{DenseRunLogTracker, RunLogStep, StreamStep, SubscriptionStreamState};
 use synapse::somad::{
-    ApprovalRecord, AutopilotRecord, BotDescriptor, HostDescriptor, InboxItem, IssueComment,
-    IssueRecord, PeerHandoffRecord, ProjectChatBinding, ProjectRecord, RunLogLine, SessionRecord,
-    SomadEvent, SomadSnapshot, SquadRecord, TaskRunRecord, TurnDeltaFrame, TurnRecord,
-    WorkflowDefinition, WorkspaceRecord,
+    ApprovalRecord, AutopilotRecord, BotDescriptor, GroupRoomRosterView, HostDescriptor, InboxItem,
+    IssueComment, IssueRecord, PeerHandoffRecord, ProjectChatBinding, ProjectRecord,
+    QueuedRoomTurnView, RoomPresenceActivity, RoomPresenceEntry, RoomPresenceFrame,
+    RoomScopeSummary, RunLogLine, SessionKind, SessionRecord, SomadEvent, SomadSnapshot,
+    SquadRecord, TaskRunRecord, TurnDeltaFrame, TurnRecord, WorkflowDefinition, WorkspaceRecord,
 };
 
 /// Live projection of federated hosts and bots.
@@ -265,6 +266,14 @@ pub struct ThreadProjection {
     pub turns: Vec<TurnRecord>,
     /// In-flight ephemeral streaming buffers keyed by `(turn_id, item_id)`.
     pub streaming_buffers: BTreeMap<(TurnId, ItemId), String>,
+    /// Authoritative `GroupRoom` roster snapshot when subscribed to a group room.
+    pub roster: Option<GroupRoomRosterView>,
+    /// Oracle-free caller-scoped Vault summary for the group room.
+    pub scope_summary: Option<RoomScopeSummary>,
+    /// Ephemeral live presence entries keyed by canonical principal ID.
+    pub live_presence: BTreeMap<String, RoomPresenceEntry>,
+    /// Active/queued bot turns inside the group room.
+    pub turn_queue: Vec<QueuedRoomTurnView>,
 }
 
 impl ThreadProjection {
@@ -274,38 +283,157 @@ impl ThreadProjection {
         self.streaming_buffers.clear();
     }
 
+    pub fn apply_group_snapshot(
+        &mut self,
+        session: SessionRecord,
+        turns: Vec<TurnRecord>,
+        roster: Option<GroupRoomRosterView>,
+        scope_summary: Option<RoomScopeSummary>,
+        live_presence: Vec<RoomPresenceEntry>,
+        turn_queue: Vec<QueuedRoomTurnView>,
+    ) {
+        self.session = Some(session);
+        self.turns = turns;
+        self.streaming_buffers.clear();
+        self.roster = roster;
+        self.scope_summary = scope_summary;
+        self.live_presence = live_presence
+            .into_iter()
+            .map(|p| (p.principal_id.clone(), p))
+            .collect();
+        self.turn_queue = turn_queue;
+    }
+
+    /// Applies an ephemeral `RoomPresenceFrame` without modifying replay cursors.
+    pub fn apply_room_presence(&mut self, frame: &RoomPresenceFrame) {
+        if frame.activity == RoomPresenceActivity::Idle || frame.expires_in_ms == 0 {
+            self.live_presence.remove(&frame.principal_id);
+        } else {
+            self.live_presence.insert(
+                frame.principal_id.clone(),
+                RoomPresenceEntry {
+                    principal_id: frame.principal_id.clone(),
+                    activity: frame.activity,
+                    expires_in_ms: frame.expires_in_ms,
+                },
+            );
+        }
+    }
+
+    /// Immediately clears all cached room state on `ResyncReason::VisibilityRevoked` (`INV-PAIR-03`).
+    pub fn purge_on_visibility_revoked(&mut self) {
+        self.session = None;
+        self.turns.clear();
+        self.streaming_buffers.clear();
+        self.roster = None;
+        self.scope_summary = None;
+        self.live_presence.clear();
+        self.turn_queue.clear();
+    }
+
     #[allow(clippy::missing_panics_doc)]
     pub fn apply_event(&mut self, sequence: Sequence, event: &SomadEvent) {
-        if let SomadEvent::TurnCommitted {
-            thread_id,
-            turn_id,
-            item_id,
-            origin,
-            text,
-        } = event
-        {
-            self.streaming_buffers.remove(&(*turn_id, *item_id));
-            if !self
-                .turns
-                .iter()
-                .any(|t| t.turn_id == *turn_id && t.item_id == *item_id)
-            {
-                self.turns.push(TurnRecord {
-                    turn_id: *turn_id,
-                    thread_id: *thread_id,
-                    item_id: *item_id,
-                    origin: origin.clone(),
-                    text: text.clone(),
-                    sequence,
-                    created_at: Timestamp::parse("1970-01-01T00:00:00Z")
-                        .expect("epoch timestamp is valid"),
-                });
+        match event {
+            SomadEvent::TurnCommitted {
+                thread_id,
+                turn_id,
+                item_id,
+                origin,
+                text,
+                roster_revision,
+                conf_audience,
+                mentions,
+                reply_to_turn_id,
+                dispatch_override,
+                sender_host_id,
+                sender_device_id,
+            } => {
+                self.streaming_buffers.remove(&(*turn_id, *item_id));
+                if !self
+                    .turns
+                    .iter()
+                    .any(|t| t.turn_id == *turn_id && t.item_id == *item_id)
+                {
+                    self.turns.push(TurnRecord {
+                        turn_id: *turn_id,
+                        thread_id: *thread_id,
+                        item_id: *item_id,
+                        origin: origin.clone(),
+                        text: text.clone(),
+                        sequence,
+                        created_at: Timestamp::parse("1970-01-01T00:00:00Z")
+                            .expect("epoch timestamp is valid"),
+                        roster_revision: *roster_revision,
+                        conf_audience: conf_audience.clone(),
+                        mentions: mentions.clone(),
+                        reply_to_turn_id: *reply_to_turn_id,
+                        dispatch_override: *dispatch_override,
+                        sender_host_id: *sender_host_id,
+                        sender_device_id: sender_device_id.clone(),
+                    });
+                }
+                if let Some(session) = &mut self.session
+                    && sequence > session.latest_sequence
+                {
+                    session.latest_sequence = sequence;
+                }
             }
-            if let Some(session) = &mut self.session
-                && sequence > session.latest_sequence
-            {
-                session.latest_sequence = sequence;
+            SomadEvent::GroupRoomUpdated {
+                session,
+                settings_revision,
+                trigger_mode,
+                lead_bot_id,
+                history_visibility,
+                archived,
+            } => {
+                self.session = Some(session.clone());
+                if let Some(roster) = &mut self.roster {
+                    roster.settings_revision = *settings_revision;
+                    roster.trigger_mode = *trigger_mode;
+                    roster.lead_bot_id = *lead_bot_id;
+                    roster.history_visibility = *history_visibility;
+                    roster.archived = *archived;
+                }
             }
+            SomadEvent::GroupRoomRosterChanged {
+                roster_revision,
+                human_members,
+                bot_participants,
+                removed_principal_id,
+                ..
+            } => {
+                if let Some(session) = &mut self.session
+                    && let SessionKind::GroupRoom {
+                        roster_revision: s_rev,
+                        human_members: s_humans,
+                        bot_participants: s_bots,
+                        ..
+                    } = &mut session.kind
+                {
+                    *s_rev = *roster_revision;
+                    *s_humans = human_members.clone();
+                    *s_bots = bot_participants.clone();
+                }
+                if let Some(roster) = &mut self.roster {
+                    roster.roster_revision = *roster_revision;
+                    roster.human_members = human_members.clone();
+                    roster.bot_participants = bot_participants.clone();
+                }
+                if let Some(removed) = removed_principal_id {
+                    self.live_presence.remove(removed);
+                }
+            }
+            SomadEvent::RoomTurnQueueUpdated { queue, .. } => {
+                self.turn_queue = queue.clone();
+                if let Some(roster) = &mut self.roster {
+                    roster.turn_queue = queue.clone();
+                }
+            }
+            SomadEvent::RoomTurnCancelled { turn_id, .. } => {
+                self.streaming_buffers.retain(|(tid, _), _| tid != turn_id);
+                self.turn_queue.retain(|t| t.turn_id != *turn_id);
+            }
+            _ => {}
         }
     }
 
@@ -700,9 +828,23 @@ impl ProjectionState {
                 proj.apply_snapshot(approvals);
                 *self = Self::Approvals(proj);
             }
-            SomadSnapshot::Thread { session, turns } => {
+            SomadSnapshot::Thread {
+                session,
+                turns,
+                roster,
+                scope_summary,
+                live_presence,
+                turn_queue,
+            } => {
                 let mut proj = ThreadProjection::default();
-                proj.apply_snapshot(session, turns);
+                proj.apply_group_snapshot(
+                    session,
+                    turns,
+                    roster,
+                    scope_summary,
+                    live_presence,
+                    turn_queue,
+                );
                 *self = Self::Thread(proj);
             }
             SomadSnapshot::Automation { squads, autopilots } => {
@@ -979,6 +1121,20 @@ impl SubscriptionProjection {
     /// Appends an ephemeral credit-gated turn delta (does not advance sequence cursor).
     pub fn on_turn_delta(&mut self, delta: &TurnDeltaFrame) {
         self.state.apply_turn_delta(delta);
+    }
+
+    /// Applies an ephemeral `RoomPresenceFrame` without advancing replay cursors.
+    pub fn on_room_presence(&mut self, frame: &RoomPresenceFrame) {
+        if let ProjectionState::Thread(proj) = &mut self.state {
+            proj.apply_room_presence(frame);
+        }
+    }
+
+    /// Purges cached `Thread` state on `ResyncReason::VisibilityRevoked` (`INV-PAIR-03`).
+    pub fn purge_thread_on_visibility_revoked(&mut self) {
+        if let ProjectionState::Thread(proj) = &mut self.state {
+            proj.purge_on_visibility_revoked();
+        }
     }
 
     /// Quarantines cached `Catalog` entries on disconnect or `VisibilityRevoked`.

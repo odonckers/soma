@@ -381,6 +381,8 @@ impl ConnectionInner {
             sequence,
             profile_id: None,
             workspaces_by_host: std::collections::BTreeMap::new(),
+            roster_revision: None,
+            policy_generation: None,
         }
     }
 
@@ -700,6 +702,24 @@ impl ConnectionInner {
             }
             SomadServerFrame::TurnDelta(delta) => {
                 self.on_turn_delta(delta);
+            }
+            SomadServerFrame::RoomPresence(presence) => {
+                let subs = self
+                    .saved_subs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for sub in subs.values() {
+                    if sub.target
+                        == (SomadSubscriptionTarget::Thread {
+                            thread_id: presence.thread_id,
+                        })
+                    {
+                        sub.projection
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .on_room_presence(&presence);
+                    }
+                }
             }
             SomadServerFrame::Resync(resync) => {
                 self.on_resync(resync.subscription_id, resync.reason, resync.high_water);
