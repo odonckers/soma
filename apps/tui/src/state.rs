@@ -1556,7 +1556,9 @@ impl App {
             SomadSnapshot::PeerHandoffs { handoffs } => {
                 self.handoffs = handoffs.into_iter().map(|h| (h.handoff_id, h)).collect();
             }
-            SomadSnapshot::Catalog { .. } | SomadSnapshot::BotInspector { .. } => {}
+            SomadSnapshot::Catalog { .. }
+            | SomadSnapshot::BotInspector { .. }
+            | SomadSnapshot::RunTrace { .. } => {}
         }
     }
 
@@ -1733,7 +1735,9 @@ impl App {
             | SomadEvent::GroupRoomUpdated { .. }
             | SomadEvent::GroupRoomRosterChanged { .. }
             | SomadEvent::RoomTurnQueueUpdated { .. }
-            | SomadEvent::RoomTurnCancelled { .. } => {}
+            | SomadEvent::RoomTurnCancelled { .. }
+            | SomadEvent::RunStepUpdated { .. }
+            | SomadEvent::RunTraceSummaryUpdated { .. } => {}
         }
     }
 

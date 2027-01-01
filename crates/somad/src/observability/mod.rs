@@ -4,7 +4,9 @@ pub mod otlp;
 pub mod scrubber;
 pub mod service;
 
-pub use scrubber::{StreamingScrubber, floor_char_boundary, sanitize_controls, scrub_json_value, scrub_text};
+pub use scrubber::{
+    StreamingScrubber, floor_char_boundary, sanitize_controls, scrub_json_value, scrub_text,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -374,7 +376,9 @@ pub fn decode_cursor(
         || payload.params_hash != expected_params_hash
         || payload.retention_generation != expected_retention_generation
     {
-        return Err(TraceError::conflict("trace cursor scope or watermark mismatch"));
+        return Err(TraceError::conflict(
+            "trace cursor scope or watermark mismatch",
+        ));
     }
     Ok(payload)
 }
@@ -491,11 +495,23 @@ impl RunTraceState {
         self.step_order.len()
     }
 
-    pub fn get_field_payload(&self, step_id: Uuid, field: TracePayloadField) -> Option<(TraceContentType, bool, &str)> {
+    pub fn get_field_payload(
+        &self,
+        step_id: Uuid,
+        field: TracePayloadField,
+    ) -> Option<(TraceContentType, bool, &str)> {
         let step = self.steps.get(&step_id)?;
         match field {
-            TracePayloadField::Input => Some((step.span.input.content_type, step.span.input.complete, &step.input_bytes)),
-            TracePayloadField::Result => Some((step.span.result.content_type, step.span.result.complete, &step.result_bytes)),
+            TracePayloadField::Input => Some((
+                step.span.input.content_type,
+                step.span.input.complete,
+                &step.input_bytes,
+            )),
+            TracePayloadField::Result => Some((
+                step.span.result.content_type,
+                step.span.result.complete,
+                &step.result_bytes,
+            )),
         }
     }
 
@@ -546,9 +562,9 @@ impl RunTraceState {
                     span.offset_ms.min(clip_end),
                     span.offset_ms.saturating_add(dur).min(clip_end),
                 )),
-                None if span.status == TraceStepStatus::Running => snapshot_elapsed_ms.map(|now| {
-                    (span.offset_ms.min(now), now)
-                }),
+                None if span.status == TraceStepStatus::Running => {
+                    snapshot_elapsed_ms.map(|now| (span.offset_ms.min(now), now))
+                }
                 None => None,
             };
 
@@ -728,7 +744,8 @@ impl RunTraceState {
                 continue;
             }
 
-            let mut candidates: Vec<(TraceSearchField, &str)> = vec![(TraceSearchField::Name, &span.name)];
+            let mut candidates: Vec<(TraceSearchField, &str)> =
+                vec![(TraceSearchField::Name, &span.name)];
             if let Some(cmd) = span.attributes.get("soma.command").and_then(|v| v.as_str()) {
                 candidates.push((TraceSearchField::Command, cmd));
             }
@@ -903,7 +920,9 @@ impl RunTraceState {
                 let folded = self.steps.get_mut(step_id)?;
                 let (buf, desc) = match field {
                     TracePayloadField::Input => (&mut folded.input_bytes, &mut folded.span.input),
-                    TracePayloadField::Result => (&mut folded.result_bytes, &mut folded.span.result),
+                    TracePayloadField::Result => {
+                        (&mut folded.result_bytes, &mut folded.span.result)
+                    }
                 };
                 if *byte_offset as usize != buf.len() {
                     self.coverage = TraceCoverage::Partial;
@@ -1259,7 +1278,9 @@ impl TraceJournalManager {
                 continue;
             };
             let run_id = RunId::from_uuid(uuid);
-            if let Ok(state) = recover_single_wal(&self.runs_dir, &path, run_id, &self.incarnation_id) {
+            if let Ok(state) =
+                recover_single_wal(&self.runs_dir, &path, run_id, &self.incarnation_id)
+            {
                 recovered.insert(run_id, state);
             }
         }
@@ -1690,10 +1711,18 @@ impl TraceJournalManager {
     }
 
     /// Returns tombstone provenance if the run was expired/evicted.
-    pub async fn get_expired_tombstone(&self, run_id: RunId) -> Option<(TraceProvenance, String, u64)> {
+    pub async fn get_expired_tombstone(
+        &self,
+        run_id: RunId,
+    ) -> Option<(TraceProvenance, String, u64)> {
         let map = self.tombstones.read().await;
-        map.get(&run_id)
-            .map(|t| (t.provenance.clone(), t.trace_id.clone(), t.retention_generation))
+        map.get(&run_id).map(|t| {
+            (
+                t.provenance.clone(),
+                t.trace_id.clone(),
+                t.retention_generation,
+            )
+        })
     }
 
     /// Subscribes to live mutations/summaries and returns `(initial_state, receiver)` atomically.
@@ -1986,10 +2015,16 @@ mod tests {
     #[tokio::test]
     async fn obs_02_interval_union_slowest_usage_and_cost_math() {
         let dir = tempfile_tempdir();
-        let mgr = TraceJournalManager::open(&dir, DEFAULT_RETENTION_SECS, DEFAULT_MAX_TRACE_BYTES, [7u8; 32])
-            .unwrap();
+        let mgr = TraceJournalManager::open(
+            &dir,
+            DEFAULT_RETENTION_SECS,
+            DEFAULT_MAX_TRACE_BYTES,
+            [7u8; 32],
+        )
+        .unwrap();
         let run_id = RunId::from_uuid(Uuid::from_u128(0xabc));
-        mgr.start_run(run_id, TraceProvenance::default(), vec![]).await;
+        mgr.start_run(run_id, TraceProvenance::default(), vec![])
+            .await;
 
         let model_id = Uuid::from_u128(1);
         let tool1_id = Uuid::from_u128(2);

@@ -417,6 +417,18 @@ impl ConnectionInner {
             }
             | SomadResponse::RoutingReceipt {
                 evaluated_epochs, ..
+            }
+            | SomadResponse::RunTrace {
+                evaluated_epochs, ..
+            }
+            | SomadResponse::RunStepPayload {
+                evaluated_epochs, ..
+            }
+            | SomadResponse::RunTraceSearch {
+                evaluated_epochs, ..
+            }
+            | SomadResponse::RoutingReceiptTrace {
+                evaluated_epochs, ..
             } => Some(evaluated_epochs),
             SomadResponse::NodePanel { panel } => Some(&panel.evaluated_epochs),
             SomadResponse::BotAssignedTasks { tasks } => Some(&tasks.evaluated_epochs),
@@ -447,22 +459,40 @@ impl ConnectionInner {
     }
 
     fn merge_snapshot_epochs(&self, snapshot: &SomadSnapshot) -> bool {
-        if let SomadSnapshot::Catalog { hosts, .. } = snapshot {
-            let mut known = self
-                .known_policy_generation
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for h in hosts {
-                if let Some(&prev) = known.get(&h.host_id)
-                    && h.policy_generation < prev
-                {
-                    return false;
+        let mut known = self
+            .known_policy_generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match snapshot {
+            SomadSnapshot::Catalog { hosts, .. } => {
+                for h in hosts {
+                    if let Some(&prev) = known.get(&h.host_id)
+                        && h.policy_generation < prev
+                    {
+                        return false;
+                    }
+                }
+                for h in hosts {
+                    let entry = known.entry(h.host_id).or_insert(h.policy_generation);
+                    *entry = (*entry).max(h.policy_generation);
                 }
             }
-            for h in hosts {
-                let entry = known.entry(h.host_id).or_insert(h.policy_generation);
-                *entry = (*entry).max(h.policy_generation);
+            SomadSnapshot::RunTrace {
+                evaluated_epochs, ..
+            } => {
+                for (hid, epoch_gen) in evaluated_epochs {
+                    if let Some(&prev) = known.get(hid)
+                        && *epoch_gen < prev
+                    {
+                        return false;
+                    }
+                }
+                for (hid, epoch_gen) in evaluated_epochs {
+                    let entry = known.entry(*hid).or_insert(*epoch_gen);
+                    *entry = (*entry).max(*epoch_gen);
+                }
             }
+            _ => {}
         }
         true
     }
@@ -514,6 +544,24 @@ impl ConnectionInner {
                 }
                 let entry = known.entry(*host_id).or_insert(*policy_generation);
                 *entry = (*entry).max(*policy_generation);
+            }
+            SomadEvent::RunStepUpdated {
+                evaluated_epochs, ..
+            }
+            | SomadEvent::RunTraceSummaryUpdated {
+                evaluated_epochs, ..
+            } => {
+                for (hid, epoch_gen) in evaluated_epochs {
+                    if let Some(&prev) = known.get(hid)
+                        && *epoch_gen < prev
+                    {
+                        return false;
+                    }
+                }
+                for (hid, epoch_gen) in evaluated_epochs {
+                    let entry = known.entry(*hid).or_insert(*epoch_gen);
+                    *entry = (*entry).max(*epoch_gen);
+                }
             }
             _ => {}
         }

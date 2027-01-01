@@ -265,6 +265,40 @@
         }
       }
     },
+    "invariant.structured_run_observability_and_otlp_isolation": {
+      "verifier_files": {
+        "crates/somad/tests/observability_conformance.rs": {
+          "content_hash": "723ca69a18b2bf0af0bc3a40a64787b553fd48401c511b7785d0f7f9a9e57dfd"
+        }
+      },
+      "verifier_symbols": {
+        "crates::somad::src::observability::TraceJournalManager::start_run": {
+          "file": "crates/somad/src/observability/mod.rs",
+          "signature_hash": "189f464b4a48cceb1ec707ff05ef391ef036fe183c41927ebb05c2a530282ab3",
+          "body_hash": "109256f2419e7942ba6501ebf706379d7c134e787dd5b9bff7654066f52713e7"
+        },
+        "crates::somad::src::observability::otlp::select_exportable_spans": {
+          "file": "crates/somad/src/observability/otlp.rs",
+          "signature_hash": "ec12e1bd21d7281529472ebad5666b2506cbbb44729f3bc93b3da0eb0fa2a709",
+          "body_hash": "1ef3e360404fcc56519361e178ba02ba3165656857d474f82b96895bd47e5393"
+        },
+        "crates::somad::src::observability::scrubber::StreamingScrubber::push_str": {
+          "file": "crates/somad/src/observability/scrubber.rs",
+          "signature_hash": "d2c9d1429443740a76523a3f89fc00e850442afccfca0e775ac243764cee5dda",
+          "body_hash": "3b7d63ef6a229cfc96136a883054f8e928b832edea91ada51d421b2f255309fb"
+        },
+        "crates::somad::src::observability::service::authorize_trace_access": {
+          "file": "crates/somad/src/observability/service.rs",
+          "signature_hash": "1615cd3baa92a1571014d46c31aa22c93d58cfc93a3a78c74a6b783878ec5760",
+          "body_hash": "f06bcf42de46123d9987ddcebf939b3eed51d2b0dc3e4a15025670886bd292ca"
+        },
+        "crates::somad::src::observability::service::handle_resolve_routing_receipt_trace": {
+          "file": "crates/somad/src/observability/service.rs",
+          "signature_hash": "495745d5dd9929ef536ff49a2e15274d6737abd3bd5c91a527921b5cc7ee6f9f",
+          "body_hash": "b0df1eeaebf813bfe5495ba650081e0f570d458d11e0c6248a07d6d9676e2b4d"
+        }
+      }
+    },
     "invariant.tracker_obo_monotonic_intersection": {
       "verifier_files": {
         "crates/somad/tests/interoperable_trackers.rs": {
@@ -524,7 +558,7 @@
       },
       "verifier_files": {
         "crates/synapse/tests/conformance.rs": {
-          "content_hash": "0d5b2175ac1e5bc31032a7b89cf81d2a288f79e55ce9b2c900badad0ca8faa4c"
+          "content_hash": "85fee30e05ba14f54ba7f27b1e29fe301255ff9ec3b562d9a71f2cb762c37fb7"
         }
       },
       "verifier_symbols": {

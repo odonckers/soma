@@ -2004,4 +2004,128 @@ impl HostConnection {
         })
         .await
     }
+
+    /// Fetches a consistent paginated snapshot of a run's structured trace (`ADR-0014`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn get_run_trace(
+        &self,
+        profile_id: uuid::Uuid,
+        target_host_id: HostId,
+        run_id: RunId,
+        selection_generation: u64,
+        anchor_step_id: Option<uuid::Uuid>,
+        expected_through_run_seq: Option<u64>,
+        cursor: Option<String>,
+    ) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::GetRunTrace {
+            profile_id,
+            target_host_id,
+            run_id,
+            selection_generation,
+            anchor_step_id,
+            expected_through_run_seq,
+            cursor,
+        })
+        .await
+    }
+
+    /// Fetches a scalar-aligned page (<= 64 KiB) of a sanitized span payload field (`ADR-0014`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn get_run_step_payload(
+        &self,
+        profile_id: uuid::Uuid,
+        target_host_id: HostId,
+        run_id: RunId,
+        selection_generation: u64,
+        step_id: uuid::Uuid,
+        field: synapse::somad::TracePayloadField,
+        start_byte: Option<u64>,
+        expected_through_run_seq: Option<u64>,
+        cursor: Option<String>,
+    ) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::GetRunStepPayload {
+            profile_id,
+            target_host_id,
+            run_id,
+            selection_generation,
+            step_id,
+            field,
+            start_byte,
+            expected_through_run_seq,
+            cursor,
+        })
+        .await
+    }
+
+    /// Searches a run trace across names, commands, inputs, results, and reasoning (`ADR-0014`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_run_trace(
+        &self,
+        profile_id: uuid::Uuid,
+        target_host_id: HostId,
+        run_id: RunId,
+        selection_generation: u64,
+        query: String,
+        kinds: Vec<synapse::somad::TraceStepKind>,
+        statuses: Vec<synapse::somad::TraceStepStatus>,
+        expected_through_run_seq: Option<u64>,
+        cursor: Option<String>,
+    ) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::SearchRunTrace {
+            profile_id,
+            target_host_id,
+            run_id,
+            selection_generation,
+            query,
+            kinds,
+            statuses,
+            expected_through_run_seq,
+            cursor,
+        })
+        .await
+    }
+
+    /// Resolves a routing receipt revision to its bound attempt without requiring `run_id` (`ADR-0014`).
+    pub async fn resolve_routing_receipt_trace(
+        &self,
+        profile_id: uuid::Uuid,
+        target_host_id: HostId,
+        selection_generation: u64,
+        receipt_id: uuid::Uuid,
+        routing_revision: u64,
+    ) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::ResolveRoutingReceiptTrace {
+            profile_id,
+            target_host_id,
+            selection_generation,
+            receipt_id,
+            routing_revision,
+        })
+        .await
+    }
+
+    /// Subscribes to live updates for a run's structured trace (`ADR-0014`).
+    pub async fn subscribe_run_trace(
+        &self,
+        profile_id: uuid::Uuid,
+        target_host_id: HostId,
+        run_id: RunId,
+        selection_generation: u64,
+        after_run_seq: u64,
+        after_summary_revision: Option<u64>,
+    ) -> Result<SubscriptionHandle, ClientError> {
+        self.subscribe(
+            synapse::somad::SomadSubscriptionTarget::RunTrace {
+                profile_id,
+                target_host_id,
+                run_id,
+                selection_generation,
+                after_run_seq,
+                after_summary_revision,
+            },
+            None,
+            0,
+        )
+        .await
+    }
 }

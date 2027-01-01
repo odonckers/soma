@@ -211,8 +211,8 @@ fn coverage_str(cov: TraceCoverage) -> &'static str {
 
 fn otel_kind_num(kind: TraceStepKind) -> u64 {
     match kind {
-        TraceStepKind::Model => 3,    // SPAN_KIND_CLIENT
-        TraceStepKind::Tool => 1,     // SPAN_KIND_INTERNAL
+        TraceStepKind::Model => 3, // SPAN_KIND_CLIENT
+        TraceStepKind::Tool => 1,  // SPAN_KIND_INTERNAL
         TraceStepKind::Reasoning => 1,
         TraceStepKind::Subagent => 3,
         TraceStepKind::Approval => 1,
@@ -248,7 +248,10 @@ fn collect_span_attrs(
         };
         attrs.push((k.clone(), clean_v));
     }
-    attrs.push(("soma.run_id".to_owned(), json!(state.run_id.as_uuid().to_string())));
+    attrs.push((
+        "soma.run_id".to_owned(),
+        json!(state.run_id.as_uuid().to_string()),
+    ));
     attrs.push(("soma.coverage".to_owned(), json!(coverage_str(coverage))));
     if let Some(pid) = state.provenance.profile_id {
         attrs.push(("soma.profile_id".to_owned(), json!(pid.to_string())));
@@ -566,10 +569,9 @@ async fn send_http1(
                 .connect(server_name, tcp)
                 .await
                 .map_err(|e| format!("OTLP TLS handshake failed: {e}"))?;
-            let (mut sender, conn) =
-                hyper::client::conn::http1::handshake(TokioIo::new(tls))
-                    .await
-                    .map_err(|e| format!("OTLP HTTP/1 handshake failed: {e}"))?;
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+                .await
+                .map_err(|e| format!("OTLP HTTP/1 handshake failed: {e}"))?;
             tokio::spawn(async move {
                 let _ = conn.await;
             });
@@ -578,10 +580,9 @@ async fn send_http1(
                 .await
                 .map_err(|e| format!("OTLP HTTP send failed: {e}"))?
         } else {
-            let (mut sender, conn) =
-                hyper::client::conn::http1::handshake(TokioIo::new(tcp))
-                    .await
-                    .map_err(|e| format!("OTLP HTTP/1 handshake failed: {e}"))?;
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+                .await
+                .map_err(|e| format!("OTLP HTTP/1 handshake failed: {e}"))?;
             tokio::spawn(async move {
                 let _ = conn.await;
             });
@@ -685,7 +686,9 @@ async fn send_grpc_h2(
             .map(str::to_owned);
         let grpc_status = trailer_grpc_status.or(initial_grpc_status);
         if grpc_status.as_deref() != Some("0") {
-            return Err(format!("OTLP gRPC export failed with grpc-status={grpc_status:?}"));
+            return Err(format!(
+                "OTLP gRPC export failed with grpc-status={grpc_status:?}"
+            ));
         }
         Ok(())
     })
@@ -826,6 +829,10 @@ mod tests {
             vec![],
             1,
         );
-        assert!(!is_export_allowed_for_profile(&global, &work_profile, &state));
+        assert!(!is_export_allowed_for_profile(
+            &global,
+            &work_profile,
+            &state
+        ));
     }
 }

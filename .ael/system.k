@@ -243,6 +243,7 @@ somad = ael.Component("somad") {
         ref.invariant("shared_terminology_obo_and_priming_isolation"),
         ref.invariant("profiles_spaces_isolation_and_privilege_split"),
         ref.invariant("group_chat_pairing_isolation_and_narrowing"),
+        ref.invariant("structured_run_observability_and_otlp_isolation"),
     ]
 }
 
@@ -602,6 +603,18 @@ group_chat_pairing_isolation_and_narrowing = ael.Invariant("group_chat_pairing_i
     scope = [
         ref.component("somad"),
         ref.component("engram"),
+        ref.component("synapse"),
+        ref.component("soma_client"),
+    ]
+}
+
+structured_run_observability_and_otlp_isolation = ael.Invariant("structured_run_observability_and_otlp_isolation") {
+    aliases = ["ADR-0014", "SOMA-SPEC-OBSERVABILITY", "OBS-01", "OBS-02", "OBS-03", "OBS-04"]
+    title = "Structured run observability, split-chunk redaction, all-or-nothing authz, and opt-in OTLP isolation"
+    statement = "All run traces are sanitized via stateful StreamingScrubber before persistence to 0700/0600 O_NOFOLLOW JSONL WALs, indexing, wire emission, or opt-in OTLP/HTTP and OTLP/gRPC export. Traces enforce all-or-nothing uniform not_found authorization across actor, delegators, ProfileVaultCeiling, Project, and GroupRoom boundaries; RunTrace streams emit an initial summary snapshot with dedicated per-subscription sequence numbers; resolve_routing_receipt_trace resolves strictly by (receipt_id, routing_revision) with no internal_thread_id fallback; and OTLP export skips crash-recovered unknown-end spans with partial export coverage."
+    category = "security"
+    scope = [
+        ref.component("somad"),
         ref.component("synapse"),
         ref.component("soma_client"),
     ]
@@ -1029,5 +1042,16 @@ impl.Bind(ref.invariant("group_chat_pairing_isolation_and_narrowing")) {
         impl.symbol("audience_hash", file = "crates/somad/src/group_room.rs"),
         impl.symbol("EventStore::commit_group_room_turn_with_events", file = "crates/somad/src/store.rs"),
         impl.file("crates/somad/tests/group_chat_pairing.rs"),
+    ]
+}
+
+impl.Bind(ref.invariant("structured_run_observability_and_otlp_isolation")) {
+    verified_by = [
+        impl.symbol("StreamingScrubber::push_str", file = "crates/somad/src/observability/scrubber.rs"),
+        impl.symbol("TraceJournalManager::start_run", file = "crates/somad/src/observability/mod.rs"),
+        impl.symbol("authorize_trace_access", file = "crates/somad/src/observability/service.rs"),
+        impl.symbol("handle_resolve_routing_receipt_trace", file = "crates/somad/src/observability/service.rs"),
+        impl.symbol("select_exportable_spans", file = "crates/somad/src/observability/otlp.rs"),
+        impl.file("crates/somad/tests/observability_conformance.rs"),
     ]
 }

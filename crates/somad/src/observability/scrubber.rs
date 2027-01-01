@@ -103,7 +103,8 @@ impl StreamingScrubber {
             }
             Err(err) => {
                 let valid_up_to = err.valid_up_to();
-                let prefix = String::from_utf8_lossy(&self.pending_utf8[..valid_up_to]).into_owned();
+                let prefix =
+                    String::from_utf8_lossy(&self.pending_utf8[..valid_up_to]).into_owned();
                 match err.error_len() {
                     None => {
                         // Incomplete trailing UTF-8 codepoint: buffer until next chunk or finish.
@@ -350,12 +351,10 @@ enum MatchKind {
 
 fn find_next_match(text: &str, dynamic_secrets: &[String]) -> Option<(usize, MatchKind)> {
     let mut best: Option<(usize, MatchKind)> = None;
-    let consider = |best: &mut Option<(usize, MatchKind)>, pos: usize, kind: MatchKind| {
-        match best {
-            None => *best = Some((pos, kind)),
-            Some((best_pos, _)) if pos < *best_pos => *best = Some((pos, kind)),
-            _ => {}
-        }
+    let consider = |best: &mut Option<(usize, MatchKind)>, pos: usize, kind: MatchKind| match best {
+        None => *best = Some((pos, kind)),
+        Some((best_pos, _)) if pos < *best_pos => *best = Some((pos, kind)),
+        _ => {}
     };
 
     if let Some(pos) = text.find(PRIVATE_KEY_BEGIN_PREFIX) {

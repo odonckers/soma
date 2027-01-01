@@ -42,10 +42,7 @@ pub async fn authorize_trace_access(
     // Check active profile visibility & host/vault ceiling from live_config.
     let profile_vault_ceiling: Option<BTreeSet<String>> = {
         let cfg = node.live_config.read().await;
-        let found = cfg
-            .profiles
-            .values()
-            .find(|p| p.id == Some(profile_id));
+        let found = cfg.profiles.values().find(|p| p.id == Some(profile_id));
         if let Some(prof) = found {
             if let Some(allowed_hosts) = &prof.allowed_hosts
                 && !allowed_hosts.is_empty()
@@ -211,11 +208,8 @@ async fn load_authorized_state(
                 .await?;
         return Ok((Some(state), epochs));
     }
-    if let Some((prov, _trace_id, _gen)) =
-        node.trace_journal.get_expired_tombstone(run_id).await
-    {
-        let epochs =
-            authorize_trace_access(node, ctx, profile_id, target_host_id, &prov).await?;
+    if let Some((prov, _trace_id, _gen)) = node.trace_journal.get_expired_tombstone(run_id).await {
+        let epochs = authorize_trace_access(node, ctx, profile_id, target_host_id, &prov).await?;
         return Ok((None, epochs));
     }
     Err(TraceError::not_found())

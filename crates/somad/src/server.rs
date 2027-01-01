@@ -1941,7 +1941,9 @@ impl SomadNode {
                                     &state.provenance,
                                 )
                                 .await
-                                .map_err(|e| ErrorFrame::request(req.id, e.code, &e.message, false))?;
+                                .map_err(|e| {
+                                    ErrorFrame::request(req.id, e.code, &e.message, false)
+                                })?;
                                 let muts = state.mutations_after(after_run_seq);
                                 (
                                     state.build_summary(),
@@ -1970,7 +1972,9 @@ impl SomadNode {
                                     &prov,
                                 )
                                 .await
-                                .map_err(|e| ErrorFrame::request(req.id, e.code, &e.message, false))?;
+                                .map_err(|e| {
+                                    ErrorFrame::request(req.id, e.code, &e.message, false)
+                                })?;
                                 (
                                     synapse::somad::RunTraceSummary {
                                         summary_revision: 1,
@@ -9121,10 +9125,8 @@ impl SomadNode {
                                 content_type,
                                 attributes,
                             } => {
-                                let step_id = Uuid::new_v5(
-                                    &run_id.as_uuid(),
-                                    native_call_id.as_bytes(),
-                                );
+                                let step_id =
+                                    Uuid::new_v5(&run_id.as_uuid(), native_call_id.as_bytes());
                                 let parent_step_id = parent_native_call_id
                                     .and_then(|pid| call_steps.get(&pid).copied());
                                 call_steps.insert(native_call_id, step_id);

@@ -486,7 +486,8 @@ async fn handle_server_message(
                                         parent_native_call_id: None,
                                         kind: synapse::somad::TraceStepKind::Tool,
                                         name,
-                                        content_type: synapse::somad::TraceContentType::ApplicationJson,
+                                        content_type:
+                                            synapse::somad::TraceContentType::ApplicationJson,
                                         attributes: attrs,
                                     },
                                 ))
