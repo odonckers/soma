@@ -844,8 +844,13 @@ impl SomaDesktopApp {
                 if !self.state.ps.catalog.hosts.is_empty() || !self.state.ps.profiles.is_empty() {
                     let bots: Vec<(synapse::ids::HostId, synapse::ids::BotId)> =
                         self.state.ps.catalog.bots.keys().copied().collect();
-                    let draft_threads: Vec<synapse::ids::ThreadId> =
+                    let mut thread_set: std::collections::BTreeSet<synapse::ids::ThreadId> =
                         self.state.drafts.keys().map(|k| k.thread_id).collect();
+                    thread_set.extend(self.state.sessions.iter().map(|s| s.thread_id));
+                    thread_set.extend(self.state.project_chats.values().map(|(_, s)| s.thread_id));
+                    thread_set.extend(self.state.thread_turns.keys().copied());
+                    let draft_threads: Vec<synapse::ids::ThreadId> =
+                        thread_set.into_iter().collect();
                     let fence_epoch = self
                         .state
                         .ps
@@ -3867,16 +3872,31 @@ impl SomaDesktopApp {
                     thread_id: binding.thread_id,
                 };
                 let thread_id = binding.thread_id;
-                let draft = self.state.draft_for(&draft_key).to_owned();
-                let delivery = self.state.chat_delivery.get(&draft_key).cloned();
-                let delivery_label = match &delivery {
-                    Some(ChatDeliveryState::Idle) | None => "Ready",
-                    Some(ChatDeliveryState::Sending { .. }) => "Sending...",
-                    Some(ChatDeliveryState::Delivered { .. }) => "Delivered",
-                    Some(
-                        ChatDeliveryState::Failed { reason, .. }
-                        | ChatDeliveryState::UnknownReceipt { reason, .. },
-                    ) => reason.as_str(),
+                let quarantined = self.state.ps.fence.quarantine_active
+                    || self.state.ps.fence.sends_suspended
+                    || self.state.ps.fence.is_thread_quarantined(thread_id);
+                let draft = if quarantined {
+                    "[Verifying access — draft hidden]".to_owned()
+                } else {
+                    self.state.draft_for(&draft_key).to_owned()
+                };
+                let delivery = if quarantined {
+                    None
+                } else {
+                    self.state.chat_delivery.get(&draft_key).cloned()
+                };
+                let delivery_label = if quarantined {
+                    "Verifying access — sends suspended"
+                } else {
+                    match &delivery {
+                        Some(ChatDeliveryState::Idle) | None => "Ready",
+                        Some(ChatDeliveryState::Sending { .. }) => "Sending...",
+                        Some(ChatDeliveryState::Delivered { .. }) => "Delivered",
+                        Some(
+                            ChatDeliveryState::Failed { reason, .. }
+                            | ChatDeliveryState::UnknownReceipt { reason, .. },
+                        ) => reason.as_str(),
+                    }
                 };
                 let turns: Vec<_> = self
                     .state
@@ -4073,23 +4093,35 @@ impl SomaDesktopApp {
                     session_id: binding.session_id,
                     thread_id: binding.thread_id,
                 };
-                let draft = self.state.draft_for(&draft_key);
-                let turn_count = self
-                    .state
-                    .thread_turns
-                    .get(&binding.thread_id)
-                    .map_or(0, Vec::len);
-                let mode_hint = if self.state.compose_focused {
-                    "Composing (Esc/Tab to browse · ⌘Return to send)"
+                let quarantined = self.state.ps.fence.quarantine_active
+                    || self.state.ps.fence.sends_suspended
+                    || self.state.ps.fence.is_thread_quarantined(binding.thread_id);
+                if quarantined {
+                    root = root.child(info_card(
+                        "Verifying access",
+                        "Project chat hidden until permissions are rechecked.",
+                        p,
+                        scale,
+                    ));
                 } else {
-                    "Press e to compose · ⌘Return to send"
-                };
-                root = root.child(info_card(
-                    &audience,
-                    &format!("{turn_count} turn(s) · Draft: \"{draft}\" · {mode_hint}"),
-                    p,
-                    scale,
-                ));
+                    let draft = self.state.draft_for(&draft_key);
+                    let turn_count = self
+                        .state
+                        .thread_turns
+                        .get(&binding.thread_id)
+                        .map_or(0, Vec::len);
+                    let mode_hint = if self.state.compose_focused {
+                        "Composing (Esc/Tab to browse · ⌘Return to send)"
+                    } else {
+                        "Press e to compose · ⌘Return to send"
+                    };
+                    root = root.child(info_card(
+                        &audience,
+                        &format!("{turn_count} turn(s) · Draft: \"{draft}\" · {mode_hint}"),
+                        p,
+                        scale,
+                    ));
+                }
             } else {
                 root = root.child(info_card(
                     "Lead Agent Chat",

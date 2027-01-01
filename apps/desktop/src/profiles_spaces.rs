@@ -446,20 +446,22 @@ impl ProfilesSpacesState {
             return;
         }
         self.active_profile_id = Some(profile_id);
-        self.catalog.profile_id = Some(profile_id);
-        self.catalog
-            .favorites
-            .retain(|f| f.profile_id == profile_id);
+        self.catalog = CatalogProjection {
+            profile_id: Some(profile_id),
+            ..CatalogProjection::default()
+        };
+        self.collapsed_folders.clear();
         self.active_space_id = self
             .all_spaces
             .iter()
-            .chain(self.catalog.spaces.iter())
             .filter(|s| s.profile_id == profile_id)
             .min_by_key(|s| (s.sort_order, s.space_id))
             .map(|s| s.space_id);
         self.open_bot = None;
+        self.open_node_panel_host = None;
         self.aux_cursor_row = None;
         self.bot_inspector.quarantine();
+        self.bot_inspector.active_run_id = None;
         self.bot_assigned_tasks = None;
         self.team_assignments = None;
         self.routing_receipts.clear();
@@ -470,7 +472,11 @@ impl ProfilesSpacesState {
     }
 
     pub fn switch_space(&mut self, space_id: Uuid) {
-        if let Some(space) = self.catalog.spaces.iter().find(|s| s.space_id == space_id)
+        if let Some(space) = self
+            .all_spaces
+            .iter()
+            .chain(self.catalog.spaces.iter())
+            .find(|s| s.space_id == space_id)
             && self.active_profile_id.is_none_or(|p| space.profile_id == p)
         {
             self.active_space_id = Some(space_id);
@@ -518,6 +524,10 @@ impl ProfilesSpacesState {
         let mode = BotViewMode::from_flags(bot.bot_role, bot.direct_chat_allowed);
         self.open_bot = Some((host_id, bot_id));
         self.bot_config_open = false;
+        self.bot_inspector.snapshot = None;
+        self.bot_inspector.active_run_id = None;
+        self.bot_assigned_tasks = None;
+        self.bot_config = None;
         self.aux_cursor_row = if mode.allows_direct_chat() {
             Some(BotAuxTarget::MainChat)
         } else {

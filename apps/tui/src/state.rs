@@ -1878,8 +1878,13 @@ impl App {
         if reason == ResyncReason::VisibilityRevoked {
             if self.has_profiles_spaces() {
                 let bots: Vec<(HostId, BotId)> = self.ps.catalog.bots.keys().copied().collect();
-                let draft_threads: Vec<ThreadId> =
+                let mut thread_set: BTreeSet<ThreadId> =
                     self.drafts.keys().map(|k| k.thread_id).collect();
+                thread_set.extend(self.active_thread_id);
+                thread_set.extend(self.sessions.iter().map(|s| s.thread_id));
+                thread_set.extend(self.project_chats.values().map(|(_, s)| s.thread_id));
+                thread_set.extend(self.turns_by_thread.keys().copied());
+                let draft_threads: Vec<ThreadId> = thread_set.into_iter().collect();
                 self.ps.fence.begin_revocation(bots, draft_threads);
                 self.ps.catalog.quarantine();
                 self.ps.bot_inspector.quarantine();

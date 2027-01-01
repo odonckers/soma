@@ -1380,3 +1380,184 @@ fn vex_fourth_review_findings_fixed() {
         "expected ResubscribeCatalog on cross-Profile switch"
     );
 }
+
+#[allow(clippy::too_many_lines)]
+#[test]
+fn vex_fifth_review_findings_fixed() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use soma_tui::apply_backend_msg;
+    use soma_tui::client::{BackendCmd, BackendMsg};
+    use soma_tui::input::handle_key;
+    use soma_tui::state::MainView;
+    use synapse::ids::{Sequence, SessionId};
+    use synapse::replay::ResyncReason;
+    use synapse::somad::{MainThreadBinding, SessionKind, SessionRecord, TurnRecord};
+    use synapse::visibility::Origin;
+
+    // Finding 1: Private thread with NO draft MUST still be quarantined and revalidated.
+    let (mut app, local, _peer, work, personal, _acme, _clara, kit, vex, _egg, _squad) =
+        make_fixture();
+    let priv_session = SessionId::from_uuid(uuid_n(0x6660));
+    let priv_thread = ThreadId::from_uuid(uuid_n(0x6661));
+    app.sessions.push(SessionRecord {
+        session_id: priv_session,
+        thread_id: priv_thread,
+        kind: SessionKind::Standing { bot_id: Some(kit) },
+        title: "NoDraft".to_string(),
+        peer_tainted: false,
+        latest_sequence: Sequence(1),
+    });
+    app.active_thread_id = Some(priv_thread);
+    app.turns_by_thread.insert(
+        priv_thread,
+        vec![TurnRecord {
+            turn_id: synapse::ids::TurnId::from_uuid(uuid_n(0x6662)),
+            thread_id: priv_thread,
+            item_id: ItemId::from_uuid(uuid_n(0x6663)),
+            origin: Origin {
+                author: "owen".to_string(),
+                principal: synapse::visibility::Principal {
+                    subject: synapse::visibility::PrincipalSubject::Person {
+                        id: synapse::ids::PersonId::from_uuid(uuid_n(0x0001)),
+                    },
+                    display_name: None,
+                },
+                via: DaemonName::parse("soma-local").unwrap(),
+                on_behalf_of: Vec::new(),
+            },
+            text: "NODRAFT_SECRET".to_string(),
+            sequence: Sequence(1),
+            created_at: ts(),
+        }],
+    );
+    app.main_view = MainView::Chat;
+    let reval_cmds = apply_backend_msg(
+        &mut app,
+        BackendMsg::Resync {
+            reason: ResyncReason::VisibilityRevoked,
+            high_water: Some(Sequence(3000)),
+        },
+    );
+    assert!(
+        reval_cmds
+            .iter()
+            .any(|c| matches!(c, BackendCmd::RevalidateThread { thread_id, .. } if *thread_id == priv_thread)),
+        "no-draft open thread must be revalidated"
+    );
+    assert!(app.ps.fence.is_thread_quarantined(priv_thread));
+
+    // Finding 3: Delayed pre-revocation BotViewLoaded reply MUST be dropped.
+    let old_epoch = app.ps.fence.client_fence_epoch - 1;
+    let stale_snap = BotInspectorSnapshotData {
+        profile_id: work,
+        target_host_id: local,
+        bot_id: kit,
+        bot_role: BotRoleWire::Worker,
+        direct_chat_allowed: true,
+        selection_generation: 1,
+        selection: InspectorSelection::MainThread {
+            thread_id: Some(priv_thread),
+        },
+        main_thread_binding: Some(MainThreadBinding {
+            session_id: priv_session,
+            thread_id: priv_thread,
+            label: "Main chat".to_string(),
+        }),
+        active_run_id: None,
+        cost_usage: InspectorCostUsage {
+            cost_status: CostStatusWire::Reported,
+            amount_micros: Some(140_000),
+            input_tokens: 30,
+            output_tokens: 15,
+        },
+        activity: Vec::new(),
+        up_next: Vec::new(),
+        active_schedules: Vec::new(),
+        delegation_graph: DelegationGraph::default(),
+        evaluated_epochs: std::collections::BTreeMap::default(),
+    };
+    let _ = apply_backend_msg(
+        &mut app,
+        BackendMsg::BotViewLoaded {
+            fence_epoch: old_epoch,
+            inspector: Some(stale_snap.clone()),
+            assigned_tasks: None,
+            config: None,
+        },
+    );
+    assert!(app.ps.bot_inspector.snapshot.is_none());
+
+    // Finding 4: Bot View renders typed composer draft visibly (`HELLO_KIT`).
+    let (mut bapp, local2, _p2, _w2, _pr2, _a2, _c2, kit2, _v2, _e2, _s2) = make_fixture();
+    bapp.cols = 120;
+    bapp.rows = 36;
+    let ws_oos = WorkspaceId::from_uuid(uuid_n(0xb001));
+    bapp.workspaces.push(synapse::somad::WorkspaceRecord {
+        workspace_id: ws_oos,
+        slug: "oos".to_string(),
+        display_name: "OOS".to_string(),
+        revision: 1,
+    });
+    bapp.active_workspace_id = Some(ws_oos);
+    bapp.ps.open_bot_fresh(local2, kit2);
+    bapp.main_view = MainView::BotView;
+    bapp.focus = FocusPane::Main;
+    bapp.ps
+        .bot_inspector
+        .apply_snapshot(BotInspectorSnapshotData {
+            bot_id: kit2,
+            target_host_id: local2,
+            selection_generation: bapp.ps.bot_inspector.active_selection_generation,
+            ..stale_snap
+        });
+    handle_key(
+        &mut bapp,
+        KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+    );
+    for ch in "HELLO_KIT".chars() {
+        handle_key(
+            &mut bapp,
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+        );
+    }
+    let mut term = Terminal::new(TestBackend::new(120, 36)).unwrap();
+    term.draw(|f| render(f, &mut bapp, Theme::no_color_ascii()))
+        .unwrap();
+    let frame: String = (0..36)
+        .map(|y| {
+            (0..120)
+                .map(|x| term.backend().buffer()[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        frame.contains("HELLO_KIT"),
+        "Bot View must render typed draft:\n{frame}"
+    );
+
+    // Finding 7: Opening chat-disabled vex clears kit's cost and sets direct_chat_allowed=false.
+    handle_key(&mut bapp, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    bapp.focus = FocusPane::Sidebar;
+    let rows = bapp.ps.build_sidebar_rows("oos");
+    bapp.sidebar_cursor = rows
+        .iter()
+        .position(|r| matches!(r, SidebarRow::Bot { entry, .. } if entry.bot_id == vex))
+        .unwrap();
+    let vex_cmds = handle_key(&mut bapp, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(bapp.ps.bot_inspector.snapshot.is_none());
+    assert!(vex_cmds.iter().any(|c| matches!(
+        c,
+        BackendCmd::OpenBotView {
+            bot_id,
+            direct_chat_allowed: false,
+            ..
+        } if *bot_id == vex
+    )));
+
+    // Finding 5: Switching from Work to Personal immediately clears old Work rows.
+    bapp.ps.switch_profile(personal);
+    assert!(bapp.ps.catalog.bots.is_empty());
+    assert!(bapp.ps.catalog.hosts.is_empty());
+    assert_eq!(bapp.ps.active_favorites(), Vec::<&FavoriteBotEntry>::new());
+}

@@ -295,11 +295,13 @@ fn handle_sidebar_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
                             host_id: entry.host_id,
                             bot_id: entry.bot_id,
                             selection_generation: app.ps.bot_inspector.active_selection_generation,
+                            direct_chat_allowed: entry.direct_chat_allowed,
+                            fence_epoch: app.ps.fence.client_fence_epoch,
                         }];
                     }
                 }
                 SidebarRow::Favorite { entry, .. } => {
-                    app.ps.open_bot_fresh(entry.target_host_id, entry.bot_id);
+                    let mode = app.ps.open_bot_fresh(entry.target_host_id, entry.bot_id);
                     app.main_view = MainView::BotView;
                     app.focus = FocusPane::Main;
                     if let Some(profile_id) = app.ps.active_profile_id {
@@ -308,6 +310,10 @@ fn handle_sidebar_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
                             host_id: entry.target_host_id,
                             bot_id: entry.bot_id,
                             selection_generation: app.ps.bot_inspector.active_selection_generation,
+                            direct_chat_allowed: mode.is_some_and(
+                                crate::profiles_spaces::BotViewMode::allows_direct_chat,
+                            ),
+                            fence_epoch: app.ps.fence.client_fence_epoch,
                         }];
                     }
                 }
@@ -319,6 +325,7 @@ fn handle_sidebar_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
                         return vec![BackendCmd::LoadNodePanel {
                             profile_id,
                             host_id: host.host_id,
+                            fence_epoch: app.ps.fence.client_fence_epoch,
                         }];
                     }
                 }

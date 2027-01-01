@@ -421,10 +421,14 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
             app.ps.all_spaces = all_spaces;
         }
         BackendMsg::BotViewLoaded {
+            fence_epoch,
             inspector,
             assigned_tasks,
             config,
         } => {
+            if !app.ps.fence.accepts(fence_epoch) {
+                return Vec::new();
+            }
             if let Some(snap) = inspector {
                 app.ps.bot_inspector.apply_snapshot(snap);
             }
@@ -435,7 +439,10 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
                 app.ps.bot_config = Some(cfg);
             }
         }
-        BackendMsg::NodePanelLoaded { panel } => {
+        BackendMsg::NodePanelLoaded { fence_epoch, panel } => {
+            if !app.ps.fence.accepts(fence_epoch) {
+                return Vec::new();
+            }
             app.ps.node_panel = Some(panel);
         }
         BackendMsg::CatalogResnapshot {

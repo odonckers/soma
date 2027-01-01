@@ -126,10 +126,13 @@ pub enum BackendCmd {
         host_id: HostId,
         bot_id: synapse::ids::BotId,
         selection_generation: u64,
+        direct_chat_allowed: bool,
+        fence_epoch: u64,
     },
     LoadNodePanel {
         profile_id: uuid::Uuid,
         host_id: HostId,
+        fence_epoch: u64,
     },
     Reconnect,
 }
@@ -238,11 +241,13 @@ pub enum BackendMsg {
         all_spaces: Vec<synapse::somad::CatalogSpaceEntry>,
     },
     BotViewLoaded {
+        fence_epoch: u64,
         inspector: Option<synapse::somad::BotInspectorSnapshotData>,
         assigned_tasks: Option<synapse::somad::BotAssignedTasksView>,
         config: Option<synapse::somad::BotConfigView>,
     },
     NodePanelLoaded {
+        fence_epoch: u64,
         panel: synapse::somad::NodePanelView,
     },
     CatalogResnapshot {
@@ -805,22 +810,39 @@ async fn handle_cmd(
             host_id,
             bot_id,
             selection_generation,
+            direct_chat_allowed,
+            fence_epoch,
         } => {
-            let selection = synapse::somad::InspectorSelection::MainThread { thread_id: None };
-            let inspector = match conn
-                .get_bot_inspector_snapshot(
-                    profile_id,
-                    host_id,
-                    bot_id,
-                    selection_generation,
-                    selection.clone(),
-                )
-                .await
-            {
-                Ok(synapse::somad::SomadResponse::BotInspectorSnapshot { snapshot }) => {
-                    Some(snapshot)
-                }
-                _ => None,
+            // Only query/subscribe to MainThread when direct chat is allowed (`Finding 7`).
+            let inspector = if direct_chat_allowed {
+                let selection = synapse::somad::InspectorSelection::MainThread { thread_id: None };
+                let snap = match conn
+                    .get_bot_inspector_snapshot(
+                        profile_id,
+                        host_id,
+                        bot_id,
+                        selection_generation,
+                        selection.clone(),
+                    )
+                    .await
+                {
+                    Ok(synapse::somad::SomadResponse::BotInspectorSnapshot { snapshot }) => {
+                        Some(snapshot)
+                    }
+                    _ => None,
+                };
+                let _ = conn
+                    .subscribe_bot_inspector(
+                        profile_id,
+                        host_id,
+                        bot_id,
+                        selection_generation,
+                        selection,
+                    )
+                    .await;
+                snap
+            } else {
+                None
             };
             let assigned_tasks = match conn
                 .get_bot_assigned_tasks(profile_id, host_id, bot_id)
@@ -833,16 +855,8 @@ async fn handle_cmd(
                 Ok(synapse::somad::SomadResponse::BotConfig { config }) => Some(config),
                 _ => None,
             };
-            let _ = conn
-                .subscribe_bot_inspector(
-                    profile_id,
-                    host_id,
-                    bot_id,
-                    selection_generation,
-                    selection,
-                )
-                .await;
             let _ = tx.send(BackendMsg::BotViewLoaded {
+                fence_epoch,
                 inspector,
                 assigned_tasks,
                 config,
@@ -851,11 +865,12 @@ async fn handle_cmd(
         BackendCmd::LoadNodePanel {
             profile_id,
             host_id,
+            fence_epoch,
         } => {
             if let Ok(synapse::somad::SomadResponse::NodePanel { panel }) =
                 conn.get_node_panel(profile_id, host_id).await
             {
-                let _ = tx.send(BackendMsg::NodePanelLoaded { panel });
+                let _ = tx.send(BackendMsg::NodePanelLoaded { fence_epoch, panel });
             }
         }
         BackendCmd::RevalidateBot {
