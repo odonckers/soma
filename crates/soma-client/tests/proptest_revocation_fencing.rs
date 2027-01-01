@@ -1,0 +1,310 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use proptest::prelude::*;
+use soma_client::projections::BotInspectorProjection;
+use soma_client::{ClientError, ConnectionEvent, HostConnection, HostEndpoint, TransportConfig};
+use synapse::envelopes::{ResyncFrame, SnapshotEnvelope, SubscribedAck};
+use synapse::framing::{MAX_FRAME_BYTES, MAX_HELLO_BYTES, encode_frame};
+use synapse::handshake::{
+    Capability, ClientHello, FrameLimits, ServerHello, ServerIdentity, ServiceKind,
+    VisibilityGrantSummary, WIRE_MAJOR, negotiate_capabilities,
+};
+use synapse::ids::{BotId, DaemonName, HostId, LogId, Sequence, SubscriptionId};
+use synapse::security_kernel::{
+    admit_in_flight_epoch, bump_revocation_fence_epoch, check_and_advance_host_generation,
+};
+use synapse::somad::{
+    BotInspectorSnapshotData, BotRoleWire, DelegationGraph, InspectorCostUsage, InspectorSelection,
+    SomadClientFrame, SomadServerFrame, SomadSnapshot, SomadSubscriptionTarget,
+};
+use synapse::visibility::ConnectionRole;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixListener;
+use uuid::Uuid;
+
+fn unique_unix_path(label: &str) -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("sc-prop-{label}-{}-{n}.sock", std::process::id()))
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn revocation_fence_trace_never_resurrects_stale_requests(
+        ops in prop::collection::vec(0u8..3u8, 1..32),
+        host_gens in prop::collection::vec(0u64..16u64, 1..24),
+    ) {
+        let mut epoch: u64 = 0;
+        let mut overflowed = false;
+        let mut in_flight: Vec<u64> = Vec::new();
+        for op in ops {
+            match op {
+                0 => in_flight.push(epoch),
+                1 => match bump_revocation_fence_epoch(epoch) {
+                    Some(next) => epoch = next,
+                    None => overflowed = true,
+                },
+                _ => {
+                    if let Some(sent) = in_flight.pop() {
+                        let ok = admit_in_flight_epoch(sent, epoch, overflowed);
+                        if overflowed || sent < epoch {
+                            prop_assert!(!ok);
+                        } else {
+                            prop_assert!(ok);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut known: Option<u64> = None;
+        for g in host_gens {
+            match check_and_advance_host_generation(known, g) {
+                Some(next) => {
+                    if let Some(prev) = known {
+                        prop_assert!(g >= prev);
+                        prop_assert!(next >= prev);
+                    }
+                    known = Some(next);
+                }
+                None => {
+                    prop_assert!(known.is_some_and(|prev| g < prev));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bot_inspector_projection_drops_stale_selection_generations(
+        gens in prop::collection::vec(0u64..16u64, 1..24),
+    ) {
+        let mut proj = BotInspectorProjection::default();
+        let profile_id = Uuid::new_v4();
+        let host_id = HostId::new_v4();
+        let bot_id = BotId::new_v4();
+        for g in gens {
+            let prev = proj.active_selection_generation;
+            let snap = BotInspectorSnapshotData {
+                profile_id,
+                target_host_id: host_id,
+                bot_id,
+                bot_role: BotRoleWire::Worker,
+                direct_chat_allowed: true,
+                selection_generation: g,
+                selection: InspectorSelection::MainThread { thread_id: None },
+                main_thread_binding: None,
+                active_run_id: None,
+                cost_usage: InspectorCostUsage {
+                    cost_status: synapse::somad::CostStatusWire::Unreported,
+                    amount_micros: None,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                },
+                activity: vec![],
+                up_next: vec![],
+                active_schedules: vec![],
+                delegation_graph: DelegationGraph {
+                    can_talk_to: vec![],
+                    delegated_by: vec![],
+                },
+                evaluated_epochs: BTreeMap::new(),
+            };
+            let applied = proj.apply_snapshot(snap);
+            if g < prev {
+                prop_assert!(!applied);
+                prop_assert_eq!(proj.active_selection_generation, prev);
+            } else {
+                prop_assert!(applied);
+                prop_assert_eq!(proj.active_selection_generation, g);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn pending_subscribe_early_frame_visibility_revoked_does_not_resurrect() {
+    let sock = unique_unix_path("revoke-race");
+    let _ = std::fs::remove_file(&sock);
+    let listener = UnixListener::bind(&sock).expect("bind unix socket");
+    let host_id = HostId::new_v4();
+    let log_id = LogId::new_v4();
+    let stale_sub_id = SubscriptionId(1);
+    let fresh_sub_id = SubscriptionId(2);
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let mut len_buf = [0u8; 4];
+        stream
+            .read_exact(&mut len_buf)
+            .await
+            .expect("read hello len");
+        let len = u32::from_be_bytes(len_buf) as usize;
+        let mut buf = vec![0u8; len];
+        stream.read_exact(&mut buf).await.expect("read hello");
+        let client_hello: ClientHello = serde_json::from_slice(&buf).expect("parse client hello");
+
+        let offered = BTreeSet::from([Capability::SomadCore, Capability::CursorReplay]);
+        let hello = ServerHello {
+            wire_version: WIRE_MAJOR,
+            protocol_version: synapse::PROTOCOL_VERSION.to_owned(),
+            service: ServiceKind::Somad,
+            server: ServerIdentity {
+                host_id,
+                server_name: DaemonName::parse("race-host").expect("name"),
+                instance_id: "inst-1".to_owned(),
+            },
+            log_id,
+            high_water: Some(Sequence(1)),
+            role: ConnectionRole::Operator,
+            visibility: VisibilityGrantSummary {
+                principal_id: "person:owen".to_owned(),
+                mounted_docs: true,
+                allowed_minds: BTreeSet::new(),
+            },
+            capabilities: negotiate_capabilities(&client_hello.requested_capabilities, &offered),
+            limits: FrameLimits {
+                max_frame_bytes: u32::try_from(MAX_FRAME_BYTES).expect("fits u32"),
+                heartbeat_ms: 15_000,
+            },
+            paired: None,
+        };
+        let hello_frame = SomadServerFrame::Hello(hello);
+        let hello_bytes = encode_frame(&hello_frame, MAX_HELLO_BYTES).expect("encode hello");
+        stream.write_all(&hello_bytes).await.expect("write hello");
+
+        // Read initial Subscribe (req_1).
+        stream
+            .read_exact(&mut len_buf)
+            .await
+            .expect("read sub1 len");
+        let sub1_len = u32::from_be_bytes(len_buf) as usize;
+        let mut sub1_buf = vec![0u8; sub1_len];
+        stream.read_exact(&mut sub1_buf).await.expect("read sub1");
+        let SomadClientFrame::Subscribe(req1) =
+            serde_json::from_slice(&sub1_buf).expect("parse sub1")
+        else {
+            panic!("expected Subscribe");
+        };
+
+        // Send pre-revocation Snapshot for stale_sub_id BEFORE Subscribed ack (buffers in early_frames).
+        let stale_snap = SomadServerFrame::Snapshot(SnapshotEnvelope {
+            subscription_id: stale_sub_id,
+            at_sequence: Some(Sequence(1)),
+            body: SomadSnapshot::Directory {
+                hosts: vec![],
+                bots: vec![],
+            },
+        });
+        stream
+            .write_all(&encode_frame(&stale_snap, MAX_FRAME_BYTES).expect("enc stale snap"))
+            .await
+            .expect("write stale snap");
+
+        // Send VisibilityRevoked before req_1 is acknowledged.
+        let resync = SomadServerFrame::Resync(ResyncFrame {
+            subscription_id: stale_sub_id,
+            reason: synapse::replay::ResyncReason::VisibilityRevoked,
+            high_water: Some(Sequence(2)),
+        });
+        stream
+            .write_all(&encode_frame(&resync, MAX_FRAME_BYTES).expect("enc resync"))
+            .await
+            .expect("write resync");
+
+        // Send stale Subscribed ack for req_1.
+        let stale_ack = SomadServerFrame::Subscribed {
+            id: req1.id,
+            ack: SubscribedAck {
+                subscription_id: stale_sub_id,
+                resumed: false,
+            },
+        };
+        stream
+            .write_all(&encode_frame(&stale_ack, MAX_FRAME_BYTES).expect("enc stale ack"))
+            .await
+            .expect("write stale ack");
+
+        // Expect client to send a post-revocation Subscribe (req_2) and Unsubscribe for stale_sub_id.
+        let mut saw_resub = false;
+        let mut saw_retire_stale = false;
+        for _ in 0..4 {
+            let Ok(Ok(_)) =
+                tokio::time::timeout(Duration::from_millis(500), stream.read_exact(&mut len_buf))
+                    .await
+            else {
+                break;
+            };
+            let n = u32::from_be_bytes(len_buf) as usize;
+            let mut b = vec![0u8; n];
+            stream.read_exact(&mut b).await.expect("read followup");
+            match serde_json::from_slice::<SomadClientFrame>(&b).expect("parse followup") {
+                SomadClientFrame::Subscribe(req2) if req2.id != req1.id => {
+                    saw_resub = true;
+                    let ack2 = SomadServerFrame::Subscribed {
+                        id: req2.id,
+                        ack: SubscribedAck {
+                            subscription_id: fresh_sub_id,
+                            resumed: false,
+                        },
+                    };
+                    stream
+                        .write_all(&encode_frame(&ack2, MAX_FRAME_BYTES).expect("enc ack2"))
+                        .await
+                        .expect("write ack2");
+                }
+                SomadClientFrame::Unsubscribe {
+                    subscription_id, ..
+                } if subscription_id == stale_sub_id => {
+                    saw_retire_stale = true;
+                }
+                _ => {}
+            }
+            if saw_resub && saw_retire_stale {
+                break;
+            }
+        }
+        assert!(
+            saw_resub,
+            "client must issue fresh post-revocation Subscribe"
+        );
+        assert!(saw_retire_stale, "client must retire stale Subscribed ack");
+    });
+
+    let conn = HostConnection::connect(HostEndpoint::new(
+        "race",
+        TransportConfig::Unix { path: sock.clone() },
+    ))
+    .await
+    .expect("connect");
+    let mut events = conn.subscribe_events();
+    let res = conn
+        .subscribe(SomadSubscriptionTarget::Directory, None, 4)
+        .await;
+    assert!(
+        matches!(res, Err(ClientError::RevocationFenced)),
+        "expected initial subscribe to fail closed with RevocationFenced, got {res:?}"
+    );
+    assert!(conn.client_fence_epoch() >= 1);
+
+    // Ensure the pre-revocation snapshot for stale_sub_id was never emitted.
+    while let Ok(evt) = events.try_recv() {
+        if let ConnectionEvent::Snapshot {
+            subscription_id, ..
+        } = evt
+        {
+            assert_ne!(
+                subscription_id, stale_sub_id,
+                "pre-revocation snapshot resurrected across VisibilityRevoked!"
+            );
+        }
+    }
+
+    let _ = server.await;
+    let _ = std::fs::remove_file(&sock);
+}
