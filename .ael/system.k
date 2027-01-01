@@ -633,6 +633,23 @@ shared_terminology_obo_and_priming_isolation = ael.Invariant("shared_terminology
 # Decisions
 # ==============================================================================
 
+run_observability = ael.Decision("run_observability") {
+    title = "Soma Node owns structured run traces"
+    statement = "Redact before persistence and streaming. Serve the waterfall, payload pages and search over Synapse under the same live audience restrictions."
+    rationale = "ADR-0014 keeps replay and usage consistent across clients and prevents hidden work from leaking through derived views."
+    rejected_alternatives = {
+        client_log_parsing = "Bounded scrollback cannot recover full-run timing or enforce source access."
+    }
+    governs = [
+        ref.interface("external_harness"),
+        ref.component("somad"),
+        ref.interface("synapse_somad"),
+        ref.component("soma_client"),
+        ref.component("soma_desktop"),
+        ref.component("soma_tui"),
+    ]
+}
+
 synapse_wire_ownership = ael.Decision("synapse_wire_ownership") {
     title = "Split Synapse wire ownership between somad and engram"
     statement = "Expose all client-facing capabilities over Synapse, cleanly partitioned between somad (live orchestration) and engramd (durable memory, recall, priming, docs)."

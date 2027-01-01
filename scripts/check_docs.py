@@ -24,6 +24,7 @@ LIVING_SPECS = (
     "docs/architecture/terminology.md",
     "docs/architecture/profiles-spaces.md",
     "docs/architecture/group-chat-pairing.md",
+    "docs/architecture/observability.md",
     "docs/design/soma-clients.md",
 )
 
