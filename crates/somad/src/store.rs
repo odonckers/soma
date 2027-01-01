@@ -1246,7 +1246,15 @@ impl EventStore {
         self.pending_broadcasts.push(evt.clone());
         self.retained_events.push_back(evt);
         while self.retained_events.len() > 2048 {
-            self.retained_events.pop_front();
+            if let Some(evicted) = self.retained_events.pop_front() {
+                while self
+                    .retained_events
+                    .front()
+                    .is_some_and(|e| e.sequence == evicted.sequence)
+                {
+                    self.retained_events.pop_front();
+                }
+            }
         }
     }
 

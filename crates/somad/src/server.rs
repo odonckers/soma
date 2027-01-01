@@ -1609,6 +1609,11 @@ impl SomadNode {
                     if evt.peer_tainted && !include_peer_tainted {
                         continue;
                     }
+                    if let Some(target_principal) = evt.inbox_principal
+                        && target_principal != ctx.principal_uuid
+                    {
+                        continue;
+                    }
                     if let synapse::somad::SomadEvent::CommentAdded { comment } = &evt.event
                         && !Self::can_view_comment(&policy, ctx, &actor, &store, comment)
                     {
