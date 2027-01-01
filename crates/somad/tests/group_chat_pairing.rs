@@ -1060,3 +1060,307 @@ tier = "chat"
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[allow(clippy::too_many_lines)]
+#[tokio::test]
+async fn inv_pair_04_live_episode_writeback_subset_recall_and_peer_taint_refusal() {
+    use engram_client::{ClientConfig as EngramClientConfig, EngramClient};
+    use somad::authz::{Classification, HostSigningKey};
+    use somad::config::{parse_config, validate_and_expand};
+    use somad::engram_bridge::{
+        EngramConnector, ManagedEngramSupervisor, PostTurnWritebackInput, VaultIdResolver,
+        WireEngramConnector, generate_managed_engram_toml_for_config,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+    use synapse::engram::{
+        DataClassification, EngramRequest, EngramResponse, IntegrityTier, MemoryCues, MemoryKind,
+        ScopeAssertion, SensitiveTag, TaintLabel, VaultPerm,
+    };
+    use synapse::error::ErrorCode;
+    use synapse::ids::{CommandId, PersonId, Timestamp};
+    use synapse::visibility::{MindScope, Principal, PrincipalSubject};
+
+    let to_hex = |bytes: &[u8]| {
+        let mut s = String::with_capacity(bytes.len() * 2);
+        for b in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut s, "{b:02x}");
+        }
+        s
+    };
+
+    let dir = temp_dir("inv04");
+    let host_id = Uuid::new_v4();
+    let bot_id = Uuid::new_v4();
+    let owen_id = Uuid::new_v4();
+    let maya_id = Uuid::new_v4();
+    let leo_id = Uuid::new_v4();
+    let owen = AuthPrincipal::local_human(host_id, owen_id);
+    let maya = AuthPrincipal::local_human(host_id, maya_id);
+    let owen_str = format!("person:{owen_id}");
+    let maya_str = format!("person:{maya_id}");
+    let leo_str = format!("person:{leo_id}");
+    let sock = dir.join("engramd.sock");
+    let key = HostSigningKey::load_or_generate(&dir.join("host.ed25519")).expect("key");
+    let pubkey_hex = to_hex(key.verifying_key().as_bytes());
+    let cfg_toml = format!(
+        r#"
+schema_version = 1
+mode = "standard"
+
+[host]
+id = "{host_id}"
+name = "home"
+key_file = "host.ed25519"
+listen_unix = "somad.sock"
+
+[engram]
+mode = "managed"
+socket = "{}"
+prime_timeout_ms = 500
+
+[bots.hearth]
+id = "{bot_id}"
+"#,
+        sock.display()
+    );
+    let cfg =
+        validate_and_expand(&parse_config(&cfg_toml).expect("parse"), None).expect("validate");
+    let wire = WireEngramConnector::new(
+        sock.clone(),
+        HostId::from_uuid(host_id),
+        key.clone(),
+        &cfg.engram,
+        None,
+    );
+
+    // 1. peer_tainted writeback MUST short-circuit locally without connecting or persisting.
+    let tainted_taint = TaintLabel {
+        conf_audience: BTreeSet::from([owen_str.clone(), maya_str.clone()]),
+        integrity_tier: IntegrityTier::T1VerifiedHuman,
+        sensitive_tags: BTreeSet::from([SensitiveTag::PeerTainted]),
+    };
+    let cited = wire
+        .writeback_turn(PostTurnWritebackInput {
+            bot_id: BotId::from_uuid(bot_id),
+            bot_slug: "hearth".to_owned(),
+            turn_id: TurnId::new_v4(),
+            channel_id: Some("group-room-1".to_owned()),
+            delegators: vec![owen, maya],
+            channel_viewers: BTreeSet::from([owen, maya]),
+            workspace_id: None,
+            max_classification: Classification::Internal,
+            policy_generation: 1,
+            decision_id: None,
+            allowed_refs: BTreeMap::new(),
+            reply_text: "Secret pairing note about kitchen renovation".to_owned(),
+            taint: tainted_taint.clone(),
+        })
+        .await
+        .expect("peer_tainted writeback suppressed cleanly");
+    assert_eq!(cited, Vec::<String>::new());
+
+    // 2. Live `engram` subprocess E2E when ENGRAM_BIN or sibling binary is available.
+    let engram_bin = std::env::var_os("ENGRAM_BIN")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            let exe = std::env::current_exe().ok()?;
+            let sibling = exe.parent()?.parent()?.join("engram");
+            sibling.exists().then_some(sibling)
+        });
+    let Some(engram_bin) = engram_bin.filter(|p| p.is_file()) else {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+
+    let engram_toml =
+        generate_managed_engram_toml_for_config(&cfg, &key.pubkey_sha256_hex(), &sock);
+    let engram_cfg_path = dir.join("engram.toml");
+    std::fs::write(&engram_cfg_path, &engram_toml).expect("write engram.toml");
+    let sup = ManagedEngramSupervisor::spawn(&engram_bin, &engram_cfg_path, &sock)
+        .await
+        .expect("spawn live engram");
+
+    let resolver = VaultIdResolver::new(host_id, BTreeMap::new(), None);
+    let mind_vault_id = resolver.resolve(&format!("vault:mind-{bot_id}"));
+    let marker = "inv-pair-04-kitchen-renovation-token-9182";
+    let clean_taint = TaintLabel {
+        conf_audience: BTreeSet::from([owen_str.clone(), maya_str.clone()]),
+        integrity_tier: IntegrityTier::T1VerifiedHuman,
+        sensitive_tags: BTreeSet::new(),
+    };
+    wire.writeback_turn(PostTurnWritebackInput {
+        bot_id: BotId::from_uuid(bot_id),
+        bot_slug: "hearth".to_owned(),
+        turn_id: TurnId::new_v4(),
+        channel_id: Some("group-room-1".to_owned()),
+        delegators: vec![owen, maya],
+        channel_viewers: BTreeSet::from([owen, maya]),
+        workspace_id: None,
+        max_classification: Classification::Internal,
+        policy_generation: 1,
+        decision_id: None,
+        allowed_refs: BTreeMap::new(),
+        reply_text: format!("Confirmed plan: {marker}"),
+        taint: clean_taint,
+    })
+    .await
+    .expect("live episode writeback succeeded");
+
+    let client = EngramClient::connect(EngramClientConfig::unix(&sock))
+        .await
+        .expect("connect live engram");
+    let mint = |viewers: BTreeSet<String>, taint: Option<TaintLabel>| {
+        let mut vault_grants = BTreeMap::new();
+        vault_grants.insert(
+            mind_vault_id,
+            BTreeSet::from([VaultPerm::Read, VaultPerm::Prime, VaultPerm::Write]),
+        );
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs();
+        let fmt_ts = |secs: u64| {
+            let days = secs / 86_400;
+            let rem = secs % 86_400;
+            let hour = rem / 3_600;
+            let min = (rem % 3_600) / 60;
+            let sec = rem % 60;
+            // Civil date from Unix days (Howard Hinnant's algorithm).
+            let shifted = days.cast_signed() + 719_468;
+            let era = shifted.div_euclid(146_097);
+            let doe = shifted.rem_euclid(146_097).cast_unsigned();
+            let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+            let year_base = yoe.cast_signed() + era * 400;
+            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+            let mp = (5 * doy + 2) / 153;
+            let day = doy - (153 * mp + 2) / 5 + 1;
+            let month = if mp < 10 { mp + 3 } else { mp - 9 };
+            let year = if month <= 2 { year_base + 1 } else { year_base };
+            Timestamp::parse(&format!(
+                "{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z"
+            ))
+            .expect("ts")
+        };
+        let mut assertion = ScopeAssertion {
+            assertion_id: Uuid::now_v7(),
+            issuer_host_id: HostId::from_uuid(host_id),
+            issuer_pubkey: pubkey_hex.clone(),
+            turn_id: TurnId::new_v4(),
+            actor: Principal {
+                subject: PrincipalSubject::Bot {
+                    id: BotId::from_uuid(bot_id),
+                },
+                display_name: None,
+            },
+            delegators: vec![
+                Principal {
+                    subject: PrincipalSubject::Person {
+                        id: PersonId::from_uuid(owen_id),
+                    },
+                    display_name: None,
+                },
+                Principal {
+                    subject: PrincipalSubject::Person {
+                        id: PersonId::from_uuid(maya_id),
+                    },
+                    display_name: None,
+                },
+            ],
+            channel_viewers: viewers,
+            workspace_id: None,
+            vault_grants,
+            max_classification: DataClassification::Internal,
+            policy_generation: 1,
+            issued_at: fmt_ts(now_secs),
+            expires_at: fmt_ts(now_secs + 30),
+            taint,
+            approval: None,
+            ed25519_sig: String::new(),
+        };
+        let sig = key.sign(&assertion.canonical_signing_bytes());
+        assertion.ed25519_sig = to_hex(&sig);
+        assertion
+    };
+
+    // Recall succeeds for subsets {owen}, {maya}, and {owen, maya}; omitted for {owen, maya, leo}.
+    for (label, viewers, expect_hit) in [
+        ("owen", BTreeSet::from([owen_str.clone()]), true),
+        ("maya", BTreeSet::from([maya_str.clone()]), true),
+        (
+            "owen+maya",
+            BTreeSet::from([owen_str.clone(), maya_str.clone()]),
+            true,
+        ),
+        (
+            "owen+maya+leo",
+            BTreeSet::from([owen_str.clone(), maya_str.clone(), leo_str]),
+            false,
+        ),
+    ] {
+        let resp = client
+            .call(
+                EngramRequest::Recall {
+                    query: marker.to_owned(),
+                    mind: MindScope::Agent {
+                        id: bot_id.to_string(),
+                    },
+                    kinds: vec![MemoryKind::Episode],
+                    limit: 10,
+                },
+                Some(&mint(viewers, None)),
+            )
+            .await
+            .expect("recall RPC succeeds");
+        let hits = match resp {
+            EngramResponse::RecallHits { hits } => hits,
+            other => panic!("unexpected recall response for {label}: {other:?}"),
+        };
+        let found = hits.iter().any(|h| h.memory.content.contains(marker));
+        assert_eq!(
+            found, expect_hit,
+            "INV-PAIR-04 subset recall mismatch for viewers={label}"
+        );
+    }
+
+    // Direct peer_tainted Remember against live engramd MUST fail closed with Forbidden.
+    let err = client
+        .call(
+            EngramRequest::Remember {
+                command_id: CommandId::new_v4(),
+                kind: MemoryKind::Episode,
+                mind: MindScope::Agent {
+                    id: bot_id.to_string(),
+                },
+                content: "tainted write attempt".to_owned(),
+                source_type: "turn_reply".to_owned(),
+                source_trust: "agent".to_owned(),
+                valid_to: None,
+                payload: BTreeMap::new(),
+                vault_id: Some(mind_vault_id),
+                channel_id: Some("group-room-1".to_owned()),
+                subject_ids: Vec::new(),
+                cues: MemoryCues::default(),
+                outcome_signals: Vec::new(),
+                triggers: Vec::new(),
+                derived_from: Vec::new(),
+                classification: Some(DataClassification::Internal),
+            },
+            Some(&mint(
+                BTreeSet::from([owen_str, maya_str]),
+                Some(tainted_taint),
+            )),
+        )
+        .await
+        .expect_err("peer_tainted Remember must be refused by engramd");
+    assert!(
+        matches!(
+            err,
+            engram_client::ClientError::Server(ref frame) if frame.code == ErrorCode::Forbidden
+        ),
+        "expected Forbidden for peer_tainted Remember, got {err:?}"
+    );
+
+    let _ = sup.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -242,6 +242,7 @@ somad = ael.Component("somad") {
         ref.invariant("tracker_untrusted_external_taint"),
         ref.invariant("shared_terminology_obo_and_priming_isolation"),
         ref.invariant("profiles_spaces_isolation_and_privilege_split"),
+        ref.invariant("group_chat_pairing_isolation_and_narrowing"),
     ]
 }
 
@@ -591,6 +592,19 @@ profiles_spaces_isolation_and_privilege_split = ael.Invariant("profiles_spaces_i
     statement = "Profiles monotonically narrow Vault permissions via ProfileVaultCeiling(P, v) (omitted Vaults fail closed to empty); Space membership grants zero Circle/Vault/dispatch authority; profile_layout:write is strictly separated from Profile isolation fields, execution overrides (local-human circle:owner only), and task/project dispatch; Team Leads expose zero personal worker slots and hidden context-gapped InternalRoutingThread sessions with independent 5-layer harness/model overrides."
     category = "security"
     scope = [ref.component("somad"), ref.component("synapse"), ref.component("soma_client")]
+}
+
+group_chat_pairing_isolation_and_narrowing = ael.Invariant("group_chat_pairing_isolation_and_narrowing") {
+    aliases = ["ADR-0013", "SOMA-SPEC-PAIRING-CHAT"]
+    title = "Pairing Mode full-roster OBO, four-channel narrowing isolation, and atomic room WAL"
+    statement = "GroupRoom turns compute full durable non-revoked human viewer roster V(R) = M_humans(R) ∪ O_live(R) (empty fails closed); mid-session narrowing inverts HarnessSessionBinding::can_resume to V_now ⊆ conf_audience, isolates sandbox cwd by audience_hash, defaults history_visibility to from_join, cancels narrowed active/queued turns, suppresses peer_tainted auto-capture, and enforces subset recall ({owen, maya} recalled only by subsets, omitted for {owen, maya, leo}); Interrupt/Steer/Queue commit turn, receipt, and companion room events atomically in one synced WAL line; RoomPresence is ephemeral zero-fsync (<= 8s TTL); approvals require local humans bound to (payload_sha256, policy_generation, roster_revision)."
+    category = "security"
+    scope = [
+        ref.component("somad"),
+        ref.component("engram"),
+        ref.component("synapse"),
+        ref.component("soma_client"),
+    ]
 }
 
 tracker_obo_monotonic_intersection = ael.Invariant("tracker_obo_monotonic_intersection") {
@@ -1006,5 +1020,14 @@ impl.Bind(ref.invariant("profiles_spaces_isolation_and_privilege_split")) {
         impl.symbol("resolve_scoped_bot_harness_profile", file = "crates/somad/src/config.rs"),
         impl.symbol("handle_request", file = "crates/somad/src/profiles_spaces.rs"),
         impl.file("crates/somad/tests/profiles_spaces.rs"),
+    ]
+}
+
+impl.Bind(ref.invariant("group_chat_pairing_isolation_and_narrowing")) {
+    verified_by = [
+        impl.symbol("HarnessSessionBinding::can_resume", file = "crates/somad/src/harness/mod.rs"),
+        impl.symbol("audience_hash", file = "crates/somad/src/group_room.rs"),
+        impl.symbol("EventStore::commit_group_room_turn_with_events", file = "crates/somad/src/store.rs"),
+        impl.file("crates/somad/tests/group_chat_pairing.rs"),
     ]
 }
