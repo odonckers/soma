@@ -201,6 +201,9 @@ impl ShowcaseApp {
                 (ActiveField::Search, false) | (ActiveField::None, true) => ActiveField::Composer,
                 (ActiveField::Composer, false) | (ActiveField::Search, true) => ActiveField::None,
             };
+            if next != ActiveField::None && self.section == GallerySection::All {
+                self.section = GallerySection::Controls;
+            }
             self.set_active_field(next, window);
             cx.stop_propagation();
             cx.notify();
@@ -478,7 +481,12 @@ impl ShowcaseApp {
             )
     }
 
-    fn render_controls(&self, p: ThemePalette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_controls(
+        &self,
+        focused: ActiveField,
+        p: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let s = self.scale;
         let states = [
             ControlState::Default,
@@ -623,12 +631,12 @@ impl ShowcaseApp {
                 s,
             ));
 
-        let search_state = if self.active_field == ActiveField::Search {
+        let search_state = if focused == ActiveField::Search {
             ControlState::Focused
         } else {
             ControlState::Default
         };
-        let composer_state = if self.active_field == ActiveField::Composer {
+        let composer_state = if focused == ActiveField::Composer {
             ControlState::Focused
         } else {
             ControlState::Default
@@ -1135,11 +1143,18 @@ impl Render for ShowcaseApp {
             .gap(px(SPACE_24))
             .child(self.render_section_tabs(p, cx));
 
+        let focused = if self.section.shows(GallerySection::Controls) {
+            self.focused_field(window)
+        } else {
+            ActiveField::None
+        };
+        self.active_field = focused;
+
         if self.section.shows(GallerySection::Foundation) {
             content = content.child(self.render_foundation(p));
         }
         if self.section.shows(GallerySection::Controls) {
-            content = content.child(self.render_controls(p, cx));
+            content = content.child(self.render_controls(focused, p, cx));
         }
         if self.section.shows(GallerySection::Layout) {
             content = content.child(self.render_layout(layout, p, cx));
@@ -1428,5 +1443,44 @@ mod tests {
                 "space rail click failed at width {width}"
             );
         }
+
+        // In All view at 1440x900, Tab twice reveals Composer inside viewport before typing.
+        vcx.simulate_resize(gpui::size(px(1440.0), px(900.0)));
+        vcx.run_until_parked();
+        click(vcx, "showcase-sec-All");
+        for _ in 0..2 {
+            vcx.simulate_event(KeyDownEvent {
+                keystroke: gpui::Keystroke {
+                    key: "tab".into(),
+                    key_char: Some("\t".into()),
+                    modifiers: gpui::Modifiers::default(),
+                },
+                is_held: false,
+            });
+        }
+        vcx.run_until_parked();
+        let composer_bounds = vcx
+            .debug_bounds("showcase-composer")
+            .expect("composer bounds after Tab traversal");
+        assert!(
+            f32::from(composer_bounds.origin.y) >= 0.0
+                && f32::from(composer_bounds.bottom()) <= 900.0,
+            "composer outside viewport after Tab traversal: {composer_bounds:?}"
+        );
+        let focused_height = f32::from(composer_bounds.size.height);
+
+        // Clicking Theme while composer is focused clears both GPUI focus and rendered focus state.
+        click(vcx, "showcase-theme-btn");
+        view.read_with(vcx, |app, _| {
+            assert_eq!(app.theme, ThemeMode::Dark);
+            assert_eq!(app.active_field, ActiveField::None);
+        });
+        let blurred_bounds = vcx
+            .debug_bounds("showcase-composer")
+            .expect("composer bounds after Theme click");
+        assert!(
+            f32::from(blurred_bounds.size.height) < focused_height,
+            "composer kept focused border height after blur"
+        );
     }
 }
