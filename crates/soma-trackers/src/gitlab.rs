@@ -395,6 +395,7 @@ impl TrackerProvider for GitLabProvider {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     fn get_task<'a>(
         &'a self,
         external_id: &'a str,
@@ -404,53 +405,69 @@ impl TrackerProvider for GitLabProvider {
             let iid = if let Ok(i) = self.resolve_iid(external_id) {
                 i
             } else {
-                let list_path =
-                    format!("{}/issues?scope=all&per_page=100", self.project_api_path());
                 let headers = self.auth_headers();
-                let list_resp = self
-                    .client
-                    .send(
-                        Method::GET,
-                        &list_path,
-                        &headers,
-                        None,
-                        None,
-                        PULL_TIMEOUT,
-                        &self.secrets,
-                    )
-                    .await?;
-                if !list_resp.status.is_success() {
-                    return Err(map_http_error(
-                        &list_resp,
-                        &self.secrets,
-                        "gitlab get_task resolve",
-                    ));
-                }
-                let items: Vec<Value> = list_resp.json(&self.secrets)?;
                 let mut found_iid = None;
-                for item in &items {
-                    let gid = item.get("id").and_then(|v| {
-                        v.as_u64()
-                            .map(|n| n.to_string())
-                            .or_else(|| v.as_str().map(str::to_owned))
-                    });
-                    let item_iid = item.get("iid").and_then(|v| {
-                        v.as_u64()
-                            .map(|n| n.to_string())
-                            .or_else(|| v.as_str().map(str::to_owned))
-                    });
-                    if let (Some(g), Some(i)) = (gid, item_iid) {
-                        self.register_iid(&g, &i);
-                        if g == external_id {
-                            found_iid = Some(i);
+                let mut last_rate_limit = synapse::tracker::RateLimitSnapshot::default();
+                for page in 1..=20u32 {
+                    let list_path = format!(
+                        "{}/issues?scope=all&per_page=100&page={page}",
+                        self.project_api_path()
+                    );
+                    let list_resp = self
+                        .client
+                        .send(
+                            Method::GET,
+                            &list_path,
+                            &headers,
+                            None,
+                            None,
+                            PULL_TIMEOUT,
+                            &self.secrets,
+                        )
+                        .await?;
+                    if !list_resp.status.is_success() {
+                        return Err(map_http_error(
+                            &list_resp,
+                            &self.secrets,
+                            "gitlab get_task resolve",
+                        ));
+                    }
+                    last_rate_limit = list_resp.rate_limit.clone();
+                    let next_page_hdr = list_resp
+                        .headers
+                        .get("x-next-page")
+                        .and_then(|v| v.to_str().ok())
+                        .map(|v| v.trim().to_owned())
+                        .filter(|v| !v.is_empty());
+                    let items: Vec<Value> = list_resp.json(&self.secrets)?;
+                    let item_count = items.len();
+                    for item in &items {
+                        let gid = item.get("id").and_then(|v| {
+                            v.as_u64()
+                                .map(|n| n.to_string())
+                                .or_else(|| v.as_str().map(str::to_owned))
+                        });
+                        let item_iid = item.get("iid").and_then(|v| {
+                            v.as_u64()
+                                .map(|n| n.to_string())
+                                .or_else(|| v.as_str().map(str::to_owned))
+                        });
+                        if let (Some(g), Some(i)) = (gid, item_iid) {
+                            self.register_iid(&g, &i);
+                            if g == external_id {
+                                found_iid = Some(i);
+                            }
                         }
+                    }
+                    if found_iid.is_some() || (next_page_hdr.is_none() && item_count < 100) {
+                        break;
                     }
                 }
                 let Some(resolved) = found_iid else {
                     return Ok(TaskFetchResult {
                         not_modified: false,
                         task: None,
-                        rate_limit: list_resp.rate_limit,
+                        rate_limit: last_rate_limit,
                     });
                 };
                 resolved

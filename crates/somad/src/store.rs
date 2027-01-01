@@ -1034,7 +1034,7 @@ impl EventStore {
             .map(|id| self.resolve_issue_id(id))
             && existing_dst != canonical_id
         {
-            self.append(StoredEvent::Batch(vec![
+            let mut batch = vec![
                 StoredEvent::ExternalAliasRecorded {
                     alias_key: src_key,
                     canonical_issue_id: canonical_id,
@@ -1044,8 +1044,23 @@ impl EventStore {
                     canonical_issue_id: canonical_id,
                     alias_key: dst_key,
                 },
-            ]))
-            .map_err(|_| ErrorCode::Internal)?;
+            ];
+            if let Some(dst_issue) = self.state.issues.get(&existing_dst).cloned()
+                && let Some(mut merged) = self.state.issues.get(&canonical_id).cloned()
+            {
+                merged.project_id = dst_issue.project_id;
+                merged.external_ref = dst_issue.external_ref;
+                merged.title = dst_issue.title;
+                merged.description = dst_issue.description;
+                merged.status = dst_issue.status;
+                merged.labels = dst_issue.labels;
+                merged.priority = dst_issue.priority;
+                merged.updated_at = dst_issue.updated_at;
+                merged.revision = merged.revision.saturating_add(1);
+                batch.push(StoredEvent::IssueUpdated(merged));
+            }
+            self.append(StoredEvent::Batch(batch))
+                .map_err(|_| ErrorCode::Internal)?;
         } else {
             self.append(StoredEvent::Batch(vec![
                 StoredEvent::ExternalAliasRecorded {

@@ -2653,20 +2653,28 @@ impl SomadNode {
                         }
                     }
                     if coalesced {
-                        let health = self.tracker_coord.get_health(project_id).await;
-                        let resp = SomadResponse::ProjectSynced {
-                            project_id,
-                            applied_events: 0,
-                            tracker_health: health,
+                        return match self.tracker_coord.last_sync_outcome(project_id).await {
+                            Some(Err((code, msg))) => Err(map_err(code, &msg)),
+                            Some(Ok(health)) => {
+                                let resp = SomadResponse::ProjectSynced {
+                                    project_id,
+                                    applied_events: 0,
+                                    tracker_health: health,
+                                };
+                                let mut store = self.store.write().await;
+                                let _ = store.append(crate::store::StoredEvent::CommandRecorded {
+                                    principal: ctx.principal_uuid,
+                                    command_id: command_id.as_uuid(),
+                                    request_digest: full_digest,
+                                    response: resp.clone(),
+                                });
+                                Ok((resp, Vec::new()))
+                            }
+                            None => Err(map_err(
+                                ErrorCode::Unavailable,
+                                "coalesced sync finished without a recorded outcome",
+                            )),
                         };
-                        let mut store = self.store.write().await;
-                        let _ = store.append(crate::store::StoredEvent::CommandRecorded {
-                            principal: ctx.principal_uuid,
-                            command_id: command_id.as_uuid(),
-                            request_digest: full_digest,
-                            response: resp.clone(),
-                        });
-                        return Ok((resp, Vec::new()));
                     }
                     if let Some(rl) = self.tracker_coord.active_rate_limit(project_id).await {
                         return Ok((
@@ -2765,6 +2773,9 @@ impl SomadNode {
                                         .tracker_coord
                                         .set_rate_limited(project_id, e.retry_after_ms, e.message)
                                         .await;
+                                    self.tracker_coord
+                                        .record_sync_outcome(project_id, Ok(health.clone()))
+                                        .await;
                                     return Ok((
                                         SomadResponse::ProjectSynced {
                                             project_id,
@@ -2774,10 +2785,14 @@ impl SomadNode {
                                         Vec::new(),
                                     ));
                                 }
-                                return Err(map_err(
-                                    e.code,
-                                    &crate::harness::redact_secrets(&e.message),
-                                ));
+                                let redacted = crate::harness::redact_secrets(&e.message);
+                                self.tracker_coord
+                                    .record_sync_outcome(
+                                        project_id,
+                                        Err((e.code.clone(), redacted.clone())),
+                                    )
+                                    .await;
+                                return Err(map_err(e.code, &redacted));
                             }
                         }
                     }
@@ -2805,7 +2820,9 @@ impl SomadNode {
                                 if iss.project_id == project_id
                                     && let Some(ext_ref) = &iss.external_ref
                                     && ext_ref.tracker_alias == binding.tracker
-                                    && iss.description.contains(&intent.correlation_marker)
+                                    && synapse::tracker::extract_intent_marker(&iss.description)
+                                        .as_deref()
+                                        == Some(intent.correlation_marker.as_str())
                                     && seen_ids.insert(ext_ref.external_id.clone())
                                 {
                                     matched_issue_id = Some(iss.issue_id);
@@ -2832,18 +2849,33 @@ impl SomadNode {
                                 intent.state =
                                     synapse::tracker::ExternalCreateIntentState::Committed;
                                 intent.resolved_issue_id = Some(issue.issue_id);
-                                let _ = store.append(crate::store::StoredEvent::Batch(vec![
-                                    crate::store::StoredEvent::IssueUpdated(issue.clone()),
-                                    crate::store::StoredEvent::CreateIntentUpserted(
-                                        intent.clone(),
-                                    ),
-                                    crate::store::StoredEvent::CommandRecorded {
-                                        principal: intent.principal_uuid,
-                                        command_id: intent.command_id.as_uuid(),
-                                        request_digest: intent.request_digest,
-                                        response: SomadResponse::Issue { issue },
-                                    },
-                                ]));
+                                if let Ok(seq) =
+                                    store.append(crate::store::StoredEvent::Batch(vec![
+                                        crate::store::StoredEvent::IssueUpdated(issue.clone()),
+                                        crate::store::StoredEvent::CreateIntentUpserted(
+                                            intent.clone(),
+                                        ),
+                                        crate::store::StoredEvent::CommandRecorded {
+                                            principal: intent.principal_uuid,
+                                            command_id: intent.command_id.as_uuid(),
+                                            request_digest: intent.request_digest,
+                                            response: SomadResponse::Issue {
+                                                issue: issue.clone(),
+                                            },
+                                        },
+                                    ]))
+                                {
+                                    let _ = self.events_tx.send(crate::store::BroadcastEvent {
+                                        sequence: seq,
+                                        target_hint: crate::store::EventTargetHint::Issue {
+                                            project_id,
+                                            issue_id: issue.issue_id,
+                                        },
+                                        event: synapse::somad::SomadEvent::IssueUpdated { issue },
+                                        peer_tainted: false,
+                                        inbox_principal: None,
+                                    });
+                                }
                             }
                         }
                         for evt in store.drain_broadcasts() {
@@ -2857,6 +2889,9 @@ impl SomadNode {
                     let _ = checkpoint.save_scoped(&self.state_dir, project_id, &binding_scope);
                     self.tracker_coord.set_online(project_id, now).await;
                     let health = self.tracker_coord.get_health(project_id).await;
+                    self.tracker_coord
+                        .record_sync_outcome(project_id, Ok(health.clone()))
+                        .await;
                     let resp = SomadResponse::ProjectSynced {
                         project_id,
                         applied_events,

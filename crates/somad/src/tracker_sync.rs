@@ -352,6 +352,8 @@ pub struct ProjectHealthState {
     pub retry_after_unix: Option<i64>,
 }
 
+pub type SyncOutcome = Result<TrackerHealth, (synapse::error::ErrorCode, String)>;
+
 /// Single-flight coordinator for external tracker polling and mutation serialization.
 #[derive(Default)]
 pub struct TrackerCoordinator {
@@ -359,6 +361,7 @@ pub struct TrackerCoordinator {
     sync_locks: Mutex<BTreeMap<ProjectId, Arc<Mutex<()>>>>,
     pub mutation_locks: Mutex<BTreeMap<IssueId, Arc<Mutex<()>>>>,
     health: Mutex<BTreeMap<ProjectId, ProjectHealthState>>,
+    last_sync_outcomes: Mutex<BTreeMap<ProjectId, SyncOutcome>>,
 }
 
 impl TrackerCoordinator {
@@ -391,6 +394,21 @@ impl TrackerCoordinator {
         map.entry(project_id)
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
+    }
+
+    pub async fn record_sync_outcome(&self, project_id: ProjectId, outcome: SyncOutcome) {
+        self.last_sync_outcomes
+            .lock()
+            .await
+            .insert(project_id, outcome);
+    }
+
+    pub async fn last_sync_outcome(&self, project_id: ProjectId) -> Option<SyncOutcome> {
+        self.last_sync_outcomes
+            .lock()
+            .await
+            .get(&project_id)
+            .cloned()
     }
 
     pub async fn mutation_lock(&self, issue_id: IssueId) -> Arc<Mutex<()>> {
