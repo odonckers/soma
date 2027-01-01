@@ -639,10 +639,10 @@ tracker_untrusted_external_taint = ael.Invariant("tracker_untrusted_external_tai
 }
 
 shared_terminology_obo_and_priming_isolation = ael.Invariant("shared_terminology_obo_and_priming_isolation") {
-    title = "Shared terminology OBO admission, precedence, write gate, and inert priming isolation"
-    statement = "engramd exclusively owns shared terminology stored as glass-box +++ TOML Markdown inside eligible Vaults (excluding agent_mind), requires ScopedRequest with Ed25519-signed ScopeAssertion and pre-resolution admit_record (plus review-only admit_candidate_for_review), resolves deterministic GlossaryTier precedence, enforces evaluate_terminology_write_gate against secrets/PeerTainted/unapproved low-integrity writes, and bounds inert XML-escaped <terminology> auto-priming under PrimeBudget.terminology and 150ms deadline (ADR-0011)."
+    title = "Shared terminology and lightweight ontology OBO admission, bilateral edge safety, write gate, and inert priming isolation"
+    statement = "engramd exclusively owns shared terminology and its glass-box lightweight ontology stored as +++ TOML Markdown inside eligible Vaults (excluding agent_mind), requires ScopedRequest with Ed25519-signed ScopeAssertion and pre-resolution admit_record (plus review-only admit_candidate_for_review), enforces bilateral pre-traversal admit_ontology_edge over effective winners V_eff with zero existence oracles and cycle-safe bounded traversal, resolves deterministic GlossaryTier precedence, enforces evaluate_terminology_write_gate (binding ontology fields into payload_sha256 and secret scanning) against secrets/PeerTainted/unapproved low-integrity writes, and bounds inert XML-escaped <terminology> 1-hop auto-priming (folding neighbor taint) under PrimeBudget.terminology and 150ms deadline (ADR-0015)."
     category = "security"
-    aliases = ["INV-TERM-01", "INV-TERM-02", "INV-TERM-03", "INV-TERM-04", "INV-TERM-05", "INV-TERM-06"]
+    aliases = ["INV-TERM-01", "INV-TERM-02", "INV-TERM-03", "INV-TERM-04", "INV-TERM-05", "INV-TERM-06", "INV-TERM-07", "INV-TERM-08"]
     scope = [
         ref.component("synapse"),
         ref.component("engram"),
@@ -676,7 +676,7 @@ run_observability = ael.Decision("run_observability") {
 synapse_wire_ownership = ael.Decision("synapse_wire_ownership") {
     title = "Split Synapse wire ownership between somad and engram"
     statement = "Expose all client-facing capabilities over Synapse, cleanly partitioned between somad (live orchestration) and engramd (durable memory, recall, priming, docs)."
-    rationale = "See ADR-0003, ADR-0004, ADR-0005, ADR-0009, ADR-0011, ADR-0012, and ADR-0013."
+    rationale = "See ADR-0003, ADR-0004, ADR-0005, ADR-0009, ADR-0012, ADR-0013, and ADR-0015."
     rejected_alternatives = {
         monolithic_daemon = "Couples durable Markdown memory indexing and priming lifecycle directly to live orchestration restarts and locks."
     }
@@ -740,7 +740,7 @@ external_harness_boundary = ael.Decision("external_harness_boundary") {
 obo_capability_envelope = ael.Decision("obo_capability_envelope") {
     title = "Single-owner authz split with signed ScopeAssertion envelope"
     statement = "somad exclusively owns principals, circles, bots, live viewers, and peers, and mints Ed25519-signed ScopeAssertions (TTL <= 60s); engramd exclusively owns vaults and enforces pre-retrieval index ceilings."
-    rationale = "See ADR-0006, ADR-0009, ADR-0011, ADR-0012, and ADR-0013."
+    rationale = "See ADR-0006, ADR-0009, ADR-0012, ADR-0013, and ADR-0015."
     rejected_alternatives = {
         replicated_circles = "Replicating [circles] in both daemons creates revocation drift windows and couples engramd to somad peer orchestration."
     }

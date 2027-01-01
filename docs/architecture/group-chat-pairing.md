@@ -5,7 +5,7 @@
 | **Spec ID** | `SOMA-SPEC-PAIRING-CHAT` |
 | **Version** | `1.0.0` |
 | **Status** | Living Specification |
-| **Governing ADRs** | [ADR-0003](../adr/0003-synapse-open-wire-protocol.md), [ADR-0005](../adr/0005-engram-dual-scope-documents-and-vaults.md), [ADR-0006](../adr/0006-circles-vaults-obo-federated-authorization.md), [ADR-0007](../adr/0007-apple-first-local-node-and-tailscale-networking.md), [ADR-0008](../adr/0008-cognitect-adrs-and-openid-living-specifications.md), [ADR-0009](../adr/0009-glass-box-xdg-and-zero-friction-ux.md), [ADR-0011](../adr/0011-shared-terminology-and-context-aware-glossaries.md), [ADR-0013](../adr/0013-pairing-mode-multi-human-group-chat.md) |
+| **Governing ADRs** | [ADR-0003](../adr/0003-synapse-open-wire-protocol.md), [ADR-0005](../adr/0005-engram-dual-scope-documents-and-vaults.md), [ADR-0006](../adr/0006-circles-vaults-obo-federated-authorization.md), [ADR-0007](../adr/0007-apple-first-local-node-and-tailscale-networking.md), [ADR-0008](../adr/0008-cognitect-adrs-and-openid-living-specifications.md), [ADR-0009](../adr/0009-glass-box-xdg-and-zero-friction-ux.md), [ADR-0013](../adr/0013-pairing-mode-multi-human-group-chat.md), [ADR-0015](../adr/0015-glass-box-lightweight-ontology-in-engram-vaults.md) |
 | **Normative References** | RFC 2119, RFC 8174, [`.ael/system.k`](../../.ael/system.k), [synapse.md](../protocol/synapse.md), [authorization.md](authorization.md), [onboarding-discovery.md](onboarding-discovery.md), [terminology.md](terminology.md), [soma-clients.md](../design/soma-clients.md) |
 
 This document specifies **Pairing Mode / Multi-Human + Agent Group Chat** on a shared **Soma Node** (`soma` / `somad`), allowing multiple authenticated humans to collaborate live in a single session alongside one or more agents with real-time presence, deterministic turn-taking, roster-bound approvals, and zero private Vault leakage.
@@ -103,7 +103,7 @@ On `create_group_room`, `add_room_member`, and `add_room_bot`, `somad` MUST veri
 
 ### 3.1 Exact Effective-Scope Equations
 
-For every bot turn, priming call, document lookup, terminology lookup (`ADR-0011`), or tracker operation (`ADR-0010`) executing in room `R`, `somad` sets `V(R) = M_humans(R) ∪ O_live(R)` and evaluates:
+For every bot turn, priming call, document lookup, terminology/ontology lookup (`ADR-0015`), or tracker operation (`ADR-0010`) executing in room `R`, `somad` sets `V(R) = M_humans(R) ∪ O_live(R)` and evaluates:
 
 ```text
 EffectiveTier(A, D, V(R), B) = min(

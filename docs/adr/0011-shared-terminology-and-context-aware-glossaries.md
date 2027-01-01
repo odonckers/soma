@@ -1,10 +1,10 @@
 ---
 id: ADR-0011
 title: Shared Terminology and Context-Aware Glossaries in Engram Vaults
-status: accepted # proposed | accepted | deprecated | superseded
+status: superseded # proposed | accepted | deprecated | superseded
 date: 2026-12-30
 supersedes: []
-superseded_by: null
+superseded_by: ADR-0015
 affects:
   - docs/architecture/terminology.md
   - docs/architecture/group-chat-pairing.md
@@ -16,6 +16,9 @@ affects:
 ---
 
 # ADR-0011: Shared Terminology and Context-Aware Glossaries in Engram Vaults
+
+> [!WARNING]
+> SUPERSEDED by ADR-0015 — Do not implement from this record.
 
 ## Status
 
