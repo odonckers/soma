@@ -273,7 +273,7 @@ print(json.dumps({"type":"result","usage":{"input_tokens":20,"output_tokens":10}
         assert_eq!(out.external_session_id.as_deref(), Some("acp-sess-1"));
         assert!(out.reply_text.contains("perm=allow1"));
         assert_eq!(out.usage.total_tokens, 20);
-        assert_eq!(out.usage.cost_usd_micros, 2000);
+        assert_eq!(out.usage.cost_usd_micros, Some(2000));
         let mut saw_delta = false;
         while let Ok(ev) = rx.try_recv() {
             if matches!(ev, HarnessEvent::TextDelta { .. }) {
@@ -335,7 +335,7 @@ print(json.dumps({"type":"result","usage":{"input_tokens":20,"output_tokens":10}
         assert!(out.succeeded, "{kind_cfg:?} jsonl should succeed");
         assert_eq!(out.external_session_id.as_deref(), Some("jl-sess-42"));
         assert_eq!(out.usage.total_tokens, 30);
-        assert_eq!(out.usage.cost_usd_micros, 5000);
+        assert_eq!(out.usage.cost_usd_micros, Some(5000));
     }
 
     // Verify Codex resume puts parent flags BEFORE `resume <sid> -`.

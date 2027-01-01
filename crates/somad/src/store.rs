@@ -191,6 +191,52 @@ pub enum StoredEvent {
         issue_id: IssueId,
         upstream_version: String,
     },
+    /// Durable `RoutingReceipt` for Team Lead `InternalRoutingThread` (`OOS-49`).
+    RoutingReceiptUpserted {
+        receipt: synapse::somad::RoutingReceipt,
+        routing_revision: u64,
+        #[serde(default)]
+        source_text: Option<String>,
+    },
+    /// Durable `SquadIntakeItem` for Team Lead / Team Folder intake queues (`PS-17`).
+    SquadIntakeUpserted(synapse::somad::SquadIntakeItem),
+    /// Worker concurrency limit config revision bump (advances ONLY on limit changes, `PS-11`).
+    BotCapacityRevisionSet {
+        bot_id: BotId,
+        capacity_revision: u64,
+    },
+    /// Worker slot queue update (`waiting`, `in_progress`, `up_next`).
+    BotSlotQueueUpdated {
+        bot_id: BotId,
+        waiting: Vec<IssueId>,
+        in_progress: Vec<IssueId>,
+        up_next: Vec<IssueId>,
+    },
+    /// Bot `soul.md` revisioned update (`update_bot_config`).
+    SoulDocumentUpdated {
+        bot_id: BotId,
+        markdown: String,
+        revision: u64,
+    },
+    /// Durable pending audit record committed atomically with a command.
+    PendingAuditRecorded(PendingAudit),
+    /// Marks a durable pending audit record as delivered to the audit ledger.
+    PendingAuditFlushed {
+        key: String,
+    },
+}
+
+/// Durable audit record queued in the WAL until flushed to the audit ledger.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingAudit {
+    pub key: String,
+    pub policy_generation: u64,
+    pub actor: Uuid,
+    pub delegator_chain: Vec<Uuid>,
+    pub action: String,
+    pub target: String,
+    pub admitted: bool,
+    pub reason: String,
 }
 
 /// Cached idempotent command entry keyed by `(principal, command_id)`.
@@ -234,6 +280,8 @@ pub struct StoreState {
     pub issues: BTreeMap<IssueId, IssueRecord>,
     pub comments: BTreeMap<IssueId, Vec<IssueComment>>,
     pub runs: BTreeMap<RunId, TaskRunRecord>,
+    #[serde(default)]
+    pub run_order: Vec<RunId>,
     pub run_logs: BTreeMap<RunId, RunLogBuffer>,
     pub peer_handoffs: BTreeMap<ItemId, PeerHandoffRecord>,
     pub inbox: BTreeMap<Uuid, BTreeMap<IssueId, InboxItem>>,
@@ -290,6 +338,26 @@ pub struct StoreState {
     /// Index of `(principal, command_id)` -> `intent_id` preventing duplicate create posts.
     #[serde(default)]
     pub create_intent_commands: BTreeMap<String, Uuid>,
+    #[serde(default)]
+    pub routing_receipts: BTreeMap<Uuid, synapse::somad::RoutingReceipt>,
+    #[serde(default)]
+    pub routing_source_texts: BTreeMap<Uuid, String>,
+    #[serde(default)]
+    pub routing_revisions: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub squad_intake_items: Vec<synapse::somad::SquadIntakeItem>,
+    #[serde(default)]
+    pub bot_capacity_revisions: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub bot_waiting_queue: BTreeMap<String, Vec<IssueId>>,
+    #[serde(default)]
+    pub bot_in_progress_queue: BTreeMap<String, Vec<IssueId>>,
+    #[serde(default)]
+    pub bot_up_next_queue: BTreeMap<String, Vec<IssueId>>,
+    #[serde(default)]
+    pub soul_documents: BTreeMap<String, (String, u64)>,
+    #[serde(default)]
+    pub pending_audits: BTreeMap<String, PendingAudit>,
 }
 
 /// Formats a JSON-serializable map key for `(principal, command_id)`.
@@ -342,6 +410,7 @@ impl StoreState {
             issues: BTreeMap::new(),
             comments: BTreeMap::new(),
             runs: BTreeMap::new(),
+            run_order: Vec::new(),
             run_logs: BTreeMap::new(),
             peer_handoffs: BTreeMap::new(),
             inbox: BTreeMap::new(),
@@ -371,6 +440,16 @@ impl StoreState {
             issue_upstream_versions: BTreeMap::new(),
             create_intents: BTreeMap::new(),
             create_intent_commands: BTreeMap::new(),
+            routing_receipts: BTreeMap::new(),
+            routing_source_texts: BTreeMap::new(),
+            routing_revisions: BTreeMap::new(),
+            squad_intake_items: Vec::new(),
+            bot_capacity_revisions: BTreeMap::new(),
+            bot_waiting_queue: BTreeMap::new(),
+            bot_in_progress_queue: BTreeMap::new(),
+            bot_up_next_queue: BTreeMap::new(),
+            soul_documents: BTreeMap::new(),
+            pending_audits: BTreeMap::new(),
         }
     }
 
@@ -430,6 +509,9 @@ impl StoreState {
                 self.harness_sessions.insert(key, binding);
             }
             StoredEvent::RunUpdated(run) => {
+                if !self.runs.contains_key(&run.run_id) {
+                    self.run_order.push(run.run_id);
+                }
                 self.runs.insert(run.run_id, run);
             }
             StoredEvent::RunLogAppended(line) => {
@@ -687,6 +769,62 @@ impl StoreState {
                 self.issue_upstream_versions
                     .insert(issue_id, upstream_version);
             }
+            StoredEvent::RoutingReceiptUpserted {
+                receipt,
+                routing_revision,
+                source_text,
+            } => {
+                if let Some(text) = source_text {
+                    self.routing_source_texts
+                        .insert(receipt.message_id.as_uuid(), text);
+                }
+                let key = format!("{}:{}", receipt.profile_id, receipt.lead_bot_id);
+                self.routing_revisions.insert(key, routing_revision);
+                self.routing_receipts.insert(receipt.receipt_id, receipt);
+            }
+            StoredEvent::SquadIntakeUpserted(item) => {
+                if let Some(existing) = self
+                    .squad_intake_items
+                    .iter_mut()
+                    .find(|i| i.intake_id == item.intake_id)
+                {
+                    *existing = item;
+                } else {
+                    self.squad_intake_items.push(item);
+                }
+            }
+            StoredEvent::BotCapacityRevisionSet {
+                bot_id,
+                capacity_revision,
+            } => {
+                self.bot_capacity_revisions
+                    .insert(bot_id.to_string(), capacity_revision);
+            }
+            StoredEvent::BotSlotQueueUpdated {
+                bot_id,
+                waiting,
+                in_progress,
+                up_next,
+            } => {
+                let k = bot_id.to_string();
+                self.bot_waiting_queue.insert(k.clone(), waiting);
+                self.bot_in_progress_queue.insert(k.clone(), in_progress);
+                self.bot_up_next_queue.insert(k, up_next);
+            }
+            StoredEvent::SoulDocumentUpdated {
+                bot_id,
+                markdown,
+                revision,
+            } => {
+                self.soul_documents
+                    .insert(bot_id.to_string(), (markdown, revision));
+            }
+            StoredEvent::PendingAuditRecorded(audit) => {
+                self.pending_audits.insert(audit.key.clone(), audit);
+            }
+            StoredEvent::PendingAuditFlushed { key } => {
+                self.pending_audits.remove(&key);
+            }
         }
     }
 }
@@ -718,6 +856,7 @@ pub enum EventTargetHint {
     Automation(WorkspaceId),
     PeerHandoffs,
     Catalog,
+    BotInspector(BotId),
 }
 
 impl EventTargetHint {
@@ -745,6 +884,9 @@ impl EventTargetHint {
             }
             (Self::RunLog(a), SomadSubscriptionTarget::RunLog { run_id }) => a == run_id,
             (Self::Thread(a), SomadSubscriptionTarget::Thread { thread_id }) => a == thread_id,
+            (Self::BotInspector(a), SomadSubscriptionTarget::BotInspector { bot_id, .. }) => {
+                a == bot_id
+            }
             _ => false,
         }
     }
@@ -1075,7 +1217,9 @@ impl EventStore {
         self.wal_entries_since_compact += 1;
 
         if self.wal_entries_since_compact >= DEFAULT_COMPACT_AFTER {
-            self.compact()?;
+            // The WAL line is already durably synced and applied to in-memory state.
+            // A failed checkpoint must not fail the committed append or trigger caller rollback.
+            let _ = self.compact();
         }
 
         Ok(Sequence(first_seq))
@@ -1956,6 +2100,354 @@ impl EventStore {
         Ok(())
     }
 
+    /// Atomically commits a command response together with a durable pending audit record.
+    pub fn record_command_with_audit(
+        &mut self,
+        principal: Uuid,
+        command_id: CommandId,
+        request_digest: String,
+        response: SomadResponse,
+        audit: PendingAudit,
+    ) -> std::io::Result<()> {
+        let _ = self.append_atomic_batch(vec![
+            StoredEvent::CommandRecorded {
+                principal,
+                command_id: command_id.as_uuid(),
+                request_digest,
+                response,
+            },
+            StoredEvent::PendingAuditRecorded(audit),
+        ])?;
+        Ok(())
+    }
+
+    /// Returns durable pending audit records waiting to be flushed to the ledger.
+    pub fn pending_audits(&self) -> Vec<PendingAudit> {
+        self.state.pending_audits.values().cloned().collect()
+    }
+
+    /// Persists a single durable pending audit record (e.g., when a direct denial write fails).
+    pub fn record_pending_audit(&mut self, audit: PendingAudit) -> std::io::Result<()> {
+        let _ = self.append(StoredEvent::PendingAuditRecorded(audit))?;
+        Ok(())
+    }
+
+    /// Marks a durable pending audit record as successfully delivered to the ledger.
+    pub fn mark_audit_flushed(&mut self, key: &str) -> std::io::Result<()> {
+        if !self.state.pending_audits.contains_key(key) {
+            return Ok(());
+        }
+        let _ = self.append(StoredEvent::PendingAuditFlushed {
+            key: key.to_owned(),
+        })?;
+        Ok(())
+    }
+
+    /// Persists a `RoutingReceipt` and advances the `(profile_id, lead_bot_id)` routing revision.
+    pub fn upsert_routing_receipt(
+        &mut self,
+        receipt: synapse::somad::RoutingReceipt,
+        routing_revision: u64,
+    ) -> std::io::Result<Sequence> {
+        self.upsert_routing_receipt_with_text(receipt, routing_revision, None)
+    }
+
+    /// Persists a `RoutingReceipt` along with optional originating message text for reroutes.
+    pub fn upsert_routing_receipt_with_text(
+        &mut self,
+        receipt: synapse::somad::RoutingReceipt,
+        routing_revision: u64,
+        source_text: Option<String>,
+    ) -> std::io::Result<Sequence> {
+        let seq = self.append(StoredEvent::RoutingReceiptUpserted {
+            receipt: receipt.clone(),
+            routing_revision,
+            source_text,
+        })?;
+        self.pending_broadcasts.push(BroadcastEvent {
+            sequence: seq,
+            target_hint: EventTargetHint::BotInspector(receipt.lead_bot_id),
+            event: SomadEvent::RoutingReceiptUpdated { receipt },
+            peer_tainted: false,
+            inbox_principal: None,
+        });
+        Ok(seq)
+    }
+
+    /// Appends an arbitrary batch of durable events as ONE atomic, synced WAL line.
+    pub fn append_atomic_batch(&mut self, events: Vec<StoredEvent>) -> std::io::Result<Sequence> {
+        self.append(StoredEvent::Batch(events))
+    }
+
+    /// Appends an arbitrary batch of durable events as ONE atomic WAL line reserving `span` sequences.
+    pub fn append_atomic_batch_with_span(
+        &mut self,
+        events: Vec<StoredEvent>,
+        span: u64,
+    ) -> std::io::Result<Sequence> {
+        self.append_with_span(StoredEvent::Batch(events), span)
+    }
+
+    /// Commits a `SquadIntakeItem` and its `CommandRecorded` receipt atomically in one WAL line.
+    pub fn commit_squad_intake_with_command(
+        &mut self,
+        item: synapse::somad::SquadIntakeItem,
+        principal: Uuid,
+        command_id: CommandId,
+        request_digest: String,
+        response: SomadResponse,
+        audit: PendingAudit,
+    ) -> std::io::Result<Sequence> {
+        self.append(StoredEvent::Batch(vec![
+            StoredEvent::SquadIntakeUpserted(item),
+            StoredEvent::CommandRecorded {
+                principal,
+                command_id: command_id.as_uuid(),
+                request_digest,
+                response,
+            },
+            StoredEvent::PendingAuditRecorded(audit),
+        ]))
+    }
+
+    /// Commits a bot's `soul.md` revision and/or `capacity_revision` update atomically.
+    pub fn commit_bot_config_revisions(
+        &mut self,
+        bot_id: BotId,
+        soul: Option<(String, u64)>,
+        capacity_revision: Option<u64>,
+    ) -> std::io::Result<Sequence> {
+        let mut batch = Vec::new();
+        if let Some((markdown, revision)) = soul {
+            batch.push(StoredEvent::SoulDocumentUpdated {
+                bot_id,
+                markdown,
+                revision,
+            });
+        }
+        if let Some(cap_rev) = capacity_revision {
+            batch.push(StoredEvent::BotCapacityRevisionSet {
+                bot_id,
+                capacity_revision: cap_rev,
+            });
+        }
+        self.append(StoredEvent::Batch(batch))
+    }
+
+    /// Records a `BroadcastEvent` into `pending_broadcasts` for external callers building atomic batches.
+    pub fn push_broadcast(&mut self, event: BroadcastEvent) {
+        self.pending_broadcasts.push(event);
+    }
+
+    /// Persists a `SquadIntakeItem` in the durable WAL.
+    pub fn upsert_squad_intake(
+        &mut self,
+        item: synapse::somad::SquadIntakeItem,
+    ) -> std::io::Result<Sequence> {
+        self.append(StoredEvent::SquadIntakeUpserted(item))
+    }
+
+    /// Persists a worker bot's `capacity_revision` (bumped only on limit config changes).
+    pub fn set_bot_capacity_revision(
+        &mut self,
+        bot_id: BotId,
+        capacity_revision: u64,
+    ) -> std::io::Result<Sequence> {
+        self.append(StoredEvent::BotCapacityRevisionSet {
+            bot_id,
+            capacity_revision,
+        })
+    }
+
+    /// Persists a worker bot's slot queues (`waiting`, `in_progress`, `up_next`).
+    pub fn update_bot_slot_queues(
+        &mut self,
+        bot_id: BotId,
+        waiting: Vec<IssueId>,
+        in_progress: Vec<IssueId>,
+        up_next: Vec<IssueId>,
+    ) -> std::io::Result<Sequence> {
+        let seq = self.append(StoredEvent::BotSlotQueueUpdated {
+            bot_id,
+            waiting,
+            in_progress,
+            up_next,
+        })?;
+        self.pending_broadcasts.push(BroadcastEvent {
+            sequence: seq,
+            target_hint: EventTargetHint::Catalog,
+            event: SomadEvent::CatalogUpdated {
+                host_id: HostId::from_uuid(Uuid::nil()),
+                policy_generation: 0,
+                issuer_host_id: None,
+                profile_id: None,
+                space_id: None,
+                layout_revision: None,
+                favorites: None,
+                spaces: None,
+                changed: vec![synapse::somad::PlacementDeltaEntry {
+                    target_host_id: HostId::from_uuid(Uuid::nil()),
+                    bot_id: Some(bot_id),
+                    squad_id: None,
+                    placement: synapse::somad::SpacePlacementKind::Standalone,
+                    sort_order: 0,
+                    collapsed_default: None,
+                }],
+                host: None,
+                bot: None,
+                squad: None,
+                vault: None,
+            },
+            peer_tainted: false,
+            inbox_principal: None,
+        });
+        Ok(seq)
+    }
+
+    /// Persists a bot's `soul.md` content and revision.
+    pub fn update_soul_document(
+        &mut self,
+        bot_id: BotId,
+        markdown: String,
+        revision: u64,
+    ) -> std::io::Result<Sequence> {
+        self.append(StoredEvent::SoulDocumentUpdated {
+            bot_id,
+            markdown,
+            revision,
+        })
+    }
+
+    /// Ensures the unique `(profile_id, lead_bot_id, project_id)` hidden `InternalRoutingThread` exists.
+    pub fn ensure_internal_routing_thread(
+        &mut self,
+        host_id: Uuid,
+        profile_id: Uuid,
+        project_id: ProjectId,
+        lead_bot_id: BotId,
+        title: String,
+    ) -> std::io::Result<SessionRecord> {
+        if let Some(existing) = self.state.sessions.values().find(|s| {
+            matches!(
+                &s.kind,
+                SessionKind::InternalRoutingThread {
+                    profile_id: p,
+                    project_id: pr,
+                    lead_bot_id: lb,
+                } if *p == profile_id && *pr == project_id && *lb == lead_bot_id
+            )
+        }) {
+            return Ok(existing.clone());
+        }
+        let session_id = SessionId::from_uuid(Uuid::new_v5(
+            &host_id,
+            format!("internal-routing-session:{profile_id}:{lead_bot_id}:{project_id}").as_bytes(),
+        ));
+        let thread_id = ThreadId::from_uuid(Uuid::new_v5(
+            &host_id,
+            format!("internal-routing-thread:{profile_id}:{lead_bot_id}:{project_id}").as_bytes(),
+        ));
+        let rec = SessionRecord {
+            session_id,
+            thread_id,
+            title,
+            peer_tainted: false,
+            latest_sequence: Sequence(self.state.high_water),
+            kind: SessionKind::InternalRoutingThread {
+                profile_id,
+                project_id,
+                lead_bot_id,
+            },
+        };
+        let _ = self.append(StoredEvent::SessionCreated(rec.clone()))?;
+        Ok(rec)
+    }
+
+    /// Ensures a deterministic standing `Main chat` session exists for `(profile_id, bot_id)`.
+    pub fn ensure_bot_main_thread(
+        &mut self,
+        host_id: Uuid,
+        profile_id: Uuid,
+        bot_id: BotId,
+        label: &str,
+    ) -> std::io::Result<SessionRecord> {
+        let session_id = SessionId::from_uuid(Uuid::new_v5(
+            &host_id,
+            format!("main-chat-session:{profile_id}:{bot_id}").as_bytes(),
+        ));
+        let thread_id = ThreadId::from_uuid(Uuid::new_v5(
+            &host_id,
+            format!("main-chat-thread:{profile_id}:{bot_id}").as_bytes(),
+        ));
+        if let Some(existing) = self.state.sessions.get(&thread_id) {
+            return Ok(existing.clone());
+        }
+        let rec = SessionRecord {
+            session_id,
+            thread_id,
+            title: label.to_owned(),
+            peer_tainted: false,
+            latest_sequence: Sequence(self.state.high_water),
+            kind: SessionKind::Standing {
+                bot_id: Some(bot_id),
+            },
+        };
+        let _ = self.append(StoredEvent::SessionCreated(rec.clone()))?;
+        Ok(rec)
+    }
+
+    /// Computes viewer-scoped `squad_intake_revision` over durable intake items visible to `visible_projects`.
+    /// Sums item revisions inside the viewer's visible projection so every visible addition/edit
+    /// strictly advances the revision while invisible projects leave it completely unchanged (`PS-17`).
+    pub fn viewer_squad_intake_revision(
+        &self,
+        profile_id: Uuid,
+        target_host_id: HostId,
+        squad_id: SquadId,
+        visible_projects: &BTreeSet<ProjectId>,
+    ) -> u64 {
+        self.state
+            .squad_intake_items
+            .iter()
+            .filter(|i| {
+                i.profile_id == profile_id
+                    && i.target_host_id == target_host_id
+                    && i.squad_id == squad_id
+                    && i.project_id
+                        .is_none_or(|pid| visible_projects.contains(&pid))
+            })
+            .fold(0u64, |acc, i| acc.saturating_add(i.revision.max(1)))
+    }
+
+    /// Emits a `CatalogUpdated` broadcast without requiring a full rewrite of `Catalog`.
+    pub fn push_catalog_broadcast(&mut self, event: SomadEvent) {
+        self.pending_broadcasts.push(BroadcastEvent {
+            sequence: Sequence(self.state.high_water),
+            target_hint: EventTargetHint::Catalog,
+            event,
+            peer_tainted: false,
+            inbox_principal: None,
+        });
+    }
+
+    /// Returns the durable `BotCapacityRevision` for a worker bot (default `0`).
+    pub fn bot_capacity_revision(&self, bot_id: BotId) -> u64 {
+        self.state
+            .bot_capacity_revisions
+            .get(&bot_id.to_string())
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Returns the durable `routing_revision` for `(profile_id, lead_bot_id)` (default `0`).
+    pub fn routing_revision(&self, profile_id: Uuid, lead_bot_id: BotId) -> u64 {
+        self.state
+            .routing_revisions
+            .get(&format!("{profile_id}:{lead_bot_id}"))
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// Checks whether a sub-issue's earlier stages and `blocked_by` issues are done/closed.
     pub fn is_issue_unblocked(&self, issue: &IssueRecord) -> bool {
         for blocker_id in &issue.blocked_by {
@@ -2128,12 +2620,45 @@ impl EventStore {
             }),
             SomadSubscriptionTarget::Catalog { .. } => Ok(SomadSnapshot::Catalog {
                 catalog_revision: self.state.high_water,
+                profile_id: None,
+                layout_revision: 0,
                 hosts: Vec::new(),
                 workspaces: Vec::new(),
+                favorites: Vec::new(),
                 spaces: Vec::new(),
                 squads: Vec::new(),
                 bots: Vec::new(),
                 vaults: Vec::new(),
+            }),
+            SomadSubscriptionTarget::BotInspector {
+                profile_id,
+                target_host_id,
+                bot_id,
+                selection_generation,
+                selection,
+            } => Ok(SomadSnapshot::BotInspector {
+                snapshot: synapse::somad::BotInspectorSnapshotData {
+                    profile_id: *profile_id,
+                    target_host_id: *target_host_id,
+                    bot_id: *bot_id,
+                    bot_role: synapse::somad::BotRoleWire::Worker,
+                    direct_chat_allowed: true,
+                    selection_generation: *selection_generation,
+                    selection: selection.clone(),
+                    main_thread_binding: None,
+                    active_run_id: None,
+                    cost_usage: synapse::somad::InspectorCostUsage {
+                        cost_status: synapse::somad::CostStatusWire::Unreported,
+                        amount_micros: None,
+                        input_tokens: 0,
+                        output_tokens: 0,
+                    },
+                    activity: Vec::new(),
+                    up_next: Vec::new(),
+                    active_schedules: Vec::new(),
+                    delegation_graph: synapse::somad::DelegationGraph::default(),
+                    evaluated_epochs: BTreeMap::new(),
+                },
             }),
         }
     }
@@ -2927,6 +3452,33 @@ impl EventStore {
             RunState::Succeeded | RunState::Failed | RunState::Cancelled
         ) {
             run.finished_at = Some(now_timestamp());
+            let has_other_active_run = self.state.runs.values().any(|r| {
+                r.run_id != run_id
+                    && r.bot_id == run.bot_id
+                    && r.issue_id == run.issue_id
+                    && matches!(r.state, RunState::Queued | RunState::Running)
+            });
+            let bk = run.bot_id.to_string();
+            if !has_other_active_run
+                && let Some(ip_list) = self.state.bot_in_progress_queue.get(&bk)
+                && ip_list.contains(&run.issue_id)
+            {
+                let mut new_ip = ip_list.clone();
+                new_ip.retain(|id| *id != run.issue_id);
+                let w = self
+                    .state
+                    .bot_waiting_queue
+                    .get(&bk)
+                    .cloned()
+                    .unwrap_or_default();
+                let u = self
+                    .state
+                    .bot_up_next_queue
+                    .get(&bk)
+                    .cloned()
+                    .unwrap_or_default();
+                let _ = self.update_bot_slot_queues(run.bot_id, w, new_ip, u);
+            }
         }
         let project_id = self
             .state
@@ -2968,6 +3520,41 @@ impl EventStore {
         state: RunState,
     ) -> Result<TaskRunRecord, ErrorCode> {
         self.finish_run_with_command(run_id, state, None)
+    }
+
+    /// Merges durable key/value properties onto an existing issue.
+    pub fn set_issue_properties(
+        &mut self,
+        issue_id: IssueId,
+        updates: BTreeMap<String, String>,
+    ) -> Result<IssueRecord, ErrorCode> {
+        let mut issue = self
+            .state
+            .issues
+            .get(&issue_id)
+            .ok_or(ErrorCode::NotFound)?
+            .clone();
+        for (k, v) in updates {
+            issue.properties.insert(k, v);
+        }
+        issue.revision += 1;
+        issue.updated_at = now_timestamp();
+        let seq = self
+            .append(StoredEvent::IssueUpdated(issue.clone()))
+            .map_err(|_| ErrorCode::Internal)?;
+        self.record_broadcast(BroadcastEvent {
+            sequence: seq,
+            target_hint: EventTargetHint::Issue {
+                project_id: issue.project_id,
+                issue_id: issue.issue_id,
+            },
+            event: SomadEvent::IssueUpdated {
+                issue: issue.clone(),
+            },
+            peer_tainted: false,
+            inbox_principal: None,
+        });
+        Ok(issue)
     }
 
     /// Returns the persisted harness session binding for `(scope_id, bot_id)`.

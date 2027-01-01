@@ -384,7 +384,7 @@ fn extract_usage(val: &Value, usage: &mut HarnessUsage) {
     {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         {
-            usage.cost_usd_micros = (usd * 1_000_000.0).round() as u64;
+            usage.cost_usd_micros = Some((usd * 1_000_000.0).round() as u64);
         }
     }
 }

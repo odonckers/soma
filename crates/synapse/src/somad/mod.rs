@@ -123,6 +123,14 @@ pub enum SomadSubscriptionTarget {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         workspaces_by_host: BTreeMap<HostId, WorkspaceId>,
     },
+    /// Live Bot Inspector subscription fenced by client-supplied `selection_generation`.
+    BotInspector {
+        profile_id: Uuid,
+        target_host_id: HostId,
+        bot_id: BotId,
+        selection_generation: u64,
+        selection: InspectorSelection,
+    },
 }
 
 /// Client request to open a `somad` subscription.
@@ -544,6 +552,11 @@ pub enum SessionKind {
         project_id: ProjectId,
         lead_bot_id: BotId,
     },
+    InternalRoutingThread {
+        profile_id: Uuid,
+        project_id: ProjectId,
+        lead_bot_id: BotId,
+    },
 }
 
 impl Default for SessionKind {
@@ -631,6 +644,8 @@ pub enum EngramDocGatewayRequest {
         target_host_id: Option<HostId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         vault_id: Option<VaultId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_id: Option<Uuid>,
     },
     ListDocs {
         workspace_id: Option<WorkspaceId>,
@@ -641,6 +656,8 @@ pub enum EngramDocGatewayRequest {
         target_host_id: Option<HostId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         vault_id: Option<VaultId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_id: Option<Uuid>,
     },
     SearchDocs {
         query: String,
@@ -650,6 +667,8 @@ pub enum EngramDocGatewayRequest {
         target_host_id: Option<HostId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         vault_id: Option<VaultId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_id: Option<Uuid>,
     },
 }
 
@@ -720,6 +739,50 @@ pub enum EffectiveBotTierWire {
     Approve,
 }
 
+/// Wire role of a bot (`worker` vs. `lead`).
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum BotRoleWire {
+    #[default]
+    Worker,
+    Lead,
+}
+
+/// Wire intake policy for a Team Lead or project.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum IntakePolicyWire {
+    #[default]
+    TriageOnly,
+    AutoDispatch,
+}
+
 /// Placement kind for a bot or squad within a Space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -734,6 +797,90 @@ pub struct SpacePlacementHint {
     pub profile_id: Uuid,
     pub space_id: Uuid,
     pub placement: SpacePlacementKind,
+    #[serde(default)]
+    pub sort_order: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collapsed_default: Option<bool>,
+}
+
+/// Sparse placement delta entry carried in `CatalogUpdated` (`Trace A`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PlacementDeltaEntry {
+    pub target_host_id: HostId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<BotId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub squad_id: Option<SquadId>,
+    pub placement: SpacePlacementKind,
+    pub sort_order: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collapsed_default: Option<bool>,
+}
+
+/// Summary of a Profile returned over Synapse.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProfileSummary {
+    pub profile_id: Uuid,
+    pub slug: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub cue: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_token: Option<String>,
+    pub layout_revision: u64,
+    pub policy_generation: u64,
+}
+
+/// Detailed view of a Profile returned over Synapse (redacted `env_keys` only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProfileView {
+    pub profile_id: Uuid,
+    pub slug: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub cue: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_token: Option<String>,
+    pub layout_revision: u64,
+    #[serde(default)]
+    pub allowed_hosts: Vec<HostId>,
+    #[serde(default)]
+    pub allowed_vaults: Vec<String>,
+    #[serde(default)]
+    pub vault_ceiling: BTreeMap<String, BTreeSet<VaultPerm>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderOverrideSummary>,
+    pub policy_generation: u64,
+}
+
+/// Server-owned Space record scoped to exactly one `profile_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SpaceRecord {
+    pub profile_id: Uuid,
+    pub space_id: Uuid,
+    pub name: String,
+    #[serde(default)]
+    pub cue: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_token: Option<String>,
+    #[serde(default)]
+    pub sort_order: i32,
+    #[serde(default)]
+    pub layout_revision: u64,
+}
+
+/// Profile-wide, bot-only Favorite tile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FavoriteBotEntry {
+    pub profile_id: Uuid,
+    pub target_host_id: HostId,
+    pub bot_id: BotId,
+    pub bot_display_name: String,
+    pub daemon_name: DaemonName,
+    #[serde(default)]
+    pub sort_order: i32,
 }
 
 /// Post-filter visible item counts for a Space.
@@ -778,6 +925,22 @@ pub struct CatalogBotEntry {
     pub space_placements: Vec<SpacePlacementHint>,
     pub availability: CatalogAvailability,
     pub workload: BotWorkload,
+    #[serde(default)]
+    pub bot_role: BotRoleWire,
+    #[serde(default = "default_true")]
+    pub direct_chat_allowed: bool,
+    #[serde(default)]
+    pub waiting_count: u32,
+    #[serde(default)]
+    pub in_progress_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_waiting: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_in_progress: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_cue: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bio: Option<String>,
     pub effective_tier: EffectiveBotTierWire,
     #[serde(default)]
     pub effective_actions: BTreeSet<String>,
@@ -786,6 +949,10 @@ pub struct CatalogBotEntry {
     #[serde(default)]
     pub capabilities: BTreeSet<Capability>,
     pub policy_generation: u64,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Pre-filtered squad/team row in `Catalog`.
@@ -810,6 +977,14 @@ pub struct CatalogSpaceEntry {
     pub profile_id: Uuid,
     pub space_id: Uuid,
     pub name: String,
+    #[serde(default)]
+    pub cue: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_token: Option<String>,
+    #[serde(default)]
+    pub sort_order: i32,
+    #[serde(default)]
+    pub layout_revision: u64,
     #[serde(default)]
     pub source_host_ids: Vec<HostId>,
     pub visible_counts: CatalogCounts,
@@ -885,6 +1060,8 @@ pub enum EngramTerminologyGatewayRequest {
         term_id: Option<TermId>,
         #[serde(default)]
         include_shadowed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_id: Option<Uuid>,
     },
     ListTerminology {
         #[serde(default)]
@@ -901,6 +1078,8 @@ pub enum EngramTerminologyGatewayRequest {
         cursor: Option<String>,
         #[serde(default = "default_gateway_terminology_limit")]
         limit: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_id: Option<Uuid>,
     },
     UpsertTerm {
         command_id: CommandId,
@@ -929,6 +1108,8 @@ pub enum EngramTerminologyGatewayRequest {
         audience: Option<RecordAudience>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         approval_id: Option<ApprovalId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_id: Option<Uuid>,
     },
 }
 
@@ -950,7 +1131,17 @@ pub enum HarnessKindWire {
     MistralVibe,
 }
 
-/// Write-only per-bot provider command/args/env override sent over Synapse.
+/// Scope selector for two-phase Team Lead harness/provider/model overrides (`OOS-49`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BotHarnessScope {
+    #[default]
+    MainChat,
+    InternalRoutingDefault,
+    InternalRoutingProject(ProjectId),
+}
+
+/// Write-only per-bot provider command/args/env/model override sent over Synapse.
 ///
 /// Custom `Debug` masks all `env` values as `"[REDACTED]"`.
 #[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
@@ -961,6 +1152,10 @@ pub struct BotProviderOverride {
     pub args: Option<Vec<String>>,
     #[serde(default)]
     pub env: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub clear_model: bool,
 }
 
 impl std::fmt::Debug for BotProviderOverride {
@@ -974,6 +1169,8 @@ impl std::fmt::Debug for BotProviderOverride {
             .field("command", &self.command)
             .field("args", &self.args)
             .field("env", &redacted_env)
+            .field("model", &self.model)
+            .field("clear_model", &self.clear_model)
             .finish()
     }
 }
@@ -989,22 +1186,319 @@ pub struct ProviderOverrideSummary {
     pub args: Option<Vec<String>>,
     #[serde(default)]
     pub env_keys: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
-/// Redacted view of a bot's harness selection and effective 3-layer provider override.
+/// Redacted view of a bot's harness selection and effective provider override.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BotHarnessConfigView {
     pub bot_id: BotId,
     pub slug: AgentSlug,
     pub policy_generation: u64,
+    #[serde(default)]
+    pub scope: BotHarnessScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness: Option<String>,
     pub effective_kind: HarnessKindWire,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_override: Option<ProviderOverrideSummary>,
     pub effective_provider: ProviderOverrideSummary,
+}
+
+/// Status of a glass-box `RoutingReceipt` emitted in a Team Lead's `Main chat`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutingReceiptStatus {
+    PendingProject,
+    Triaged,
+    Dispatched,
+    Superseded,
+    Revoked,
+}
+
+/// WAL-backed routing receipt emitted for Team Lead `Main chat` inputs (`Trace E`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RoutingReceipt {
+    pub receipt_id: Uuid,
+    pub command_id: CommandId,
+    pub profile_id: Uuid,
+    pub lead_bot_id: BotId,
+    pub message_id: ItemId,
+    pub routing_revision: u64,
+    pub session_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal_thread_id: Option<ThreadId>,
+    pub intake_policy_applied: IntakePolicyWire,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<IssueId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_bot_id: Option<BotId>,
+    pub status: RoutingReceiptStatus,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+/// Target selection for `get_bot_inspector_snapshot` and `BotInspector` subscription.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum InspectorSelection {
+    MainThread {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<ThreadId>,
+    },
+    Task {
+        task_id: IssueId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<RunId>,
+    },
+}
+
+/// Resolved standing `Main chat` thread binding returned in `BotInspectorSnapshot`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MainThreadBinding {
+    pub session_id: SessionId,
+    pub thread_id: ThreadId,
+    pub label: String,
+}
+
+/// Whether provider cost telemetry was explicitly reported or unavailable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CostStatusWire {
+    Reported,
+    Unreported,
+}
+
+/// Usage & cost telemetry distinguishing unreported cost from genuine `$0.00`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct InspectorCostUsage {
+    pub cost_status: CostStatusWire,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount_micros: Option<u64>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
+/// Compact activity line shown inside `BotInspector`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct InspectorActivityItem {
+    pub sequence: Sequence,
+    pub action: String,
+    pub summary: String,
+    pub timestamp: Timestamp,
+}
+
+/// Delegation graph edge shown inside `BotInspector` (filtered by viewer visibility).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DelegationEdge {
+    pub principal_id: String,
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_host_id: Option<HostId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<BotId>,
+    pub kind: String,
+}
+
+/// Viewer-filtered delegation graph inside `BotInspector`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct DelegationGraph {
+    #[serde(default)]
+    pub can_talk_to: Vec<DelegationEdge>,
+    #[serde(default)]
+    pub delegated_by: Vec<DelegationEdge>,
+}
+
+/// Live Bot Inspector snapshot returned by `get_bot_inspector_snapshot` and `BotInspector`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotInspectorSnapshotData {
+    pub profile_id: Uuid,
+    pub target_host_id: HostId,
+    pub bot_id: BotId,
+    pub bot_role: BotRoleWire,
+    pub direct_chat_allowed: bool,
+    pub selection_generation: u64,
+    pub selection: InspectorSelection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_thread_binding: Option<MainThreadBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_run_id: Option<RunId>,
+    pub cost_usage: InspectorCostUsage,
+    #[serde(default)]
+    pub activity: Vec<InspectorActivityItem>,
+    #[serde(default)]
+    pub up_next: Vec<IssueId>,
+    #[serde(default)]
+    pub active_schedules: Vec<AutopilotRecord>,
+    pub delegation_graph: DelegationGraph,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub evaluated_epochs: BTreeMap<HostId, u64>,
+}
+
+/// Slot target section for `assign_task_to_slot`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SlotTargetSection {
+    Waiting,
+    InProgress,
+    SquadIntake,
+}
+
+/// Deterministic outcome of `assign_task_to_slot`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SlotAssignOutcome {
+    Started,
+    Waiting,
+    QueuedSlotFull,
+    SquadIntakeQueued,
+}
+
+/// Deserializes a JSON field into three states: omitted (`None`), explicit `null` (`Some(None)`),
+/// or string value (`Some(Some(s))`).
+#[allow(clippy::option_option)]
+fn deserialize_double_option<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
+/// Worker/lead assigned tasks and concurrency slot summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotAssignedTasksView {
+    pub profile_id: Uuid,
+    pub target_host_id: HostId,
+    pub bot_id: BotId,
+    pub bot_role: BotRoleWire,
+    pub direct_chat_allowed: bool,
+    pub slots_disabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_waiting: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_in_progress: Option<u32>,
+    pub capacity_revision: u64,
+    #[serde(default)]
+    pub waiting: Vec<IssueRecord>,
+    #[serde(default)]
+    pub in_progress: Vec<IssueRecord>,
+    #[serde(default)]
+    pub up_next: Vec<IssueRecord>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub evaluated_epochs: BTreeMap<HostId, u64>,
+}
+
+/// Squad intake assignment row surfaced by `list_team_assignments`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SquadIntakeItem {
+    pub intake_id: Uuid,
+    pub profile_id: Uuid,
+    pub target_host_id: HostId,
+    pub squad_id: SquadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_id: Option<IssueId>,
+    pub title: String,
+    pub status: String,
+    pub revision: u64,
+    pub created_at: Timestamp,
+}
+
+/// Grouped Project Sets & Assignments returned by `list_team_assignments`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TeamAssignmentsView {
+    pub profile_id: Uuid,
+    pub target_host_id: HostId,
+    pub squad_id: SquadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_bot_id: Option<BotId>,
+    pub intake_policy: IntakePolicyWire,
+    pub squad_intake_revision: u64,
+    #[serde(default)]
+    pub blocked: Vec<IssueRecord>,
+    #[serde(default)]
+    pub waiting: Vec<IssueRecord>,
+    #[serde(default)]
+    pub in_progress: Vec<IssueRecord>,
+    #[serde(default)]
+    pub review: Vec<IssueRecord>,
+    #[serde(default)]
+    pub intake_queue: Vec<SquadIntakeItem>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub evaluated_epochs: BTreeMap<HostId, u64>,
+}
+
+/// Node Panel aggregate payload returned by `get_node_panel`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct NodePanelView {
+    pub profile_id: Uuid,
+    pub target_host_id: HostId,
+    pub daemon_name: DaemonName,
+    #[serde(default)]
+    pub bots: Vec<CatalogBotEntry>,
+    #[serde(default)]
+    pub projects: Vec<ProjectRecord>,
+    #[serde(default)]
+    pub tasks: Vec<IssueRecord>,
+    #[serde(default)]
+    pub autopilots: Vec<AutopilotRecord>,
+    #[serde(default)]
+    pub vaults: Vec<VaultOwnershipDescriptor>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub evaluated_epochs: BTreeMap<HostId, u64>,
+}
+
+/// Bot configuration view (strictly excludes raw harness/provider/model fields).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotConfigView {
+    pub profile_id: Uuid,
+    pub target_host_id: HostId,
+    pub bot_id: BotId,
+    pub slug: AgentSlug,
+    pub display_name: String,
+    pub bot_role: BotRoleWire,
+    pub direct_chat_allowed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intake_policy: Option<IntakePolicyWire>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_cue: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bio: Option<String>,
+    pub soul_markdown: String,
+    pub soul_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_waiting: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_in_progress: Option<u32>,
+    pub capacity_revision: u64,
+    #[serde(default)]
+    pub vaults: Vec<VaultOwnershipDescriptor>,
+    #[serde(default)]
+    pub active_schedules: Vec<AutopilotRecord>,
+    pub delegation_graph: DelegationGraph,
+    pub policy_generation: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub evaluated_epochs: BTreeMap<HostId, u64>,
+}
+
+/// Target for `assign_project_to_bot_or_team`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProjectAssignmentTarget {
+    Bot { bot_id: BotId },
+    Squad { squad_id: SquadId },
 }
 
 /// Typed RPC requests accepted by `somad`.
@@ -1146,6 +1640,10 @@ pub enum SomadRequest {
     ListSessions {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workspace_id: Option<WorkspaceId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_id: Option<Uuid>,
+        #[serde(default)]
+        include_internal_routing: bool,
         limit: u32,
     },
     GetThreadHistory {
@@ -1176,10 +1674,18 @@ pub enum SomadRequest {
     },
     GetBotHarnessConfig {
         bot_id: BotId,
+        #[serde(default)]
+        scope: BotHarnessScope,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_id: Option<Uuid>,
     },
     SetBotHarnessConfig {
         command_id: CommandId,
         bot_id: BotId,
+        #[serde(default)]
+        scope: BotHarnessScope,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_id: Option<Uuid>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_policy_generation: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1190,6 +1696,8 @@ pub enum SomadRequest {
         harness: Option<String>,
         #[serde(default)]
         clear_harness: bool,
+        #[serde(default)]
+        clear_override: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         provider: Option<BotProviderOverride>,
     },
@@ -1254,6 +1762,291 @@ pub enum SomadRequest {
         from_squad_id: Option<SquadId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to_squad_id: Option<SquadId>,
+    },
+    // --- Profiles, Spaces & Bot-Configurable Layout (`profiles_spaces`) ---
+    ListProfiles,
+    GetProfile {
+        profile_id: Uuid,
+    },
+    CreateProfile {
+        command_id: CommandId,
+        slug: String,
+        display_name: String,
+        #[serde(default)]
+        cue: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        accent_token: Option<String>,
+        #[serde(default)]
+        allowed_hosts: Vec<HostId>,
+        #[serde(default)]
+        allowed_vaults: Vec<String>,
+        #[serde(default)]
+        vault_ceiling: BTreeMap<String, BTreeSet<VaultPerm>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        harness: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<BotProviderOverride>,
+    },
+    UpdateProfile {
+        command_id: CommandId,
+        profile_id: Uuid,
+        expected_layout_revision: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        slug: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cue: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_double_option"
+        )]
+        accent_token: Option<Option<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allowed_hosts: Option<Vec<HostId>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allowed_vaults: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vault_ceiling: Option<BTreeMap<String, BTreeSet<VaultPerm>>>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_double_option"
+        )]
+        harness: Option<Option<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<BotProviderOverride>,
+    },
+    DeleteProfile {
+        command_id: CommandId,
+        profile_id: Uuid,
+        expected_layout_revision: u64,
+    },
+    ListSpaces {
+        profile_id: Uuid,
+    },
+    CreateSpace {
+        command_id: CommandId,
+        profile_id: Uuid,
+        name: String,
+        #[serde(default)]
+        cue: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        accent_token: Option<String>,
+        #[serde(default)]
+        sort_order: i32,
+        expected_layout_revision: u64,
+    },
+    UpdateSpace {
+        command_id: CommandId,
+        profile_id: Uuid,
+        space_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cue: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_double_option"
+        )]
+        accent_token: Option<Option<String>>,
+        expected_layout_revision: u64,
+    },
+    ReorderSpaces {
+        command_id: CommandId,
+        profile_id: Uuid,
+        space_ids: Vec<Uuid>,
+        expected_layout_revision: u64,
+    },
+    DeleteSpace {
+        command_id: CommandId,
+        profile_id: Uuid,
+        space_id: Uuid,
+        expected_layout_revision: u64,
+    },
+    ListFavorites {
+        profile_id: Uuid,
+    },
+    PinFavoriteBot {
+        command_id: CommandId,
+        profile_id: Uuid,
+        target_host_id: HostId,
+        bot_id: BotId,
+        #[serde(default)]
+        sort_order: i32,
+        expected_layout_revision: u64,
+    },
+    UnpinFavoriteBot {
+        command_id: CommandId,
+        profile_id: Uuid,
+        target_host_id: HostId,
+        bot_id: BotId,
+        expected_layout_revision: u64,
+    },
+    ReorderFavorites {
+        command_id: CommandId,
+        profile_id: Uuid,
+        ordered: Vec<HostQualifiedId>,
+        expected_layout_revision: u64,
+    },
+    PlaceBot {
+        command_id: CommandId,
+        profile_id: Uuid,
+        space_id: Uuid,
+        target_host_id: HostId,
+        bot_id: BotId,
+        placement: SpacePlacementKind,
+        sort_order: i32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        collapsed_default: Option<bool>,
+        expected_layout_revision: u64,
+    },
+    ReorderTeamFolder {
+        command_id: CommandId,
+        profile_id: Uuid,
+        space_id: Uuid,
+        target_host_id: HostId,
+        squad_id: SquadId,
+        member_bot_ids: Vec<BotId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        collapsed_default: Option<bool>,
+        expected_layout_revision: u64,
+    },
+    UpdateBotPersona {
+        command_id: CommandId,
+        profile_id: Uuid,
+        target_host_id: HostId,
+        bot_id: BotId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_name: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_double_option"
+        )]
+        avatar_cue: Option<Option<String>>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_double_option"
+        )]
+        bio: Option<Option<String>>,
+        expected_layout_revision: u64,
+    },
+    GetNodePanel {
+        profile_id: Uuid,
+        target_host_id: HostId,
+    },
+    GetBotAssignedTasks {
+        profile_id: Uuid,
+        target_host_id: HostId,
+        bot_id: BotId,
+    },
+    SetBotConcurrencyLimits {
+        command_id: CommandId,
+        profile_id: Uuid,
+        target_host_id: HostId,
+        bot_id: BotId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_waiting: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_in_progress: Option<u32>,
+        expected_capacity_revision: u64,
+    },
+    ListTeamAssignments {
+        profile_id: Uuid,
+        target_host_id: HostId,
+        squad_id: SquadId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lead_bot_id: Option<BotId>,
+    },
+    GetBotInspectorSnapshot {
+        profile_id: Uuid,
+        target_host_id: HostId,
+        bot_id: BotId,
+        selection_generation: u64,
+        selection: InspectorSelection,
+    },
+    RouteMainChatInput {
+        command_id: CommandId,
+        profile_id: Uuid,
+        lead_bot_id: BotId,
+        message_id: ItemId,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<ProjectId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_bot_id: Option<BotId>,
+        expected_routing_revision: u64,
+    },
+    RerouteRoutingReceipt {
+        command_id: CommandId,
+        profile_id: Uuid,
+        receipt_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<ProjectId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_bot_id: Option<BotId>,
+        expected_routing_revision: u64,
+    },
+    InspectRoutingReceipt {
+        profile_id: Uuid,
+        receipt_id: Uuid,
+    },
+    GetBotConfig {
+        profile_id: Uuid,
+        target_host_id: HostId,
+        bot_id: BotId,
+    },
+    UpdateBotConfig {
+        command_id: CommandId,
+        profile_id: Uuid,
+        target_host_id: HostId,
+        bot_id: BotId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        soul_markdown: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_soul_revision: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_waiting: Option<u32>,
+        #[serde(default)]
+        clear_max_waiting: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_in_progress: Option<u32>,
+        #[serde(default)]
+        clear_max_in_progress: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_capacity_revision: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        intake_policy: Option<IntakePolicyWire>,
+    },
+    AssignTaskToSlot {
+        command_id: CommandId,
+        profile_id: Uuid,
+        target_host_id: HostId,
+        issue_id: IssueId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_bot_id: Option<BotId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        squad_id: Option<SquadId>,
+        target_section: SlotTargetSection,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_capacity_revision: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_intake_revision: Option<u64>,
+    },
+    AssignProjectToBotOrTeam {
+        command_id: CommandId,
+        profile_id: Uuid,
+        target_host_id: HostId,
+        project_id: ProjectId,
+        target: ProjectAssignmentTarget,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_capacity_revision: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_intake_revision: Option<u64>,
     },
 }
 
@@ -1391,12 +2184,18 @@ pub enum SomadResponse {
     },
     Catalog {
         catalog_revision: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_id: Option<Uuid>,
+        #[serde(default)]
+        layout_revision: u64,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         evaluated_epochs: BTreeMap<HostId, u64>,
         #[serde(default)]
         hosts: Vec<CatalogHostEntry>,
         #[serde(default)]
         workspaces: Vec<CatalogWorkspaceEntry>,
+        #[serde(default)]
+        favorites: Vec<FavoriteBotEntry>,
         #[serde(default)]
         spaces: Vec<CatalogSpaceEntry>,
         #[serde(default)]
@@ -1429,6 +2228,102 @@ pub enum SomadResponse {
     GatewayTermUpserted {
         record: TermRecord,
         status: TermStatus,
+    },
+    // --- Profiles, Spaces & Bot-Configurable Layout (`profiles_spaces`) ---
+    Profiles {
+        profiles: Vec<ProfileSummary>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        evaluated_epochs: BTreeMap<HostId, u64>,
+    },
+    Profile {
+        profile: ProfileView,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        evaluated_epochs: BTreeMap<HostId, u64>,
+    },
+    ProfileDeleted {
+        profile_id: Uuid,
+        policy_generation: u64,
+    },
+    Spaces {
+        profile_id: Uuid,
+        layout_revision: u64,
+        spaces: Vec<SpaceRecord>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        evaluated_epochs: BTreeMap<HostId, u64>,
+    },
+    Space {
+        space: SpaceRecord,
+        policy_generation: u64,
+    },
+    Favorites {
+        profile_id: Uuid,
+        layout_revision: u64,
+        favorites: Vec<FavoriteBotEntry>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        evaluated_epochs: BTreeMap<HostId, u64>,
+    },
+    LayoutUpdated {
+        profile_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        space_id: Option<Uuid>,
+        layout_revision: u64,
+        issuer_host_id: HostId,
+        policy_generation: u64,
+    },
+    NodePanel {
+        panel: NodePanelView,
+    },
+    BotAssignedTasks {
+        tasks: BotAssignedTasksView,
+    },
+    BotConcurrencyUpdated {
+        profile_id: Uuid,
+        target_host_id: HostId,
+        bot_id: BotId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_waiting: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_in_progress: Option<u32>,
+        capacity_revision: u64,
+        policy_generation: u64,
+    },
+    TeamAssignments {
+        assignments: TeamAssignmentsView,
+    },
+    BotInspectorSnapshot {
+        snapshot: BotInspectorSnapshotData,
+    },
+    RoutingReceipt {
+        receipt: RoutingReceipt,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        evaluated_epochs: BTreeMap<HostId, u64>,
+    },
+    BotConfig {
+        config: BotConfigView,
+    },
+    SlotAssigned {
+        profile_id: Uuid,
+        target_host_id: HostId,
+        issue_id: IssueId,
+        outcome: SlotAssignOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<RunId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capacity_revision: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        squad_intake_revision: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        intake_id: Option<Uuid>,
+    },
+    ProjectAssigned {
+        profile_id: Uuid,
+        target_host_id: HostId,
+        project_id: ProjectId,
+        target: ProjectAssignmentTarget,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        squad_intake_revision: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        intake_id: Option<Uuid>,
     },
 }
 
@@ -1479,10 +2374,16 @@ pub enum SomadSnapshot {
     },
     Catalog {
         catalog_revision: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_id: Option<Uuid>,
+        #[serde(default)]
+        layout_revision: u64,
         #[serde(default)]
         hosts: Vec<CatalogHostEntry>,
         #[serde(default)]
         workspaces: Vec<CatalogWorkspaceEntry>,
+        #[serde(default)]
+        favorites: Vec<FavoriteBotEntry>,
         #[serde(default)]
         spaces: Vec<CatalogSpaceEntry>,
         #[serde(default)]
@@ -1491,6 +2392,9 @@ pub enum SomadSnapshot {
         bots: Vec<CatalogBotEntry>,
         #[serde(default)]
         vaults: Vec<VaultOwnershipDescriptor>,
+    },
+    BotInspector {
+        snapshot: BotInspectorSnapshotData,
     },
 }
 
@@ -1550,6 +2454,20 @@ pub enum SomadEvent {
         host_id: HostId,
         policy_generation: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        issuer_host_id: Option<HostId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        space_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layout_revision: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        favorites: Option<Vec<FavoriteBotEntry>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spaces: Option<Vec<CatalogSpaceEntry>>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        changed: Vec<PlacementDeltaEntry>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         host: Option<Box<CatalogHostEntry>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bot: Option<Box<CatalogBotEntry>>,
@@ -1577,5 +2495,11 @@ pub enum SomadEvent {
         updated_squads: Vec<CatalogSquadEntry>,
         #[serde(default)]
         removed_squad_ids: Vec<HostQualifiedId>,
+    },
+    BotInspectorUpdated {
+        snapshot: Box<BotInspectorSnapshotData>,
+    },
+    RoutingReceiptUpdated {
+        receipt: RoutingReceipt,
     },
 }

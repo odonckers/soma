@@ -71,6 +71,10 @@ pub struct ConnectionContext {
     pub capabilities: BTreeSet<Capability>,
 }
 
+pub(crate) fn map_err_tuple(code: ErrorCode, msg: &str) -> (ErrorCode, String) {
+    (code, msg.to_owned())
+}
+
 /// Capabilities advertised by `somad`.
 pub fn somad_offered_capabilities() -> BTreeSet<Capability> {
     [
@@ -95,6 +99,7 @@ pub fn somad_offered_capabilities() -> BTreeSet<Capability> {
         Capability::PolicyEpochFence,
         Capability::EngramTerminologyGateway,
         Capability::ExternalTrackers,
+        Capability::ProfilesSpaces,
     ]
     .into_iter()
     .collect()
@@ -199,40 +204,143 @@ fn harness_kind_wire(kind: crate::config::HarnessKindConfig) -> synapse::somad::
     }
 }
 
+#[allow(dead_code)]
 fn build_bot_harness_config_view(
     cfg: &SomadConfig,
     bot_slug: &str,
     bot_id: BotId,
     policy_generation: u64,
 ) -> Option<synapse::somad::BotHarnessConfigView> {
+    build_scoped_bot_harness_config_view(
+        cfg,
+        bot_slug,
+        bot_id,
+        policy_generation,
+        synapse::somad::BotHarnessScope::MainChat,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_scoped_bot_harness_config_view(
+    cfg: &SomadConfig,
+    bot_slug: &str,
+    bot_id: BotId,
+    policy_generation: u64,
+    scope: synapse::somad::BotHarnessScope,
+    profile_id: Option<Uuid>,
+    project_slug: Option<&str>,
+) -> Option<synapse::somad::BotHarnessConfigView> {
     let bot = cfg.bots.get(bot_slug)?;
     let slug = AgentSlug::parse(bot_slug).ok()?;
-    let harness_label = bot.harness.as_ref().map(|sel| match sel {
-        crate::config::BotHarnessSelection::Name(name) => name.clone(),
-        crate::config::BotHarnessSelection::Inline(_) => "inline".to_owned(),
-    });
-    let bot_override = bot
-        .provider
-        .as_ref()
-        .map(|ov| synapse::somad::ProviderOverrideSummary {
-            command: ov.command.clone(),
-            args: ov.args.clone(),
-            env_keys: ov.env.keys().cloned().collect(),
-        });
-    let eff = crate::config::resolve_bot_harness_profile(cfg, bot_slug);
+    let active_profile_slug = profile_id
+        .and_then(|pid| {
+            cfg.profiles.iter().find_map(|(s, p)| {
+                let id =
+                    p.id.unwrap_or_else(|| crate::config::derive_profile_id(cfg.host.id, s));
+                (id == pid).then_some(s.as_str())
+            })
+        })
+        .or(bot.profile.as_deref());
+    let is_internal = !matches!(scope, synapse::somad::BotHarnessScope::MainChat);
+    let eff = crate::config::resolve_scoped_bot_harness_profile(
+        cfg,
+        bot_slug,
+        active_profile_slug,
+        project_slug,
+        is_internal,
+    );
+    let harness_label = match &scope {
+        synapse::somad::BotHarnessScope::MainChat => bot.harness.as_ref().map(|sel| match sel {
+            crate::config::BotHarnessSelection::Name(name) => name.clone(),
+            crate::config::BotHarnessSelection::Inline(_) => "inline".to_owned(),
+        }),
+        synapse::somad::BotHarnessScope::InternalRoutingDefault => bot
+            .internal_routing_provider
+            .as_ref()
+            .and_then(|ov| ov.harness.clone()),
+        synapse::somad::BotHarnessScope::InternalRoutingProject(_) => {
+            if let (Some(ps), Some(proj)) = (active_profile_slug, project_slug) {
+                cfg.profiles
+                    .get(ps)
+                    .and_then(|p| p.bots.get(bot_slug))
+                    .and_then(|b| b.internal_routing_projects.get(proj))
+                    .and_then(|ov| ov.harness.clone())
+            } else {
+                None
+            }
+        }
+    };
+    let bot_override = match &scope {
+        synapse::somad::BotHarnessScope::MainChat => {
+            bot.provider
+                .as_ref()
+                .map(|ov| synapse::somad::ProviderOverrideSummary {
+                    command: ov.command.clone(),
+                    args: ov.args.clone(),
+                    env_keys: ov.env.keys().cloned().collect(),
+                    model: ov.model.clone(),
+                })
+        }
+        synapse::somad::BotHarnessScope::InternalRoutingDefault => bot
+            .internal_routing_provider
+            .as_ref()
+            .map(|ov| synapse::somad::ProviderOverrideSummary {
+                command: ov.provider.as_ref().and_then(|p| p.command.clone()),
+                args: ov.provider.as_ref().and_then(|p| p.args.clone()),
+                env_keys: ov
+                    .provider
+                    .as_ref()
+                    .map(|p| p.env.keys().cloned().collect())
+                    .unwrap_or_default(),
+                model: ov
+                    .model
+                    .clone()
+                    .or_else(|| ov.provider.as_ref().and_then(|p| p.model.clone())),
+            }),
+        synapse::somad::BotHarnessScope::InternalRoutingProject(_) => {
+            if let (Some(ps), Some(proj)) = (active_profile_slug, project_slug) {
+                cfg.profiles
+                    .get(ps)
+                    .and_then(|p| p.bots.get(bot_slug))
+                    .and_then(|b| b.internal_routing_projects.get(proj))
+                    .map(|ov| synapse::somad::ProviderOverrideSummary {
+                        command: ov.provider.as_ref().and_then(|p| p.command.clone()),
+                        args: ov.provider.as_ref().and_then(|p| p.args.clone()),
+                        env_keys: ov
+                            .provider
+                            .as_ref()
+                            .map(|p| p.env.keys().cloned().collect())
+                            .unwrap_or_default(),
+                        model: ov
+                            .model
+                            .clone()
+                            .or_else(|| ov.provider.as_ref().and_then(|p| p.model.clone())),
+                    })
+            } else {
+                None
+            }
+        }
+    };
     let eff_cmd = eff.effective_command();
+    let effective_model = eff.model.clone();
     let effective_provider = synapse::somad::ProviderOverrideSummary {
         command: eff_cmd,
         args: eff.args.clone(),
         env_keys: eff.env.keys().cloned().collect(),
+        model: effective_model.clone(),
     };
     Some(synapse::somad::BotHarnessConfigView {
         bot_id,
         slug,
         policy_generation,
-        profile: bot.profile.clone(),
+        scope,
+        profile_id,
+        profile: active_profile_slug.map(str::to_owned),
         harness: harness_label,
         effective_kind: harness_kind_wire(eff.kind),
+        effective_model,
         bot_override,
         effective_provider,
     })
@@ -1118,7 +1226,177 @@ impl SomadNode {
                     {
                         let mut store = self.store.read().await;
                         for (&sub_id, sub) in &mut subs {
+                            if let synapse::somad::SomadEvent::RunUpdated { run } = &evt.event
+                                && let SomadSubscriptionTarget::BotInspector {
+                                    profile_id,
+                                    target_host_id,
+                                    bot_id,
+                                    selection_generation,
+                                    selection:
+                                        synapse::somad::InspectorSelection::Task {
+                                            task_id,
+                                            ..
+                                        },
+                                } = &sub.target
+                                && *bot_id == run.bot_id
+                                && *task_id == run.issue_id
+                            {
+                                let pid = *profile_id;
+                                let thid = *target_host_id;
+                                let bid = *bot_id;
+                                let sgen = *selection_generation;
+                                let sel = synapse::somad::InspectorSelection::Task {
+                                    task_id: *task_id,
+                                    run_id: None,
+                                };
+                                let previous = sub.stream_cursor;
+                                if previous.is_some_and(|p| evt.sequence <= p) {
+                                    continue;
+                                }
+                                sub.stream_cursor = Some(evt.sequence);
+                                drop(store);
+                                drop(policy);
+                                if let Ok(data) =
+                                    crate::profiles_spaces::build_bot_inspector_snapshot(
+                                        self.as_ref(),
+                                        &ctx,
+                                        pid,
+                                        thid,
+                                        bid,
+                                        sgen,
+                                        sel,
+                                    )
+                                    .await
+                                {
+                                    out_frames.push(SomadServerFrame::Event(EventEnvelope {
+                                        subscription_id: sub_id,
+                                        sequence: evt.sequence,
+                                        previous,
+                                        body: synapse::somad::SomadEvent::BotInspectorUpdated {
+                                            snapshot: Box::new(data),
+                                        },
+                                    }));
+                                }
+                                policy = self.policy.read().await.clone();
+                                store = self.store.read().await;
+                                continue;
+                            }
+                            if let synapse::somad::SomadEvent::RunLogAppended { line } = &evt.event
+                                && let SomadSubscriptionTarget::BotInspector {
+                                    bot_id,
+                                    selection:
+                                        synapse::somad::InspectorSelection::Task { task_id, .. },
+                                    ..
+                                } = &sub.target
+                                && store
+                                    .state()
+                                    .runs
+                                    .get(&line.run_id)
+                                    .is_some_and(|r| r.bot_id == *bot_id && r.issue_id == *task_id)
+                            {
+                                let previous = sub.stream_cursor;
+                                if previous.is_some_and(|p| evt.sequence <= p) {
+                                    continue;
+                                }
+                                sub.stream_cursor = Some(evt.sequence);
+                                out_frames.push(SomadServerFrame::Event(EventEnvelope {
+                                    subscription_id: sub_id,
+                                    sequence: evt.sequence,
+                                    previous,
+                                    body: evt.event.clone(),
+                                }));
+                                continue;
+                            }
                             if !evt.target_hint.matches(&sub.target) {
+                                continue;
+                            }
+                            if let synapse::somad::SomadEvent::CatalogUpdated {
+                                space_id: None,
+                                layout_revision: event_layout_rev,
+                                favorites: evt_favs,
+                                profile_id: evt_pid,
+                                changed,
+                                bot: None,
+                                ..
+                            } = &evt.event
+                                && let Some(target_bid) = changed.first().and_then(|c| c.bot_id)
+                                && let SomadSubscriptionTarget::Catalog {
+                                    profile_id,
+                                    workspaces_by_host,
+                                } = &sub.target
+                                && evt_pid.is_none_or(|p| Some(p) == *profile_id)
+                            {
+                                let pid = *profile_id;
+                                let wbh = workspaces_by_host.clone();
+                                let event_layout_rev = *event_layout_rev;
+                                let evt_favs = evt_favs.clone();
+                                let previous = sub.stream_cursor;
+                                if previous.is_some_and(|p| evt.sequence <= p) {
+                                    continue;
+                                }
+                                sub.stream_cursor = Some(evt.sequence);
+                                drop(store);
+                                drop(policy);
+                                if let Ok((
+                                    SomadResponse::Catalog {
+                                        bots,
+                                        layout_revision,
+                                        ..
+                                    },
+                                    _,
+                                )) = Box::pin(self.handle_request(
+                                    &ctx,
+                                    RequestId(0),
+                                    SomadRequest::GetCatalog {
+                                        profile_id: pid,
+                                        workspaces_by_host: wbh,
+                                        include_offline: true,
+                                    },
+                                ))
+                                .await
+                                    && let Some(fresh_bot) =
+                                        bots.into_iter().find(|b| b.bot_id == target_bid)
+                                {
+                                    let pgen = fresh_bot.policy_generation;
+                                    let h_id = fresh_bot.host_id;
+                                    out_frames.push(SomadServerFrame::Event(EventEnvelope {
+                                        subscription_id: sub_id,
+                                        sequence: evt.sequence,
+                                        previous,
+                                        body: synapse::somad::SomadEvent::CatalogUpdated {
+                                            host_id: h_id,
+                                            policy_generation: pgen,
+                                            issuer_host_id: Some(h_id),
+                                            profile_id: pid,
+                                            space_id: None,
+                                            layout_revision: event_layout_rev
+                                                .or(Some(layout_revision)),
+                                            favorites: evt_favs,
+                                            spaces: None,
+                                            changed: Vec::new(),
+                                            host: None,
+                                            bot: Some(Box::new(fresh_bot)),
+                                            squad: None,
+                                            vault: None,
+                                        },
+                                    }));
+                                }
+                                policy = self.policy.read().await.clone();
+                                store = self.store.read().await;
+                                continue;
+                            }
+                            if let (
+                                synapse::somad::SomadEvent::CatalogUpdated {
+                                    profile_id: Some(evt_pid),
+                                    ..
+                                },
+                                SomadSubscriptionTarget::Catalog {
+                                    profile_id: Some(sub_pid),
+                                    ..
+                                },
+                            ) = (&evt.event, &sub.target)
+                                && evt_pid != sub_pid
+                            {
                                 continue;
                             }
                             if !Self::is_target_authorized(&policy, &ctx, &actor, &store, &sub.target) {
@@ -1200,8 +1478,11 @@ impl SomadNode {
                                                     at_sequence: Some(evt.sequence),
                                                     body: SomadSnapshot::Catalog {
                                                         catalog_revision,
+                                                        profile_id: None,
+                                                        layout_revision: 0,
                                                         hosts,
                                                         workspaces,
+                                                        favorites: Vec::new(),
                                                         spaces,
                                                         squads,
                                                         bots,
@@ -1366,8 +1647,11 @@ impl SomadNode {
                     match resp {
                         SomadResponse::Catalog {
                             catalog_revision,
+                            profile_id,
+                            layout_revision,
                             hosts,
                             workspaces,
+                            favorites,
                             spaces,
                             squads,
                             bots,
@@ -1375,8 +1659,11 @@ impl SomadNode {
                             ..
                         } => SomadSnapshot::Catalog {
                             catalog_revision,
+                            profile_id,
+                            layout_revision,
                             hosts,
                             workspaces,
+                            favorites,
                             spaces,
                             squads,
                             bots,
@@ -1391,6 +1678,27 @@ impl SomadNode {
                             ));
                         }
                     }
+                } else if let SomadSubscriptionTarget::BotInspector {
+                    profile_id,
+                    target_host_id,
+                    bot_id,
+                    selection_generation,
+                    ref selection,
+                } = req.target
+                {
+                    drop(store);
+                    let data = crate::profiles_spaces::build_bot_inspector_snapshot(
+                        self,
+                        ctx,
+                        profile_id,
+                        target_host_id,
+                        bot_id,
+                        selection_generation,
+                        selection.clone(),
+                    )
+                    .await
+                    .map_err(|(code, msg)| ErrorFrame::request(req.id, code, &msg, false))?;
+                    SomadSnapshot::BotInspector { snapshot: data }
                 } else {
                     store
                         .build_snapshot(
@@ -1581,6 +1889,16 @@ impl SomadNode {
         id: RequestId,
         req: SomadRequest,
     ) -> Result<(SomadResponse, Vec<(ThreadId, TurnId, ItemId, Vec<String>)>), ErrorFrame> {
+        Box::pin(self.handle_request_inner(ctx, id, req)).await
+    }
+
+    #[allow(clippy::too_many_lines, clippy::missing_panics_doc)]
+    async fn handle_request_inner(
+        self: &Arc<Self>,
+        ctx: &ConnectionContext,
+        id: RequestId,
+        req: SomadRequest,
+    ) -> Result<(SomadResponse, Vec<(ThreadId, TurnId, ItemId, Vec<String>)>), ErrorFrame> {
         let map_err = |code: ErrorCode, msg: &str| ErrorFrame::request(id, code, msg, false);
         let policy = self.policy.read().await.clone();
         // Full canonical request digest prevents CommandId collisions across any altered field.
@@ -1588,6 +1906,18 @@ impl SomadNode {
             sha256_hex(&serde_json::to_vec(&req).map_err(|_| {
                 map_err(ErrorCode::Internal, "request digest serialization failed")
             })?);
+
+        if crate::profiles_spaces::is_profiles_spaces_request(&req) {
+            let (resp, _) = Box::pin(crate::profiles_spaces::handle_request(
+                self,
+                ctx,
+                &req,
+                full_digest,
+            ))
+            .await
+            .map_err(|(code, msg)| map_err(code, &msg))?;
+            return Ok((resp, Vec::new()));
+        }
 
         match req {
             SomadRequest::ListHosts => Ok((
@@ -2491,6 +2821,8 @@ impl SomadNode {
                                 issue_id,
                                 bot_id,
                                 caller_uuid,
+                                None,
+                                false,
                                 None,
                                 cancel,
                             )
@@ -4168,6 +4500,7 @@ impl SomadNode {
                     delegators: vec![caller],
                     channel_viewers: [caller].into_iter().collect(),
                     workspace_id: None,
+                    profile_id: None,
                     peer_ceiling: None,
                     hops: 0,
                     worker_depth: 0,
@@ -4306,6 +4639,8 @@ impl SomadNode {
                             issue_id,
                             bot_id,
                             caller_uuid,
+                            None,
+                            false,
                             Some((caller_uuid, command_id, full_digest)),
                             cancel,
                         )
@@ -4397,6 +4732,7 @@ impl SomadNode {
                             .into_iter()
                             .collect(),
                             workspace_id: None,
+                            profile_id: None,
                             peer_ceiling: None,
                             hops: persisted_hops,
                             worker_depth: 0,
@@ -4792,6 +5128,8 @@ impl SomadNode {
                                 held.issue_id,
                                 held.bot_id,
                                 held.principal,
+                                None,
+                                false,
                                 Some((held.principal, held.command_id, held.request_digest)),
                                 cancel,
                             )
@@ -4847,7 +5185,8 @@ impl SomadNode {
                         .get(&thread_id)
                         .and_then(|s| match &s.kind {
                             SessionKind::ProjectChat { workspace_id, .. } => Some(*workspace_id),
-                            SessionKind::Standing { .. } => None,
+                            SessionKind::Standing { .. }
+                            | SessionKind::InternalRoutingThread { .. } => None,
                         });
                 let peer_tainted = store
                     .state()
@@ -4862,6 +5201,9 @@ impl SomadNode {
                 let bound_bot_id = match session_kind {
                     Some(SessionKind::Standing { bot_id }) => bot_id,
                     Some(SessionKind::ProjectChat { lead_bot_id, .. }) => Some(lead_bot_id),
+                    Some(SessionKind::InternalRoutingThread { lead_bot_id, .. }) => {
+                        Some(lead_bot_id)
+                    }
                     None => None,
                 };
                 if let Some(bot_id) = bound_bot_id {
@@ -4882,14 +5224,25 @@ impl SomadNode {
                 }
                 Ok((resp, Vec::new()))
             }
-            SomadRequest::ListSessions { limit, .. } => {
+            SomadRequest::ListSessions {
+                limit,
+                profile_id,
+                include_internal_routing,
+                ..
+            } => {
                 let store = self.store.read().await;
                 let include_tainted = can_read_peer_tainted_thread(true, &ctx.role, false);
                 let sessions = store
                     .state()
                     .sessions
                     .values()
-                    .filter(|s| matches!(s.kind, SessionKind::Standing { .. }))
+                    .filter(|s| match &s.kind {
+                        SessionKind::Standing { .. } => true,
+                        SessionKind::InternalRoutingThread { profile_id: sp, .. } => {
+                            include_internal_routing && profile_id.is_none_or(|req_p| req_p == *sp)
+                        }
+                        SessionKind::ProjectChat { .. } => false,
+                    })
                     .filter(|s| !s.peer_tainted || include_tainted)
                     .take((limit as usize).clamp(1, 500))
                     .cloned()
@@ -5008,7 +5361,11 @@ impl SomadNode {
                     Vec::new(),
                 ))
             }
-            SomadRequest::GetBotHarnessConfig { bot_id } => {
+            SomadRequest::GetBotHarnessConfig {
+                bot_id,
+                scope,
+                profile_id,
+            } => {
                 let _reload_guard = self.policy_reload_lock.lock().await;
                 let (policy, live_cfg) = {
                     let p = self.policy.read().await.clone();
@@ -5033,11 +5390,20 @@ impl SomadNode {
                     }
                     return Err(map_err(ErrorCode::Forbidden, reason));
                 }
-                let Some(view) = build_bot_harness_config_view(
+                let project_slug = match &scope {
+                    synapse::somad::BotHarnessScope::InternalRoutingProject(pid) => {
+                        Self::canonical_project_slug(&live_cfg, *pid)
+                    }
+                    _ => None,
+                };
+                let Some(view) = build_scoped_bot_harness_config_view(
                     &live_cfg,
                     &bot_slug,
                     bot_id,
                     policy.policy_generation,
+                    scope,
+                    profile_id,
+                    project_slug.as_deref(),
                 ) else {
                     return Err(map_err(ErrorCode::NotFound, "bot not found in live config"));
                 };
@@ -5056,11 +5422,14 @@ impl SomadNode {
             SomadRequest::SetBotHarnessConfig {
                 command_id,
                 bot_id,
+                ref scope,
+                profile_id,
                 expected_policy_generation,
                 ref profile,
                 clear_profile,
                 ref harness,
                 clear_harness,
+                clear_override,
                 ref provider,
             } => {
                 let full_digest =
@@ -5130,29 +5499,146 @@ impl SomadNode {
                 }
 
                 let mut candidate = current_cfg;
-                let Some(bot_cfg) = candidate.bots.get_mut(&bot_slug) else {
-                    return Err(map_err(ErrorCode::NotFound, "bot not found in live config"));
+                let project_slug = match scope {
+                    synapse::somad::BotHarnessScope::InternalRoutingProject(pid) => {
+                        candidate.projects.iter().find_map(|(s, p)| {
+                            let resolved = p.id.unwrap_or_else(|| {
+                                Uuid::new_v5(&candidate.host.id, format!("proj:{s}").as_bytes())
+                            });
+                            (resolved == pid.as_uuid()).then_some(s.clone())
+                        })
+                    }
+                    _ => None,
                 };
-                if clear_profile {
-                    bot_cfg.profile = None;
-                } else if let Some(prof_name) = profile {
-                    bot_cfg.profile = Some(prof_name.clone());
+                let active_profile_slug = profile_id
+                    .and_then(|pid| {
+                        candidate.profiles.iter().find_map(|(s, p)| {
+                            let id = p.id.unwrap_or_else(|| {
+                                crate::config::derive_profile_id(candidate.host.id, s)
+                            });
+                            (id == pid).then_some(s.clone())
+                        })
+                    })
+                    .or_else(|| {
+                        candidate
+                            .bots
+                            .get(&bot_slug)
+                            .and_then(|b| b.profile.clone())
+                    });
+                match scope {
+                    synapse::somad::BotHarnessScope::MainChat => {
+                        let Some(bot_cfg) = candidate.bots.get_mut(&bot_slug) else {
+                            return Err(map_err(
+                                ErrorCode::NotFound,
+                                "bot not found in live config",
+                            ));
+                        };
+                        if clear_profile {
+                            bot_cfg.profile = None;
+                        } else if let Some(prof_name) = profile {
+                            bot_cfg.profile = Some(prof_name.clone());
+                        }
+                        if clear_harness {
+                            bot_cfg.harness = None;
+                        } else if let Some(harness_name) = harness {
+                            bot_cfg.harness = Some(crate::config::BotHarnessSelection::Name(
+                                harness_name.clone(),
+                            ));
+                        }
+                        if clear_override {
+                            bot_cfg.provider = None;
+                        } else {
+                            bot_cfg.provider =
+                                provider
+                                    .as_ref()
+                                    .map(|p| crate::config::ProviderOverrideConfig {
+                                        command: p.command.clone(),
+                                        args: p.args.clone(),
+                                        model: if p.clear_model { None } else { p.model.clone() },
+                                        env: p.env.clone(),
+                                    });
+                        }
+                    }
+                    synapse::somad::BotHarnessScope::InternalRoutingDefault => {
+                        let Some(bot_cfg) = candidate.bots.get_mut(&bot_slug) else {
+                            return Err(map_err(
+                                ErrorCode::NotFound,
+                                "bot not found in live config",
+                            ));
+                        };
+                        if clear_override {
+                            bot_cfg.internal_routing_provider = None;
+                        } else {
+                            let entry = bot_cfg.internal_routing_provider.get_or_insert_with(
+                                crate::config::ScopedHarnessOverrideConfig::default,
+                            );
+                            if clear_harness {
+                                entry.harness = None;
+                            } else if let Some(h) = harness {
+                                entry.harness = Some(h.clone());
+                            }
+                            if let Some(p) = provider {
+                                if p.clear_model {
+                                    entry.model = None;
+                                } else if p.model.is_some() {
+                                    entry.model.clone_from(&p.model);
+                                }
+                                entry.provider = Some(crate::config::ProviderOverrideConfig {
+                                    command: p.command.clone(),
+                                    args: p.args.clone(),
+                                    model: if p.clear_model { None } else { p.model.clone() },
+                                    env: p.env.clone(),
+                                });
+                            }
+                        }
+                    }
+                    synapse::somad::BotHarnessScope::InternalRoutingProject(_) => {
+                        let Some(ps) = active_profile_slug.as_deref() else {
+                            return Err(map_err(
+                                ErrorCode::Malformed,
+                                "profile_id required for internal_routing_project scope",
+                            ));
+                        };
+                        let Some(proj) = project_slug.as_deref() else {
+                            return Err(map_err(
+                                ErrorCode::NotFound,
+                                "project not found for internal_routing_project scope",
+                            ));
+                        };
+                        let Some(prof_cfg) = candidate.profiles.get_mut(ps) else {
+                            return Err(map_err(ErrorCode::NotFound, "profile not found"));
+                        };
+                        if clear_override {
+                            if let Some(bc) = prof_cfg.bots.get_mut(&bot_slug) {
+                                bc.internal_routing_projects.remove(proj);
+                            }
+                        } else {
+                            let bc = prof_cfg.bots.entry(bot_slug.clone()).or_default();
+                            let entry = bc
+                                .internal_routing_projects
+                                .entry(proj.to_owned())
+                                .or_default();
+                            if clear_harness {
+                                entry.harness = None;
+                            } else if let Some(h) = harness {
+                                entry.harness = Some(h.clone());
+                            }
+                            if let Some(p) = provider {
+                                if p.clear_model {
+                                    entry.model = None;
+                                } else if p.model.is_some() {
+                                    entry.model.clone_from(&p.model);
+                                }
+                                entry.provider = Some(crate::config::ProviderOverrideConfig {
+                                    command: p.command.clone(),
+                                    args: p.args.clone(),
+                                    model: if p.clear_model { None } else { p.model.clone() },
+                                    env: p.env.clone(),
+                                });
+                            }
+                        }
+                    }
                 }
-                if clear_harness {
-                    bot_cfg.harness = None;
-                } else if let Some(harness_name) = harness {
-                    bot_cfg.harness = Some(crate::config::BotHarnessSelection::Name(
-                        harness_name.clone(),
-                    ));
-                }
-                bot_cfg.provider =
-                    provider
-                        .as_ref()
-                        .map(|p| crate::config::ProviderOverrideConfig {
-                            command: p.command.clone(),
-                            args: p.args.clone(),
-                            env: p.env.clone(),
-                        });
 
                 let rendered = crate::config::serialize_config_toml(&candidate)
                     .map_err(|e| map_err(ErrorCode::Malformed, &e.to_string()))?;
@@ -5192,8 +5678,16 @@ impl SomadNode {
                 *self.live_config.write().await = parsed.clone();
                 *self.policy.write().await = new_policy.clone();
 
-                let view = build_bot_harness_config_view(&parsed, &bot_slug, bot_id, new_gen)
-                    .ok_or_else(|| map_err(ErrorCode::Internal, "missing updated bot config"))?;
+                let view = build_scoped_bot_harness_config_view(
+                    &parsed,
+                    &bot_slug,
+                    bot_id,
+                    new_gen,
+                    scope.clone(),
+                    profile_id,
+                    project_slug.as_deref(),
+                )
+                .ok_or_else(|| map_err(ErrorCode::Internal, "missing updated bot config"))?;
                 let resp = SomadResponse::BotHarnessConfig {
                     config: view.clone(),
                 };
@@ -5230,13 +5724,23 @@ impl SomadNode {
                 Ok((resp, Vec::new()))
             }
             SomadRequest::EngramDocGateway(gw_req) => {
-                let req_workspace_id = match &gw_req {
-                    synapse::somad::EngramDocGatewayRequest::ListMounts => None,
-                    synapse::somad::EngramDocGatewayRequest::GetDoc { workspace_id, .. }
-                    | synapse::somad::EngramDocGatewayRequest::ListDocs { workspace_id, .. }
+                let (req_workspace_id, req_profile_id) = match &gw_req {
+                    synapse::somad::EngramDocGatewayRequest::ListMounts => (None, None),
+                    synapse::somad::EngramDocGatewayRequest::GetDoc {
+                        workspace_id,
+                        profile_id,
+                        ..
+                    }
+                    | synapse::somad::EngramDocGatewayRequest::ListDocs {
+                        workspace_id,
+                        profile_id,
+                        ..
+                    }
                     | synapse::somad::EngramDocGatewayRequest::SearchDocs {
-                        workspace_id, ..
-                    } => *workspace_id,
+                        workspace_id,
+                        profile_id,
+                        ..
+                    } => (*workspace_id, *profile_id),
                 };
                 let caller = AuthPrincipal::local_human(policy.host_id, ctx.principal_uuid);
                 let viewers = [caller].into_iter().collect();
@@ -5245,6 +5749,7 @@ impl SomadNode {
                     delegators: vec![caller],
                     channel_viewers: viewers,
                     workspace_id: req_workspace_id,
+                    profile_id: req_profile_id,
                     peer_ceiling: None,
                     hops: 0,
                     worker_depth: 0,
@@ -5839,9 +6344,10 @@ impl SomadNode {
                 include_offline: _,
             } => {
                 Box::pin(async {
-                    let caller = AuthPrincipal::local_human(policy.host_id, ctx.principal_uuid);
+                    let caller = Self::caller_auth_principal(&policy, ctx);
                     let host_id = HostId::from_uuid(policy.host_id);
-                    let daemon_name = DaemonName::parse(&self.config.host.name)
+                    let live_cfg = self.live_config.read().await.clone();
+                    let daemon_name = DaemonName::parse(&live_cfg.host.name)
                         .unwrap_or_else(|_| DaemonName::parse("local").expect("valid"));
 
                     let mut all_vaults: Vec<String> = policy
@@ -5856,6 +6362,7 @@ impl SomadNode {
                         delegators: vec![caller],
                         channel_viewers: [caller].into_iter().collect(),
                         workspace_id: None,
+                        profile_id,
                         peer_ceiling: None,
                         hops: 0,
                         worker_depth: 0,
@@ -5986,16 +6493,72 @@ impl SomadNode {
                                 .unwrap_or_else(|_| {
                                     QualifiedAddress::parse("bot@local").expect("valid")
                                 });
+                        let bcfg = live_cfg.bots.get(slug);
+                        let bot_role = bcfg.map_or(synapse::somad::BotRoleWire::Worker, |b| {
+                            crate::profiles_spaces::bot_role_wire(b.bot_role)
+                        });
+                        let (workload, waiting_count, in_progress_count) =
+                            Self::compute_bot_workload(&store, bid);
+                        let max_waiting = if bot_role == synapse::somad::BotRoleWire::Lead {
+                            None
+                        } else {
+                            bcfg.and_then(|b| b.concurrency.and_then(|c| c.max_waiting))
+                        };
+                        let max_in_progress = if bot_role == synapse::somad::BotRoleWire::Lead {
+                            None
+                        } else {
+                            bcfg.and_then(|b| b.concurrency.and_then(|c| c.max_in_progress))
+                        };
+                        let resolved_pid = profile_id
+                            .unwrap_or_else(|| crate::config::default_profile_id(policy.host_id));
+                        let mut space_placements = Vec::new();
+                        if let Some((_, prof_cfg)) =
+                            crate::profiles_spaces::resolve_profile_by_id(&live_cfg, resolved_pid)
+                        {
+                            for sp in &prof_cfg.spaces {
+                                for p in &sp.placements {
+                                    if p.target_host_id == policy.host_id
+                                        && p.bot_id == Some(cbot.id)
+                                    {
+                                        space_placements.push(synapse::somad::SpacePlacementHint {
+                                            profile_id: resolved_pid,
+                                            space_id: sp.id,
+                                            placement: match p.placement {
+                                                crate::config::SpacePlacementKindConfig::TeamFolder => {
+                                                    synapse::somad::SpacePlacementKind::TeamFolder
+                                                }
+                                                crate::config::SpacePlacementKindConfig::Standalone => {
+                                                    synapse::somad::SpacePlacementKind::Standalone
+                                                }
+                                            },
+                                            sort_order: p.sort_order,
+                                            collapsed_default: p.collapsed_default,
+                                        });
+                                    }
+                                }
+                            }
+                        }
                         bots.push(synapse::somad::CatalogBotEntry {
                             host_id,
                             bot_id: bid,
                             address: addr,
-                            display_name: slug.clone(),
+                            display_name: bcfg
+                                .and_then(|b| b.display_name.clone())
+                                .unwrap_or_else(|| slug.clone()),
                             visibility: cbot.contact,
                             squad_ids: Vec::new(),
-                            space_placements: Vec::new(),
+                            space_placements,
                             availability: synapse::somad::CatalogAvailability::Online,
-                            workload: synapse::somad::BotWorkload::Idle,
+                            workload,
+                            bot_role,
+                            direct_chat_allowed: bcfg.is_none_or(|b| b.direct_chat_allowed),
+                            waiting_count,
+                            in_progress_count,
+                            max_waiting,
+                            max_in_progress,
+                            avatar_cue: bcfg
+                                .and_then(|b| b.persona.as_ref().and_then(|p| p.avatar_cue.clone())),
+                            bio: bcfg.and_then(|b| b.persona.as_ref().and_then(|p| p.bio.clone())),
                             effective_tier: wire_tier,
                             effective_actions: BTreeSet::new(),
                             ask_before: BTreeSet::new(),
@@ -6052,26 +6615,98 @@ impl SomadNode {
                             .collect();
                     }
 
-                    let spaces = vec![synapse::somad::CatalogSpaceEntry {
-                        profile_id: profile_id
-                            .unwrap_or_else(|| Uuid::new_v5(&policy.host_id, b"profile:default")),
-                        space_id: Uuid::new_v5(&policy.host_id, b"space:default"),
-                        name: self.config.host.name.clone(),
-                        source_host_ids: vec![host_id],
-                        visible_counts: synapse::somad::CatalogCounts {
-                            bots: u32::try_from(bots.len()).unwrap_or(u32::MAX),
-                            squads: u32::try_from(squads.len()).unwrap_or(u32::MAX),
-                            vaults: u32::try_from(vaults.len()).unwrap_or(u32::MAX),
-                        },
-                    }];
+                    let resolved_profile_id = profile_id
+                        .unwrap_or_else(|| crate::config::default_profile_id(policy.host_id));
+                    let favorites =
+                        crate::profiles_spaces::resolve_profile_by_id(&live_cfg, resolved_profile_id)
+                            .map(|(_, pcfg)| {
+                                crate::profiles_spaces::build_favorites_for_catalog(
+                                    &live_cfg,
+                                    &policy,
+                                    &caller,
+                                    resolved_profile_id,
+                                    &pcfg,
+                                )
+                            })
+                            .unwrap_or_default();
+                    let (layout_revision, mut spaces) = if let Some((_, prof_cfg)) =
+                        crate::profiles_spaces::resolve_profile_by_id(
+                            &live_cfg,
+                            resolved_profile_id,
+                        ) {
+                        let list: Vec<synapse::somad::CatalogSpaceEntry> = if prof_cfg
+                            .spaces
+                            .is_empty()
+                        {
+                            vec![synapse::somad::CatalogSpaceEntry {
+                                profile_id: resolved_profile_id,
+                                space_id: crate::config::default_space_id(policy.host_id),
+                                name: live_cfg.host.name.clone(),
+                                cue: "DF".to_owned(),
+                                accent_token: None,
+                                sort_order: 0,
+                                layout_revision: prof_cfg.layout_revision,
+                                source_host_ids: vec![host_id],
+                                visible_counts: synapse::somad::CatalogCounts {
+                                    bots: u32::try_from(bots.len()).unwrap_or(u32::MAX),
+                                    squads: u32::try_from(squads.len()).unwrap_or(u32::MAX),
+                                    vaults: u32::try_from(vaults.len()).unwrap_or(u32::MAX),
+                                },
+                            }]
+                        } else {
+                            prof_cfg
+                                .spaces
+                                .iter()
+                                .map(|s| synapse::somad::CatalogSpaceEntry {
+                                    profile_id: resolved_profile_id,
+                                    space_id: s.id,
+                                    name: s.name.clone(),
+                                    cue: s.cue.clone(),
+                                    accent_token: s.accent_token.clone(),
+                                    sort_order: s.sort_order,
+                                    layout_revision: prof_cfg.layout_revision,
+                                    source_host_ids: vec![host_id],
+                                    visible_counts: synapse::somad::CatalogCounts {
+                                        bots: u32::try_from(bots.len()).unwrap_or(u32::MAX),
+                                        squads: u32::try_from(squads.len()).unwrap_or(u32::MAX),
+                                        vaults: u32::try_from(vaults.len()).unwrap_or(u32::MAX),
+                                    },
+                                })
+                                .collect()
+                        };
+                        (prof_cfg.layout_revision, list)
+                    } else {
+                        (
+                            0,
+                            vec![synapse::somad::CatalogSpaceEntry {
+                                profile_id: resolved_profile_id,
+                                space_id: crate::config::default_space_id(policy.host_id),
+                                name: live_cfg.host.name.clone(),
+                                cue: "DF".to_owned(),
+                                accent_token: None,
+                                sort_order: 0,
+                                layout_revision: 0,
+                                source_host_ids: vec![host_id],
+                                visible_counts: synapse::somad::CatalogCounts {
+                                    bots: u32::try_from(bots.len()).unwrap_or(u32::MAX),
+                                    squads: u32::try_from(squads.len()).unwrap_or(u32::MAX),
+                                    vaults: u32::try_from(vaults.len()).unwrap_or(u32::MAX),
+                                },
+                            }],
+                        )
+                    };
+                    spaces.sort_by_key(|s| (s.sort_order, s.space_id));
 
                     let catalog_revision = store.state().high_water;
                     Ok((
                         SomadResponse::Catalog {
                             catalog_revision,
+                            profile_id: Some(resolved_profile_id),
+                            layout_revision,
                             evaluated_epochs,
                             hosts,
                             workspaces,
+                            favorites,
                             spaces,
                             squads,
                             bots,
@@ -6121,19 +6756,52 @@ impl SomadNode {
                 evaluated_epochs.insert(host_id, policy.policy_generation);
                 let addr = QualifiedAddress::parse(&format!("{slug}@{}", self.config.host.name))
                     .unwrap_or_else(|_| QualifiedAddress::parse("bot@local").expect("valid"));
+                let live_cfg = self.live_config.read().await.clone();
+                let bcfg = live_cfg.bots.get(slug);
+                let bot_role = bcfg.map_or(synapse::somad::BotRoleWire::Worker, |b| {
+                    crate::profiles_spaces::bot_role_wire(b.bot_role)
+                });
+                let direct_chat_allowed = bcfg.is_none_or(|b| b.direct_chat_allowed);
+                let max_waiting = if bot_role == synapse::somad::BotRoleWire::Lead {
+                    None
+                } else {
+                    bcfg.and_then(|b| b.concurrency.and_then(|c| c.max_waiting))
+                };
+                let max_in_progress = if bot_role == synapse::somad::BotRoleWire::Lead {
+                    None
+                } else {
+                    bcfg.and_then(|b| b.concurrency.and_then(|c| c.max_in_progress))
+                };
+                let resolved_bid = BotId::from_uuid(cbot.id);
+                let (workload, waiting_count, in_progress_count) = {
+                    let store = self.store.read().await;
+                    Self::compute_bot_workload(&store, resolved_bid)
+                };
                 Ok((
                     SomadResponse::CatalogEntry {
                         evaluated_epochs,
                         bot: synapse::somad::CatalogBotEntry {
                             host_id,
-                            bot_id: BotId::from_uuid(cbot.id),
+                            bot_id: resolved_bid,
                             address: addr,
-                            display_name: slug.to_owned(),
+                            display_name: bcfg
+                                .and_then(|b| b.display_name.clone())
+                                .unwrap_or_else(|| slug.to_owned()),
                             visibility: cbot.contact,
                             squad_ids: Vec::new(),
                             space_placements: Vec::new(),
                             availability: synapse::somad::CatalogAvailability::Online,
-                            workload: synapse::somad::BotWorkload::Idle,
+                            workload,
+                            bot_role,
+                            direct_chat_allowed,
+                            waiting_count,
+                            in_progress_count,
+                            max_waiting,
+                            max_in_progress,
+                            avatar_cue: bcfg.and_then(|b| {
+                                b.persona.as_ref().and_then(|p| p.avatar_cue.clone())
+                            }),
+                            bio: bcfg.and_then(|b| b.persona.as_ref().and_then(|p| p.bio.clone())),
                             effective_tier: wire_tier,
                             effective_actions: BTreeSet::new(),
                             ask_before: BTreeSet::new(),
@@ -6146,10 +6814,10 @@ impl SomadNode {
             }
 
             SomadRequest::ListVaults {
-                profile_id: _,
+                profile_id,
                 workspaces_by_host: _,
             } => {
-                let caller = AuthPrincipal::local_human(policy.host_id, ctx.principal_uuid);
+                let caller = Self::caller_auth_principal(&policy, ctx);
                 let host_id = HostId::from_uuid(policy.host_id);
                 let mut all_vaults: Vec<String> = policy
                     .vault_grants
@@ -6163,6 +6831,7 @@ impl SomadNode {
                     delegators: vec![caller],
                     channel_viewers: [caller].into_iter().collect(),
                     workspace_id: None,
+                    profile_id,
                     peer_ceiling: None,
                     hops: 0,
                     worker_depth: 0,
@@ -6355,6 +7024,20 @@ impl SomadNode {
                         "observer role cannot mutate terminology",
                     ));
                 }
+                let req_profile_id = match gw_req.as_ref() {
+                    synapse::somad::EngramTerminologyGatewayRequest::LookupTerm {
+                        profile_id,
+                        ..
+                    }
+                    | synapse::somad::EngramTerminologyGatewayRequest::ListTerminology {
+                        profile_id,
+                        ..
+                    }
+                    | synapse::somad::EngramTerminologyGatewayRequest::UpsertTerm {
+                        profile_id,
+                        ..
+                    } => *profile_id,
+                };
                 let req_workspace_id = match gw_req.as_ref() {
                     synapse::somad::EngramTerminologyGatewayRequest::LookupTerm {
                         workspace_id,
@@ -6519,6 +7202,7 @@ impl SomadNode {
                     delegators,
                     channel_viewers: viewers,
                     workspace_id,
+                    profile_id: req_profile_id,
                     peer_ceiling: None,
                     hops: 0,
                     worker_depth: 0,
@@ -6574,7 +7258,47 @@ impl SomadNode {
                 };
                 Ok((resp, Vec::new()))
             }
+            _ => Err(map_err(ErrorCode::Malformed, "unhandled request")),
         }
+    }
+
+    /// Resolves a `ProjectId` to its canonical `[projects.<slug>]` config key using the
+    /// same deterministic ID formula as `GetBotHarnessConfig`.
+    pub(crate) fn canonical_project_slug(
+        cfg: &crate::config::SomadConfig,
+        project_id: synapse::ids::ProjectId,
+    ) -> Option<String> {
+        cfg.projects.iter().find_map(|(s, p)| {
+            let resolved =
+                p.id.unwrap_or_else(|| Uuid::new_v5(&cfg.host.id, format!("proj:{s}").as_bytes()));
+            (resolved == project_id.as_uuid()).then_some(s.clone())
+        })
+    }
+
+    /// Computes live `(workload, waiting_count, in_progress_count)` from `EventStore` queues.
+    pub(crate) fn compute_bot_workload(
+        store: &EventStore,
+        bot_id: BotId,
+    ) -> (synapse::somad::BotWorkload, u32, u32) {
+        let bk = bot_id.to_string();
+        let waiting_count = store
+            .state()
+            .bot_waiting_queue
+            .get(&bk)
+            .map_or(0, |v| u32::try_from(v.len()).unwrap_or(u32::MAX));
+        let in_progress_count = store
+            .state()
+            .bot_in_progress_queue
+            .get(&bk)
+            .map_or(0, |v| u32::try_from(v.len()).unwrap_or(u32::MAX));
+        let workload = if in_progress_count > 0 {
+            synapse::somad::BotWorkload::Working
+        } else if waiting_count > 0 {
+            synapse::somad::BotWorkload::Queued
+        } else {
+            synapse::somad::BotWorkload::Idle
+        };
+        (workload, waiting_count, in_progress_count)
     }
 
     /// Executes a queued run through the `RunExecutor` seam, appends dense log lines,
@@ -6598,31 +7322,48 @@ impl SomadNode {
         command: Option<(Uuid, synapse::ids::CommandId, String)>,
     ) -> Result<synapse::somad::TaskRunRecord, ErrorCode> {
         let caller = self.owner.as_ref().map_or(Uuid::nil(), |o| o.owner_id);
-        self.spawn_and_execute_run(run_id, issue_id, bot_id, caller, command)
-            .await
+        self.execute_and_finish_run_with_context(
+            run_id, issue_id, bot_id, caller, None, false, command,
+        )
+        .await
     }
 
-    async fn spawn_and_execute_run(
+    /// Executes a run preserving originating caller, Profile, and routing context.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_and_finish_run_with_context(
         self: &Arc<Self>,
         run_id: synapse::ids::RunId,
         issue_id: synapse::ids::IssueId,
         bot_id: BotId,
         caller_uuid: Uuid,
+        profile_id: Option<Uuid>,
+        is_internal_routing: bool,
         command: Option<(Uuid, synapse::ids::CommandId, String)>,
     ) -> Result<synapse::somad::TaskRunRecord, ErrorCode> {
         let cancel = CancellationToken::new();
         self.active_runs.lock().await.insert(run_id, cancel.clone());
-        self.execute_and_finish_run_inner(run_id, issue_id, bot_id, caller_uuid, command, cancel)
-            .await
+        self.execute_and_finish_run_inner(
+            run_id,
+            issue_id,
+            bot_id,
+            caller_uuid,
+            profile_id,
+            is_internal_routing,
+            command,
+            cancel,
+        )
+        .await
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     async fn execute_and_finish_run_inner(
         self: &Arc<Self>,
         run_id: synapse::ids::RunId,
         issue_id: synapse::ids::IssueId,
         bot_id: BotId,
         caller_uuid: Uuid,
+        profile_id: Option<Uuid>,
+        is_internal_routing: bool,
         command: Option<(Uuid, synapse::ids::CommandId, String)>,
         cancel: CancellationToken,
     ) -> Result<synapse::somad::TaskRunRecord, ErrorCode> {
@@ -6635,7 +7376,35 @@ impl SomadNode {
         let bot_slug = bot
             .as_ref()
             .map_or_else(|| "unknown".to_owned(), |b| b.slug.clone());
-        let profile = crate::config::resolve_bot_harness_profile(&live_cfg, &bot_slug);
+        let (eff_profile_id, proj_slug_hint) = {
+            let store = self.store.read().await;
+            let issue = store.state().issues.get(&issue_id);
+            let pid = profile_id.or_else(|| {
+                issue
+                    .and_then(|i| i.properties.get("profile_id"))
+                    .and_then(|s| Uuid::parse_str(s).ok())
+            });
+            let pslug = issue.and_then(|i| Self::canonical_project_slug(&live_cfg, i.project_id));
+            (pid, pslug)
+        };
+        let active_profile_slug = eff_profile_id.and_then(|pid| {
+            live_cfg
+                .profiles
+                .iter()
+                .find(|(slug, pc)| {
+                    pc.id
+                        .unwrap_or_else(|| crate::config::derive_profile_id(live_cfg.host.id, slug))
+                        == pid
+                })
+                .map(|(slug, _)| slug.clone())
+        });
+        let profile = crate::config::resolve_scoped_bot_harness_profile(
+            &live_cfg,
+            &bot_slug,
+            active_profile_slug.as_deref(),
+            proj_slug_hint.as_deref(),
+            is_internal_routing,
+        );
 
         // Transition `Queued -> Running` durably BEFORE launching any side effects so a
         // crash/restart takes the failure reconciliation path instead of re-running.
@@ -6817,6 +7586,7 @@ impl SomadNode {
             delegators: vec![caller],
             channel_viewers: viewers.clone(),
             workspace_id,
+            profile_id: eff_profile_id,
             peer_ceiling: None,
             hops: 0,
             worker_depth: 0,
@@ -6824,7 +7594,20 @@ impl SomadNode {
             active_handoff_ancestors: vec![bot_id.as_uuid()],
             policy_generation: policy.policy_generation,
         };
-        let eff_scope = evaluate_effective_scope(&policy, &auth_ctx, &bot_slug, &[], None);
+        let mut candidate_vaults: Vec<String> = policy
+            .vault_grants
+            .iter()
+            .flat_map(|(_, vs, _)| vs.iter().cloned())
+            .collect();
+        for b in policy.bots_by_slug.values() {
+            for v in b.own_vaults.keys() {
+                candidate_vaults.push(v.clone());
+            }
+        }
+        candidate_vaults.sort();
+        candidate_vaults.dedup();
+        let eff_scope =
+            evaluate_effective_scope(&policy, &auth_ctx, &bot_slug, &candidate_vaults, None);
         let turn_id = TurnId::new_v4();
         let prime_input = PrimeTurnInput {
             bot_id,
@@ -7264,7 +8047,40 @@ impl SomadNode {
         let Some(bot) = policy.bot_by_id(bot_id).cloned() else {
             return;
         };
-        let profile = crate::config::resolve_bot_harness_profile(&live_cfg, &bot.slug);
+        let (eff_profile_id, eff_workspace_id, proj_slug_hint, is_internal_routing) = {
+            let store = self.store.read().await;
+            match store.state().sessions.get(&thread_id).map(|s| &s.kind) {
+                Some(synapse::somad::SessionKind::InternalRoutingThread {
+                    profile_id,
+                    project_id,
+                    ..
+                }) => {
+                    let proj = store.state().projects.get(project_id);
+                    let ws = workspace_id.or_else(|| proj.map(|p| p.workspace_id));
+                    let pslug = Self::canonical_project_slug(&live_cfg, *project_id);
+                    (Some(*profile_id), ws, pslug, true)
+                }
+                _ => (None, workspace_id, None, false),
+            }
+        };
+        let active_profile_slug = eff_profile_id.and_then(|pid| {
+            live_cfg
+                .profiles
+                .iter()
+                .find(|(slug, pc)| {
+                    pc.id
+                        .unwrap_or_else(|| crate::config::derive_profile_id(live_cfg.host.id, slug))
+                        == pid
+                })
+                .map(|(slug, _)| slug.clone())
+        });
+        let profile = crate::config::resolve_scoped_bot_harness_profile(
+            &live_cfg,
+            &bot.slug,
+            active_profile_slug.as_deref(),
+            proj_slug_hint.as_deref(),
+            is_internal_routing,
+        );
         let caller = AuthPrincipal::local_human(policy.host_id, caller_uuid);
         let viewers: BTreeSet<AuthPrincipal> = [caller].into_iter().collect();
         let viewer_strs: BTreeSet<String> =
@@ -7273,7 +8089,8 @@ impl SomadNode {
             actor: AuthPrincipal::local_bot(policy.host_id, bot_id.as_uuid()),
             delegators: vec![caller],
             channel_viewers: viewers.clone(),
-            workspace_id,
+            workspace_id: eff_workspace_id,
+            profile_id: eff_profile_id,
             peer_ceiling: None,
             hops: 0,
             worker_depth: 0,
@@ -7281,7 +8098,20 @@ impl SomadNode {
             active_handoff_ancestors: vec![bot_id.as_uuid()],
             policy_generation: policy.policy_generation,
         };
-        let eff_scope = evaluate_effective_scope(&policy, &auth_ctx, &bot.slug, &[], None);
+        let mut candidate_vaults: Vec<String> = policy
+            .vault_grants
+            .iter()
+            .flat_map(|(_, vs, _)| vs.iter().cloned())
+            .collect();
+        for b in policy.bots_by_slug.values() {
+            for v in b.own_vaults.keys() {
+                candidate_vaults.push(v.clone());
+            }
+        }
+        candidate_vaults.sort();
+        candidate_vaults.dedup();
+        let eff_scope =
+            evaluate_effective_scope(&policy, &auth_ctx, &bot.slug, &candidate_vaults, None);
 
         let turn_id = TurnId::new_v4();
         let prime_input = PrimeTurnInput {
@@ -7294,7 +8124,7 @@ impl SomadNode {
             subject_ids: Vec::new(),
             channel_viewers: viewers.clone(),
             delegators: vec![caller],
-            workspace_id,
+            workspace_id: eff_workspace_id,
             vault_grants: eff_scope.vault_perms.clone(),
             max_classification: {
                 let mut mc = policy
@@ -8126,6 +8956,13 @@ impl SomadNode {
         }
         match &session.kind {
             SessionKind::Standing { .. } => true,
+            SessionKind::InternalRoutingThread {
+                profile_id: _,
+                project_id,
+                lead_bot_id: _,
+            } => store.state().projects.get(project_id).is_some_and(|p| {
+                policy.can_view_project(p.workspace_id, *project_id, actor, &ctx.delegators)
+            }),
             SessionKind::ProjectChat {
                 workspace_id,
                 project_id,
@@ -8480,7 +9317,20 @@ impl SomadNode {
     ) -> std::io::Result<()> {
         self.replay_pending_invalidations().await;
         self.reconcile_unfinished_runs().await;
+        crate::profiles_spaces::flush_pending_audits(&self).await;
         let unix_listener = LocalUnixListener::bind(&unix_path)?;
+        let node_audit = Arc::downgrade(&self);
+        let audit_retry_task = AbortOnDrop(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(1));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let Some(node) = node_audit.upgrade() else {
+                    break;
+                };
+                crate::profiles_spaces::flush_pending_audits(&node).await;
+            }
+        }));
         let node_unix = Arc::clone(&self);
         let unix_task = tokio::spawn(async move {
             loop {
@@ -8712,12 +9562,21 @@ impl SomadNode {
         }
 
         let _ = tokio::signal::ctrl_c().await;
+        drop(audit_retry_task);
         unix_task.abort();
         admin_task.abort();
         for t in tcp_tasks {
             t.abort();
         }
         Ok(())
+    }
+}
+
+/// Aborts a spawned task when dropped so failed startups or cancellations never leak background loops.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 

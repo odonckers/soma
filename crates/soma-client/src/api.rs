@@ -612,6 +612,8 @@ impl HostConnection {
         match self
             .request(SomadRequest::ListSessions {
                 workspace_id,
+                profile_id: None,
+                include_internal_routing: false,
                 limit,
             })
             .await?
@@ -724,7 +726,11 @@ impl HostConnection {
         bot_id: BotId,
     ) -> Result<BotHarnessConfigView, ClientError> {
         match self
-            .request(SomadRequest::GetBotHarnessConfig { bot_id })
+            .request(SomadRequest::GetBotHarnessConfig {
+                bot_id,
+                scope: synapse::somad::BotHarnessScope::MainChat,
+                profile_id: None,
+            })
             .await?
         {
             SomadResponse::BotHarnessConfig { config } => Ok(config),
@@ -741,11 +747,14 @@ impl HostConnection {
             .request(SomadRequest::SetBotHarnessConfig {
                 command_id,
                 bot_id: params.bot_id,
+                scope: synapse::somad::BotHarnessScope::MainChat,
+                profile_id: None,
                 expected_policy_generation: params.expected_policy_generation,
                 profile: params.profile,
                 clear_profile: params.clear_profile,
                 harness: params.harness,
                 clear_harness: params.clear_harness,
+                clear_override: false,
                 provider: params.provider,
             })
             .await?
@@ -797,6 +806,7 @@ impl HostConnection {
                 vault_id,
                 term_id,
                 include_shadowed,
+                profile_id: None,
             })
             .await?
         {
@@ -835,6 +845,7 @@ impl HostConnection {
                 include_candidates,
                 cursor,
                 limit,
+                profile_id: None,
             })
             .await?
         {
@@ -883,6 +894,7 @@ impl HostConnection {
                 classification,
                 audience,
                 approval_id,
+                profile_id: None,
             })
             .await?
         {
@@ -912,6 +924,7 @@ impl HostConnection {
                 workspace_id,
                 target_host_id: None,
                 vault_id: None,
+                profile_id: None,
             })
             .await?
         {
@@ -935,6 +948,7 @@ impl HostConnection {
                 prefix,
                 target_host_id: None,
                 vault_id: None,
+                profile_id: None,
             })
             .await?
         {
@@ -956,6 +970,7 @@ impl HostConnection {
                 limit,
                 target_host_id: None,
                 vault_id: None,
+                profile_id: None,
             })
             .await?
         {
@@ -1107,6 +1122,625 @@ impl HostConnection {
             None,
             0,
         )
+        .await
+    }
+
+    // --- Profiles, Spaces & Bot-Configurable Layout (`profiles_spaces`) ---
+
+    pub async fn list_profiles(&self) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::ListProfiles).await
+    }
+
+    pub async fn get_profile(&self, profile_id: uuid::Uuid) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::GetProfile { profile_id }).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_profile(
+        &self,
+        command_id: CommandId,
+        slug: impl Into<String>,
+        display_name: impl Into<String>,
+        cue: impl Into<String>,
+        accent_token: Option<String>,
+        allowed_hosts: Vec<HostId>,
+        allowed_vaults: Vec<String>,
+        vault_ceiling: std::collections::BTreeMap<
+            String,
+            std::collections::BTreeSet<synapse::engram::VaultPerm>,
+        >,
+        harness: Option<String>,
+        provider: Option<synapse::somad::BotProviderOverride>,
+    ) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::CreateProfile {
+            command_id,
+            slug: slug.into(),
+            display_name: display_name.into(),
+            cue: cue.into(),
+            accent_token,
+            allowed_hosts,
+            allowed_vaults,
+            vault_ceiling,
+            harness,
+            provider,
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_profile(
+        &self,
+        command_id: CommandId,
+        profile_id: uuid::Uuid,
+        expected_layout_revision: u64,
+        slug: Option<String>,
+        display_name: Option<String>,
+        cue: Option<String>,
+        accent_token: Option<Option<String>>,
+        allowed_hosts: Option<Vec<HostId>>,
+        allowed_vaults: Option<Vec<String>>,
+        vault_ceiling: Option<
+            std::collections::BTreeMap<
+                String,
+                std::collections::BTreeSet<synapse::engram::VaultPerm>,
+            >,
+        >,
+        harness: Option<Option<String>>,
+        provider: Option<synapse::somad::BotProviderOverride>,
+    ) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::UpdateProfile {
+            command_id,
+            profile_id,
+            expected_layout_revision,
+            slug,
+            display_name,
+            cue,
+            accent_token,
+            allowed_hosts,
+            allowed_vaults,
+            vault_ceiling,
+            harness,
+            provider,
+        })
+        .await
+    }
+
+    pub async fn delete_profile(
+        &self,
+        command_id: CommandId,
+        profile_id: uuid::Uuid,
+        expected_layout_revision: u64,
+    ) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::DeleteProfile {
+            command_id,
+            profile_id,
+            expected_layout_revision,
+        })
+        .await
+    }
+
+    pub async fn pin_favorite_bot(
+        &self,
+        command_id: CommandId,
+        profile_id: uuid::Uuid,
+        target_host_id: HostId,
+        bot_id: BotId,
+        sort_order: i32,
+        expected_layout_revision: u64,
+    ) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::PinFavoriteBot {
+            command_id,
+            profile_id,
+            target_host_id,
+            bot_id,
+            sort_order,
+            expected_layout_revision,
+        })
+        .await
+    }
+
+    pub async fn unpin_favorite_bot(
+        &self,
+        command_id: CommandId,
+        profile_id: uuid::Uuid,
+        target_host_id: HostId,
+        bot_id: BotId,
+        expected_layout_revision: u64,
+    ) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::UnpinFavoriteBot {
+            command_id,
+            profile_id,
+            target_host_id,
+            bot_id,
+            expected_layout_revision,
+        })
+        .await
+    }
+
+    pub async fn reorder_favorites(
+        &self,
+        command_id: CommandId,
+        profile_id: uuid::Uuid,
+        ordered: Vec<synapse::somad::HostQualifiedId>,
+        expected_layout_revision: u64,
+    ) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::ReorderFavorites {
+            command_id,
+            profile_id,
+            ordered,
+            expected_layout_revision,
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn assign_task_to_slot(
+        &self,
+        command_id: CommandId,
+        profile_id: uuid::Uuid,
+        target_host_id: HostId,
+        issue_id: IssueId,
+        target_bot_id: Option<BotId>,
+        squad_id: Option<SquadId>,
+        target_section: synapse::somad::SlotTargetSection,
+        expected_capacity_revision: Option<u64>,
+        expected_intake_revision: Option<u64>,
+    ) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::AssignTaskToSlot {
+            command_id,
+            profile_id,
+            target_host_id,
+            issue_id,
+            target_bot_id,
+            squad_id,
+            target_section,
+            expected_capacity_revision,
+            expected_intake_revision,
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn route_main_chat_input(
+        &self,
+        command_id: CommandId,
+        profile_id: uuid::Uuid,
+        lead_bot_id: BotId,
+        message_id: ItemId,
+        text: impl Into<String>,
+        project_id: Option<ProjectId>,
+        target_bot_id: Option<BotId>,
+        expected_routing_revision: u64,
+    ) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::RouteMainChatInput {
+            command_id,
+            profile_id,
+            lead_bot_id,
+            message_id,
+            text: text.into(),
+            project_id,
+            target_bot_id,
+            expected_routing_revision,
+        })
+        .await
+    }
+
+    pub async fn reroute_routing_receipt(
+        &self,
+        command_id: CommandId,
+        profile_id: uuid::Uuid,
+        receipt_id: uuid::Uuid,
+        project_id: Option<ProjectId>,
+        target_bot_id: Option<BotId>,
+        expected_routing_revision: u64,
+    ) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::RerouteRoutingReceipt {
+            command_id,
+            profile_id,
+            receipt_id,
+            project_id,
+            target_bot_id,
+            expected_routing_revision,
+        })
+        .await
+    }
+
+    pub async fn list_spaces(&self, profile_id: uuid::Uuid) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::ListSpaces { profile_id }).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_space(
+        &self,
+        command_id: CommandId,
+        profile_id: uuid::Uuid,
+        name: impl Into<String>,
+        cue: impl Into<String>,
+        accent_token: Option<String>,
+        sort_order: i32,
+        expected_layout_revision: u64,
+    ) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::CreateSpace {
+            command_id,
+            profile_id,
+            name: name.into(),
+            cue: cue.into(),
+            accent_token,
+            sort_order,
+            expected_layout_revision,
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_space(
+        &self,
+        command_id: CommandId,
+        profile_id: uuid::Uuid,
+        space_id: uuid::Uuid,
+        name: Option<String>,
+        cue: Option<String>,
+        accent_token: Option<Option<String>>,
+        expected_layout_revision: u64,
+    ) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::UpdateSpace {
+            command_id,
+            profile_id,
+            space_id,
+            name,
+            cue,
+            accent_token,
+            expected_layout_revision,
+        })
+        .await
+    }
+
+    pub async fn reorder_spaces(
+        &self,
+        command_id: CommandId,
+        profile_id: uuid::Uuid,
+        space_ids: Vec<uuid::Uuid>,
+        expected_layout_revision: u64,
+    ) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::ReorderSpaces {
+            command_id,
+            profile_id,
+            space_ids,
+            expected_layout_revision,
+        })
+        .await
+    }
+
+    pub async fn delete_space(
+        &self,
+        command_id: CommandId,
+        profile_id: uuid::Uuid,
+        space_id: uuid::Uuid,
+        expected_layout_revision: u64,
+    ) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::DeleteSpace {
+            command_id,
+            profile_id,
+            space_id,
+            expected_layout_revision,
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn reorder_team_folder(
+        &self,
+        command_id: CommandId,
+        profile_id: uuid::Uuid,
+        space_id: uuid::Uuid,
+        target_host_id: HostId,
+        squad_id: SquadId,
+        member_bot_ids: Vec<BotId>,
+        collapsed_default: Option<bool>,
+        expected_layout_revision: u64,
+    ) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::ReorderTeamFolder {
+            command_id,
+            profile_id,
+            space_id,
+            target_host_id,
+            squad_id,
+            member_bot_ids,
+            collapsed_default,
+            expected_layout_revision,
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_bot_persona(
+        &self,
+        command_id: CommandId,
+        profile_id: uuid::Uuid,
+        target_host_id: HostId,
+        bot_id: BotId,
+        display_name: Option<String>,
+        avatar_cue: Option<Option<String>>,
+        bio: Option<Option<String>>,
+        expected_layout_revision: u64,
+    ) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::UpdateBotPersona {
+            command_id,
+            profile_id,
+            target_host_id,
+            bot_id,
+            display_name,
+            avatar_cue,
+            bio,
+            expected_layout_revision,
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn set_bot_concurrency_limits(
+        &self,
+        command_id: CommandId,
+        profile_id: uuid::Uuid,
+        target_host_id: HostId,
+        bot_id: BotId,
+        max_waiting: Option<u32>,
+        max_in_progress: Option<u32>,
+        expected_capacity_revision: u64,
+    ) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::SetBotConcurrencyLimits {
+            command_id,
+            profile_id,
+            target_host_id,
+            bot_id,
+            max_waiting,
+            max_in_progress,
+            expected_capacity_revision,
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_bot_config(
+        &self,
+        command_id: CommandId,
+        profile_id: uuid::Uuid,
+        target_host_id: HostId,
+        bot_id: BotId,
+        soul_markdown: Option<String>,
+        expected_soul_revision: Option<u64>,
+        max_waiting: Option<u32>,
+        clear_max_waiting: bool,
+        max_in_progress: Option<u32>,
+        clear_max_in_progress: bool,
+        expected_capacity_revision: Option<u64>,
+        intake_policy: Option<synapse::somad::IntakePolicyWire>,
+    ) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::UpdateBotConfig {
+            command_id,
+            profile_id,
+            target_host_id,
+            bot_id,
+            soul_markdown,
+            expected_soul_revision,
+            max_waiting,
+            clear_max_waiting,
+            max_in_progress,
+            clear_max_in_progress,
+            expected_capacity_revision,
+            intake_policy,
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn assign_project_to_bot_or_team(
+        &self,
+        command_id: CommandId,
+        profile_id: uuid::Uuid,
+        target_host_id: HostId,
+        project_id: ProjectId,
+        target: synapse::somad::ProjectAssignmentTarget,
+        expected_capacity_revision: Option<u64>,
+        expected_intake_revision: Option<u64>,
+    ) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::AssignProjectToBotOrTeam {
+            command_id,
+            profile_id,
+            target_host_id,
+            project_id,
+            target,
+            expected_capacity_revision,
+            expected_intake_revision,
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn place_bot(
+        &self,
+        command_id: CommandId,
+        profile_id: uuid::Uuid,
+        space_id: uuid::Uuid,
+        target_host_id: HostId,
+        bot_id: BotId,
+        placement: synapse::somad::SpacePlacementKind,
+        sort_order: i32,
+        collapsed_default: Option<bool>,
+        expected_layout_revision: u64,
+    ) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::PlaceBot {
+            command_id,
+            profile_id,
+            space_id,
+            target_host_id,
+            bot_id,
+            placement,
+            sort_order,
+            collapsed_default,
+            expected_layout_revision,
+        })
+        .await
+    }
+
+    pub async fn list_favorites(
+        &self,
+        profile_id: uuid::Uuid,
+    ) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::ListFavorites { profile_id })
+            .await
+    }
+
+    pub async fn get_node_panel(
+        &self,
+        profile_id: uuid::Uuid,
+        target_host_id: HostId,
+    ) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::GetNodePanel {
+            profile_id,
+            target_host_id,
+        })
+        .await
+    }
+
+    pub async fn get_bot_assigned_tasks(
+        &self,
+        profile_id: uuid::Uuid,
+        target_host_id: HostId,
+        bot_id: BotId,
+    ) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::GetBotAssignedTasks {
+            profile_id,
+            target_host_id,
+            bot_id,
+        })
+        .await
+    }
+
+    pub async fn list_team_assignments(
+        &self,
+        profile_id: uuid::Uuid,
+        target_host_id: HostId,
+        squad_id: SquadId,
+        lead_bot_id: Option<BotId>,
+    ) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::ListTeamAssignments {
+            profile_id,
+            target_host_id,
+            squad_id,
+            lead_bot_id,
+        })
+        .await
+    }
+
+    pub async fn get_bot_inspector_snapshot(
+        &self,
+        profile_id: uuid::Uuid,
+        target_host_id: HostId,
+        bot_id: BotId,
+        selection_generation: u64,
+        selection: synapse::somad::InspectorSelection,
+    ) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::GetBotInspectorSnapshot {
+            profile_id,
+            target_host_id,
+            bot_id,
+            selection_generation,
+            selection,
+        })
+        .await
+    }
+
+    pub async fn subscribe_bot_inspector(
+        &self,
+        profile_id: uuid::Uuid,
+        target_host_id: HostId,
+        bot_id: BotId,
+        selection_generation: u64,
+        selection: synapse::somad::InspectorSelection,
+    ) -> Result<SubscriptionHandle, ClientError> {
+        self.subscribe(
+            synapse::somad::SomadSubscriptionTarget::BotInspector {
+                profile_id,
+                target_host_id,
+                bot_id,
+                selection_generation,
+                selection,
+            },
+            None,
+            0,
+        )
+        .await
+    }
+
+    pub async fn get_bot_config(
+        &self,
+        profile_id: uuid::Uuid,
+        target_host_id: HostId,
+        bot_id: BotId,
+    ) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::GetBotConfig {
+            profile_id,
+            target_host_id,
+            bot_id,
+        })
+        .await
+    }
+
+    pub async fn inspect_routing_receipt(
+        &self,
+        profile_id: uuid::Uuid,
+        receipt_id: uuid::Uuid,
+    ) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::InspectRoutingReceipt {
+            profile_id,
+            receipt_id,
+        })
+        .await
+    }
+
+    pub async fn get_bot_harness_config_scoped(
+        &self,
+        bot_id: BotId,
+        scope: synapse::somad::BotHarnessScope,
+        profile_id: Option<uuid::Uuid>,
+    ) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::GetBotHarnessConfig {
+            bot_id,
+            scope,
+            profile_id,
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn set_bot_harness_config_scoped(
+        &self,
+        command_id: CommandId,
+        bot_id: BotId,
+        scope: synapse::somad::BotHarnessScope,
+        profile_id: Option<uuid::Uuid>,
+        expected_policy_generation: Option<u64>,
+        profile: Option<String>,
+        clear_profile: bool,
+        harness: Option<String>,
+        clear_harness: bool,
+        clear_override: bool,
+        provider: Option<synapse::somad::BotProviderOverride>,
+    ) -> Result<SomadResponse, ClientError> {
+        self.request(SomadRequest::SetBotHarnessConfig {
+            command_id,
+            bot_id,
+            scope,
+            profile_id,
+            expected_policy_generation,
+            profile,
+            clear_profile,
+            harness,
+            clear_harness,
+            clear_override,
+            provider,
+        })
         .await
     }
 }

@@ -305,6 +305,9 @@ locator = "{repo_dir}"
         SomadRequest::SetBotHarnessConfig {
             command_id: CommandId::new_v7(),
             bot_id: BotId::from_uuid(bot_work_id),
+            scope: synapse::somad::BotHarnessScope::MainChat,
+            profile_id: None,
+            clear_override: false,
             expected_policy_generation: None,
             profile: None,
             clear_profile: false,
@@ -318,6 +321,8 @@ locator = "{repo_dir}"
                     metachar_arg.clone(),
                 ]),
                 env: work_env,
+                model: None,
+                clear_model: false,
             }),
         },
     )
@@ -342,6 +347,8 @@ locator = "{repo_dir}"
             env: [("WORK_API_TOKEN".to_owned(), work_secret.to_owned())]
                 .into_iter()
                 .collect(),
+            model: None,
+            clear_model: false,
         }
     );
     assert!(!dbg_str.contains(work_secret));
@@ -464,6 +471,8 @@ locator = "{repo_dir}"
         &ctx,
         SomadRequest::GetBotHarnessConfig {
             bot_id: BotId::from_uuid(bot_work_id),
+            scope: synapse::somad::BotHarnessScope::MainChat,
+            profile_id: None,
         },
     )
     .await
@@ -634,6 +643,8 @@ tier = "chat"
             &ctx,
             SomadRequest::GetBotHarnessConfig {
                 bot_id: BotId::from_uuid(bot_a_id),
+                scope: synapse::somad::BotHarnessScope::MainChat,
+                profile_id: None,
             },
         )
         .await
@@ -646,6 +657,9 @@ tier = "chat"
             SomadRequest::SetBotHarnessConfig {
                 command_id: CommandId::new_v7(),
                 bot_id: BotId::from_uuid(bot_a_id),
+                scope: synapse::somad::BotHarnessScope::MainChat,
+                profile_id: None,
+                clear_override: false,
                 expected_policy_generation: None,
                 profile: None,
                 clear_profile: false,
@@ -655,6 +669,8 @@ tier = "chat"
                     command: Some("/bin/true".to_owned()),
                     args: None,
                     env: BTreeMap::new(),
+                    model: None,
+                    clear_model: false,
                 }),
             },
         )
@@ -682,6 +698,8 @@ tier = "chat"
                 command: Some("./evil.sh".to_owned()),
                 args: None,
                 env: BTreeMap::new(),
+                model: None,
+                clear_model: false,
             }),
             None,
             ErrorCode::Malformed,
@@ -693,6 +711,8 @@ tier = "chat"
                 command: Some("/bin/true".to_owned()),
                 args: None,
                 env: BTreeMap::new(),
+                model: None,
+                clear_model: false,
             }),
             None,
             ErrorCode::Malformed,
@@ -706,6 +726,8 @@ tier = "chat"
                 env: [("LD_PRELOAD".to_owned(), "/tmp/x.so".to_owned())]
                     .into_iter()
                     .collect(),
+                model: None,
+                clear_model: false,
             }),
             None,
             ErrorCode::Malformed,
@@ -719,6 +741,8 @@ tier = "chat"
                 env: [("BASH_ENV".to_owned(), "/tmp/rc".to_owned())]
                     .into_iter()
                     .collect(),
+                model: None,
+                clear_model: false,
             }),
             None,
             ErrorCode::Malformed,
@@ -730,6 +754,8 @@ tier = "chat"
                 command: Some("/bin/true".to_owned()),
                 args: None,
                 env: BTreeMap::new(),
+                model: None,
+                clear_model: false,
             }),
             Some(initial_gen.saturating_add(99)),
             ErrorCode::RevisionConflict,
@@ -741,6 +767,9 @@ tier = "chat"
             SomadRequest::SetBotHarnessConfig {
                 command_id: CommandId::new_v7(),
                 bot_id: BotId::from_uuid(bot_id),
+                scope: synapse::somad::BotHarnessScope::MainChat,
+                profile_id: None,
+                clear_override: false,
                 expected_policy_generation: expected_gen,
                 profile: None,
                 clear_profile: false,
@@ -861,6 +890,9 @@ locator = "{repo_dir}"
             SomadRequest::SetBotHarnessConfig {
                 command_id: CommandId::new_v7(),
                 bot_id: BotId::from_uuid(broken_id),
+                scope: synapse::somad::BotHarnessScope::MainChat,
+                profile_id: None,
+                clear_override: false,
                 expected_policy_generation: None,
                 profile: None,
                 clear_profile: false,
@@ -872,6 +904,8 @@ locator = "{repo_dir}"
                     env: [("ANTHROPIC_API_KEY".to_owned(), secret_val.to_owned())]
                         .into_iter()
                         .collect(),
+                    model: None,
+                    clear_model: false,
                 }),
             },
         )
@@ -1088,6 +1122,8 @@ locator = "{repo_dir}"
         &ctx,
         SomadRequest::GetBotHarnessConfig {
             bot_id: BotId::from_uuid(bot_a_id),
+            scope: synapse::somad::BotHarnessScope::MainChat,
+            profile_id: None,
         },
     )
     .await
@@ -1215,6 +1251,9 @@ locator = "{repo_dir}"
         SomadRequest::SetBotHarnessConfig {
             command_id: CommandId::new_v7(),
             bot_id: BotId::from_uuid(bot_a_id),
+            scope: synapse::somad::BotHarnessScope::MainChat,
+            profile_id: None,
+            clear_override: false,
             expected_policy_generation: None,
             profile: None,
             clear_profile: false,
@@ -1224,6 +1263,8 @@ locator = "{repo_dir}"
                 command: Some("/bin/true".to_owned()),
                 args: Some(vec!["--check".to_owned()]),
                 env: BTreeMap::new(),
+                model: None,
+                clear_model: false,
             }),
         },
     )
@@ -1250,6 +1291,9 @@ locator = "{repo_dir}"
             SomadRequest::SetBotHarnessConfig {
                 command_id: CommandId::new_v7(),
                 bot_id: BotId::from_uuid(bot_a_id),
+                scope: synapse::somad::BotHarnessScope::MainChat,
+                profile_id: None,
+                clear_override: false,
                 expected_policy_generation: None,
                 profile: None,
                 clear_profile: false,
@@ -1259,6 +1303,8 @@ locator = "{repo_dir}"
                     command: Some("/bin/false".to_owned()),
                     args: None,
                     env: BTreeMap::new(),
+                    model: None,
+                    clear_model: false,
                 }),
             },
         )

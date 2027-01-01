@@ -71,7 +71,7 @@ impl HarnessAdapter for DeterministicAdapter {
                 output_tokens: 4,
                 cached_input_tokens: 0,
                 total_tokens: u64::try_from(req.prompt.len() / 4).unwrap_or(0) + 4,
-                cost_usd_micros: 0,
+                cost_usd_micros: Some(0),
                 duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 num_turns: 1,
                 model: Some("deterministic".to_owned()),

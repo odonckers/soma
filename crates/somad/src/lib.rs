@@ -9,6 +9,7 @@ pub mod executor;
 pub mod fs_util;
 pub mod harness;
 pub mod invites;
+pub mod profiles_spaces;
 pub mod server;
 pub mod store;
 pub mod tracker_secrets;

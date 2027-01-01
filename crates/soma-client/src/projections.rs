@@ -370,8 +370,11 @@ impl PeerHandoffsProjection {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CatalogProjection {
     pub catalog_revision: u64,
+    pub profile_id: Option<uuid::Uuid>,
+    pub layout_revision: u64,
     pub hosts: BTreeMap<HostId, synapse::somad::CatalogHostEntry>,
     pub workspaces: Vec<synapse::somad::CatalogWorkspaceEntry>,
+    pub favorites: Vec<synapse::somad::FavoriteBotEntry>,
     pub spaces: Vec<synapse::somad::CatalogSpaceEntry>,
     pub squads: BTreeMap<(HostId, synapse::ids::SquadId), synapse::somad::CatalogSquadEntry>,
     pub bots: BTreeMap<(HostId, BotId), synapse::somad::CatalogBotEntry>,
@@ -411,17 +414,78 @@ impl CatalogProjection {
         self.quarantined = false;
     }
 
+    #[allow(clippy::too_many_lines)]
     pub fn apply_event(&mut self, sequence: Sequence, event: &SomadEvent) {
         match event {
             SomadEvent::CatalogUpdated {
                 host_id,
                 policy_generation,
+                issuer_host_id: _,
+                profile_id,
+                space_id,
+                layout_revision,
+                favorites,
+                spaces,
+                changed,
                 host,
                 bot,
                 squad,
                 vault,
             } => {
+                // Ignore events scoped to a different Profile (`PS-05/09`).
+                if let (Some(my_pid), Some(evt_pid)) = (self.profile_id, profile_id)
+                    && my_pid != *evt_pid
+                {
+                    return;
+                }
                 self.catalog_revision = self.catalog_revision.max(sequence.0);
+                if let Some(rev) = layout_revision {
+                    self.layout_revision = self.layout_revision.max(*rev);
+                    for space in &mut self.spaces {
+                        if profile_id.is_none_or(|p| space.profile_id == p) {
+                            space.layout_revision = space.layout_revision.max(*rev);
+                        }
+                    }
+                }
+                if let Some(new_favs) = favorites {
+                    self.favorites.clone_from(new_favs);
+                }
+                if let Some(new_spaces) = spaces {
+                    self.spaces.clone_from(new_spaces);
+                    for entry in self.bots.values_mut() {
+                        entry.space_placements.retain(|p| {
+                            new_spaces
+                                .iter()
+                                .any(|s| s.profile_id == p.profile_id && s.space_id == p.space_id)
+                        });
+                    }
+                }
+                for delta in changed {
+                    if let Some(bid) = delta.bot_id
+                        && let Some(entry) = self.bots.get_mut(&(delta.target_host_id, bid))
+                        && let (Some(pid), Some(sid)) = (profile_id, space_id)
+                    {
+                        if let Some(existing) = entry
+                            .space_placements
+                            .iter_mut()
+                            .find(|p| p.profile_id == *pid && p.space_id == *sid)
+                        {
+                            existing.placement = delta.placement;
+                            existing.sort_order = delta.sort_order;
+                            existing.collapsed_default = delta.collapsed_default;
+                        } else {
+                            entry
+                                .space_placements
+                                .push(synapse::somad::SpacePlacementHint {
+                                    profile_id: *pid,
+                                    space_id: *sid,
+                                    placement: delta.placement,
+                                    sort_order: delta.sort_order,
+                                    collapsed_default: delta.collapsed_default,
+                                });
+                        }
+                    }
+                }
                 if let Some(h) = host {
                     self.hosts.insert(*host_id, (**h).clone());
                 } else if let Some(entry) = self.hosts.get_mut(host_id) {
@@ -529,9 +593,61 @@ pub enum ProjectionState {
     Automation(AutomationProjection),
     PeerHandoffs(PeerHandoffsProjection),
     Catalog(CatalogProjection),
+    BotInspector(BotInspectorProjection),
+}
+
+/// Live Bot Inspector projection with monotonic `selection_generation` drop guard
+/// and automatic `active_run_id` dense `(run_id, run_seq)` run-log tracking (`PS-12`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BotInspectorProjection {
+    pub active_selection_generation: u64,
+    pub snapshot: Option<synapse::somad::BotInspectorSnapshotData>,
+    pub active_run_id: Option<synapse::ids::RunId>,
+    pub run_log: RunLogProjection,
+    pub quarantined: bool,
+}
+
+impl BotInspectorProjection {
+    pub fn advance_selection_generation(&mut self) -> u64 {
+        self.active_selection_generation = self.active_selection_generation.saturating_add(1);
+        self.active_selection_generation
+    }
+
+    /// Applies a snapshot only when `snapshot.selection_generation >= active_selection_generation`.
+    pub fn apply_snapshot(&mut self, snapshot: synapse::somad::BotInspectorSnapshotData) -> bool {
+        if snapshot.selection_generation < self.active_selection_generation {
+            return false;
+        }
+        self.active_selection_generation = snapshot.selection_generation;
+        if snapshot.active_run_id != self.active_run_id {
+            self.active_run_id = snapshot.active_run_id;
+            self.run_log = RunLogProjection::default();
+        }
+        self.snapshot = Some(snapshot);
+        self.quarantined = false;
+        true
+    }
+
+    pub fn apply_event(&mut self, event: &SomadEvent) -> bool {
+        if let SomadEvent::BotInspectorUpdated { snapshot } = event {
+            return self.apply_snapshot((**snapshot).clone());
+        }
+        if let SomadEvent::RunLogAppended { line } = event
+            && self.active_run_id == Some(line.run_id)
+        {
+            return self.run_log.apply_event(event).is_some();
+        }
+        false
+    }
+
+    pub fn quarantine(&mut self) {
+        self.quarantined = true;
+        self.snapshot = None;
+    }
 }
 
 impl ProjectionState {
+    #[allow(clippy::too_many_lines)]
     pub fn apply_snapshot(&mut self, snapshot: SomadSnapshot) {
         match snapshot {
             SomadSnapshot::Directory { hosts, bots } => {
@@ -601,14 +717,22 @@ impl ProjectionState {
             }
             SomadSnapshot::Catalog {
                 catalog_revision,
+                profile_id,
+                layout_revision,
                 hosts,
                 workspaces,
+                favorites,
                 spaces,
                 squads,
                 bots,
                 vaults,
             } => {
-                let mut proj = CatalogProjection::default();
+                let mut proj = CatalogProjection {
+                    profile_id,
+                    layout_revision,
+                    favorites,
+                    ..CatalogProjection::default()
+                };
                 proj.apply_snapshot(
                     catalog_revision,
                     hosts,
@@ -619,6 +743,11 @@ impl ProjectionState {
                     vaults,
                 );
                 *self = Self::Catalog(proj);
+            }
+            SomadSnapshot::BotInspector { snapshot } => {
+                let mut proj = BotInspectorProjection::default();
+                proj.apply_snapshot(snapshot);
+                *self = Self::BotInspector(proj);
             }
         }
     }
@@ -636,6 +765,9 @@ impl ProjectionState {
             Self::Inbox(proj) => proj.apply_event(event),
             Self::Approvals(proj) => proj.apply_event(event),
             Self::Catalog(proj) => proj.apply_event(sequence, event),
+            Self::BotInspector(proj) => {
+                let _ = proj.apply_event(event);
+            }
             Self::Thread(proj) => proj.apply_event(sequence, event),
             Self::Automation(proj) => proj.apply_event(event),
             Self::PeerHandoffs(proj) => proj.apply_event(event),
@@ -650,10 +782,11 @@ impl ProjectionState {
     }
 }
 
-/// Scoped composer draft key isolating drafts across account, host, workspace, session, and thread.
+/// Scoped composer draft key isolating drafts across account, profile, host, workspace, session, and thread.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ScopedDraftKey {
     pub account_id: String,
+    pub profile_id: Option<uuid::Uuid>,
     pub host_id: HostId,
     pub workspace_id: Option<WorkspaceId>,
     pub session_id: SessionId,
@@ -670,6 +803,7 @@ impl ScopedDraftKey {
     ) -> Self {
         Self {
             account_id: account_id.into(),
+            profile_id: None,
             host_id,
             workspace_id,
             session_id: session.session_id,
@@ -685,11 +819,19 @@ impl ScopedDraftKey {
     ) -> Self {
         Self {
             account_id: account_id.into(),
+            profile_id: None,
             host_id,
             workspace_id: Some(binding.workspace_id),
             session_id: binding.session_id,
             thread_id: binding.thread_id,
         }
+    }
+
+    /// Returns a copy of this draft key bound to `profile_id` (`ADR-0012` isolation).
+    #[must_use]
+    pub fn with_profile(mut self, profile_id: uuid::Uuid) -> Self {
+        self.profile_id = Some(profile_id);
+        self
     }
 }
 
@@ -731,6 +873,10 @@ impl ScopedDraftStore {
     pub fn purge_threads(&mut self, thread_ids: &[ThreadId]) {
         self.drafts
             .retain(|k, _| !thread_ids.contains(&k.thread_id));
+    }
+
+    pub fn purge_profile(&mut self, profile_id: uuid::Uuid) {
+        self.drafts.retain(|k, _| k.profile_id != Some(profile_id));
     }
 
     pub fn purge_workspace(&mut self, workspace_id: WorkspaceId) {

@@ -74,6 +74,7 @@ pub enum Capability {
     VaultOwnershipQuery,
     PolicyEpochFence,
     ExternalTrackers,
+    ProfilesSpaces,
     /// Forward-compatible unknown capability from a newer client or server.
     Other(String),
 }
@@ -115,6 +116,7 @@ impl Capability {
         ("vault_ownership_query", Self::VaultOwnershipQuery),
         ("policy_epoch_fence", Self::PolicyEpochFence),
         ("external_trackers", Self::ExternalTrackers),
+        ("profiles_spaces", Self::ProfilesSpaces),
     ];
 
     /// Returns the wire string representation.
@@ -155,6 +157,7 @@ impl Capability {
             Self::VaultOwnershipQuery => "vault_ownership_query",
             Self::PolicyEpochFence => "policy_epoch_fence",
             Self::ExternalTrackers => "external_trackers",
+            Self::ProfilesSpaces => "profiles_spaces",
             Self::Other(s) => s.as_str(),
         }
     }
@@ -266,7 +269,8 @@ pub struct ServerIdentity {
 /// `policy_epoch_fence` MUST also be present in the negotiated capability set.
 pub fn validate_extension_capabilities(caps: &BTreeSet<Capability>) -> Result<(), ErrorCode> {
     let needs_epoch_fence = caps.contains(&Capability::FederatedCatalog)
-        || caps.contains(&Capability::VaultOwnershipQuery);
+        || caps.contains(&Capability::VaultOwnershipQuery)
+        || caps.contains(&Capability::ProfilesSpaces);
     if needs_epoch_fence && !caps.contains(&Capability::PolicyEpochFence) {
         return Err(ErrorCode::UnsupportedCapability);
     }
