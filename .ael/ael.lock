@@ -67,7 +67,7 @@
     "invariant.group_chat_pairing_isolation_and_narrowing": {
       "verifier_files": {
         "crates/somad/tests/group_chat_pairing.rs": {
-          "content_hash": "248bdd7d2746bf6dce6ca5ca7b763f7340b3fd16e8f0affb1df97e23a32022c0"
+          "content_hash": "daf5c757321078073e4acf987865d5fba0057adca3fb2d2371983ebb936f4c72"
         }
       },
       "verifier_symbols": {

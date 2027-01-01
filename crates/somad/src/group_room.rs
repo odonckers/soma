@@ -26,6 +26,13 @@ pub const MAX_FANOUT_BOTS_PER_MESSAGE: usize = 4;
 /// Maximum lifetime of an ephemeral `RoomPresence` entry in milliseconds (`§5.3`).
 pub const ROOM_PRESENCE_TTL_MS: u64 = 8_000;
 
+static NEXT_ADMISSION_ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Returns a process-wide strictly increasing admission sequence for deterministic queue ordering.
+pub fn next_admission_order() -> u64 {
+    NEXT_ADMISSION_ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Live state tracked per active or queued bot turn inside a `GroupRoom`.
 #[derive(Debug, Clone)]
 pub struct ActiveRoomTurn {
@@ -44,6 +51,20 @@ pub struct ActiveRoomTurn {
     pub external_session_id: Option<String>,
     pub session_policy_generation: Option<u64>,
     pub session_provider_fingerprint: Option<String>,
+    pub admission_order: u64,
+}
+
+/// Returns active/queued turns in deterministic admission order across events, snapshots, and roster reads.
+pub fn ordered_room_queue_views(
+    room_map: &std::collections::BTreeMap<TurnId, ActiveRoomTurn>,
+    local_host_id: uuid::Uuid,
+) -> Vec<QueuedRoomTurnView> {
+    let mut entries: Vec<&ActiveRoomTurn> = room_map.values().collect();
+    entries.sort_by_key(|t| (t.admission_order, t.turn_id));
+    entries
+        .into_iter()
+        .map(|t| t.to_wire(local_host_id))
+        .collect()
 }
 
 impl ActiveRoomTurn {
@@ -595,7 +616,7 @@ impl crate::server::SomadNode {
             .lock()
             .await
             .get(&thread_id)
-            .map(|m| m.values().map(|t| t.to_wire(local_host_id)).collect())
+            .map(|m| ordered_room_queue_views(m, local_host_id))
             .unwrap_or_default()
     }
 }
@@ -1178,7 +1199,7 @@ pub async fn handle_request(
                             cancelled_turns.push(tid);
                         }
                     }
-                    map.values().map(|t| t.to_wire(policy.host_id)).collect()
+                    ordered_room_queue_views(map, policy.host_id)
                 } else {
                     Vec::new()
                 }
@@ -1456,7 +1477,7 @@ pub async fn handle_request(
                             cancelled_turns.push(tid);
                         }
                     }
-                    map.values().map(|t| t.to_wire(policy.host_id)).collect()
+                    ordered_room_queue_views(map, policy.host_id)
                 } else {
                     Vec::new()
                 }

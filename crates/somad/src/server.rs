@@ -5643,15 +5643,20 @@ impl SomadNode {
                                 external_session_id: Some(steer_sid.clone()),
                                 session_policy_generation: Some(policy.policy_generation),
                                 session_provider_fingerprint: provider_fp.clone(),
+                                admission_order: crate::group_room::next_admission_order(),
                             };
-                            let mut queue: Vec<_> = active
+                            let mut staged: Vec<&crate::group_room::ActiveRoomTurn> = active
                                 .get(&thread_id)
                                 .into_iter()
                                 .flat_map(|m| m.values())
                                 .filter(|t| t.turn_id != tid)
+                                .collect();
+                            staged.push(&new_active_turn);
+                            staged.sort_by_key(|t| (t.admission_order, t.turn_id));
+                            let queue: Vec<_> = staged
+                                .into_iter()
                                 .map(|t| t.to_wire(policy.host_id))
                                 .collect();
-                            queue.push(new_active_turn.to_wire(policy.host_id));
                             let origin = EventStore::local_human_origin(
                                 &policy.daemon_name,
                                 &ctx.principal_id,
@@ -5816,11 +5821,15 @@ impl SomadNode {
                                 ));
                             }
                             let interrupt_cancel = target.cancel_token.clone();
-                            let queue: Vec<_> = active
+                            let mut staged: Vec<&crate::group_room::ActiveRoomTurn> = active
                                 .get(&thread_id)
                                 .into_iter()
                                 .flat_map(|m| m.values())
                                 .filter(|t| t.turn_id != tid)
+                                .collect();
+                            staged.sort_by_key(|t| (t.admission_order, t.turn_id));
+                            let queue: Vec<_> = staged
+                                .into_iter()
                                 .map(|t| t.to_wire(policy.host_id))
                                 .collect();
                             // Commit message + receipt + RoomTurnCancelled + RoomTurnQueueUpdated
@@ -5928,21 +5937,24 @@ impl SomadNode {
                             external_session_id: None,
                             session_policy_generation: None,
                             session_provider_fingerprint: None,
+                            admission_order: crate::group_room::next_admission_order(),
                         });
                     }
                     let mut active = self.active_room_turns.lock().await;
                     let extra_events = if staged_turns.is_empty() {
                         Vec::new()
                     } else {
-                        let mut queue: Vec<_> = active
+                        let mut staged: Vec<&crate::group_room::ActiveRoomTurn> = active
                             .get(&thread_id)
                             .into_iter()
                             .flat_map(|m| m.values())
+                            .collect();
+                        staged.extend(staged_turns.iter());
+                        staged.sort_by_key(|t| (t.admission_order, t.turn_id));
+                        let queue: Vec<_> = staged
+                            .into_iter()
                             .map(|t| t.to_wire(policy.host_id))
                             .collect();
-                        for t in &staged_turns {
-                            queue.push(t.to_wire(policy.host_id));
-                        }
                         vec![(
                             crate::store::StoredEvent::RoomTurnQueueUpdated {
                                 thread_id,
@@ -9405,10 +9417,11 @@ impl SomadNode {
                         external_session_id: None,
                         session_policy_generation: Some(policy.policy_generation),
                         session_provider_fingerprint: Some(provider_fp.clone()),
+                        admission_order: crate::group_room::next_admission_order(),
                     },
                 );
             }
-            let queue: Vec<_> = map.values().map(|t| t.to_wire(policy.host_id)).collect();
+            let queue: Vec<_> = crate::group_room::ordered_room_queue_views(map, policy.host_id);
             drop(active);
             // Acquire `store` before `active_room_turns` to match admission lock order (#3).
             let mut store = self.store.write().await;
@@ -9418,7 +9431,7 @@ impl SomadNode {
                 .await
                 .get(&thread_id)
                 .map_or(queue, |m| {
-                    m.values().map(|t| t.to_wire(policy.host_id)).collect()
+                    crate::group_room::ordered_room_queue_views(m, policy.host_id)
                 });
             let _ = store.append_room_event(
                 thread_id,
@@ -9522,7 +9535,7 @@ impl SomadNode {
                 let removed = active.get_mut(&thread_id).and_then(|m| m.remove(&turn_id));
                 let queue: Vec<_> = active
                     .get(&thread_id)
-                    .map(|m| m.values().map(|t| t.to_wire(policy.host_id)).collect())
+                    .map(|m| crate::group_room::ordered_room_queue_views(m, policy.host_id))
                     .unwrap_or_default();
                 if active.get(&thread_id).is_some_and(BTreeMap::is_empty) {
                     active.remove(&thread_id);
@@ -10229,7 +10242,7 @@ impl SomadNode {
             }
             let q: Vec<_> = active
                 .get(&thread_id)
-                .map(|m| m.values().map(|t| t.to_wire(host_id)).collect())
+                .map(|m| crate::group_room::ordered_room_queue_views(m, host_id))
                 .unwrap_or_default();
             if active.get(&thread_id).is_some_and(BTreeMap::is_empty) {
                 active.remove(&thread_id);

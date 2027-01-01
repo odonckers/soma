@@ -954,6 +954,7 @@ tier = "chat"
                 external_session_id: None,
                 session_policy_generation: None,
                 session_provider_fingerprint: None,
+                admission_order: somad::group_room::next_admission_order(),
             },
         );
     }
