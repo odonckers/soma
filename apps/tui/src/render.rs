@@ -624,16 +624,6 @@ fn render_bot_view(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme) {
                 theme.fit_exact("  Squad intake & Project Sets (zero personal slots)", w),
                 theme.muted(),
             )));
-            for receipt in &app.ps.routing_receipts {
-                let chip = ProfilesSpacesState::format_routing_receipt_chip(
-                    receipt,
-                    app.ps.fence.receipts_hidden,
-                );
-                lines.push(Line::from(Span::styled(
-                    theme.fit_exact(&format!("  {chip}"), w),
-                    theme.accent(),
-                )));
-            }
         }
         BotViewMode::LeadNoChat => {
             lines.push(Line::from(Span::styled(
@@ -659,7 +649,38 @@ fn render_bot_view(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme) {
     if mode.allows_direct_chat() {
         let h = usize::from(area.height);
         let composer_h = 3usize.min(h.saturating_sub(lines.len() + 1));
-        let transcript_h = h.saturating_sub(lines.len() + 1 + composer_h);
+        let body_h = h.saturating_sub(lines.len() + 1 + composer_h);
+        let receipt_lines: Vec<String> = if matches!(mode, BotViewMode::LeadDirectChat) {
+            app.ps
+                .routing_receipts
+                .iter()
+                .filter(|r| {
+                    r.lead_bot_id == bot.bot_id
+                        && app
+                            .ps
+                            .active_profile_id
+                            .is_none_or(|pid| r.profile_id == pid)
+                })
+                .map(|receipt| {
+                    let chip = ProfilesSpacesState::format_routing_receipt_chip(
+                        receipt,
+                        app.ps.fence.receipts_hidden,
+                    );
+                    format!("  {chip}")
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let receipts_budget = receipt_lines.len().min(body_h / 3);
+        let r_start = receipt_lines.len().saturating_sub(receipts_budget);
+        for l in &receipt_lines[r_start..] {
+            lines.push(Line::from(Span::styled(
+                theme.fit_exact(l, w),
+                theme.accent(),
+            )));
+        }
+        let transcript_h = body_h.saturating_sub(receipts_budget);
         let mut transcript: Vec<String> = Vec::new();
         if let Some(session) = app.active_session() {
             let turns = app

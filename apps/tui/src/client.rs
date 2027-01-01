@@ -431,6 +431,8 @@ struct ActiveSubs {
     selected_profile_id: Option<uuid::Uuid>,
     selected_workspace_id: Option<WorkspaceId>,
     selected_project_id: Option<ProjectId>,
+    catalog: Option<SubscriptionHandle>,
+    bot_inspector: Option<SubscriptionHandle>,
     workspace: Option<SubscriptionHandle>,
     project: Option<SubscriptionHandle>,
     issue: Option<SubscriptionHandle>,
@@ -539,9 +541,16 @@ async fn bootstrap_initial(
             vaults,
         }));
     }
-    let _ = conn
-        .subscribe_catalog(active_profile_id, std::collections::BTreeMap::new())
-        .await;
+    let _ = replace_sub(
+        conn,
+        &mut subs.catalog,
+        SomadSubscriptionTarget::Catalog {
+            profile_id: active_profile_id,
+            workspaces_by_host: std::collections::BTreeMap::new(),
+        },
+        0,
+    )
+    .await;
 
     let workspaces = match conn.list_workspaces().await {
         Ok(ws) => ws,
@@ -746,9 +755,16 @@ async fn handle_cmd(
                     vaults,
                 }));
             }
-            let _ = conn
-                .subscribe_catalog(active_profile_id, std::collections::BTreeMap::new())
-                .await;
+            let _ = replace_sub(
+                conn,
+                &mut subs.catalog,
+                SomadSubscriptionTarget::Catalog {
+                    profile_id: active_profile_id,
+                    workspaces_by_host: std::collections::BTreeMap::new(),
+                },
+                0,
+            )
+            .await;
         }
         BackendCmd::ResubscribeCatalog {
             profile_id,
@@ -756,9 +772,16 @@ async fn handle_cmd(
             fence_epoch,
         } => {
             subs.selected_profile_id = profile_id;
-            let _ = conn
-                .subscribe_catalog(profile_id, std::collections::BTreeMap::new())
-                .await;
+            let _ = replace_sub(
+                conn,
+                &mut subs.catalog,
+                SomadSubscriptionTarget::Catalog {
+                    profile_id,
+                    workspaces_by_host: std::collections::BTreeMap::new(),
+                },
+                0,
+            )
+            .await;
             if let Ok(synapse::somad::SomadResponse::Catalog {
                 catalog_revision,
                 profile_id,
@@ -837,17 +860,24 @@ async fn handle_cmd(
                     }
                     _ => None,
                 };
-                let _ = conn
-                    .subscribe_bot_inspector(
+                let _ = replace_sub(
+                    conn,
+                    &mut subs.bot_inspector,
+                    SomadSubscriptionTarget::BotInspector {
                         profile_id,
-                        host_id,
+                        target_host_id: host_id,
                         bot_id,
                         selection_generation,
                         selection,
-                    )
-                    .await;
+                    },
+                    0,
+                )
+                .await;
                 snap
             } else {
+                if let Some(old) = subs.bot_inspector.take() {
+                    let _ = old.unsubscribe().await;
+                }
                 None
             };
             let assigned_tasks = match conn

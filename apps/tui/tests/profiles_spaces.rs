@@ -1726,3 +1726,313 @@ fn vex_sixth_review_findings_fixed() {
         "draft tail END_MARKER must remain visible:\n{frame}"
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines, clippy::similar_names)]
+fn vex_seventh_review_findings_fixed() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use soma_tui::apply_backend_msg;
+    use soma_tui::client::{BackendCmd, BackendMsg};
+    use soma_tui::input::handle_key;
+    use soma_tui::render::render;
+    use soma_tui::state::{App, MainView};
+    use soma_tui::theme::Theme;
+    use synapse::ids::{CommandId, ItemId, Sequence, SessionId, ThreadId};
+    use synapse::somad::{
+        BotInspectorSnapshotData, BotRoleWire, CatalogAvailability, CostStatusWire,
+        DelegationGraph, InspectorCostUsage, InspectorSelection, IntakePolicyWire,
+        MainThreadBinding, RoutingReceipt, RoutingReceiptStatus, SessionKind, SessionRecord,
+    };
+
+    let mut app = App::new("acct", "ws://local", "local", 100);
+    let local = HostId::from_uuid(uuid_n(0x0001));
+    app.conn = soma_tui::state::ConnBadge::Connected {
+        host_name: "local".to_string(),
+        host_id: local,
+        principal: "owen".to_string(),
+        role: "owner".to_string(),
+    };
+    let work = uuid_n(0x1001);
+    let kit = BotId::from_uuid(uuid_n(0x0101));
+    let clara = BotId::from_uuid(uuid_n(0x0102));
+    let ops = BotId::from_uuid(uuid_n(0x0103));
+    let other_tid = ThreadId::from_uuid(uuid_n(0x2001));
+    let kit_tid = ThreadId::from_uuid(uuid_n(0x2002));
+    let clara_tid = ThreadId::from_uuid(uuid_n(0x2003));
+    let ws_oos = WorkspaceId::from_uuid(uuid_n(0xb007));
+    app.workspaces.push(synapse::somad::WorkspaceRecord {
+        workspace_id: ws_oos,
+        slug: "oos".to_string(),
+        display_name: "OOS".to_string(),
+        revision: 1,
+    });
+    app.active_workspace_id = Some(ws_oos);
+    let other_sid = SessionId::from_uuid(uuid_n(0x2101));
+    let kit_sid = SessionId::from_uuid(uuid_n(0x2102));
+    let clara_sid = SessionId::from_uuid(uuid_n(0x2103));
+    app.ps.active_profile_id = Some(work);
+    app.ps.catalog.bots.insert(
+        (local, kit),
+        make_bot(
+            local,
+            kit,
+            "kit",
+            "local",
+            BotRoleWire::Worker,
+            true,
+            CatalogAvailability::Online,
+            0,
+            0,
+            vec![],
+        ),
+    );
+    app.ps.catalog.bots.insert(
+        (local, clara),
+        make_bot(
+            local,
+            clara,
+            "clara",
+            "local",
+            BotRoleWire::Lead,
+            true,
+            CatalogAvailability::Online,
+            0,
+            0,
+            vec![],
+        ),
+    );
+    app.ps.catalog.bots.insert(
+        (local, ops),
+        make_bot(
+            local,
+            ops,
+            "ops",
+            "local",
+            BotRoleWire::Lead,
+            true,
+            CatalogAvailability::Online,
+            0,
+            0,
+            vec![],
+        ),
+    );
+    for (sid, tid, title, kind) in [
+        (
+            other_sid,
+            other_tid,
+            "Other",
+            SessionKind::Standing { bot_id: None },
+        ),
+        (
+            kit_sid,
+            kit_tid,
+            "Kit",
+            SessionKind::Standing { bot_id: Some(kit) },
+        ),
+        (
+            clara_sid,
+            clara_tid,
+            "Clara",
+            SessionKind::Standing {
+                bot_id: Some(clara),
+            },
+        ),
+    ] {
+        app.sessions.push(SessionRecord {
+            session_id: sid,
+            thread_id: tid,
+            kind,
+            title: title.to_string(),
+            peer_tainted: false,
+            latest_sequence: Sequence(0),
+        });
+    }
+
+    // Finding 1: delayed BotViewLoaded after leaving BotView via `g c` must not hijack active_thread_id.
+    app.active_thread_id = Some(other_tid);
+    app.ps.open_bot_fresh(local, kit);
+    app.main_view = MainView::BotView;
+    let stale_sel_gen = app.ps.bot_inspector.active_selection_generation;
+    let epoch = app.ps.fence.client_fence_epoch;
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
+    );
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+    );
+    assert_eq!(app.main_view, MainView::Chat);
+    assert!(app.ps.open_bot.is_none());
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+    );
+    for ch in "FIRST".chars() {
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+        );
+    }
+    let cmds = apply_backend_msg(
+        &mut app,
+        BackendMsg::BotViewLoaded {
+            fence_epoch: epoch,
+            inspector: Some(BotInspectorSnapshotData {
+                profile_id: work,
+                target_host_id: local,
+                bot_id: kit,
+                bot_role: BotRoleWire::Worker,
+                direct_chat_allowed: true,
+                selection_generation: stale_sel_gen,
+                selection: InspectorSelection::MainThread {
+                    thread_id: Some(kit_tid),
+                },
+                main_thread_binding: Some(MainThreadBinding {
+                    session_id: kit_sid,
+                    thread_id: kit_tid,
+                    label: "Main chat".to_string(),
+                }),
+                active_run_id: None,
+                cost_usage: InspectorCostUsage {
+                    cost_status: CostStatusWire::Unreported,
+                    amount_micros: None,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                },
+                activity: Vec::new(),
+                up_next: Vec::new(),
+                active_schedules: Vec::new(),
+                delegation_graph: DelegationGraph::default(),
+                evaluated_epochs: std::collections::BTreeMap::default(),
+            }),
+            assigned_tasks: None,
+            config: None,
+        },
+    );
+    assert!(
+        !cmds
+            .iter()
+            .any(|c| matches!(c, BackendCmd::SelectThread { thread_id } if *thread_id == kit_tid)),
+        "late BotViewLoaded must not subscribe Kit thread after leaving BotView"
+    );
+    assert_eq!(app.active_thread_id, Some(other_tid));
+    for ch in "SECOND".chars() {
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+        );
+    }
+    let send_cmds = handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+    );
+    assert!(send_cmds.iter().any(|c| matches!(
+        c,
+        BackendCmd::SendChat { thread_id, text, .. } if *thread_id == other_tid && text == "FIRSTSECOND"
+    )));
+
+    // Finding 2: 40 Clara receipts keep LEAD_DRAFT visible, and switching to Ops hides Clara receipts.
+    app.ps.open_bot_fresh(local, clara);
+    app.main_view = MainView::BotView;
+    let clara_sel_gen = app.ps.bot_inspector.active_selection_generation;
+    let _ = apply_backend_msg(
+        &mut app,
+        BackendMsg::BotViewLoaded {
+            fence_epoch: epoch,
+            inspector: Some(BotInspectorSnapshotData {
+                profile_id: work,
+                target_host_id: local,
+                bot_id: clara,
+                bot_role: BotRoleWire::Lead,
+                direct_chat_allowed: true,
+                selection_generation: clara_sel_gen,
+                selection: InspectorSelection::MainThread {
+                    thread_id: Some(clara_tid),
+                },
+                main_thread_binding: Some(MainThreadBinding {
+                    session_id: clara_sid,
+                    thread_id: clara_tid,
+                    label: "Main chat".to_string(),
+                }),
+                active_run_id: None,
+                cost_usage: InspectorCostUsage {
+                    cost_status: CostStatusWire::Unreported,
+                    amount_micros: None,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                },
+                activity: Vec::new(),
+                up_next: Vec::new(),
+                active_schedules: Vec::new(),
+                delegation_graph: DelegationGraph::default(),
+                evaluated_epochs: std::collections::BTreeMap::default(),
+            }),
+            assigned_tasks: None,
+            config: None,
+        },
+    );
+    for i in 1..=40u64 {
+        app.ps.routing_receipts.push(RoutingReceipt {
+            receipt_id: uuid_n(0x5000 + u128::from(i)),
+            command_id: CommandId::from_client(uuid_n(0x7000 + u128::from(i))).expect("cmd"),
+            profile_id: work,
+            lead_bot_id: clara,
+            message_id: ItemId::from_uuid(uuid_n(0x6000 + u128::from(i))),
+            routing_revision: 1,
+            session_kind: "internal_routing_thread".to_string(),
+            internal_thread_id: Some(clara_tid),
+            intake_policy_applied: IntakePolicyWire::TriageOnly,
+            project_id: None,
+            project_label: Some(format!("ClaraProj-{i}")),
+            task_id: None,
+            target_bot_id: None,
+            status: RoutingReceiptStatus::PendingProject,
+            created_at: ts(),
+            updated_at: ts(),
+        });
+    }
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+    );
+    for ch in "LEAD_DRAFT".chars() {
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+        );
+    }
+    let mut term = Terminal::new(TestBackend::new(120, 36)).unwrap();
+    term.draw(|f| render(f, &mut app, Theme::no_color_ascii()))
+        .unwrap();
+    let clara_frame: String = (0..36)
+        .map(|y| {
+            (0..120)
+                .map(|x| term.backend().buffer()[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        clara_frame.contains("LEAD_DRAFT"),
+        "composer draft must remain visible despite 40 receipts:\n{clara_frame}"
+    );
+
+    app.ps.open_bot_fresh(local, ops);
+    term.draw(|f| render(f, &mut app, Theme::no_color_ascii()))
+        .unwrap();
+    let ops_frame: String = (0..36)
+        .map(|y| {
+            (0..120)
+                .map(|x| term.backend().buffer()[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !ops_frame.contains("ClaraProj-"),
+        "Clara receipts must not leak into Ops BotView:\n{ops_frame}"
+    );
+}

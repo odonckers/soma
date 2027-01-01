@@ -726,7 +726,19 @@ impl SomaDesktopApp {
                 fence_epoch,
                 snapshot,
             } => {
-                if let SomadSnapshot::Catalog { hosts, bots, .. } = &snapshot {
+                if let SomadSnapshot::Catalog {
+                    profile_id,
+                    hosts,
+                    bots,
+                    ..
+                } = &snapshot
+                {
+                    if let (Some(active_pid), Some(snap_pid)) =
+                        (self.state.ps.active_profile_id, *profile_id)
+                        && active_pid != snap_pid
+                    {
+                        return;
+                    }
                     let visible_bots: Vec<_> = bots.iter().map(|b| (b.host_id, b.bot_id)).collect();
                     if self
                         .state

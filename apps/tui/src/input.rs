@@ -379,6 +379,10 @@ fn handle_sidebar_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
 
 fn activate_nav_item(app: &mut App, item: NavItem) -> Vec<BackendCmd> {
     app.focus = FocusPane::Main;
+    if app.main_view == MainView::BotView || app.ps.open_bot.is_some() {
+        app.ps.open_bot = None;
+        let _ = app.ps.bot_inspector.advance_selection_generation();
+    }
     match item {
         NavItem::Inbox => {
             app.main_view = MainView::Inbox;

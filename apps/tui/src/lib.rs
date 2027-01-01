@@ -426,21 +426,35 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
             assigned_tasks,
             config,
         } => {
-            if !app.ps.fence.accepts(fence_epoch) {
+            if !app.ps.fence.accepts(fence_epoch)
+                || app.main_view != crate::state::MainView::BotView
+            {
                 return Vec::new();
             }
+            let Some(open_bot) = app.ps.open_bot else {
+                return Vec::new();
+            };
             let mut cmds = Vec::new();
             if let Some(snap) = inspector {
-                if let Some(binding) = &snap.main_thread_binding
-                    && app.ps.open_bot == Some((snap.target_host_id, snap.bot_id))
-                    && snap.direct_chat_allowed
-                {
-                    app.active_thread_id = Some(binding.thread_id);
-                    cmds.push(BackendCmd::SelectThread {
-                        thread_id: binding.thread_id,
-                    });
+                let target_matches = (snap.target_host_id, snap.bot_id) == open_bot;
+                let profile_matches = app
+                    .ps
+                    .active_profile_id
+                    .is_none_or(|pid| pid == snap.profile_id);
+                if target_matches && profile_matches {
+                    let binding = snap
+                        .direct_chat_allowed
+                        .then(|| snap.main_thread_binding.clone())
+                        .flatten();
+                    if app.ps.bot_inspector.apply_snapshot(snap)
+                        && let Some(binding) = binding
+                    {
+                        app.active_thread_id = Some(binding.thread_id);
+                        cmds.push(BackendCmd::SelectThread {
+                            thread_id: binding.thread_id,
+                        });
+                    }
                 }
-                app.ps.bot_inspector.apply_snapshot(snap);
             }
             if let Some(tasks) = assigned_tasks {
                 app.ps.bot_assigned_tasks = Some(tasks);

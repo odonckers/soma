@@ -339,6 +339,7 @@ async fn fetch_and_send_snapshot(
     tx: &mpsc::Sender<BridgeEvent>,
 ) -> (
     Vec<soma_client::SubscriptionHandle>,
+    Option<soma_client::SubscriptionHandle>,
     std::collections::BTreeMap<ThreadId, soma_client::SubscriptionHandle>,
 ) {
     let hosts = conn.list_hosts().await.unwrap_or_default();
@@ -484,12 +485,10 @@ async fn fetch_and_send_snapshot(
             vaults,
         }));
     }
-    if let Ok(sub) = conn
+    let catalog_sub = conn
         .subscribe_catalog(active_profile_id, std::collections::BTreeMap::new())
         .await
-    {
-        subs.push(sub);
-    }
+        .ok();
 
     let (mounts, docs, engram_available, engram_note) = match conn.gateway_list_mounts().await {
         Ok(m) => {
@@ -616,7 +615,7 @@ async fn fetch_and_send_snapshot(
         engram_note,
     });
 
-    (subs, thread_subs)
+    (subs, catalog_sub, thread_subs)
 }
 
 async fn unsubscribe_all(subs: &mut Vec<soma_client::SubscriptionHandle>) {
@@ -634,7 +633,7 @@ async fn sync_and_stream(
     epoch: &AtomicU64,
 ) -> Result<(), ClientError> {
     let mut events = conn.subscribe_events();
-    let (mut subs, mut thread_subs) = fetch_and_send_snapshot(&conn, tx).await;
+    let (mut subs, mut catalog_sub, mut thread_subs) = fetch_and_send_snapshot(&conn, tx).await;
     let mut issue_subs: std::collections::BTreeMap<IssueId, soma_client::SubscriptionHandle> =
         std::collections::BTreeMap::new();
     let mut run_log_subs: std::collections::BTreeMap<RunId, soma_client::SubscriptionHandle> =
@@ -933,11 +932,14 @@ async fn sync_and_stream(
                         profile_id,
                         fence_epoch,
                     } => {
+                        if let Some(old) = catalog_sub.take() {
+                            let _ = old.unsubscribe().await;
+                        }
                         if let Ok(sub) = conn
                             .subscribe_catalog(profile_id, std::collections::BTreeMap::new())
                             .await
                         {
-                            subs.push(sub);
+                            catalog_sub = Some(sub);
                         }
                         if let Ok(synapse::somad::SomadResponse::Catalog {
                             catalog_revision,
@@ -1037,9 +1039,14 @@ async fn sync_and_stream(
                         for (_, sub) in std::mem::take(&mut thread_subs) {
                             let _ = sub.unsubscribe().await;
                         }
+                        if let Some(old) = catalog_sub.take() {
+                            let _ = old.unsubscribe().await;
+                        }
                         unsubscribe_all(&mut subs).await;
-                        let (new_subs, new_threads) = fetch_and_send_snapshot(&conn, tx).await;
+                        let (new_subs, new_catalog_sub, new_threads) =
+                            fetch_and_send_snapshot(&conn, tx).await;
                         subs = new_subs;
+                        catalog_sub = new_catalog_sub;
                         thread_subs = new_threads;
                         synced_flag.store(true, Ordering::Release);
                     }
@@ -1236,9 +1243,14 @@ async fn sync_and_stream(
                         for (_, sub) in std::mem::take(&mut thread_subs) {
                             let _ = sub.unsubscribe().await;
                         }
+                        if let Some(old) = catalog_sub.take() {
+                            let _ = old.unsubscribe().await;
+                        }
                         unsubscribe_all(&mut subs).await;
-                        let (new_subs, new_threads) = fetch_and_send_snapshot(&conn, tx).await;
+                        let (new_subs, new_catalog_sub, new_threads) =
+                            fetch_and_send_snapshot(&conn, tx).await;
                         subs = new_subs;
+                        catalog_sub = new_catalog_sub;
                         thread_subs = new_threads;
                         synced_flag.store(true, Ordering::Release);
                     }

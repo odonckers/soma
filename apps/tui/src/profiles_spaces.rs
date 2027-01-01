@@ -487,6 +487,7 @@ impl ProfilesSpacesState {
         self.bot_inspector.active_run_id = None;
         self.bot_assigned_tasks = None;
         self.bot_config = None;
+        self.routing_receipts.clear();
         self.aux_cursor_row = if mode.allows_direct_chat() {
             Some(BotAuxTarget::MainChat)
         } else {
