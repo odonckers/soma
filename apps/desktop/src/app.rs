@@ -524,6 +524,32 @@ impl SomaDesktopApp {
                         });
                     }
                 }
+                SomadEvent::CatalogUpdated { .. }
+                | SomadEvent::CatalogEntryRemoved { .. }
+                | SomadEvent::TeamMoved { .. } => {
+                    self.state
+                        .ps
+                        .catalog
+                        .apply_event(synapse::ids::Sequence(0), &ev);
+                }
+                SomadEvent::BotInspectorUpdated { .. } => {
+                    let _ = self.state.ps.bot_inspector.apply_event(&ev);
+                }
+                SomadEvent::RoutingReceiptUpdated { receipt } => {
+                    if !self.state.ps.fence.receipts_hidden {
+                        if let Some(existing) = self
+                            .state
+                            .ps
+                            .routing_receipts
+                            .iter_mut()
+                            .find(|r| r.receipt_id == receipt.receipt_id)
+                        {
+                            *existing = receipt;
+                        } else {
+                            self.state.ps.routing_receipts.push(receipt);
+                        }
+                    }
+                }
                 _ => {}
             },
             BridgeEvent::ApprovalDecided { approval } => {
@@ -773,6 +799,37 @@ impl SomaDesktopApp {
                 {
                     self.state.sessions.push(session);
                 }
+            }
+            SomadSnapshot::Catalog {
+                catalog_revision,
+                hosts,
+                workspaces,
+                spaces,
+                squads,
+                bots,
+                vaults,
+                ..
+            } => {
+                self.state.ps.catalog.apply_snapshot(
+                    catalog_revision,
+                    hosts,
+                    workspaces,
+                    spaces,
+                    squads,
+                    bots,
+                    vaults,
+                );
+                if self.state.ps.active_space_id.is_none() {
+                    self.state.ps.active_space_id = self
+                        .state
+                        .ps
+                        .spaces_for_active_profile()
+                        .first()
+                        .map(|s| s.space_id);
+                }
+            }
+            SomadSnapshot::BotInspector { snapshot } => {
+                self.state.ps.bot_inspector.apply_snapshot(snapshot);
             }
             _ => {}
         }
@@ -1584,6 +1641,113 @@ impl SomaDesktopApp {
             .gap(px(SPACE_4));
 
         nav = nav.child(section_label("WORKSPACE", p, scale));
+
+        if !self.state.ps.catalog.hosts.is_empty() || !self.state.ps.profiles.is_empty() {
+            let ws_label = self
+                .state
+                .active_workspace_id
+                .and_then(|wid| {
+                    self.state
+                        .workspaces
+                        .iter()
+                        .find(|w| w.workspace_id == wid)
+                        .map(|w| w.slug.as_str())
+                })
+                .unwrap_or("default");
+            let ps_rows = self.state.ps.build_sidebar_rows(ws_label);
+            for row in ps_rows {
+                use crate::profiles_spaces::{ProfilesSpacesState, SidebarRow};
+                let label = match &row {
+                    SidebarRow::SpaceHeading {
+                        profile_name,
+                        space_name,
+                        cue,
+                        ..
+                    } => format!("[{cue}] {space_name} · {profile_name}"),
+                    SidebarRow::Favorite {
+                        entry,
+                        availability,
+                    } => {
+                        let off = if *availability == synapse::somad::CatalogAvailability::Offline {
+                            " [OFFLINE]"
+                        } else {
+                            ""
+                        };
+                        format!(
+                            "★ {} ({}){}",
+                            entry.bot_display_name,
+                            entry.daemon_name.as_str(),
+                            off
+                        )
+                    }
+                    SidebarRow::NodeHeader {
+                        host,
+                        active_workspace_label,
+                    } => format!(
+                        "{} · ws:{active_workspace_label}",
+                        host.daemon_name.as_str()
+                    ),
+                    SidebarRow::TeamFolder {
+                        name, collapsed, ..
+                    } => {
+                        let arrow = if *collapsed { "▸" } else { "▾" };
+                        format!("{arrow} {name}")
+                    }
+                    SidebarRow::Bot {
+                        entry,
+                        in_folder,
+                        is_lead,
+                        peer_offline,
+                        ..
+                    } => {
+                        let indent = if in_folder.is_some() { "  " } else { "" };
+                        let badge = ProfilesSpacesState::format_workload_badge(
+                            entry.waiting_count,
+                            entry.in_progress_count,
+                            *is_lead,
+                        );
+                        let off = if *peer_offline { " [OFFLINE]" } else { "" };
+                        format!("{indent}{} {badge}{off}", entry.display_name)
+                    }
+                };
+                nav = nav.child(
+                    div()
+                        .px(px(SPACE_8))
+                        .py(px(SPACE_4))
+                        .rounded(px(CONTROL_RADIUS_PT))
+                        .text_size(px(scaled_pt(TYPE_META_PT, scale)))
+                        .text_color(color(p.text))
+                        .child(label),
+                );
+            }
+            let grouped = self.state.ps.spaces_grouped_by_profile();
+            if !grouped.is_empty() {
+                let mut rail_parts = Vec::new();
+                for (_pid, spaces) in grouped {
+                    let group_str: Vec<String> = spaces
+                        .iter()
+                        .map(|s| {
+                            if self.state.ps.active_space_id == Some(s.space_id) {
+                                format!("[{}]", s.cue)
+                            } else {
+                                s.cue.clone()
+                            }
+                        })
+                        .collect();
+                    rail_parts.push(group_str.join(" "));
+                }
+                nav = nav.child(
+                    div()
+                        .mt_auto()
+                        .pt(px(SPACE_8))
+                        .border_t_1()
+                        .border_color(color(p.border))
+                        .text_size(px(scaled_pt(TYPE_META_PT, scale)))
+                        .text_color(color(p.secondary))
+                        .child(format!("Spaces: {}", rail_parts.join(" | "))),
+                );
+            }
+        }
 
         let rows: Vec<(&str, &str, Option<usize>, Destination)> = vec![
             (

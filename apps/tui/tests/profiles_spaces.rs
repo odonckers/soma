@@ -1,0 +1,609 @@
+//! Regression tests covering client-facing ADR-0012 / OOS-40 contracts (`PS-05..19`).
+
+use std::collections::BTreeSet;
+
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use soma_tui::profiles_spaces::{BotAuxTarget, BotViewMode, SidebarRow, SidebarRowId};
+use soma_tui::render::render;
+use soma_tui::state::{App, FocusPane};
+use soma_tui::theme::Theme;
+use synapse::handshake::Capability;
+use synapse::ids::{
+    BotId, CommandId, DaemonName, HostId, IssueId, ItemId, QualifiedAddress, RunId, SquadId,
+    ThreadId, Timestamp, WorkspaceId,
+};
+use synapse::somad::{
+    BotInspectorSnapshotData, BotRoleWire, BotWorkload, CatalogAvailability, CatalogBotEntry,
+    CatalogCounts, CatalogHostEntry, CatalogSpaceEntry, CatalogSquadEntry, CatalogWorkspaceEntry,
+    CostStatusWire, DelegationGraph, EffectiveBotTierWire, EngramHealthStatus, FavoriteBotEntry,
+    HostQualifiedId, InspectorCostUsage, InspectorSelection, IntakePolicyWire, ProfileSummary,
+    RoutingReceipt, RoutingReceiptStatus, SomadEvent, SomadSnapshot, SpacePlacementHint,
+    SpacePlacementKind, SquadMode,
+};
+use synapse::visibility::ContactVisibility;
+use uuid::Uuid;
+
+fn ts() -> Timestamp {
+    Timestamp::parse("2027-01-01T12:00:00Z").expect("valid timestamp")
+}
+
+fn uuid_n(n: u128) -> Uuid {
+    Uuid::from_u128(0x0195_0000_0000_7000_8000_0000_0000_0000 | n)
+}
+
+fn make_bot(
+    host_id: HostId,
+    bot_id: BotId,
+    name: &str,
+    daemon: &str,
+    role: BotRoleWire,
+    direct_chat_allowed: bool,
+    availability: CatalogAvailability,
+    waiting_count: u32,
+    in_progress_count: u32,
+    space_placements: Vec<SpacePlacementHint>,
+) -> CatalogBotEntry {
+    CatalogBotEntry {
+        host_id,
+        bot_id,
+        address: QualifiedAddress::parse(&format!("{name}@{daemon}")).expect("addr"),
+        display_name: name.to_string(),
+        visibility: ContactVisibility::Public,
+        squad_ids: Vec::new(),
+        space_placements,
+        availability,
+        workload: BotWorkload::Idle,
+        bot_role: role,
+        direct_chat_allowed,
+        waiting_count,
+        in_progress_count,
+        max_waiting: if role == BotRoleWire::Worker {
+            Some(5)
+        } else {
+            None
+        },
+        max_in_progress: if role == BotRoleWire::Worker {
+            Some(3)
+        } else {
+            None
+        },
+        avatar_cue: None,
+        bio: None,
+        effective_tier: EffectiveBotTierWire::Chat,
+        effective_actions: BTreeSet::new(),
+        ask_before: BTreeSet::new(),
+        capabilities: BTreeSet::new(),
+        policy_generation: 12,
+    }
+}
+
+fn make_fixture() -> (App, HostId, HostId, Uuid, Uuid, Uuid, BotId, BotId, BotId, BotId, SquadId) {
+    let mut app = App::new(
+        "owen".to_string(),
+        "soma@local".to_string(),
+        "unix".to_string(),
+        100,
+    );
+    app.negotiated_capabilities.insert(Capability::ProfilesSpaces);
+
+    let local_host = HostId::from_uuid(uuid_n(0xa001));
+    let peer_host = HostId::from_uuid(uuid_n(0xa002));
+    let work_profile = uuid_n(0x0101);
+    let personal_profile = uuid_n(0x0102);
+    let acme_space = uuid_n(0x0201);
+    let personal_space = uuid_n(0x0202);
+    let ws_oos = WorkspaceId::from_uuid(uuid_n(0xb001));
+    let squad_id = SquadId::from_uuid(uuid_n(0x0301));
+
+    let clara = BotId::from_uuid(uuid_n(0x0011));
+    let kit = BotId::from_uuid(uuid_n(0x0012));
+    let vex = BotId::from_uuid(uuid_n(0x0013));
+    let eggbot = BotId::from_uuid(uuid_n(0x0014));
+
+    app.ps.local_host_id = Some(local_host);
+    app.ps.profiles = vec![
+        ProfileSummary {
+            profile_id: work_profile,
+            slug: "work".to_string(),
+            display_name: "Work".to_string(),
+            cue: "WK".to_string(),
+            accent_token: Some("cobalt".to_string()),
+            layout_revision: 7,
+            policy_generation: 12,
+        },
+        ProfileSummary {
+            profile_id: personal_profile,
+            slug: "personal".to_string(),
+            display_name: "Personal".to_string(),
+            cue: "PR".to_string(),
+            accent_token: None,
+            layout_revision: 1,
+            policy_generation: 12,
+        },
+    ];
+    app.ps.active_profile_id = Some(work_profile);
+    app.ps.catalog.profile_id = Some(work_profile);
+
+    let hosts = vec![
+        CatalogHostEntry {
+            host_id: local_host,
+            daemon_name: DaemonName::parse("soma-local").unwrap(),
+            availability: CatalogAvailability::Online,
+            engram_status: EngramHealthStatus::Online,
+            policy_generation: 12,
+        },
+        CatalogHostEntry {
+            host_id: peer_host,
+            daemon_name: DaemonName::parse("acme-nas").unwrap(),
+            availability: CatalogAvailability::Online,
+            engram_status: EngramHealthStatus::Online,
+            policy_generation: 12,
+        },
+    ];
+    let workspaces = vec![
+        CatalogWorkspaceEntry {
+            host_id: local_host,
+            workspace_id: ws_oos,
+            slug: "oos".to_string(),
+            display_name: "OOS".to_string(),
+            revision: 1,
+        },
+        CatalogWorkspaceEntry {
+            host_id: local_host,
+            workspace_id: WorkspaceId::from_uuid(uuid_n(0xb002)),
+            slug: "infra".to_string(),
+            display_name: "Infra".to_string(),
+            revision: 1,
+        },
+    ];
+    let spaces = vec![
+        CatalogSpaceEntry {
+            profile_id: work_profile,
+            space_id: acme_space,
+            name: "Acme Core".to_string(),
+            cue: "AC".to_string(),
+            accent_token: Some("cobalt".to_string()),
+            sort_order: 0,
+            layout_revision: 7,
+            source_host_ids: vec![local_host, peer_host],
+            visible_counts: CatalogCounts {
+                bots: 4,
+                squads: 1,
+                vaults: 0,
+            },
+        },
+        CatalogSpaceEntry {
+            profile_id: personal_profile,
+            space_id: personal_space,
+            name: "Home".to_string(),
+            cue: "HM".to_string(),
+            accent_token: None,
+            sort_order: 0,
+            layout_revision: 1,
+            source_host_ids: vec![local_host],
+            visible_counts: CatalogCounts::default(),
+        },
+    ];
+    let squads = vec![
+        CatalogSquadEntry {
+            host_id: local_host,
+            squad_id,
+            name: "Soma Core".to_string(),
+            mode: SquadMode::Leader,
+            visible_lead_bot_id: Some(HostQualifiedId {
+                host_id: local_host,
+                resource_id: clara.0,
+            }),
+            visible_member_bot_ids: vec![
+                HostQualifiedId {
+                    host_id: local_host,
+                    resource_id: kit.0,
+                },
+                HostQualifiedId {
+                    host_id: local_host,
+                    resource_id: vex.0,
+                },
+            ],
+            space_placements: Vec::new(),
+            policy_generation: 12,
+        },
+        // Empty folder MUST be hidden (zero existence oracle).
+        CatalogSquadEntry {
+            host_id: local_host,
+            squad_id: SquadId::from_uuid(uuid_n(0x0399)),
+            name: "Secret Empty Squad".to_string(),
+            mode: SquadMode::Direct,
+            visible_lead_bot_id: None,
+            visible_member_bot_ids: Vec::new(),
+            space_placements: Vec::new(),
+            policy_generation: 12,
+        },
+    ];
+    let bots = vec![
+        make_bot(
+            local_host,
+            clara,
+            "clara",
+            "soma-local",
+            BotRoleWire::Lead,
+            true,
+            CatalogAvailability::Online,
+            1,
+            1,
+            vec![SpacePlacementHint {
+                profile_id: work_profile,
+                space_id: acme_space,
+                placement: SpacePlacementKind::TeamFolder,
+                sort_order: 0,
+                collapsed_default: Some(false),
+            }],
+        ),
+        make_bot(
+            local_host,
+            kit,
+            "kit",
+            "soma-local",
+            BotRoleWire::Worker,
+            true,
+            CatalogAvailability::Online,
+            1,
+            1,
+            vec![SpacePlacementHint {
+                profile_id: work_profile,
+                space_id: acme_space,
+                placement: SpacePlacementKind::TeamFolder,
+                sort_order: 10,
+                collapsed_default: Some(false),
+            }],
+        ),
+        make_bot(
+            local_host,
+            vex,
+            "vex",
+            "soma-local",
+            BotRoleWire::Worker,
+            false,
+            CatalogAvailability::Online,
+            1,
+            0,
+            vec![SpacePlacementHint {
+                profile_id: work_profile,
+                space_id: acme_space,
+                placement: SpacePlacementKind::TeamFolder,
+                sort_order: 20,
+                collapsed_default: Some(false),
+            }],
+        ),
+        make_bot(
+            peer_host,
+            eggbot,
+            "dr-eggbot",
+            "acme-nas",
+            BotRoleWire::Worker,
+            true,
+            CatalogAvailability::Online,
+            0,
+            0,
+            vec![SpacePlacementHint {
+                profile_id: work_profile,
+                space_id: acme_space,
+                placement: SpacePlacementKind::Standalone,
+                sort_order: 20,
+                collapsed_default: Some(false),
+            }],
+        ),
+    ];
+
+    app.apply_snapshot(SomadSnapshot::Catalog {
+        catalog_revision: 1041,
+        hosts,
+        workspaces,
+        spaces,
+        squads,
+        bots,
+        vaults: Vec::new(),
+        profile_id: Some(work_profile),
+        layout_revision: 7,
+        favorites: Vec::new(),
+    });
+    app.ps.workspaces_by_host.insert(local_host, ws_oos);
+    app.ps.catalog.favorites.push(FavoriteBotEntry {
+        profile_id: work_profile,
+        target_host_id: peer_host,
+        bot_id: eggbot,
+        bot_display_name: "dr-eggbot".to_string(),
+        daemon_name: DaemonName::parse("acme-nas").unwrap(),
+        sort_order: 0,
+    });
+    app.ps.fence.known_policy_generation.insert(local_host, 12);
+    app.ps.fence.known_policy_generation.insert(peer_host, 12);
+
+    (
+        app,
+        local_host,
+        peer_host,
+        work_profile,
+        personal_profile,
+        acme_space,
+        clara,
+        kit,
+        vex,
+        eggbot,
+        squad_id,
+    )
+}
+
+#[test]
+fn ps05_lead_pinned_first_empty_folder_hidden_and_folder_toggle_only() {
+    let (mut app, local_host, _peer_host, _wp, _pp, _as, clara, kit, vex, _egg, squad_id) =
+        make_fixture();
+    let rows = app.ps.build_sidebar_rows("oos");
+
+    // Empty folder must be omitted completely.
+    assert!(
+        !rows
+            .iter()
+            .any(|r| matches!(r, SidebarRow::TeamFolder { name, .. } if name == "Secret Empty Squad"))
+    );
+
+    // Lead bot clara pinned at index 0 inside expanded Soma Core folder.
+    let folder_idx = rows
+        .iter()
+        .position(|r| matches!(r, SidebarRow::TeamFolder { squad_id: sid, .. } if *sid == squad_id))
+        .expect("Soma Core folder present");
+    match &rows[folder_idx + 1] {
+        SidebarRow::Bot { entry, is_lead, .. } => {
+            assert_eq!(entry.bot_id, clara);
+            assert!(*is_lead);
+        }
+        other => panic!("expected lead bot first, got {other:?}"),
+    }
+    assert!(matches!(&rows[folder_idx + 2], SidebarRow::Bot { entry, .. } if entry.bot_id == kit));
+    assert!(matches!(&rows[folder_idx + 3], SidebarRow::Bot { entry, .. } if entry.bot_id == vex));
+
+    // Toggling folder strictly folds/expands without changing open_bot.
+    app.ps.open_bot = Some((local_host, kit));
+    assert!(app.ps.toggle_folder(local_host, squad_id));
+    let collapsed_rows = app.ps.build_sidebar_rows("oos");
+    assert_eq!(app.ps.open_bot, Some((local_host, kit)));
+    assert!(
+        !collapsed_rows
+            .iter()
+            .any(|r| matches!(r, SidebarRow::Bot { in_folder: Some(sid), .. } if *sid == squad_id))
+    );
+    assert!(!app.ps.toggle_folder(local_host, squad_id));
+}
+
+#[test]
+fn ps06_ps19_five_step_revocation_fence_selective_purge_and_focus_fallback() {
+    let (mut app, local_host, peer_host, _wp, _pp, _as, clara, kit, vex, eggbot, _sq) =
+        make_fixture();
+    let private_thread = ThreadId::from_uuid(uuid_n(0x9991));
+    let prev_rows = app.ps.build_sidebar_rows("oos");
+    app.ps.focused_row_id = Some(SidebarRowId::Bot {
+        host_id: local_host,
+        bot_id: clara,
+    });
+
+    // Step 1 & 2: Begin revocation — bump client_fence_epoch (NOT policy_generation),
+    // immediately hide unverified rows/receipts/assignments, suspend sends.
+    let stale_epoch = app.ps.fence.client_fence_epoch;
+    let new_epoch = app.ps.fence.begin_revocation(
+        app.ps.catalog.bots.keys().copied(),
+        [private_thread],
+    );
+    assert_eq!(new_epoch, stale_epoch + 1);
+    assert!(app.ps.fence.quarantine_active);
+    assert!(app.ps.fence.sends_suspended);
+    assert!(app.ps.fence.receipts_hidden);
+    assert!(app.ps.fence.team_assignments_hidden);
+    assert_eq!(app.ps.fence.known_policy_generation[&peer_host], 12);
+    // Quarantined sidebar hides all bots & Favorites immediately.
+    let hidden_rows = app.ps.build_sidebar_rows("oos");
+    assert_eq!(hidden_rows.len(), 1); // only SpaceHeading remains
+
+    // Delayed reply stamped at stale_epoch is rejected.
+    assert!(!app.ps.fence.accepts(stale_epoch));
+    assert!(!app.ps.fence.accept_resnapshot(stale_epoch, &[], &[]));
+
+    // Step 3: Fresh resnapshot omits dr-eggbot (revoked) and private_thread (unlisted).
+    let hosts: Vec<_> = app.ps.catalog.hosts.values().cloned().collect();
+    let visible = vec![(local_host, kit), (local_host, vex)];
+    assert!(app.ps.fence.accept_resnapshot(new_epoch, &hosts, &visible));
+    // Unlisted private_thread stays quarantined with sends suspended until exact check.
+    assert!(app.ps.fence.is_thread_quarantined(private_thread));
+    assert!(app.ps.fence.sends_suspended);
+
+    // Step 4: Exact revalidation confirms private_thread IS STILL AUTHORIZED,
+    // while peer dr-eggbot and clara are confirmed revoked.
+    assert!(app.ps.fence.record_thread_revalidation(new_epoch, private_thread, true));
+    assert!(app.ps.fence.record_bot_revalidation(new_epoch, peer_host, eggbot, false));
+    assert!(app.ps.fence.record_bot_revalidation(new_epoch, local_host, clara, false));
+    assert!(!app.ps.fence.sends_suspended);
+
+    // Step 5: Selective purge returns ONLY confirmed-revoked targets (private_thread preserved!).
+    let (revoked_bots, revoked_threads) = app.ps.fence.take_confirmed_revoked();
+    assert!(revoked_bots.contains(&(peer_host, eggbot)));
+    assert!(revoked_bots.contains(&(local_host, clara)));
+    assert!(!revoked_threads.contains(&private_thread));
+
+    // Remove revoked bots and verify focus falls back from clara -> next sibling (kit).
+    app.ps.catalog.bots.remove(&(peer_host, eggbot));
+    app.ps.catalog.bots.remove(&(local_host, clara));
+    let new_rows = app.ps.build_sidebar_rows("oos");
+    let next_focus = app.ps.restore_focus_after_update(&prev_rows, &new_rows);
+    assert_eq!(
+        next_focus,
+        Some(SidebarRowId::Bot {
+            host_id: local_host,
+            bot_id: kit,
+        })
+    );
+}
+
+#[test]
+fn ps07_ps09_workspace_switch_preserves_profile_space_and_profile_switch_clears_favorites() {
+    let (mut app, local_host, _peer_host, work_profile, personal_profile, acme_space, ..) =
+        make_fixture();
+    let ws_infra = WorkspaceId::from_uuid(uuid_n(0xb002));
+    app.ps.switch_workspace(local_host, ws_infra);
+    assert_eq!(app.ps.active_profile_id, Some(work_profile));
+    assert_eq!(app.ps.active_space_id, Some(acme_space));
+    assert_eq!(app.ps.workspaces_by_host.get(&local_host), Some(&ws_infra));
+
+    // Favorites visible under Work.
+    assert_eq!(app.ps.active_favorites().len(), 1);
+    // Switching to Personal MUST immediately clear Work Favorites and receipts.
+    app.ps.switch_profile(personal_profile);
+    assert_eq!(app.ps.active_profile_id, Some(personal_profile));
+    assert!(app.ps.active_favorites().is_empty());
+    assert!(app.ps.routing_receipts.is_empty());
+}
+
+#[test]
+fn ps12_ps13_ps16_four_bot_modes_selection_gen_and_unreported_cost() {
+    let (mut app, local_host, _peer, work_profile, _pp, _as, clara, kit, vex, _egg, _sq) =
+        make_fixture();
+
+    // Mode 1: Worker + direct chat
+    assert_eq!(
+        app.ps.open_bot_fresh(local_host, kit),
+        Some(BotViewMode::WorkerDirectChat)
+    );
+    assert_eq!(app.ps.aux_cursor_row, Some(BotAuxTarget::MainChat));
+    let gen1 = app.ps.bot_inspector.active_selection_generation;
+
+    // Mode 2: Worker + no direct chat (omits Main chat)
+    assert_eq!(
+        app.ps.open_bot_fresh(local_host, vex),
+        Some(BotViewMode::WorkerNoChat)
+    );
+    assert_eq!(app.ps.aux_cursor_row, None);
+
+    // Mode 3a: Lead + direct chat
+    assert_eq!(
+        app.ps.open_bot_fresh(local_host, clara),
+        Some(BotViewMode::LeadDirectChat)
+    );
+    assert_eq!(app.ps.aux_cursor_row, Some(BotAuxTarget::MainChat));
+    let gen3 = app.ps.bot_inspector.active_selection_generation;
+    assert!(gen3 > gen1);
+
+    // Delayed gen1 BotInspectorUpdated event is dropped cleanly.
+    let stale_snap = BotInspectorSnapshotData {
+        profile_id: work_profile,
+        target_host_id: local_host,
+        bot_id: kit,
+        bot_role: BotRoleWire::Worker,
+        direct_chat_allowed: true,
+        selection_generation: gen1,
+        selection: InspectorSelection::MainThread { thread_id: None },
+        main_thread_binding: None,
+        active_run_id: Some(RunId::from_uuid(uuid_n(0x940))),
+        cost_usage: InspectorCostUsage {
+            cost_status: CostStatusWire::Reported,
+            amount_micros: Some(140_000),
+            input_tokens: 18_200,
+            output_tokens: 4_100,
+        },
+        activity: Vec::new(),
+        up_next: vec![IssueId::from_uuid(uuid_n(0x840))],
+        active_schedules: Vec::new(),
+        delegation_graph: DelegationGraph::default(),
+        evaluated_epochs: Default::default(),
+    };
+    assert!(!app.ps.bot_inspector.apply_event(&SomadEvent::BotInspectorUpdated {
+        snapshot: Box::new(stale_snap),
+    }));
+
+    // Unreported cost != $0.00
+    let unreported = InspectorCostUsage {
+        cost_status: CostStatusWire::Unreported,
+        amount_micros: None,
+        input_tokens: 0,
+        output_tokens: 0,
+    };
+    assert_eq!(
+        soma_tui::profiles_spaces::ProfilesSpacesState::format_cost_usage(&unreported),
+        "unavailable (provider-unreported)"
+    );
+    let zero_reported = InspectorCostUsage {
+        cost_status: CostStatusWire::Reported,
+        amount_micros: Some(0),
+        input_tokens: 10,
+        output_tokens: 5,
+    };
+    assert!(
+        soma_tui::profiles_spaces::ProfilesSpacesState::format_cost_usage(&zero_reported)
+            .starts_with("$0.00")
+    );
+}
+
+#[test]
+fn ps18_routing_receipt_chip_hides_revoked_metadata() {
+    let receipt = RoutingReceipt {
+        receipt_id: uuid_n(0x1201),
+        command_id: CommandId::from_client(uuid_n(0x1301)).expect("cmd"),
+        profile_id: uuid_n(0x0101),
+        lead_bot_id: BotId::from_uuid(uuid_n(0x0011)),
+        message_id: ItemId::from_uuid(uuid_n(0x1101)),
+        routing_revision: 1,
+        session_kind: "internal_routing_thread".to_string(),
+        internal_thread_id: None,
+        intake_policy_applied: IntakePolicyWire::TriageOnly,
+        project_id: None,
+        project_label: Some("SecretProj".to_string()),
+        task_id: None,
+        target_bot_id: None,
+        status: RoutingReceiptStatus::PendingProject,
+        created_at: ts(),
+        updated_at: ts(),
+    };
+    let visible =
+        soma_tui::profiles_spaces::ProfilesSpacesState::format_routing_receipt_chip(&receipt, false);
+    assert!(visible.contains("SecretProj"));
+    assert!(visible.contains("pending_project"));
+
+    let hidden =
+        soma_tui::profiles_spaces::ProfilesSpacesState::format_routing_receipt_chip(&receipt, true);
+    assert_eq!(hidden, "[Routing unavailable]");
+    assert!(!hidden.contains("SecretProj"));
+}
+
+#[test]
+fn ps08_tui_pty_render_dividers_nocolor_and_breakpoints() {
+    let (mut app, _local, _peer, ..) = make_fixture();
+    app.focus = FocusPane::Sidebar;
+    let theme_ascii = Theme::no_color_ascii();
+
+    for (cols, rows) in [(120, 36), (80, 24), (60, 16)] {
+        app.cols = cols;
+        app.rows = rows;
+        let backend = TestBackend::new(cols, rows);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal
+            .draw(|f| render(f, &mut app, theme_ascii))
+            .expect("draw");
+        let buf = terminal.backend().buffer();
+        let line0: String = (0..cols).map(|x| buf[(x, 0)].symbol()).collect();
+        let line1: String = (0..cols).map(|x| buf[(x, 1)].symbol()).collect();
+        if cols == 120 && rows == 36 {
+            // Exact dividers at 1-based columns 23 and 78 (0-based 22 and 77).
+            assert_eq!(&line0[22..23], "|", "divider col 23 missing: {line0}");
+            assert_eq!(&line0[77..78], "|", "divider col 78 missing: {line0}");
+            assert_eq!(&line1[22..23], "+", "header cross col 23 missing: {line1}");
+            assert_eq!(&line1[77..78], "+", "header cross col 78 missing: {line1}");
+        }
+        // Space heading cue and ASCII lead marker rendered cleanly.
+        let full: String = (0..rows)
+            .map(|y| (0..cols).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if cols == 120 {
+            assert!(full.contains("[AC] Acme Core"), "missing Space cue:\n{full}");
+            assert!(full.contains("[lead]"), "missing ASCII lead cue:\n{full}");
+            assert!(full.contains("Sp: [AC] | HM"), "missing Space rail:\n{full}");
+        }
+    }
+}

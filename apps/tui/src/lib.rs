@@ -3,6 +3,7 @@
 pub mod cli;
 pub mod client;
 pub mod input;
+pub mod profiles_spaces;
 pub mod render;
 pub mod state;
 pub mod terminal;

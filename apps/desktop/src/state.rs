@@ -761,6 +761,7 @@ pub struct DesktopState {
     /// `false` until the current connection completes a full snapshot sync; mutations are gated.
     pub synced: bool,
     pub last_synced_label: String,
+    pub ps: crate::profiles_spaces::ProfilesSpacesState,
 }
 
 impl Default for DesktopState {
@@ -861,6 +862,7 @@ impl Default for DesktopState {
             active_run_count: None,
             synced: false,
             last_synced_label: "Not synced yet".to_owned(),
+            ps: crate::profiles_spaces::ProfilesSpacesState::default(),
         }
     }
 }

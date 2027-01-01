@@ -292,6 +292,10 @@ fn inspector_header_title(app: &App) -> String {
 }
 
 fn render_sidebar(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme) {
+    if !app.ps.catalog.hosts.is_empty() || !app.ps.profiles.is_empty() {
+        render_profiles_spaces_sidebar(frame, area, app, theme);
+        return;
+    }
     let w = usize::from(area.width);
     let unread = app.unread_inbox_count();
     let pending = app.pending_approvals_count();
@@ -338,6 +342,153 @@ fn render_sidebar(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme) {
             .count();
         lines.push(Line::from(Span::styled(
             theme.fit_exact(&format!(" Peers online: {peers}/{}", app.hosts.len()), w),
+            theme.muted(),
+        )));
+    }
+
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn render_profiles_spaces_sidebar(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme) {
+    use crate::profiles_spaces::{ProfilesSpacesState, SidebarRow};
+    let w = usize::from(area.width);
+    let h = usize::from(area.height);
+    let sidebar_focused = app.focus == FocusPane::Sidebar;
+    let ascii = theme.ascii || !theme.color;
+    let ws_label = app
+        .active_workspace()
+        .map(|ws| ws.slug.as_str())
+        .unwrap_or("default");
+
+    let rows = app.ps.build_sidebar_rows(ws_label);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let max_body = h.saturating_sub(2); // reserve divider + Space rail
+
+    for (idx, row) in rows.iter().enumerate() {
+        if lines.len() >= max_body {
+            break;
+        }
+        let is_cursor = sidebar_focused && app.sidebar_cursor == idx;
+        let is_selected = app.ps.focused_row_id.as_ref() == Some(&row.id());
+        let prefix = theme.focus_select_prefix(is_cursor, is_selected);
+        let text = match row {
+            SidebarRow::SpaceHeading {
+                profile_name,
+                space_name,
+                cue,
+                ..
+            } => format!("{prefix}[{cue}] {space_name} ({profile_name})"),
+            SidebarRow::Favorite {
+                entry,
+                availability,
+            } => {
+                let off = if *availability == synapse::somad::CatalogAvailability::Offline {
+                    " [OFFLINE]"
+                } else {
+                    ""
+                };
+                format!(
+                    "{prefix}Fav: {}@{}{}",
+                    entry.bot_display_name,
+                    entry.daemon_name.as_str(),
+                    off
+                )
+            }
+            SidebarRow::NodeHeader {
+                host,
+                active_workspace_label,
+            } => {
+                let off = if host.availability != synapse::somad::CatalogAvailability::Online {
+                    " [OFF]"
+                } else {
+                    ""
+                };
+                format!(
+                    "{prefix}{} ({active_workspace_label}){off}",
+                    host.daemon_name.as_str()
+                )
+            }
+            SidebarRow::TeamFolder {
+                name, collapsed, ..
+            } => {
+                let fold = if *collapsed {
+                    if ascii { ">" } else { "▸" }
+                } else if ascii {
+                    "v"
+                } else {
+                    "▾"
+                };
+                format!("{prefix}{fold} {name}")
+            }
+            SidebarRow::Bot {
+                entry,
+                in_folder,
+                is_lead,
+                peer_offline,
+                ..
+            } => {
+                let indent = if in_folder.is_some() { "  " } else { "" };
+                let badge = ProfilesSpacesState::format_workload_badge(
+                    entry.waiting_count,
+                    entry.in_progress_count,
+                    *is_lead,
+                    ascii,
+                );
+                let off = if *peer_offline { " [OFFLINE]" } else { "" };
+                format!("{prefix}{indent}{} {badge}{off}", entry.display_name)
+            }
+        };
+        let style = match row {
+            SidebarRow::SpaceHeading { .. } | SidebarRow::NodeHeader { .. } => {
+                if is_cursor {
+                    theme.row(true, is_selected)
+                } else {
+                    theme.header()
+                }
+            }
+            _ => theme.row(is_cursor, is_selected),
+        };
+        lines.push(Line::from(Span::styled(theme.fit_exact(&text, w), style)));
+    }
+
+    if app.ps.fence.quarantine_active && lines.len() < max_body {
+        lines.push(Line::from(Span::styled(
+            theme.fit_exact(" [VERIFYING ACCESS...]", w),
+            theme.warning(),
+        )));
+    }
+
+    while lines.len() < max_body {
+        lines.push(Line::from(Span::raw(" ".repeat(w))));
+    }
+
+    // Divider + Profile-separated bottom Space rail (`○ ☆ | △`)
+    if h >= 2 {
+        lines.push(Line::from(Span::styled(
+            theme.divider_row(w, &[]),
+            theme.divider(false),
+        )));
+    }
+    if h >= 1 {
+        let grouped = app.ps.spaces_grouped_by_profile();
+        let mut rail_parts: Vec<String> = Vec::new();
+        for (_pid, spaces) in grouped {
+            let group_str: Vec<String> = spaces
+                .iter()
+                .map(|s| {
+                    let active = app.ps.active_space_id == Some(s.space_id);
+                    if active {
+                        format!("[{}]", s.cue)
+                    } else {
+                        s.cue.clone()
+                    }
+                })
+                .collect();
+            rail_parts.push(group_str.join(" "));
+        }
+        let rail = format!("Sp: {}", rail_parts.join(" | "));
+        lines.push(Line::from(Span::styled(
+            theme.fit_exact(&rail, w),
             theme.muted(),
         )));
     }

@@ -224,10 +224,11 @@ impl ConnBadge {
     }
 }
 
-/// Draft storage key isolating private drafts by account, origin host, workspace, session, thread (§3.8 & §6.6).
+/// Draft storage key isolating private drafts by account, profile, origin host, workspace, session, thread (§3.8 & §6.6).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DraftKey {
     pub account_id: String,
+    pub profile_id: Option<uuid::Uuid>,
     pub host_id: HostId,
     pub workspace_id: WorkspaceId,
     pub session_id: SessionId,
@@ -741,6 +742,9 @@ pub struct App {
     pub stream_gap_notice: Option<String>,
     pub last_search_latency_ms: Option<u128>,
     pub search_latencies_ms: Vec<u128>,
+
+    // Profiles, Spaces, Team-Folder sidebar & Bot View state (ADR-0012 / OOS-40)
+    pub ps: crate::profiles_spaces::ProfilesSpacesState,
 }
 
 impl App {
@@ -838,6 +842,7 @@ impl App {
             stream_gap_notice: None,
             last_search_latency_ms: None,
             search_latencies_ms: Vec::new(),
+            ps: crate::profiles_spaces::ProfilesSpacesState::default(),
         }
     }
 
@@ -929,6 +934,7 @@ impl App {
         let session = self.active_session()?;
         Some(DraftKey {
             account_id: self.account_id.clone(),
+            profile_id: self.ps.active_profile_id,
             host_id,
             workspace_id,
             session_id: session.session_id,
@@ -1556,7 +1562,36 @@ impl App {
             SomadSnapshot::PeerHandoffs { handoffs } => {
                 self.handoffs = handoffs.into_iter().map(|h| (h.handoff_id, h)).collect();
             }
-            SomadSnapshot::Catalog { .. } | SomadSnapshot::BotInspector { .. } => {}
+            SomadSnapshot::Catalog {
+                catalog_revision,
+                hosts,
+                workspaces,
+                spaces,
+                squads,
+                bots,
+                vaults,
+                ..
+            } => {
+                self.ps.catalog.apply_snapshot(
+                    catalog_revision,
+                    hosts,
+                    workspaces,
+                    spaces,
+                    squads,
+                    bots,
+                    vaults,
+                );
+                if self.ps.active_space_id.is_none() {
+                    self.ps.active_space_id = self
+                        .ps
+                        .spaces_for_active_profile()
+                        .first()
+                        .map(|s| s.space_id);
+                }
+            }
+            SomadSnapshot::BotInspector { snapshot } => {
+                self.ps.bot_inspector.apply_snapshot(snapshot);
+            }
         }
     }
 
@@ -1724,16 +1759,33 @@ impl App {
                     self.autopilots.push(autopilot);
                 }
             }
-            SomadEvent::PersonMentioned { .. }
-            | SomadEvent::CatalogUpdated { .. }
+            SomadEvent::CatalogUpdated { .. }
             | SomadEvent::CatalogEntryRemoved { .. }
-            | SomadEvent::TeamMoved { .. }
-            | SomadEvent::BotInspectorUpdated { .. }
-            | SomadEvent::RoutingReceiptUpdated { .. }
-            | SomadEvent::GroupRoomUpdated { .. }
+            | SomadEvent::TeamMoved { .. } => {
+                self.ps.catalog.apply_event(sequence, &event);
+            }
+            SomadEvent::BotInspectorUpdated { .. } => {
+                let _ = self.ps.bot_inspector.apply_event(&event);
+            }
+            SomadEvent::RoutingReceiptUpdated { receipt } => {
+                if !self.ps.fence.receipts_hidden {
+                    if let Some(existing) = self
+                        .ps
+                        .routing_receipts
+                        .iter_mut()
+                        .find(|r| r.receipt_id == receipt.receipt_id)
+                    {
+                        *existing = receipt;
+                    } else {
+                        self.ps.routing_receipts.push(receipt);
+                    }
+                }
+            }
+            SomadEvent::GroupRoomUpdated { .. }
             | SomadEvent::GroupRoomRosterChanged { .. }
             | SomadEvent::RoomTurnQueueUpdated { .. }
-            | SomadEvent::RoomTurnCancelled { .. } => {}
+            | SomadEvent::RoomTurnCancelled { .. }
+            | SomadEvent::PersonMentioned { .. } => {}
         }
     }
 
