@@ -3,6 +3,7 @@
 mod app;
 mod bridge;
 mod node;
+mod profiles_spaces;
 mod state;
 mod tokens;
 

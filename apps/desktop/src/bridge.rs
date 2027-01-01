@@ -82,6 +82,20 @@ pub enum BridgeCommand {
     SubscribeThread {
         thread_id: ThreadId,
     },
+    ResubscribeCatalog {
+        profile_id: Option<uuid::Uuid>,
+        fence_epoch: u64,
+    },
+    RevalidateThread {
+        thread_id: ThreadId,
+        fence_epoch: u64,
+    },
+    RevalidateBot {
+        profile_id: Option<uuid::Uuid>,
+        host_id: synapse::ids::HostId,
+        bot_id: synapse::ids::BotId,
+        fence_epoch: u64,
+    },
     Resync,
 }
 
@@ -159,6 +173,27 @@ pub enum BridgeEvent {
         reason: String,
     },
     Reconnected(Box<ServerHello>),
+    ProfilesLoaded {
+        profiles: Vec<synapse::somad::ProfileSummary>,
+        all_spaces: Vec<synapse::somad::CatalogSpaceEntry>,
+    },
+    CatalogResnapshot {
+        fence_epoch: u64,
+        snapshot: SomadSnapshot,
+    },
+    ThreadRevalidated {
+        fence_epoch: u64,
+        thread_id: ThreadId,
+        /// `Some(true)` = authorized, `Some(false)` = confirmed denied (`Forbidden`/`NotFound`),
+        /// `None` = unresolved (timeout/disconnect; keep hidden and suspended).
+        authorized: Option<bool>,
+    },
+    BotRevalidated {
+        fence_epoch: u64,
+        host_id: synapse::ids::HostId,
+        bot_id: synapse::ids::BotId,
+        authorized: Option<bool>,
+    },
     StateReset,
     VisibilityRevoked,
     Error(String),
@@ -304,6 +339,7 @@ async fn fetch_and_send_snapshot(
     tx: &mpsc::Sender<BridgeEvent>,
 ) -> (
     Vec<soma_client::SubscriptionHandle>,
+    Option<soma_client::SubscriptionHandle>,
     std::collections::BTreeMap<ThreadId, soma_client::SubscriptionHandle>,
 ) {
     let hosts = conn.list_hosts().await.unwrap_or_default();
@@ -389,6 +425,70 @@ async fn fetch_and_send_snapshot(
     {
         subs.push(sub);
     }
+
+    // Load Profiles & subscribe to Catalog when `profiles_spaces` is active (ADR-0012).
+    let mut active_profile_id: Option<uuid::Uuid> = None;
+    if let Ok(synapse::somad::SomadResponse::Profiles { profiles, .. }) = conn.list_profiles().await
+    {
+        active_profile_id = profiles.first().map(|p| p.profile_id);
+        let mut all_spaces = Vec::new();
+        for p in &profiles {
+            if let Ok(synapse::somad::SomadResponse::Spaces { spaces, .. }) =
+                conn.list_spaces(p.profile_id).await
+            {
+                for s in spaces {
+                    all_spaces.push(synapse::somad::CatalogSpaceEntry {
+                        profile_id: s.profile_id,
+                        space_id: s.space_id,
+                        name: s.name,
+                        cue: s.cue,
+                        accent_token: s.accent_token,
+                        sort_order: s.sort_order,
+                        layout_revision: s.layout_revision,
+                        source_host_ids: Vec::new(),
+                        visible_counts: synapse::somad::CatalogCounts::default(),
+                    });
+                }
+            }
+        }
+        let _ = tx.send(BridgeEvent::ProfilesLoaded {
+            profiles,
+            all_spaces,
+        });
+    }
+    if let Ok(synapse::somad::SomadResponse::Catalog {
+        catalog_revision,
+        profile_id,
+        layout_revision,
+        hosts,
+        workspaces,
+        favorites,
+        spaces,
+        squads,
+        bots,
+        vaults,
+        ..
+    }) = conn
+        .get_catalog(active_profile_id, std::collections::BTreeMap::new(), true)
+        .await
+    {
+        let _ = tx.send(BridgeEvent::LiveSnapshot(SomadSnapshot::Catalog {
+            catalog_revision,
+            profile_id,
+            layout_revision,
+            hosts,
+            workspaces,
+            favorites,
+            spaces,
+            squads,
+            bots,
+            vaults,
+        }));
+    }
+    let catalog_sub = conn
+        .subscribe_catalog(active_profile_id, std::collections::BTreeMap::new())
+        .await
+        .ok();
 
     let (mounts, docs, engram_available, engram_note) = match conn.gateway_list_mounts().await {
         Ok(m) => {
@@ -515,7 +615,7 @@ async fn fetch_and_send_snapshot(
         engram_note,
     });
 
-    (subs, thread_subs)
+    (subs, catalog_sub, thread_subs)
 }
 
 async fn unsubscribe_all(subs: &mut Vec<soma_client::SubscriptionHandle>) {
@@ -533,7 +633,7 @@ async fn sync_and_stream(
     epoch: &AtomicU64,
 ) -> Result<(), ClientError> {
     let mut events = conn.subscribe_events();
-    let (mut subs, mut thread_subs) = fetch_and_send_snapshot(&conn, tx).await;
+    let (mut subs, mut catalog_sub, mut thread_subs) = fetch_and_send_snapshot(&conn, tx).await;
     let mut issue_subs: std::collections::BTreeMap<IssueId, soma_client::SubscriptionHandle> =
         std::collections::BTreeMap::new();
     let mut run_log_subs: std::collections::BTreeMap<RunId, soma_client::SubscriptionHandle> =
@@ -828,6 +928,105 @@ async fn sync_and_stream(
                             e.insert(sub);
                         }
                     }
+                    BridgeCommand::ResubscribeCatalog {
+                        profile_id,
+                        fence_epoch,
+                    } => {
+                        if let Some(old) = catalog_sub.take() {
+                            let _ = old.unsubscribe().await;
+                        }
+                        if let Ok(sub) = conn
+                            .subscribe_catalog(profile_id, std::collections::BTreeMap::new())
+                            .await
+                        {
+                            catalog_sub = Some(sub);
+                        }
+                        if let Ok(synapse::somad::SomadResponse::Catalog {
+                            catalog_revision,
+                            profile_id,
+                            layout_revision,
+                            hosts,
+                            workspaces,
+                            favorites,
+                            spaces,
+                            squads,
+                            bots,
+                            vaults,
+                            ..
+                        }) = conn
+                            .get_catalog(profile_id, std::collections::BTreeMap::new(), true)
+                            .await
+                        {
+                            let _ = tx.send(BridgeEvent::CatalogResnapshot {
+                                fence_epoch,
+                                snapshot: SomadSnapshot::Catalog {
+                                    catalog_revision,
+                                    profile_id,
+                                    layout_revision,
+                                    hosts,
+                                    workspaces,
+                                    favorites,
+                                    spaces,
+                                    squads,
+                                    bots,
+                                    vaults,
+                                },
+                            });
+                        }
+                    }
+                    BridgeCommand::RevalidateThread {
+                        thread_id,
+                        fence_epoch,
+                    } => {
+                        let authorized = match conn.get_thread_history(thread_id, None, 1).await {
+                            Ok(_) => Some(true),
+                            Err(soma_client::ClientError::Server(frame))
+                                if matches!(
+                                    frame.code,
+                                    synapse::error::ErrorCode::Forbidden
+                                        | synapse::error::ErrorCode::NotFound
+                                ) =>
+                            {
+                                Some(false)
+                            }
+                            Err(_) => None,
+                        };
+                        let _ = tx.send(BridgeEvent::ThreadRevalidated {
+                            fence_epoch,
+                            thread_id,
+                            authorized,
+                        });
+                    }
+                    BridgeCommand::RevalidateBot {
+                        profile_id,
+                        host_id,
+                        bot_id,
+                        fence_epoch,
+                    } => {
+                        let authorized = if let Some(pid) = profile_id {
+                            match conn.get_bot_config(pid, host_id, bot_id).await {
+                                Ok(_) => Some(true),
+                                Err(soma_client::ClientError::Server(frame))
+                                    if matches!(
+                                        frame.code,
+                                        synapse::error::ErrorCode::Forbidden
+                                            | synapse::error::ErrorCode::NotFound
+                                    ) =>
+                                {
+                                    Some(false)
+                                }
+                                Err(_) => None,
+                            }
+                        } else {
+                            None
+                        };
+                        let _ = tx.send(BridgeEvent::BotRevalidated {
+                            fence_epoch,
+                            host_id,
+                            bot_id,
+                            authorized,
+                        });
+                    }
                     BridgeCommand::Resync => {
                         synced_flag.store(false, Ordering::Release);
                         epoch.fetch_add(1, Ordering::AcqRel);
@@ -840,9 +1039,14 @@ async fn sync_and_stream(
                         for (_, sub) in std::mem::take(&mut thread_subs) {
                             let _ = sub.unsubscribe().await;
                         }
+                        if let Some(old) = catalog_sub.take() {
+                            let _ = old.unsubscribe().await;
+                        }
                         unsubscribe_all(&mut subs).await;
-                        let (new_subs, new_threads) = fetch_and_send_snapshot(&conn, tx).await;
+                        let (new_subs, new_catalog_sub, new_threads) =
+                            fetch_and_send_snapshot(&conn, tx).await;
                         subs = new_subs;
+                        catalog_sub = new_catalog_sub;
                         thread_subs = new_threads;
                         synced_flag.store(true, Ordering::Release);
                     }
@@ -1039,9 +1243,14 @@ async fn sync_and_stream(
                         for (_, sub) in std::mem::take(&mut thread_subs) {
                             let _ = sub.unsubscribe().await;
                         }
+                        if let Some(old) = catalog_sub.take() {
+                            let _ = old.unsubscribe().await;
+                        }
                         unsubscribe_all(&mut subs).await;
-                        let (new_subs, new_threads) = fetch_and_send_snapshot(&conn, tx).await;
+                        let (new_subs, new_catalog_sub, new_threads) =
+                            fetch_and_send_snapshot(&conn, tx).await;
                         subs = new_subs;
+                        catalog_sub = new_catalog_sub;
                         thread_subs = new_threads;
                         synced_flag.store(true, Ordering::Release);
                     }

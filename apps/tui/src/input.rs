@@ -237,7 +237,128 @@ fn handle_browse_esc(app: &mut App) -> Vec<BackendCmd> {
     Vec::new()
 }
 
+#[allow(clippy::too_many_lines)]
 fn handle_sidebar_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
+    if !app.ps.catalog.hosts.is_empty() || !app.ps.profiles.is_empty() {
+        use crate::profiles_spaces::SidebarRow;
+        let ws_label = app
+            .active_workspace()
+            .map_or("default", |ws| ws.slug.as_str());
+        let rows = app.ps.build_sidebar_rows(ws_label);
+        if rows.is_empty() {
+            return Vec::new();
+        }
+        if app.sidebar_cursor >= rows.len() {
+            app.sidebar_cursor = rows.len() - 1;
+        }
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                app.sidebar_cursor = app.sidebar_cursor.saturating_sub(1);
+                app.ps.focused_row_id = Some(rows[app.sidebar_cursor].id());
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if app.sidebar_cursor + 1 < rows.len() {
+                    app.sidebar_cursor += 1;
+                    app.ps.focused_row_id = Some(rows[app.sidebar_cursor].id());
+                }
+            }
+            KeyCode::Left | KeyCode::Char('h') => {
+                if let SidebarRow::TeamFolder {
+                    host_id, squad_id, ..
+                } = &rows[app.sidebar_cursor]
+                {
+                    app.ps.collapsed_folders.insert((*host_id, *squad_id));
+                }
+            }
+            KeyCode::Right | KeyCode::Char('l') => {
+                if let SidebarRow::TeamFolder {
+                    host_id, squad_id, ..
+                } = &rows[app.sidebar_cursor]
+                {
+                    app.ps.collapsed_folders.remove(&(*host_id, *squad_id));
+                }
+            }
+            KeyCode::Enter => match &rows[app.sidebar_cursor] {
+                SidebarRow::TeamFolder {
+                    host_id, squad_id, ..
+                } => {
+                    // Folder activation strictly folds/expands; never navigates away.
+                    app.ps.toggle_folder(*host_id, *squad_id);
+                }
+                SidebarRow::Bot { entry, .. } => {
+                    app.ps.open_bot_fresh(entry.host_id, entry.bot_id);
+                    app.main_view = MainView::BotView;
+                    app.focus = FocusPane::Main;
+                    if let Some(profile_id) = app.ps.active_profile_id {
+                        return vec![BackendCmd::OpenBotView {
+                            profile_id,
+                            host_id: entry.host_id,
+                            bot_id: entry.bot_id,
+                            selection_generation: app.ps.bot_inspector.active_selection_generation,
+                            direct_chat_allowed: entry.direct_chat_allowed,
+                            fence_epoch: app.ps.fence.client_fence_epoch,
+                        }];
+                    }
+                }
+                SidebarRow::Favorite { entry, .. } => {
+                    let mode = app.ps.open_bot_fresh(entry.target_host_id, entry.bot_id);
+                    app.main_view = MainView::BotView;
+                    app.focus = FocusPane::Main;
+                    if let Some(profile_id) = app.ps.active_profile_id {
+                        return vec![BackendCmd::OpenBotView {
+                            profile_id,
+                            host_id: entry.target_host_id,
+                            bot_id: entry.bot_id,
+                            selection_generation: app.ps.bot_inspector.active_selection_generation,
+                            direct_chat_allowed: mode.is_some_and(
+                                crate::profiles_spaces::BotViewMode::allows_direct_chat,
+                            ),
+                            fence_epoch: app.ps.fence.client_fence_epoch,
+                        }];
+                    }
+                }
+                SidebarRow::NodeHeader { host, .. } => {
+                    app.ps.open_node_panel_host = Some(host.host_id);
+                    app.main_view = MainView::NodePanel;
+                    app.focus = FocusPane::Main;
+                    if let Some(profile_id) = app.ps.active_profile_id {
+                        return vec![BackendCmd::LoadNodePanel {
+                            profile_id,
+                            host_id: host.host_id,
+                            fence_epoch: app.ps.fence.client_fence_epoch,
+                        }];
+                    }
+                }
+                SidebarRow::SpaceHeading { .. } => {
+                    let grouped = app.ps.spaces_grouped_by_profile();
+                    let all_spaces: Vec<_> = grouped
+                        .into_iter()
+                        .flat_map(|(pid, list)| list.into_iter().map(move |s| (pid, s.space_id)))
+                        .collect();
+                    if let Some(pos) = all_spaces
+                        .iter()
+                        .position(|(_, sid)| Some(*sid) == app.ps.active_space_id)
+                    {
+                        let (next_profile, next_space) = all_spaces[(pos + 1) % all_spaces.len()];
+                        let profile_changed = app.ps.active_profile_id != Some(next_profile);
+                        if profile_changed {
+                            app.ps.switch_profile(next_profile);
+                        }
+                        app.ps.switch_space(next_space);
+                        if profile_changed {
+                            return vec![BackendCmd::ResubscribeCatalog {
+                                profile_id: Some(next_profile),
+                                space_id: Some(next_space),
+                                fence_epoch: app.ps.fence.client_fence_epoch,
+                            }];
+                        }
+                    }
+                }
+            },
+            _ => {}
+        }
+        return Vec::new();
+    }
     match key.code {
         KeyCode::Up | KeyCode::Char('k') => {
             app.sidebar_cursor = app.sidebar_cursor.saturating_sub(1);
@@ -258,6 +379,10 @@ fn handle_sidebar_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
 
 fn activate_nav_item(app: &mut App, item: NavItem) -> Vec<BackendCmd> {
     app.focus = FocusPane::Main;
+    if app.main_view == MainView::BotView || app.ps.open_bot.is_some() {
+        app.ps.open_bot = None;
+        let _ = app.ps.bot_inspector.advance_selection_generation();
+    }
     match item {
         NavItem::Inbox => {
             app.main_view = MainView::Inbox;
@@ -349,7 +474,24 @@ fn handle_main_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
             }
             Vec::new()
         }
-        MainView::Settings => Vec::new(),
+        MainView::BotView => {
+            if matches!(key.code, KeyCode::Char('e'))
+                && app
+                    .ps
+                    .active_bot_view_mode()
+                    .is_some_and(crate::profiles_spaces::BotViewMode::allows_direct_chat)
+            {
+                if app.is_active_draft_quarantined() {
+                    app.set_banner("Sends suspended while verifying access", true);
+                } else if app.ps.verified_open_bot_binding().is_none() {
+                    app.set_banner("Waiting for verified bot thread binding", true);
+                } else {
+                    app.compose_active = true;
+                }
+            }
+            Vec::new()
+        }
+        MainView::Settings | MainView::NodePanel => Vec::new(),
     }
 }
 
@@ -692,6 +834,10 @@ fn handle_chat_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
             app.focus = FocusPane::Main;
         }
         KeyCode::Char('r') => {
+            if app.is_active_draft_quarantined() {
+                app.set_banner("Sends suspended while verifying access", true);
+                return Vec::new();
+            }
             // Explicitly reconcile unknown delivery using the ORIGINAL idempotent CommandId
             // and original text so somad deduplicates without duplicate turns (#2).
             let mut cmds = Vec::new();
@@ -739,6 +885,10 @@ fn handle_compose_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
         app.compose_active = false;
         return Vec::new();
     }
+    if app.is_active_draft_quarantined() {
+        app.set_banner("Editing and sends suspended while verifying access", true);
+        return Vec::new();
+    }
     // Ctrl-G submits compose (§5.2 & §6.6).
     if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('g' | 'G'))
     {
@@ -762,6 +912,10 @@ fn handle_compose_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
 }
 
 fn submit_current_chat_draft(app: &mut App) -> Vec<BackendCmd> {
+    if app.is_active_draft_quarantined() {
+        app.set_banner("Sends suspended while verifying access", true);
+        return Vec::new();
+    }
     let Some(key) = app.current_draft_key() else {
         app.set_banner("No active session to send message", true);
         return Vec::new();

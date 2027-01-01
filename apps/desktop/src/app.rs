@@ -524,6 +524,48 @@ impl SomaDesktopApp {
                         });
                     }
                 }
+                SomadEvent::CatalogUpdated { .. }
+                | SomadEvent::CatalogEntryRemoved { .. }
+                | SomadEvent::TeamMoved { .. } => {
+                    let ws_label = self
+                        .state
+                        .active_workspace_id
+                        .and_then(|wid| {
+                            self.state
+                                .workspaces
+                                .iter()
+                                .find(|w| w.workspace_id == wid)
+                                .map(|w| w.slug.as_str())
+                        })
+                        .unwrap_or("default");
+                    let prev_rows = self.state.ps.build_sidebar_rows(ws_label);
+                    self.state
+                        .ps
+                        .catalog
+                        .apply_event(synapse::ids::Sequence(0), &ev);
+                    let new_rows = self.state.ps.build_sidebar_rows(ws_label);
+                    self.state
+                        .ps
+                        .restore_focus_after_update(&prev_rows, &new_rows);
+                }
+                SomadEvent::BotInspectorUpdated { .. } => {
+                    let _ = self.state.ps.bot_inspector.apply_event(&ev);
+                }
+                SomadEvent::RoutingReceiptUpdated { receipt }
+                    if !self.state.ps.fence.receipts_hidden =>
+                {
+                    if let Some(existing) = self
+                        .state
+                        .ps
+                        .routing_receipts
+                        .iter_mut()
+                        .find(|r| r.receipt_id == receipt.receipt_id)
+                    {
+                        *existing = receipt;
+                    } else {
+                        self.state.ps.routing_receipts.push(receipt);
+                    }
+                }
                 _ => {}
             },
             BridgeEvent::ApprovalDecided { approval } => {
@@ -670,6 +712,138 @@ impl SomaDesktopApp {
                 "Reconnected".clone_into(&mut self.state.last_synced_label);
                 self.state.status_banner = None;
             }
+            BridgeEvent::ProfilesLoaded {
+                profiles,
+                all_spaces,
+            } => {
+                if self.state.ps.active_profile_id.is_none() {
+                    self.state.ps.active_profile_id = profiles.first().map(|p| p.profile_id);
+                }
+                self.state.ps.profiles = profiles;
+                self.state.ps.all_spaces = all_spaces;
+            }
+            BridgeEvent::CatalogResnapshot {
+                fence_epoch,
+                snapshot,
+            } => {
+                if let SomadSnapshot::Catalog {
+                    profile_id,
+                    hosts,
+                    bots,
+                    ..
+                } = &snapshot
+                {
+                    if let (Some(active_pid), Some(snap_pid)) =
+                        (self.state.ps.active_profile_id, *profile_id)
+                        && active_pid != snap_pid
+                    {
+                        return;
+                    }
+                    let visible_bots: Vec<_> = bots.iter().map(|b| (b.host_id, b.bot_id)).collect();
+                    if self
+                        .state
+                        .ps
+                        .fence
+                        .accept_resnapshot(fence_epoch, hosts, &visible_bots)
+                    {
+                        self.apply_live_snapshot(snapshot);
+                        let (revoked_bots, revoked_threads) =
+                            self.state.ps.fence.take_confirmed_revoked();
+                        for (hid, bid) in revoked_bots {
+                            self.state.ps.catalog.bots.remove(&(hid, bid));
+                        }
+                        self.state
+                            .drafts
+                            .retain(|k, _| !revoked_threads.contains(&k.thread_id));
+                        if !self.state.ps.fence.quarantine_active
+                            && !self.state.ps.fence.sends_suspended
+                        {
+                            self.state.synced = true;
+                        }
+                        let pending_bots: Vec<_> = self
+                            .state
+                            .ps
+                            .fence
+                            .quarantined_targets
+                            .iter()
+                            .copied()
+                            .collect();
+                        let profile_id = self.state.ps.active_profile_id;
+                        for (host_id, bot_id) in pending_bots {
+                            let _ = self.send_command(BridgeCommand::RevalidateBot {
+                                profile_id,
+                                host_id,
+                                bot_id,
+                                fence_epoch,
+                            });
+                        }
+                    }
+                }
+            }
+            BridgeEvent::BotRevalidated {
+                fence_epoch,
+                host_id,
+                bot_id,
+                authorized,
+            } => {
+                if let Some(still_authorized) = authorized
+                    && self.state.ps.fence.record_bot_revalidation(
+                        fence_epoch,
+                        host_id,
+                        bot_id,
+                        still_authorized,
+                    )
+                {
+                    let (revoked_bots, _revoked_threads) =
+                        self.state.ps.fence.take_confirmed_revoked();
+                    for (hid, bid) in revoked_bots {
+                        self.state.ps.catalog.bots.remove(&(hid, bid));
+                    }
+                    if !self.state.ps.fence.quarantine_active
+                        && !self.state.ps.fence.sends_suspended
+                    {
+                        self.state.synced = true;
+                    }
+                }
+            }
+            BridgeEvent::ThreadRevalidated {
+                fence_epoch,
+                thread_id,
+                authorized,
+            } => {
+                if let Some(still_authorized) = authorized
+                    && self.state.ps.fence.record_thread_revalidation(
+                        fence_epoch,
+                        thread_id,
+                        still_authorized,
+                    )
+                {
+                    let (_revoked_bots, revoked_threads) =
+                        self.state.ps.fence.take_confirmed_revoked();
+                    if !revoked_threads.is_empty() {
+                        self.state
+                            .drafts
+                            .retain(|k, _| !revoked_threads.contains(&k.thread_id));
+                        self.state
+                            .chat_delivery
+                            .retain(|k, _| !revoked_threads.contains(&k.thread_id));
+                        self.state
+                            .sessions
+                            .retain(|s| !revoked_threads.contains(&s.thread_id));
+                        self.state
+                            .project_chats
+                            .retain(|_, (_, s)| !revoked_threads.contains(&s.thread_id));
+                        for tid in &revoked_threads {
+                            self.state.thread_turns.remove(tid);
+                        }
+                    }
+                    if !self.state.ps.fence.quarantine_active
+                        && !self.state.ps.fence.sends_suspended
+                    {
+                        self.state.synced = true;
+                    }
+                }
+            }
             BridgeEvent::StateReset => {
                 self.state.reset_for_identity_change(
                     "Host identity or policy changed — all cached state cleared and resyncing.",
@@ -679,9 +853,48 @@ impl SomaDesktopApp {
                 );
             }
             BridgeEvent::VisibilityRevoked => {
-                self.state
-                    .purge_all_docs_for_policy_change(self.state.policy_generation + 1);
-                let _ = self.send_command(BridgeCommand::Resync);
+                if !self.state.ps.catalog.hosts.is_empty() || !self.state.ps.profiles.is_empty() {
+                    let bots: Vec<(synapse::ids::HostId, synapse::ids::BotId)> =
+                        self.state.ps.catalog.bots.keys().copied().collect();
+                    let mut thread_set: std::collections::BTreeSet<synapse::ids::ThreadId> =
+                        self.state.drafts.keys().map(|k| k.thread_id).collect();
+                    thread_set.extend(self.state.sessions.iter().map(|s| s.thread_id));
+                    thread_set.extend(self.state.project_chats.values().map(|(_, s)| s.thread_id));
+                    thread_set.extend(self.state.thread_turns.keys().copied());
+                    let draft_threads: Vec<synapse::ids::ThreadId> =
+                        thread_set.into_iter().collect();
+                    let fence_epoch = self
+                        .state
+                        .ps
+                        .fence
+                        .begin_revocation(bots, draft_threads.clone());
+                    self.state.ps.catalog.quarantine();
+                    self.state.ps.bot_inspector.quarantine();
+                    self.state.ps.bot_assigned_tasks = None;
+                    self.state.ps.team_assignments = None;
+                    self.state.ps.routing_receipts.clear();
+                    self.state.ps.node_panel = None;
+                    self.state.ps.bot_config = None;
+                    self.state.ps.bot_harness_config = None;
+                    self.state.synced = false;
+                    self.state.status_banner = Some(
+                        "Access changed — verifying permissions; drafts quarantined".to_owned(),
+                    );
+                    let _ = self.send_command(BridgeCommand::ResubscribeCatalog {
+                        profile_id: self.state.ps.active_profile_id,
+                        fence_epoch,
+                    });
+                    for tid in draft_threads {
+                        let _ = self.send_command(BridgeCommand::RevalidateThread {
+                            thread_id: tid,
+                            fence_epoch,
+                        });
+                    }
+                } else {
+                    self.state
+                        .purge_all_docs_for_policy_change(self.state.policy_generation);
+                    let _ = self.send_command(BridgeCommand::Resync);
+                }
             }
             BridgeEvent::Error(err) => {
                 self.state.status_banner = Some(err);
@@ -773,6 +986,54 @@ impl SomaDesktopApp {
                 {
                     self.state.sessions.push(session);
                 }
+            }
+            SomadSnapshot::Catalog {
+                catalog_revision,
+                profile_id,
+                layout_revision,
+                favorites,
+                hosts,
+                workspaces,
+                spaces,
+                squads,
+                bots,
+                vaults,
+            } => {
+                if let (Some(active_pid), Some(snap_pid)) =
+                    (self.state.ps.active_profile_id, profile_id)
+                    && active_pid != snap_pid
+                {
+                    return;
+                }
+                if let Some(pid) = profile_id {
+                    self.state.ps.catalog.profile_id = Some(pid);
+                    if self.state.ps.active_profile_id.is_none() {
+                        self.state.ps.active_profile_id = Some(pid);
+                    }
+                }
+                self.state.ps.catalog.layout_revision = layout_revision;
+                self.state.ps.layout_revision = layout_revision;
+                self.state.ps.catalog.favorites = favorites;
+                self.state.ps.catalog.apply_snapshot(
+                    catalog_revision,
+                    hosts,
+                    workspaces,
+                    spaces,
+                    squads,
+                    bots,
+                    vaults,
+                );
+                if self.state.ps.active_space_id.is_none() {
+                    self.state.ps.active_space_id = self
+                        .state
+                        .ps
+                        .spaces_for_active_profile()
+                        .first()
+                        .map(|s| s.space_id);
+                }
+            }
+            SomadSnapshot::BotInspector { snapshot } => {
+                self.state.ps.bot_inspector.apply_snapshot(snapshot);
             }
             _ => {}
         }
@@ -1183,7 +1444,13 @@ impl SomaDesktopApp {
                 self.state.destination,
                 Destination::Project(pid) if self.state.project_chat_composer_visible(pid)
             );
-            let chat_visible = standalone_chat_visible || project_chat_visible;
+            let quarantined = self.state.ps.fence.quarantine_active
+                || self.state.ps.fence.sends_suspended
+                || self
+                    .state
+                    .active_chat_target()
+                    .is_some_and(|(_, tid)| self.state.ps.fence.is_thread_quarantined(tid));
+            let chat_visible = (standalone_chat_visible || project_chat_visible) && !quarantined;
             let strict_compose =
                 standalone_chat_visible || (project_chat_visible && self.state.compose_focused);
             if project_chat_visible
@@ -1460,6 +1727,12 @@ impl SomaDesktopApp {
             Destination::AgentsSquads => "Agents & Squads".to_owned(),
             Destination::Autopilot => "Autopilot".to_owned(),
             Destination::Settings => "Settings".to_owned(),
+            Destination::BotView => self
+                .state
+                .ps
+                .open_bot_entry()
+                .map_or_else(|| "Bot".to_owned(), |b| b.display_name.clone()),
+            Destination::NodePanel => "Node Panel".to_owned(),
         };
         format!("{ws}  /  {dest}")
     }
@@ -1585,6 +1858,189 @@ impl SomaDesktopApp {
 
         nav = nav.child(section_label("WORKSPACE", p, scale));
 
+        if !self.state.ps.catalog.hosts.is_empty() || !self.state.ps.profiles.is_empty() {
+            let ws_label = self
+                .state
+                .active_workspace_id
+                .and_then(|wid| {
+                    self.state
+                        .workspaces
+                        .iter()
+                        .find(|w| w.workspace_id == wid)
+                        .map(|w| w.slug.as_str())
+                })
+                .unwrap_or("default");
+            let ps_rows = self.state.ps.build_sidebar_rows(ws_label);
+            for (idx, row) in ps_rows.into_iter().enumerate() {
+                use crate::profiles_spaces::{ProfilesSpacesState, SidebarRow};
+                let label = match &row {
+                    SidebarRow::SpaceHeading {
+                        profile_name,
+                        space_name,
+                        cue,
+                        ..
+                    } => format!("[{cue}] {space_name} · {profile_name}"),
+                    SidebarRow::Favorite {
+                        entry,
+                        availability,
+                    } => {
+                        let off = if *availability == synapse::somad::CatalogAvailability::Offline {
+                            " [OFFLINE]"
+                        } else {
+                            ""
+                        };
+                        format!(
+                            "★ {} ({}){}",
+                            entry.bot_display_name,
+                            entry.daemon_name.as_str(),
+                            off
+                        )
+                    }
+                    SidebarRow::NodeHeader {
+                        host,
+                        active_workspace_label,
+                    } => format!(
+                        "{} · ws:{active_workspace_label}",
+                        host.daemon_name.as_str()
+                    ),
+                    SidebarRow::TeamFolder {
+                        name, collapsed, ..
+                    } => {
+                        let arrow = if *collapsed { "▸" } else { "▾" };
+                        format!("{arrow} {name}")
+                    }
+                    SidebarRow::Bot {
+                        entry,
+                        in_folder,
+                        is_lead,
+                        peer_offline,
+                        ..
+                    } => {
+                        let indent = if in_folder.is_some() { "  " } else { "" };
+                        let badge = ProfilesSpacesState::format_workload_badge(
+                            entry.waiting_count,
+                            entry.in_progress_count,
+                            *is_lead,
+                        );
+                        let off = if *peer_offline { " [OFFLINE]" } else { "" };
+                        format!("{indent}{} {badge}{off}", entry.display_name)
+                    }
+                };
+                let row_el = div()
+                    .id(("ps-row", idx))
+                    .px(px(SPACE_8))
+                    .py(px(SPACE_4))
+                    .rounded(px(CONTROL_RADIUS_PT))
+                    .text_size(px(scaled_pt(TYPE_META_PT, scale)))
+                    .text_color(color(p.text))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(color(p.hover)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        match &row {
+                            SidebarRow::TeamFolder {
+                                host_id, squad_id, ..
+                            } => {
+                                // Strictly folds/expands folder without navigating away.
+                                this.state.ps.toggle_folder(*host_id, *squad_id);
+                            }
+                            SidebarRow::Bot { entry, .. } => {
+                                this.state.ps.open_bot_fresh(entry.host_id, entry.bot_id);
+                                this.state.destination = Destination::BotView;
+                            }
+                            SidebarRow::Favorite { entry, .. } => {
+                                this.state
+                                    .ps
+                                    .open_bot_fresh(entry.target_host_id, entry.bot_id);
+                                this.state.destination = Destination::BotView;
+                            }
+                            SidebarRow::NodeHeader { host, .. } => {
+                                this.state.ps.open_node_panel_host = Some(host.host_id);
+                                this.state.destination = Destination::NodePanel;
+                            }
+                            SidebarRow::SpaceHeading { .. } => {}
+                        }
+                        cx.notify();
+                    }))
+                    .child(label);
+                nav = nav.child(row_el);
+            }
+            if self.state.ps.fence.quarantine_active {
+                nav = nav.child(
+                    div()
+                        .px(px(SPACE_8))
+                        .py(px(SPACE_4))
+                        .text_size(px(scaled_pt(TYPE_META_PT, scale)))
+                        .text_color(color(p.warning))
+                        .child("Verifying access…"),
+                );
+            }
+            let grouped = self.state.ps.spaces_grouped_by_profile();
+            if !grouped.is_empty() {
+                let mut rail = div()
+                    .mt_auto()
+                    .pt(px(SPACE_8))
+                    .border_t_1()
+                    .border_color(color(p.border))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(SPACE_4));
+                for (g_idx, (_pid, spaces)) in grouped.into_iter().enumerate() {
+                    if g_idx > 0 {
+                        rail = rail.child(
+                            div()
+                                .text_size(px(scaled_pt(TYPE_META_PT, scale)))
+                                .text_color(color(p.secondary))
+                                .child("|"),
+                        );
+                    }
+                    for s in spaces {
+                        let pid = s.profile_id;
+                        let sid = s.space_id;
+                        let active = self.state.ps.active_space_id == Some(sid);
+                        let label = if active {
+                            format!("[{}]", s.cue)
+                        } else {
+                            s.cue.clone()
+                        };
+                        rail = rail.child(
+                            div()
+                                .id(("space-btn", sid.as_u128() as usize))
+                                .px(px(SPACE_4))
+                                .rounded(px(CONTROL_RADIUS_PT))
+                                .cursor_pointer()
+                                .bg(if active {
+                                    color(p.selection)
+                                } else {
+                                    color(p.panel)
+                                })
+                                .text_size(px(scaled_pt(TYPE_META_PT, scale)))
+                                .text_color(color(p.text))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let profile_changed =
+                                        this.state.ps.active_profile_id != Some(pid);
+                                    if profile_changed {
+                                        this.state.ps.switch_profile(pid);
+                                    }
+                                    this.state.ps.switch_space(sid);
+                                    if profile_changed {
+                                        let _ =
+                                            this.send_command(BridgeCommand::ResubscribeCatalog {
+                                                profile_id: Some(pid),
+                                                fence_epoch: this.state.ps.fence.client_fence_epoch,
+                                            });
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(label),
+                        );
+                    }
+                }
+                nav = nav.child(rail);
+            }
+            return nav;
+        }
+
         let rows: Vec<(&str, &str, Option<usize>, Destination)> = vec![
             (
                 "nav-inbox",
@@ -1685,6 +2141,7 @@ impl SomaDesktopApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let scale = self.state.text_scale;
+        let is_bot_view = self.state.destination == Destination::BotView;
         let mut container = div()
             .id("main-pane")
             .flex_1()
@@ -1693,8 +2150,7 @@ impl SomaDesktopApp {
             .flex()
             .flex_col()
             .bg(color(p.canvas))
-            .p(px(SPACE_16))
-            .gap(px(SPACE_12));
+            .when(!is_bot_view, |el| el.p(px(SPACE_16)).gap(px(SPACE_12)));
 
         if let Some(banner) = self.render_node_banner(p, scale, cx) {
             container = container.child(banner);
@@ -1958,9 +2414,165 @@ impl SomaDesktopApp {
             Destination::AgentsSquads => self.render_roster(p, scale, cx).into_any_element(),
             Destination::Autopilot => self.render_autopilot(p, scale, cx).into_any_element(),
             Destination::Settings => self.render_settings(p, scale, cx).into_any_element(),
+            Destination::BotView => self.render_bot_view(p, scale).into_any_element(),
+            Destination::NodePanel => self.render_node_panel(p, scale).into_any_element(),
         };
 
         container.child(body)
+    }
+
+    fn render_bot_view(&self, p: ThemePalette, scale: f32) -> impl IntoElement {
+        use crate::profiles_spaces::{BotPaneWidths, BotViewMode, ProfilesSpacesState};
+        if self.state.ps.fence.quarantine_active {
+            return div()
+                .p(px(SPACE_16))
+                .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
+                .text_color(color(p.warning))
+                .child("Verifying access — unverified bot data hidden.");
+        }
+        let Some(bot) = self.state.ps.open_bot_entry() else {
+            return div()
+                .p(px(SPACE_16))
+                .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
+                .text_color(color(p.secondary))
+                .child("Select a bot from the sidebar.");
+        };
+        let mode = BotViewMode::from_flags(bot.bot_role, bot.direct_chat_allowed);
+        let widths = BotPaneWidths::compute(self.state.window_width_pt, mode);
+        let title = match mode {
+            BotViewMode::WorkerDirectChat => format!("Main chat · {} [worker]", bot.display_name),
+            BotViewMode::WorkerNoChat => format!("Tasks · {} [worker · no-chat]", bot.display_name),
+            BotViewMode::LeadDirectChat => format!("Main chat · {} [lead]", bot.display_name),
+            BotViewMode::LeadNoChat => {
+                format!("Project Sets · {} [lead · no-chat]", bot.display_name)
+            }
+        };
+        let mut left = div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_8))
+            .p(px(SPACE_16))
+            .child(
+                div()
+                    .text_size(px(scaled_pt(TYPE_HEADING_PT, scale)))
+                    .text_color(color(p.text))
+                    .child(title),
+            );
+        if mode.is_lead() {
+            left = left.child(
+                div()
+                    .text_size(px(scaled_pt(TYPE_META_PT, scale)))
+                    .text_color(color(p.secondary))
+                    .child("Squad intake & Project Sets (zero personal worker slots)"),
+            );
+            for receipt in &self.state.ps.routing_receipts {
+                left = left.child(
+                    div()
+                        .text_size(px(scaled_pt(TYPE_META_PT, scale)))
+                        .text_color(color(p.accent))
+                        .child(ProfilesSpacesState::format_routing_receipt_chip(
+                            receipt,
+                            self.state.ps.fence.receipts_hidden,
+                        )),
+                );
+            }
+        } else {
+            left = left.child(
+                div()
+                    .text_size(px(scaled_pt(TYPE_META_PT, scale)))
+                    .text_color(color(p.secondary))
+                    .child(format!(
+                        "Waiting ({}/{}) · In progress ({}/{})",
+                        bot.waiting_count,
+                        bot.max_waiting
+                            .map_or_else(|| "∞".to_owned(), |v| v.to_string()),
+                        bot.in_progress_count,
+                        bot.max_in_progress
+                            .map_or_else(|| "∞".to_owned(), |v| v.to_string()),
+                    )),
+            );
+        }
+        if let Some(snap) = &self.state.ps.bot_inspector.snapshot {
+            left = left.child(
+                div()
+                    .text_size(px(scaled_pt(TYPE_META_PT, scale)))
+                    .text_color(color(p.secondary))
+                    .child(format!(
+                        "Cost: {}",
+                        ProfilesSpacesState::format_cost_usage(&snap.cost_usage)
+                    )),
+            );
+        }
+        let mut container = div().flex().flex_row().size_full().child(left);
+        if widths.right_pt > 0.0 {
+            let right_label = if widths.lead_kanban_split {
+                "Project Sets & Kanban (50/50 split)"
+            } else if widths.master_detail_reversed {
+                "Selected task / project detail (no direct chat)"
+            } else {
+                "Auxiliary Panel"
+            };
+            container = container.child(
+                div()
+                    .w(px(widths.right_pt))
+                    .h_full()
+                    .flex_shrink_0()
+                    .border_l_1()
+                    .border_color(color(p.border))
+                    .p(px(SPACE_16))
+                    .text_size(px(scaled_pt(TYPE_META_PT, scale)))
+                    .text_color(color(p.secondary))
+                    .child(right_label),
+            );
+        }
+        container
+    }
+
+    fn render_node_panel(&self, p: ThemePalette, scale: f32) -> impl IntoElement {
+        if self.state.ps.fence.quarantine_active {
+            return div()
+                .p(px(SPACE_16))
+                .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
+                .text_color(color(p.warning))
+                .child("Verifying access — unverified node data hidden.");
+        }
+        let target_host = self.state.ps.open_node_panel_host;
+        let host_label = target_host
+            .and_then(|hid| self.state.ps.catalog.hosts.get(&hid))
+            .map_or("Node Panel", |h| h.daemon_name.as_str());
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_8))
+            .p(px(SPACE_16))
+            .child(
+                div()
+                    .text_size(px(scaled_pt(TYPE_HEADING_PT, scale)))
+                    .text_color(color(p.text))
+                    .child(format!(
+                        "{host_label} — Bots, Tasks, Projects, Autopilot & Vaults"
+                    )),
+            );
+        for bot in self
+            .state
+            .ps
+            .catalog
+            .bots
+            .values()
+            .filter(|b| target_host.is_none_or(|hid| b.host_id == hid))
+        {
+            body = body.child(
+                div()
+                    .text_size(px(scaled_pt(TYPE_BODY_PT, scale)))
+                    .text_color(color(p.text))
+                    .child(format!(
+                        "{} · W:{} R:{}",
+                        bot.display_name, bot.waiting_count, bot.in_progress_count
+                    )),
+            );
+        }
+        body
     }
 
     fn render_node_banner(
@@ -2647,22 +3259,38 @@ impl SomaDesktopApp {
                 .map_or_else(HostId::new_v4, |h| h.host_id);
             let key = DraftKey {
                 account_id: self.state.account_id.clone(),
+                profile_id: self.state.ps.active_profile_id,
                 host_id,
                 workspace_id: self.state.active_workspace_id,
                 session_id: session.session_id,
                 thread_id: session.thread_id,
             };
-            let draft_text = self.state.draft_for(&key).to_owned();
-            let delivery_label = match self.state.chat_delivery.get(&key) {
-                Some(ChatDeliveryState::Sending { .. }) => "Sending…",
-                Some(ChatDeliveryState::Delivered { .. }) => "Delivered",
-                Some(ChatDeliveryState::Failed { .. }) => "Failed — safe to retry",
-                Some(ChatDeliveryState::UnknownReceipt { .. }) => {
-                    "Unknown receipt — retry reuses CommandId"
-                }
-                _ => "Draft ready",
+            let quarantined = self.state.ps.fence.quarantine_active
+                || self.state.ps.fence.sends_suspended
+                || self.state.ps.fence.is_thread_quarantined(session.thread_id);
+            let draft_text = if quarantined {
+                String::new()
+            } else {
+                self.state.draft_for(&key).to_owned()
             };
-            let turns = self.state.thread_turns.get(&session.thread_id);
+            let delivery_label = if quarantined {
+                "Verifying access — sends suspended"
+            } else {
+                match self.state.chat_delivery.get(&key) {
+                    Some(ChatDeliveryState::Sending { .. }) => "Sending…",
+                    Some(ChatDeliveryState::Delivered { .. }) => "Delivered",
+                    Some(ChatDeliveryState::Failed { .. }) => "Failed — safe to retry",
+                    Some(ChatDeliveryState::UnknownReceipt { .. }) => {
+                        "Unknown receipt — retry reuses CommandId"
+                    }
+                    _ => "Draft ready",
+                }
+            };
+            let turns = if quarantined {
+                None
+            } else {
+                self.state.thread_turns.get(&session.thread_id)
+            };
             if let Some(turn_list) = turns
                 && !turn_list.is_empty()
             {
@@ -3263,29 +3891,48 @@ impl SomaDesktopApp {
                     .map_or_else(HostId::new_v4, |h| h.host_id);
                 let draft_key = DraftKey {
                     account_id: self.state.account_id.clone(),
+                    profile_id: self.state.ps.active_profile_id,
                     host_id,
                     workspace_id: Some(binding.workspace_id),
                     session_id: binding.session_id,
                     thread_id: binding.thread_id,
                 };
                 let thread_id = binding.thread_id;
-                let draft = self.state.draft_for(&draft_key).to_owned();
-                let delivery = self.state.chat_delivery.get(&draft_key).cloned();
-                let delivery_label = match &delivery {
-                    Some(ChatDeliveryState::Idle) | None => "Ready",
-                    Some(ChatDeliveryState::Sending { .. }) => "Sending...",
-                    Some(ChatDeliveryState::Delivered { .. }) => "Delivered",
-                    Some(
-                        ChatDeliveryState::Failed { reason, .. }
-                        | ChatDeliveryState::UnknownReceipt { reason, .. },
-                    ) => reason.as_str(),
+                let quarantined = self.state.ps.fence.quarantine_active
+                    || self.state.ps.fence.sends_suspended
+                    || self.state.ps.fence.is_thread_quarantined(thread_id);
+                let draft = if quarantined {
+                    "[Verifying access — draft hidden]".to_owned()
+                } else {
+                    self.state.draft_for(&draft_key).to_owned()
                 };
-                let turns: Vec<_> = self
-                    .state
-                    .thread_turns
-                    .get(&thread_id)
-                    .cloned()
-                    .unwrap_or_default();
+                let delivery = if quarantined {
+                    None
+                } else {
+                    self.state.chat_delivery.get(&draft_key).cloned()
+                };
+                let delivery_label = if quarantined {
+                    "Verifying access — sends suspended"
+                } else {
+                    match &delivery {
+                        Some(ChatDeliveryState::Idle) | None => "Ready",
+                        Some(ChatDeliveryState::Sending { .. }) => "Sending...",
+                        Some(ChatDeliveryState::Delivered { .. }) => "Delivered",
+                        Some(
+                            ChatDeliveryState::Failed { reason, .. }
+                            | ChatDeliveryState::UnknownReceipt { reason, .. },
+                        ) => reason.as_str(),
+                    }
+                };
+                let turns: Vec<_> = if quarantined {
+                    Vec::new()
+                } else {
+                    self.state
+                        .thread_turns
+                        .get(&thread_id)
+                        .cloned()
+                        .unwrap_or_default()
+                };
                 let mut transcript = div()
                     .id("proj-chat-transcript")
                     .flex()
@@ -3294,7 +3941,14 @@ impl SomaDesktopApp {
                     .min_h_0()
                     .overflow_y_scroll()
                     .gap(px(SPACE_8));
-                if turns.is_empty() {
+                if quarantined {
+                    transcript = transcript.child(info_card(
+                        "Verifying access",
+                        "Project chat hidden until permissions are rechecked.",
+                        p,
+                        scale,
+                    ));
+                } else if turns.is_empty() {
                     transcript = transcript.child(info_card(
                         &audience,
                         "No messages yet. Start a private thread with this project's lead agent.",
@@ -3470,28 +4124,41 @@ impl SomaDesktopApp {
                     .map_or_else(HostId::new_v4, |h| h.host_id);
                 let draft_key = DraftKey {
                     account_id: self.state.account_id.clone(),
+                    profile_id: self.state.ps.active_profile_id,
                     host_id,
                     workspace_id: Some(binding.workspace_id),
                     session_id: binding.session_id,
                     thread_id: binding.thread_id,
                 };
-                let draft = self.state.draft_for(&draft_key);
-                let turn_count = self
-                    .state
-                    .thread_turns
-                    .get(&binding.thread_id)
-                    .map_or(0, Vec::len);
-                let mode_hint = if self.state.compose_focused {
-                    "Composing (Esc/Tab to browse · ⌘Return to send)"
+                let quarantined = self.state.ps.fence.quarantine_active
+                    || self.state.ps.fence.sends_suspended
+                    || self.state.ps.fence.is_thread_quarantined(binding.thread_id);
+                if quarantined {
+                    root = root.child(info_card(
+                        "Verifying access",
+                        "Project chat hidden until permissions are rechecked.",
+                        p,
+                        scale,
+                    ));
                 } else {
-                    "Press e to compose · ⌘Return to send"
-                };
-                root = root.child(info_card(
-                    &audience,
-                    &format!("{turn_count} turn(s) · Draft: \"{draft}\" · {mode_hint}"),
-                    p,
-                    scale,
-                ));
+                    let draft = self.state.draft_for(&draft_key);
+                    let turn_count = self
+                        .state
+                        .thread_turns
+                        .get(&binding.thread_id)
+                        .map_or(0, Vec::len);
+                    let mode_hint = if self.state.compose_focused {
+                        "Composing (Esc/Tab to browse · ⌘Return to send)"
+                    } else {
+                        "Press e to compose · ⌘Return to send"
+                    };
+                    root = root.child(info_card(
+                        &audience,
+                        &format!("{turn_count} turn(s) · Draft: \"{draft}\" · {mode_hint}"),
+                        p,
+                        scale,
+                    ));
+                }
             } else {
                 root = root.child(info_card(
                     "Lead Agent Chat",
@@ -4946,7 +5613,9 @@ impl Render for SomaDesktopApp {
         let layout = self.state.layout();
         let p = self.palette();
         let show_sidebar = !self.state.sidebar_collapsed;
-        let show_inspector = layout == PaneLayout::ThreePane && self.state.inspector_open;
+        let show_inspector = layout == PaneLayout::ThreePane
+            && self.state.inspector_open
+            && self.state.destination != Destination::BotView;
 
         let mut content = div().flex_1().w_full().min_h_0().flex().flex_row();
         if show_sidebar && layout != PaneLayout::OnePane {

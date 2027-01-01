@@ -292,6 +292,10 @@ fn inspector_header_title(app: &App) -> String {
 }
 
 fn render_sidebar(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme) {
+    if !app.ps.catalog.hosts.is_empty() || !app.ps.profiles.is_empty() {
+        render_profiles_spaces_sidebar(frame, area, app, theme);
+        return;
+    }
     let w = usize::from(area.width);
     let unread = app.unread_inbox_count();
     let pending = app.pending_approvals_count();
@@ -345,6 +349,153 @@ fn render_sidebar(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme) {
     frame.render_widget(Paragraph::new(lines), area);
 }
 
+#[allow(clippy::too_many_lines)]
+fn render_profiles_spaces_sidebar(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme) {
+    use crate::profiles_spaces::{ProfilesSpacesState, SidebarRow};
+    let w = usize::from(area.width);
+    let h = usize::from(area.height);
+    let sidebar_focused = app.focus == FocusPane::Sidebar;
+    let ascii = theme.ascii || !theme.color;
+    let ws_label = app
+        .active_workspace()
+        .map_or("default", |ws| ws.slug.as_str());
+
+    let rows = app.ps.build_sidebar_rows(ws_label);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let max_body = h.saturating_sub(2); // reserve divider + Space rail
+
+    for (idx, row) in rows.iter().enumerate() {
+        if lines.len() >= max_body {
+            break;
+        }
+        let is_cursor = sidebar_focused && app.sidebar_cursor == idx;
+        let is_selected = app.ps.focused_row_id.as_ref() == Some(&row.id());
+        let prefix = theme.focus_select_prefix(is_cursor, is_selected);
+        let text = match row {
+            SidebarRow::SpaceHeading {
+                profile_name,
+                space_name,
+                cue,
+                ..
+            } => format!("{prefix}[{cue}] {space_name} ({profile_name})"),
+            SidebarRow::Favorite {
+                entry,
+                availability,
+            } => {
+                let off = if *availability == synapse::somad::CatalogAvailability::Offline {
+                    " [OFFLINE]"
+                } else {
+                    ""
+                };
+                format!(
+                    "{prefix}Fav: {}@{}{}",
+                    entry.bot_display_name,
+                    entry.daemon_name.as_str(),
+                    off
+                )
+            }
+            SidebarRow::NodeHeader {
+                host,
+                active_workspace_label,
+            } => {
+                let off = if host.availability == synapse::somad::CatalogAvailability::Online {
+                    ""
+                } else {
+                    " [OFF]"
+                };
+                format!(
+                    "{prefix}{} ({active_workspace_label}){off}",
+                    host.daemon_name.as_str()
+                )
+            }
+            SidebarRow::TeamFolder {
+                name, collapsed, ..
+            } => {
+                let fold = if *collapsed {
+                    if ascii { ">" } else { "▸" }
+                } else if ascii {
+                    "v"
+                } else {
+                    "▾"
+                };
+                format!("{prefix}{fold} {name}")
+            }
+            SidebarRow::Bot {
+                entry,
+                in_folder,
+                is_lead,
+                peer_offline,
+                ..
+            } => {
+                let indent = if in_folder.is_some() { "  " } else { "" };
+                let badge = ProfilesSpacesState::format_workload_badge(
+                    entry.waiting_count,
+                    entry.in_progress_count,
+                    *is_lead,
+                    ascii,
+                );
+                let off = if *peer_offline { " [OFFLINE]" } else { "" };
+                format!("{prefix}{indent}{} {badge}{off}", entry.display_name)
+            }
+        };
+        let style = match row {
+            SidebarRow::SpaceHeading { .. } | SidebarRow::NodeHeader { .. } => {
+                if is_cursor {
+                    theme.row(true, is_selected)
+                } else {
+                    theme.header()
+                }
+            }
+            _ => theme.row(is_cursor, is_selected),
+        };
+        lines.push(Line::from(Span::styled(theme.fit_exact(&text, w), style)));
+    }
+
+    if app.ps.fence.quarantine_active && lines.len() < max_body {
+        lines.push(Line::from(Span::styled(
+            theme.fit_exact(" [VERIFYING ACCESS...]", w),
+            theme.warning(),
+        )));
+    }
+
+    while lines.len() < max_body {
+        lines.push(Line::from(Span::raw(" ".repeat(w))));
+    }
+
+    // Divider + Profile-separated bottom Space rail (`○ ☆ | △`)
+    if h >= 2 {
+        lines.push(Line::from(Span::styled(
+            theme.divider_row(w, &[]),
+            theme.divider(false),
+        )));
+    }
+    if h >= 1 {
+        let grouped = app.ps.spaces_grouped_by_profile();
+        let mut rail_parts: Vec<String> = Vec::new();
+        for (_pid, spaces) in grouped {
+            let group_str: Vec<String> = spaces
+                .iter()
+                .map(|s| {
+                    let active = app.ps.active_space_id == Some(s.space_id);
+                    if active {
+                        format!("[{}]", s.cue)
+                    } else {
+                        s.cue.clone()
+                    }
+                })
+                .collect();
+            rail_parts.push(group_str.join(" "));
+        }
+        let rail = format!("Sp: {}", rail_parts.join(" | "));
+        lines.push(Line::from(Span::styled(
+            theme.fit_exact(&rail, w),
+            theme.muted(),
+        )));
+    }
+
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
 fn nav_matches_view(item: NavItem, view: MainView) -> bool {
     matches!(
         (item, view),
@@ -383,7 +534,250 @@ fn render_main(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme, compa
         MainView::AgentsSquads => render_agents_squads(frame, area, app, theme),
         MainView::Autopilot => render_autopilot(frame, area, app, theme),
         MainView::Settings => render_settings(frame, area, app, theme),
+        MainView::BotView => render_bot_view(frame, area, app, theme),
+        MainView::NodePanel => render_node_panel(frame, area, app, theme),
     }
+}
+
+#[allow(clippy::too_many_lines)]
+fn render_bot_view(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme) {
+    use crate::profiles_spaces::{BotViewMode, ProfilesSpacesState};
+    let w = usize::from(area.width);
+    if app.ps.fence.quarantine_active {
+        render_notice_block(
+            frame,
+            area,
+            theme,
+            "Verifying access",
+            "Unverified bot data hidden while permissions are rechecked.",
+            false,
+        );
+        return;
+    }
+    let Some(bot) = app.ps.open_bot_entry() else {
+        render_notice_block(
+            frame,
+            area,
+            theme,
+            "Bot",
+            "Select a bot from the sidebar",
+            false,
+        );
+        return;
+    };
+    let mode = BotViewMode::from_flags(bot.bot_role, bot.direct_chat_allowed);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    match mode {
+        BotViewMode::WorkerDirectChat => {
+            lines.push(Line::from(Span::styled(
+                theme.fit_exact(&format!("Main chat > {} [worker]", bot.display_name), w),
+                theme.header(),
+            )));
+            lines.push(Line::from(Span::styled(
+                theme.fit_exact("  Standing orchestrator thread (g o: return)", w),
+                theme.muted(),
+            )));
+            lines.push(Line::from(Span::styled(
+                theme.fit_exact(
+                    &format!(
+                        "  Waiting ({}/{}) | In progress ({}/{})",
+                        bot.waiting_count,
+                        bot.max_waiting.map_or("inf".to_owned(), |v| v.to_string()),
+                        bot.in_progress_count,
+                        bot.max_in_progress
+                            .map_or("inf".to_owned(), |v| v.to_string()),
+                    ),
+                    w,
+                ),
+                theme.base(),
+            )));
+        }
+        BotViewMode::WorkerNoChat => {
+            lines.push(Line::from(Span::styled(
+                theme.fit_exact(
+                    &format!("Tasks: {} [worker . no-chat]", bot.display_name),
+                    w,
+                ),
+                theme.header(),
+            )));
+            lines.push(Line::from(Span::styled(
+                theme.fit_exact("  Master-detail (direct chat disabled)", w),
+                theme.muted(),
+            )));
+            lines.push(Line::from(Span::styled(
+                theme.fit_exact(
+                    &format!(
+                        "  Waiting: {} | In progress: {} | Selection never starts work",
+                        bot.waiting_count, bot.in_progress_count
+                    ),
+                    w,
+                ),
+                theme.base(),
+            )));
+        }
+        BotViewMode::LeadDirectChat => {
+            lines.push(Line::from(Span::styled(
+                theme.fit_exact(&format!("Main chat > {} [lead]", bot.display_name), w),
+                theme.header(),
+            )));
+            lines.push(Line::from(Span::styled(
+                theme.fit_exact("  Squad intake & Project Sets (zero personal slots)", w),
+                theme.muted(),
+            )));
+        }
+        BotViewMode::LeadNoChat => {
+            lines.push(Line::from(Span::styled(
+                theme.fit_exact(
+                    &format!("Project Sets: {} [lead . no-chat]", bot.display_name),
+                    w,
+                ),
+                theme.header(),
+            )));
+            lines.push(Line::from(Span::styled(
+                theme.fit_exact("  Master-detail squad intake (zero personal slots)", w),
+                theme.muted(),
+            )));
+        }
+    }
+    if let Some(snap) = &app.ps.bot_inspector.snapshot {
+        let cost = ProfilesSpacesState::format_cost_usage(&snap.cost_usage);
+        lines.push(Line::from(Span::styled(
+            theme.fit_exact(&format!("  Cost: {cost}"), w),
+            theme.muted(),
+        )));
+    }
+    if mode.allows_direct_chat() {
+        let h = usize::from(area.height);
+        let composer_h = 3usize.min(h.saturating_sub(lines.len() + 1));
+        let body_h = h.saturating_sub(lines.len() + 1 + composer_h);
+        let receipt_lines: Vec<String> = if matches!(mode, BotViewMode::LeadDirectChat) {
+            app.ps
+                .routing_receipts
+                .iter()
+                .filter(|r| {
+                    r.lead_bot_id == bot.bot_id
+                        && app
+                            .ps
+                            .active_profile_id
+                            .is_none_or(|pid| r.profile_id == pid)
+                })
+                .map(|receipt| {
+                    let chip = ProfilesSpacesState::format_routing_receipt_chip(
+                        receipt,
+                        app.ps.fence.receipts_hidden,
+                    );
+                    format!("  {chip}")
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let receipts_budget = receipt_lines.len().min(body_h / 3);
+        let r_start = receipt_lines.len().saturating_sub(receipts_budget);
+        for l in &receipt_lines[r_start..] {
+            lines.push(Line::from(Span::styled(
+                theme.fit_exact(l, w),
+                theme.accent(),
+            )));
+        }
+        let transcript_h = body_h.saturating_sub(receipts_budget);
+        let mut transcript: Vec<String> = Vec::new();
+        if let Some(session) = app.active_session() {
+            let turns = app
+                .turns_by_thread
+                .get(&session.thread_id)
+                .map_or(&[][..], Vec::as_slice);
+            for turn in turns {
+                let who = App::format_origin(&turn.origin);
+                for l in wrap_lines(&format!("{who}: {}", turn.text), w.saturating_sub(2)) {
+                    transcript.push(format!(" {l}"));
+                }
+            }
+        }
+        let t_start = transcript.len().saturating_sub(transcript_h);
+        for l in &transcript[t_start..] {
+            lines.push(Line::from(Span::styled(
+                theme.fit_exact(l, w),
+                theme.base(),
+            )));
+        }
+        lines.push(Line::from(Span::styled(
+            theme.divider_row(w, &[]),
+            theme.divider(app.compose_active),
+        )));
+        let draft_lines: Vec<String> = if app.is_active_draft_quarantined() {
+            vec![" [Verifying access — sends suspended]".to_owned()]
+        } else if app.current_draft().is_empty() {
+            if app.compose_active {
+                vec![" [COMPOSE] _".to_owned()]
+            } else {
+                vec![" (press e to compose, Ctrl-G to send)".to_owned()]
+            }
+        } else {
+            let raw = if app.compose_active {
+                format!("[COMPOSE] {}_", app.current_draft())
+            } else {
+                app.current_draft().to_owned()
+            };
+            wrap_lines(&raw, w.saturating_sub(2))
+                .into_iter()
+                .map(|l| format!(" {l}"))
+                .collect()
+        };
+        let d_start = draft_lines.len().saturating_sub(composer_h.max(1));
+        for l in &draft_lines[d_start..] {
+            lines.push(Line::from(Span::styled(
+                theme.fit_exact(l, w),
+                theme.accent(),
+            )));
+        }
+    }
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn render_node_panel(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme) {
+    if app.ps.fence.quarantine_active {
+        render_notice_block(
+            frame,
+            area,
+            theme,
+            "Verifying access",
+            "Unverified node data hidden while permissions are rechecked.",
+            false,
+        );
+        return;
+    }
+    let w = usize::from(area.width);
+    let target_host = app.ps.open_node_panel_host;
+    let host_label = target_host
+        .and_then(|hid| app.ps.catalog.hosts.get(&hid))
+        .map_or("Node Panel", |h| h.daemon_name.as_str());
+    let mut lines = vec![Line::from(Span::styled(
+        theme.fit_exact(
+            &format!("{host_label} — Bots, Tasks, Projects, Autopilot & Vaults"),
+            w,
+        ),
+        theme.header(),
+    ))];
+    for bot in app
+        .ps
+        .catalog
+        .bots
+        .values()
+        .filter(|b| target_host.is_none_or(|hid| b.host_id == hid))
+    {
+        lines.push(Line::from(Span::styled(
+            theme.fit_exact(
+                &format!(
+                    "  {}  W:{} R:{}",
+                    bot.display_name, bot.waiting_count, bot.in_progress_count
+                ),
+                w,
+            ),
+            theme.base(),
+        )));
+    }
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
 fn render_notice_block(
@@ -507,7 +901,9 @@ fn render_chat(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme, compa
     let transcript_h = h.saturating_sub(composer_h + 2);
 
     let mut transcript: Vec<String> = Vec::new();
-    if let Some(session) = app.active_session() {
+    if app.is_active_draft_quarantined() {
+        transcript.push(" [Verifying access — transcript hidden]".to_owned());
+    } else if let Some(session) = app.active_session() {
         let turns = app
             .turns_by_thread
             .get(&session.thread_id)
@@ -560,7 +956,9 @@ fn render_chat(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme, compa
     )));
 
     let draft_text = app.current_draft();
-    let draft_lines = if draft_text.is_empty() {
+    let draft_lines = if app.is_active_draft_quarantined() {
+        vec![" [Verifying access — sends suspended]".to_owned()]
+    } else if draft_text.is_empty() {
         vec![if app.compose_active {
             " _".to_owned()
         } else {

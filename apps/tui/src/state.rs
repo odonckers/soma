@@ -86,6 +86,8 @@ pub enum MainView {
     AgentsSquads,
     Autopilot,
     Settings,
+    BotView,
+    NodePanel,
 }
 
 impl MainView {
@@ -102,6 +104,8 @@ impl MainView {
             Self::AgentsSquads => "Agents & Squads",
             Self::Autopilot => "Autopilot",
             Self::Settings => "Settings",
+            Self::BotView => "Bot",
+            Self::NodePanel => "Node Panel",
         }
     }
 }
@@ -224,10 +228,11 @@ impl ConnBadge {
     }
 }
 
-/// Draft storage key isolating private drafts by account, origin host, workspace, session, thread (§3.8 & §6.6).
+/// Draft storage key isolating private drafts by account, profile, origin host, workspace, session, thread (§3.8 & §6.6).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DraftKey {
     pub account_id: String,
+    pub profile_id: Option<uuid::Uuid>,
     pub host_id: HostId,
     pub workspace_id: WorkspaceId,
     pub session_id: SessionId,
@@ -741,6 +746,9 @@ pub struct App {
     pub stream_gap_notice: Option<String>,
     pub last_search_latency_ms: Option<u128>,
     pub search_latencies_ms: Vec<u128>,
+
+    // Profiles, Spaces, Team-Folder sidebar & Bot View state (ADR-0012 / OOS-40)
+    pub ps: crate::profiles_spaces::ProfilesSpacesState,
 }
 
 impl App {
@@ -838,6 +846,7 @@ impl App {
             stream_gap_notice: None,
             last_search_latency_ms: None,
             search_latencies_ms: Vec::new(),
+            ps: crate::profiles_spaces::ProfilesSpacesState::default(),
         }
     }
 
@@ -918,17 +927,37 @@ impl App {
             let pid = self.active_project_id?;
             return self.project_chats.get(&pid).map(|(_, session)| session);
         }
+        if self.main_view == MainView::BotView {
+            let binding = self.ps.verified_open_bot_binding()?;
+            return self
+                .sessions
+                .iter()
+                .find(|s| s.thread_id == binding.thread_id);
+        }
         self.active_thread_id
             .and_then(|tid| self.sessions.iter().find(|s| s.thread_id == tid))
             .or_else(|| self.sessions.first())
     }
 
     pub fn current_draft_key(&self) -> Option<DraftKey> {
-        let host_id = self.active_host_id()?;
         let workspace_id = self.active_workspace().map(|w| w.workspace_id)?;
+        if self.main_view == MainView::BotView {
+            let (host_id, _bot_id) = self.ps.open_bot?;
+            let binding = self.ps.verified_open_bot_binding()?;
+            return Some(DraftKey {
+                account_id: self.account_id.clone(),
+                profile_id: self.ps.active_profile_id,
+                host_id,
+                workspace_id,
+                session_id: binding.session_id,
+                thread_id: binding.thread_id,
+            });
+        }
+        let host_id = self.active_host_id()?;
         let session = self.active_session()?;
         Some(DraftKey {
             account_id: self.account_id.clone(),
+            profile_id: self.ps.active_profile_id,
             host_id,
             workspace_id,
             session_id: session.session_id,
@@ -936,7 +965,19 @@ impl App {
         })
     }
 
+    /// Returns `true` when the active thread is hidden or sends are suspended under revocation.
+    pub fn is_active_draft_quarantined(&self) -> bool {
+        if self.ps.fence.sends_suspended || self.ps.fence.quarantine_active {
+            return true;
+        }
+        self.current_draft_key()
+            .is_some_and(|k| self.ps.fence.is_thread_quarantined(k.thread_id))
+    }
+
     pub fn current_draft(&self) -> &str {
+        if self.is_active_draft_quarantined() {
+            return "";
+        }
         self.current_draft_key()
             .and_then(|k| self.drafts.get(&k).map(String::as_str))
             .unwrap_or("")
@@ -948,6 +989,9 @@ impl App {
     }
 
     pub fn insert_draft_text(&mut self, text: &str) {
+        if self.is_active_draft_quarantined() {
+            return;
+        }
         if let Some(d) = self.current_draft_mut() {
             d.push_str(text);
         }
@@ -955,6 +999,9 @@ impl App {
 
     /// Removes the last grapheme cluster (never splitting combining accents or emoji).
     pub fn pop_draft_grapheme(&mut self) {
+        if self.is_active_draft_quarantined() {
+            return;
+        }
         if let Some(d) = self.current_draft_mut()
             && let Some(last) = d.graphemes(true).next_back()
         {
@@ -1556,7 +1603,52 @@ impl App {
             SomadSnapshot::PeerHandoffs { handoffs } => {
                 self.handoffs = handoffs.into_iter().map(|h| (h.handoff_id, h)).collect();
             }
-            SomadSnapshot::Catalog { .. } | SomadSnapshot::BotInspector { .. } => {}
+            SomadSnapshot::Catalog {
+                catalog_revision,
+                profile_id,
+                layout_revision,
+                favorites,
+                hosts,
+                workspaces,
+                spaces,
+                squads,
+                bots,
+                vaults,
+            } => {
+                if let (Some(active_pid), Some(snap_pid)) = (self.ps.active_profile_id, profile_id)
+                    && active_pid != snap_pid
+                {
+                    return;
+                }
+                if let Some(pid) = profile_id {
+                    self.ps.catalog.profile_id = Some(pid);
+                    if self.ps.active_profile_id.is_none() {
+                        self.ps.active_profile_id = Some(pid);
+                    }
+                }
+                self.ps.catalog.layout_revision = layout_revision;
+                self.ps.layout_revision = layout_revision;
+                self.ps.catalog.favorites = favorites;
+                self.ps.catalog.apply_snapshot(
+                    catalog_revision,
+                    hosts,
+                    workspaces,
+                    spaces,
+                    squads,
+                    bots,
+                    vaults,
+                );
+                if self.ps.active_space_id.is_none() {
+                    self.ps.active_space_id = self
+                        .ps
+                        .spaces_for_active_profile()
+                        .first()
+                        .map(|s| s.space_id);
+                }
+            }
+            SomadSnapshot::BotInspector { snapshot } => {
+                self.ps.bot_inspector.apply_snapshot(snapshot);
+            }
         }
     }
 
@@ -1724,16 +1816,44 @@ impl App {
                     self.autopilots.push(autopilot);
                 }
             }
-            SomadEvent::PersonMentioned { .. }
-            | SomadEvent::CatalogUpdated { .. }
+            SomadEvent::CatalogUpdated { .. }
             | SomadEvent::CatalogEntryRemoved { .. }
-            | SomadEvent::TeamMoved { .. }
-            | SomadEvent::BotInspectorUpdated { .. }
-            | SomadEvent::RoutingReceiptUpdated { .. }
-            | SomadEvent::GroupRoomUpdated { .. }
+            | SomadEvent::TeamMoved { .. } => {
+                let ws_label = self
+                    .active_workspace()
+                    .map_or("default", |ws| ws.slug.as_str())
+                    .to_owned();
+                let prev_rows = self.ps.build_sidebar_rows(&ws_label);
+                self.ps.catalog.apply_event(sequence, &event);
+                let new_rows = self.ps.build_sidebar_rows(&ws_label);
+                if let Some(fid) = self.ps.restore_focus_after_update(&prev_rows, &new_rows)
+                    && let Some(pos) = new_rows.iter().position(|r| r.id() == fid)
+                {
+                    self.sidebar_cursor = pos;
+                }
+            }
+            SomadEvent::BotInspectorUpdated { .. } => {
+                let _ = self.ps.bot_inspector.apply_event(&event);
+            }
+            SomadEvent::RoutingReceiptUpdated { receipt } => {
+                if !self.ps.fence.receipts_hidden {
+                    if let Some(existing) = self
+                        .ps
+                        .routing_receipts
+                        .iter_mut()
+                        .find(|r| r.receipt_id == receipt.receipt_id)
+                    {
+                        *existing = receipt;
+                    } else {
+                        self.ps.routing_receipts.push(receipt);
+                    }
+                }
+            }
+            SomadEvent::GroupRoomUpdated { .. }
             | SomadEvent::GroupRoomRosterChanged { .. }
             | SomadEvent::RoomTurnQueueUpdated { .. }
-            | SomadEvent::RoomTurnCancelled { .. } => {}
+            | SomadEvent::RoomTurnCancelled { .. }
+            | SomadEvent::PersonMentioned { .. } => {}
         }
     }
 
@@ -1746,10 +1866,48 @@ impl App {
             .push_str(&delta.text_delta);
     }
 
-    /// Handles `ResyncReason::VisibilityRevoked` by purging cached data immediately (§6.9 & §10.3).
+    /// True when Profiles/Spaces Catalog state or capability is active.
+    pub fn has_profiles_spaces(&self) -> bool {
+        self.negotiated_capabilities
+            .contains(&Capability::ProfilesSpaces)
+            || !self.ps.catalog.hosts.is_empty()
+            || !self.ps.profiles.is_empty()
+    }
+
+    /// Handles `ResyncReason::VisibilityRevoked`:
+    /// - When Profiles/Spaces is active, runs the 5-step `Trace C` / `PS-06` / `PS-19`
+    ///   revocation fence (bumping `client_fence_epoch`, hiding unverified rows/receipts/
+    ///   assignments, suspending sends, and preserving drafts until exact revalidation).
+    /// - Otherwise runs the legacy immediate purge for non-Catalog tests.
     pub fn apply_resync(&mut self, reason: ResyncReason, high_water: Option<Sequence>) {
         if reason == ResyncReason::VisibilityRevoked {
-            self.purge_cached_content("Access revoked; cached data purged");
+            if self.has_profiles_spaces() {
+                let bots: Vec<(HostId, BotId)> = self.ps.catalog.bots.keys().copied().collect();
+                let mut thread_set: BTreeSet<ThreadId> =
+                    self.drafts.keys().map(|k| k.thread_id).collect();
+                thread_set.extend(self.active_thread_id);
+                thread_set.extend(self.sessions.iter().map(|s| s.thread_id));
+                thread_set.extend(self.project_chats.values().map(|(_, s)| s.thread_id));
+                thread_set.extend(self.turns_by_thread.keys().copied());
+                let draft_threads: Vec<ThreadId> = thread_set.into_iter().collect();
+                self.ps.fence.begin_revocation(bots, draft_threads);
+                self.ps.catalog.quarantine();
+                self.ps.bot_inspector.quarantine();
+                self.ps.bot_assigned_tasks = None;
+                self.ps.team_assignments = None;
+                self.ps.routing_receipts.clear();
+                self.ps.node_panel = None;
+                self.ps.bot_config = None;
+                self.ps.bot_harness_config = None;
+                self.reset_epoch = self.reset_epoch.saturating_add(1);
+                self.pending_refresh_epoch = Some(self.reset_epoch);
+                self.set_banner(
+                    "Access changed — verifying permissions; drafts quarantined",
+                    true,
+                );
+            } else {
+                self.purge_cached_content("Access revoked; cached data purged");
+            }
             return;
         }
         let hw = high_water.map_or("?".to_owned(), |s| s.0.to_string());
@@ -1809,6 +1967,7 @@ impl App {
         self.back_stack.clear();
         self.selected_issue_id = None;
         self.stream_gap_notice = None;
+        self.ps = crate::profiles_spaces::ProfilesSpacesState::default();
         self.set_banner(reason.to_owned(), true);
     }
 

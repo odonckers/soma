@@ -105,10 +105,40 @@ pub enum BackendCmd {
         epoch: u64,
         workspace_id: Option<WorkspaceId>,
     },
+    LoadProfilesSpaces,
+    ResubscribeCatalog {
+        profile_id: Option<uuid::Uuid>,
+        space_id: Option<uuid::Uuid>,
+        fence_epoch: u64,
+    },
+    RevalidateThread {
+        thread_id: ThreadId,
+        fence_epoch: u64,
+    },
+    RevalidateBot {
+        profile_id: Option<uuid::Uuid>,
+        host_id: HostId,
+        bot_id: synapse::ids::BotId,
+        fence_epoch: u64,
+    },
+    OpenBotView {
+        profile_id: uuid::Uuid,
+        host_id: HostId,
+        bot_id: synapse::ids::BotId,
+        selection_generation: u64,
+        direct_chat_allowed: bool,
+        fence_epoch: u64,
+    },
+    LoadNodePanel {
+        profile_id: uuid::Uuid,
+        host_id: HostId,
+        fence_epoch: u64,
+    },
     Reconnect,
 }
 
 /// Messages delivered from the background `soma-client` worker to the UI loop.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum BackendMsg {
     Connected {
@@ -205,6 +235,37 @@ pub enum BackendMsg {
         mounts: Vec<String>,
         docs: Vec<GatewayDocSummary>,
         unavailable: Option<String>,
+    },
+    ProfilesLoaded {
+        profiles: Vec<synapse::somad::ProfileSummary>,
+        all_spaces: Vec<synapse::somad::CatalogSpaceEntry>,
+    },
+    BotViewLoaded {
+        fence_epoch: u64,
+        inspector: Option<synapse::somad::BotInspectorSnapshotData>,
+        assigned_tasks: Option<synapse::somad::BotAssignedTasksView>,
+        config: Option<synapse::somad::BotConfigView>,
+    },
+    NodePanelLoaded {
+        fence_epoch: u64,
+        panel: synapse::somad::NodePanelView,
+    },
+    CatalogResnapshot {
+        fence_epoch: u64,
+        snapshot: SomadSnapshot,
+    },
+    ThreadRevalidated {
+        fence_epoch: u64,
+        thread_id: ThreadId,
+        /// `Some(true)` = authorized, `Some(false)` = confirmed denied (`Forbidden`/`NotFound`),
+        /// `None` = unresolved (timeout/disconnect; keep hidden and suspended).
+        authorized: Option<bool>,
+    },
+    BotRevalidated {
+        fence_epoch: u64,
+        host_id: HostId,
+        bot_id: synapse::ids::BotId,
+        authorized: Option<bool>,
     },
     Error(String),
 }
@@ -367,8 +428,11 @@ pub fn spawn_backend(
 #[derive(Default)]
 struct ActiveSubs {
     preferred_workspace: Option<String>,
+    selected_profile_id: Option<uuid::Uuid>,
     selected_workspace_id: Option<WorkspaceId>,
     selected_project_id: Option<ProjectId>,
+    catalog: Option<SubscriptionHandle>,
+    bot_inspector: Option<SubscriptionHandle>,
     workspace: Option<SubscriptionHandle>,
     project: Option<SubscriptionHandle>,
     issue: Option<SubscriptionHandle>,
@@ -413,6 +477,80 @@ async fn bootstrap_initial(
     let _ = conn
         .subscribe(SomadSubscriptionTarget::PeerHandoffs, None, 0)
         .await;
+
+    // Load Profiles & subscribe to Catalog when `profiles_spaces` is active (ADR-0012).
+    let mut active_profile_id: Option<uuid::Uuid> = None;
+    if let Ok(synapse::somad::SomadResponse::Profiles { profiles, .. }) = conn.list_profiles().await
+    {
+        active_profile_id = subs
+            .selected_profile_id
+            .filter(|id| profiles.iter().any(|p| p.profile_id == *id))
+            .or_else(|| profiles.first().map(|p| p.profile_id));
+        subs.selected_profile_id = active_profile_id;
+        let mut all_spaces = Vec::new();
+        for p in &profiles {
+            if let Ok(synapse::somad::SomadResponse::Spaces { spaces, .. }) =
+                conn.list_spaces(p.profile_id).await
+            {
+                for s in spaces {
+                    all_spaces.push(synapse::somad::CatalogSpaceEntry {
+                        profile_id: s.profile_id,
+                        space_id: s.space_id,
+                        name: s.name,
+                        cue: s.cue,
+                        accent_token: s.accent_token,
+                        sort_order: s.sort_order,
+                        layout_revision: s.layout_revision,
+                        source_host_ids: Vec::new(),
+                        visible_counts: synapse::somad::CatalogCounts::default(),
+                    });
+                }
+            }
+        }
+        let _ = tx.send(BackendMsg::ProfilesLoaded {
+            profiles,
+            all_spaces,
+        });
+    }
+    if let Ok(synapse::somad::SomadResponse::Catalog {
+        catalog_revision,
+        profile_id,
+        layout_revision,
+        hosts,
+        workspaces,
+        favorites,
+        spaces,
+        squads,
+        bots,
+        vaults,
+        ..
+    }) = conn
+        .get_catalog(active_profile_id, std::collections::BTreeMap::new(), true)
+        .await
+    {
+        let _ = tx.send(BackendMsg::Snapshot(SomadSnapshot::Catalog {
+            catalog_revision,
+            profile_id,
+            layout_revision,
+            hosts,
+            workspaces,
+            favorites,
+            spaces,
+            squads,
+            bots,
+            vaults,
+        }));
+    }
+    let _ = replace_sub(
+        conn,
+        &mut subs.catalog,
+        SomadSubscriptionTarget::Catalog {
+            profile_id: active_profile_id,
+            workspaces_by_host: std::collections::BTreeMap::new(),
+        },
+        0,
+    )
+    .await;
 
     let workspaces = match conn.list_workspaces().await {
         Ok(ws) => ws,
@@ -553,12 +691,249 @@ async fn handle_cmd(
     subs: &mut ActiveSubs,
 ) {
     match cmd {
-        BackendCmd::RefreshAll { epoch } => {
-            bootstrap_initial(conn, tx, epoch, reset_epoch, subs).await;
-        }
-        BackendCmd::Reconnect => {
+        BackendCmd::RefreshAll { epoch: _ } | BackendCmd::Reconnect => {
             let epoch = reset_epoch.load(Ordering::Acquire);
             bootstrap_initial(conn, tx, epoch, reset_epoch, subs).await;
+        }
+        BackendCmd::LoadProfilesSpaces => {
+            let mut active_profile_id: Option<uuid::Uuid> = None;
+            if let Ok(synapse::somad::SomadResponse::Profiles { profiles, .. }) =
+                conn.list_profiles().await
+            {
+                active_profile_id = profiles.first().map(|p| p.profile_id);
+                let mut all_spaces = Vec::new();
+                for p in &profiles {
+                    if let Ok(synapse::somad::SomadResponse::Spaces { spaces, .. }) =
+                        conn.list_spaces(p.profile_id).await
+                    {
+                        for s in spaces {
+                            all_spaces.push(synapse::somad::CatalogSpaceEntry {
+                                profile_id: s.profile_id,
+                                space_id: s.space_id,
+                                name: s.name,
+                                cue: s.cue,
+                                accent_token: s.accent_token,
+                                sort_order: s.sort_order,
+                                layout_revision: s.layout_revision,
+                                source_host_ids: Vec::new(),
+                                visible_counts: synapse::somad::CatalogCounts::default(),
+                            });
+                        }
+                    }
+                }
+                let _ = tx.send(BackendMsg::ProfilesLoaded {
+                    profiles,
+                    all_spaces,
+                });
+            }
+            if let Ok(synapse::somad::SomadResponse::Catalog {
+                catalog_revision,
+                profile_id,
+                layout_revision,
+                hosts,
+                workspaces,
+                favorites,
+                spaces,
+                squads,
+                bots,
+                vaults,
+                ..
+            }) = conn
+                .get_catalog(active_profile_id, std::collections::BTreeMap::new(), true)
+                .await
+            {
+                let _ = tx.send(BackendMsg::Snapshot(SomadSnapshot::Catalog {
+                    catalog_revision,
+                    profile_id,
+                    layout_revision,
+                    hosts,
+                    workspaces,
+                    favorites,
+                    spaces,
+                    squads,
+                    bots,
+                    vaults,
+                }));
+            }
+            let _ = replace_sub(
+                conn,
+                &mut subs.catalog,
+                SomadSubscriptionTarget::Catalog {
+                    profile_id: active_profile_id,
+                    workspaces_by_host: std::collections::BTreeMap::new(),
+                },
+                0,
+            )
+            .await;
+        }
+        BackendCmd::ResubscribeCatalog {
+            profile_id,
+            space_id: _,
+            fence_epoch,
+        } => {
+            subs.selected_profile_id = profile_id;
+            let _ = replace_sub(
+                conn,
+                &mut subs.catalog,
+                SomadSubscriptionTarget::Catalog {
+                    profile_id,
+                    workspaces_by_host: std::collections::BTreeMap::new(),
+                },
+                0,
+            )
+            .await;
+            if let Ok(synapse::somad::SomadResponse::Catalog {
+                catalog_revision,
+                profile_id,
+                layout_revision,
+                hosts,
+                workspaces,
+                favorites,
+                spaces,
+                squads,
+                bots,
+                vaults,
+                ..
+            }) = conn
+                .get_catalog(profile_id, std::collections::BTreeMap::new(), true)
+                .await
+            {
+                let _ = tx.send(BackendMsg::CatalogResnapshot {
+                    fence_epoch,
+                    snapshot: SomadSnapshot::Catalog {
+                        catalog_revision,
+                        profile_id,
+                        layout_revision,
+                        hosts,
+                        workspaces,
+                        favorites,
+                        spaces,
+                        squads,
+                        bots,
+                        vaults,
+                    },
+                });
+            }
+        }
+        BackendCmd::RevalidateThread {
+            thread_id,
+            fence_epoch,
+        } => {
+            let authorized = match conn.get_thread_history(thread_id, None, 1).await {
+                Ok(_) => Some(true),
+                Err(ClientError::Server(frame))
+                    if matches!(frame.code, ErrorCode::Forbidden | ErrorCode::NotFound) =>
+                {
+                    Some(false)
+                }
+                Err(_) => None,
+            };
+            let _ = tx.send(BackendMsg::ThreadRevalidated {
+                fence_epoch,
+                thread_id,
+                authorized,
+            });
+        }
+        BackendCmd::OpenBotView {
+            profile_id,
+            host_id,
+            bot_id,
+            selection_generation,
+            direct_chat_allowed,
+            fence_epoch,
+        } => {
+            // Only query/subscribe to MainThread when direct chat is allowed (`Finding 7`).
+            let inspector = if direct_chat_allowed {
+                let selection = synapse::somad::InspectorSelection::MainThread { thread_id: None };
+                let snap = match conn
+                    .get_bot_inspector_snapshot(
+                        profile_id,
+                        host_id,
+                        bot_id,
+                        selection_generation,
+                        selection.clone(),
+                    )
+                    .await
+                {
+                    Ok(synapse::somad::SomadResponse::BotInspectorSnapshot { snapshot }) => {
+                        Some(snapshot)
+                    }
+                    _ => None,
+                };
+                let _ = replace_sub(
+                    conn,
+                    &mut subs.bot_inspector,
+                    SomadSubscriptionTarget::BotInspector {
+                        profile_id,
+                        target_host_id: host_id,
+                        bot_id,
+                        selection_generation,
+                        selection,
+                    },
+                    0,
+                )
+                .await;
+                snap
+            } else {
+                if let Some(old) = subs.bot_inspector.take() {
+                    let _ = old.unsubscribe().await;
+                }
+                None
+            };
+            let assigned_tasks = match conn
+                .get_bot_assigned_tasks(profile_id, host_id, bot_id)
+                .await
+            {
+                Ok(synapse::somad::SomadResponse::BotAssignedTasks { tasks }) => Some(tasks),
+                _ => None,
+            };
+            let config = match conn.get_bot_config(profile_id, host_id, bot_id).await {
+                Ok(synapse::somad::SomadResponse::BotConfig { config }) => Some(config),
+                _ => None,
+            };
+            let _ = tx.send(BackendMsg::BotViewLoaded {
+                fence_epoch,
+                inspector,
+                assigned_tasks,
+                config,
+            });
+        }
+        BackendCmd::LoadNodePanel {
+            profile_id,
+            host_id,
+            fence_epoch,
+        } => {
+            if let Ok(synapse::somad::SomadResponse::NodePanel { panel }) =
+                conn.get_node_panel(profile_id, host_id).await
+            {
+                let _ = tx.send(BackendMsg::NodePanelLoaded { fence_epoch, panel });
+            }
+        }
+        BackendCmd::RevalidateBot {
+            profile_id,
+            host_id,
+            bot_id,
+            fence_epoch,
+        } => {
+            let authorized = if let Some(pid) = profile_id {
+                match conn.get_bot_config(pid, host_id, bot_id).await {
+                    Ok(_) => Some(true),
+                    Err(ClientError::Server(frame))
+                        if matches!(frame.code, ErrorCode::Forbidden | ErrorCode::NotFound) =>
+                    {
+                        Some(false)
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+            let _ = tx.send(BackendMsg::BotRevalidated {
+                fence_epoch,
+                host_id,
+                bot_id,
+                authorized,
+            });
         }
         BackendCmd::SelectWorkspace { workspace_id } => {
             let epoch = reset_epoch.load(Ordering::Acquire);

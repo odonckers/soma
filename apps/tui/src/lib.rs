@@ -3,6 +3,7 @@
 pub mod cli;
 pub mod client;
 pub mod input;
+pub mod profiles_spaces;
 pub mod render;
 pub mod state;
 pub mod terminal;
@@ -114,6 +115,24 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
         }
         BackendMsg::Resync { reason, high_water } => {
             app.apply_resync(reason, high_water);
+            if reason == synapse::replay::ResyncReason::VisibilityRevoked
+                && app.has_profiles_spaces()
+            {
+                let fence_epoch = app.ps.fence.client_fence_epoch;
+                let mut cmds = vec![BackendCmd::ResubscribeCatalog {
+                    profile_id: app.ps.active_profile_id,
+                    space_id: app.ps.active_space_id,
+                    fence_epoch,
+                }];
+                let threads: Vec<_> = app.ps.fence.quarantined_threads.iter().copied().collect();
+                for thread_id in threads {
+                    cmds.push(BackendCmd::RevalidateThread {
+                        thread_id,
+                        fence_epoch,
+                    });
+                }
+                return cmds;
+            }
         }
         BackendMsg::TransitionPreview(preview) => {
             if let Some(ModalOverlay::Move(m)) = &mut app.modal
@@ -389,6 +408,166 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
                 app.doc_mounts = mounts;
                 app.docs = docs;
                 app.docs_unavailable = unavailable;
+            }
+        }
+        BackendMsg::ProfilesLoaded {
+            profiles,
+            all_spaces,
+        } => {
+            if app.ps.active_profile_id.is_none() {
+                app.ps.active_profile_id = profiles.first().map(|p| p.profile_id);
+            }
+            app.ps.profiles = profiles;
+            app.ps.all_spaces = all_spaces;
+        }
+        BackendMsg::BotViewLoaded {
+            fence_epoch,
+            inspector,
+            assigned_tasks,
+            config,
+        } => {
+            if !app.ps.fence.accepts(fence_epoch)
+                || app.main_view != crate::state::MainView::BotView
+            {
+                return Vec::new();
+            }
+            let Some(open_bot) = app.ps.open_bot else {
+                return Vec::new();
+            };
+            let mut cmds = Vec::new();
+            if let Some(snap) = inspector {
+                let target_matches = (snap.target_host_id, snap.bot_id) == open_bot;
+                let profile_matches = app
+                    .ps
+                    .active_profile_id
+                    .is_none_or(|pid| pid == snap.profile_id);
+                if target_matches && profile_matches {
+                    let binding = snap
+                        .direct_chat_allowed
+                        .then(|| snap.main_thread_binding.clone())
+                        .flatten();
+                    if app.ps.bot_inspector.apply_snapshot(snap)
+                        && let Some(binding) = binding
+                    {
+                        app.active_thread_id = Some(binding.thread_id);
+                        cmds.push(BackendCmd::SelectThread {
+                            thread_id: binding.thread_id,
+                        });
+                    }
+                }
+            }
+            if let Some(tasks) = assigned_tasks {
+                app.ps.bot_assigned_tasks = Some(tasks);
+            }
+            if let Some(cfg) = config {
+                app.ps.bot_config = Some(cfg);
+            }
+            return cmds;
+        }
+        BackendMsg::NodePanelLoaded { fence_epoch, panel } => {
+            if !app.ps.fence.accepts(fence_epoch) {
+                return Vec::new();
+            }
+            app.ps.node_panel = Some(panel);
+        }
+        BackendMsg::CatalogResnapshot {
+            fence_epoch,
+            snapshot,
+        } => {
+            if let synapse::somad::SomadSnapshot::Catalog {
+                profile_id,
+                hosts,
+                bots,
+                ..
+            } = &snapshot
+            {
+                if let (Some(active_pid), Some(snap_pid)) = (app.ps.active_profile_id, *profile_id)
+                    && active_pid != snap_pid
+                {
+                    return Vec::new();
+                }
+                let visible_bots: Vec<_> = bots.iter().map(|b| (b.host_id, b.bot_id)).collect();
+                if app
+                    .ps
+                    .fence
+                    .accept_resnapshot(fence_epoch, hosts, &visible_bots)
+                {
+                    app.apply_snapshot(snapshot);
+                    let (revoked_bots, revoked_threads) = app.ps.fence.take_confirmed_revoked();
+                    for (hid, bid) in revoked_bots {
+                        app.ps.catalog.bots.remove(&(hid, bid));
+                    }
+                    app.drafts
+                        .retain(|k, _| !revoked_threads.contains(&k.thread_id));
+                    // Schedule exact revalidation for any bot absent from the resnapshot.
+                    let pending_bots: Vec<_> =
+                        app.ps.fence.quarantined_targets.iter().copied().collect();
+                    if !pending_bots.is_empty() {
+                        let profile_id = app.ps.active_profile_id;
+                        return pending_bots
+                            .into_iter()
+                            .map(|(host_id, bot_id)| BackendCmd::RevalidateBot {
+                                profile_id,
+                                host_id,
+                                bot_id,
+                                fence_epoch,
+                            })
+                            .collect();
+                    }
+                }
+            }
+        }
+        BackendMsg::ThreadRevalidated {
+            fence_epoch,
+            thread_id,
+            authorized,
+        } => {
+            if let Some(still_authorized) = authorized
+                && app
+                    .ps
+                    .fence
+                    .record_thread_revalidation(fence_epoch, thread_id, still_authorized)
+            {
+                let (_revoked_bots, revoked_threads) = app.ps.fence.take_confirmed_revoked();
+                if !revoked_threads.is_empty() {
+                    app.drafts
+                        .retain(|k, _| !revoked_threads.contains(&k.thread_id));
+                    app.deliveries
+                        .retain(|k, _| !revoked_threads.contains(&k.thread_id));
+                    app.sessions
+                        .retain(|s| !revoked_threads.contains(&s.thread_id));
+                    app.project_chats
+                        .retain(|_, (_, s)| !revoked_threads.contains(&s.thread_id));
+                    app.project_threads
+                        .retain(|_, tid| !revoked_threads.contains(tid));
+                    for tid in &revoked_threads {
+                        app.turns_by_thread.remove(tid);
+                        app.streaming_by_thread.remove(tid);
+                        if app.active_thread_id == Some(*tid) {
+                            app.active_thread_id = None;
+                        }
+                    }
+                }
+            }
+        }
+        BackendMsg::BotRevalidated {
+            fence_epoch,
+            host_id,
+            bot_id,
+            authorized,
+        } => {
+            if let Some(still_authorized) = authorized
+                && app.ps.fence.record_bot_revalidation(
+                    fence_epoch,
+                    host_id,
+                    bot_id,
+                    still_authorized,
+                )
+            {
+                let (revoked_bots, _revoked_threads) = app.ps.fence.take_confirmed_revoked();
+                for (hid, bid) in revoked_bots {
+                    app.ps.catalog.bots.remove(&(hid, bid));
+                }
             }
         }
         BackendMsg::Error(err) => {
