@@ -1146,6 +1146,45 @@ impl EventStore {
             Option<BotId>,
         )>,
     ) -> Result<(IssueRecord, bool), ErrorCode> {
+        self.materialize_external_task_with_extras(
+            tracker_uuid,
+            tracker_alias,
+            provider_kind,
+            project_id,
+            task,
+            source_integrity,
+            overlay,
+            |_| Vec::new(),
+        )
+    }
+
+    /// Materializes a normalized external task and appends `build_extras(&issue)` in the same
+    /// atomic `StoredEvent::Batch` WAL commit (`High #4`).
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::missing_panics_doc,
+        clippy::type_complexity
+    )]
+    pub fn materialize_external_task_with_extras<F>(
+        &mut self,
+        tracker_uuid: Uuid,
+        tracker_alias: &str,
+        provider_kind: synapse::tracker::TrackerProviderKind,
+        project_id: ProjectId,
+        task: &synapse::tracker::NormalizedTask,
+        source_integrity: synapse::engram::authz::IntegrityTier,
+        overlay: Option<(
+            Option<IssueId>,
+            Option<u32>,
+            Vec<synapse::ids::PersonId>,
+            Option<BotId>,
+        )>,
+        build_extras: F,
+    ) -> Result<(IssueRecord, bool), ErrorCode>
+    where
+        F: FnOnce(&IssueRecord) -> Vec<StoredEvent>,
+    {
         if let Some(moved_to) = &task.moved_to_external_id {
             let _ = self.reconcile_external_move(tracker_uuid, &task.external_id, moved_to)?;
         }
@@ -1195,6 +1234,11 @@ impl EventStore {
                 && existing.sync_state == sync_state
                 && overlay.is_none()
             {
+                let extras = build_extras(&existing);
+                if !extras.is_empty() {
+                    self.append(StoredEvent::Batch(extras))
+                        .map_err(|_| ErrorCode::Internal)?;
+                }
                 return Ok((existing, false));
             }
             existing.title.clone_from(&task.title);
@@ -1273,6 +1317,7 @@ impl EventStore {
         } else {
             batch.push(StoredEvent::IssueUpdated(issue.clone()));
         }
+        batch.extend(build_extras(&issue));
         let seq = self
             .append(StoredEvent::Batch(batch))
             .map_err(|_| ErrorCode::Internal)?;

@@ -109,7 +109,7 @@ impl GitLabProvider {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn map_issue(&self, raw: &Value, etag: Option<&str>) -> Result<NormalizedTask, TrackerError> {
+    fn map_issue(&self, raw: &Value, _etag: Option<&str>) -> Result<NormalizedTask, TrackerError> {
         // GitLab global `issue.id` is the canonical external_id (surviving across projects within a namespace).
         let external_id = raw
             .get("id")
@@ -213,7 +213,14 @@ impl GitLabProvider {
             .and_then(Value::as_str)
             .unwrap_or("1970-01-01T00:00:00Z")
             .to_owned();
-        let upstream_version = etag.map_or_else(|| updated_at.clone(), str::to_owned);
+        let priority = labels.iter().find_map(|l| {
+            let rest = l
+                .strip_prefix("priority::")
+                .or_else(|| l.strip_prefix("priority:"))?;
+            let norm = rest.trim().to_ascii_lowercase();
+            matches!(norm.as_str(), "urgent" | "high" | "medium" | "low" | "none").then_some(norm)
+        });
+        let upstream_version = updated_at.clone();
 
         Ok(NormalizedTask {
             external_id,
@@ -228,7 +235,7 @@ impl GitLabProvider {
             url,
             moved_to_external_id,
             status_conflict,
-            priority: None,
+            priority,
             correlation_marker,
             changes: Vec::new(),
             updated_at,
@@ -459,6 +466,17 @@ impl TrackerProvider for GitLabProvider {
                     labels.push(sl);
                 }
             }
+            if let Some(p) = &draft.priority {
+                let prefix = if self.cfg.scoped_labels {
+                    "priority::"
+                } else {
+                    "priority:"
+                };
+                let pl = format!("{prefix}{p}");
+                if !labels.contains(&pl) {
+                    labels.push(pl);
+                }
+            }
             let description = embed_intent_marker(draft.body.as_deref(), correlation_marker);
             let payload = json!({
                 "title": draft.title,
@@ -514,8 +532,20 @@ impl TrackerProvider for GitLabProvider {
             if let Some(b) = &patch.body {
                 obj.insert("description".to_owned(), json!(b));
             }
-            if !patch.add_labels.is_empty() {
-                obj.insert("add_labels".to_owned(), json!(patch.add_labels.join(",")));
+            let mut add_labels = patch.add_labels.clone();
+            if let Some(p) = &patch.priority {
+                let prefix = if self.cfg.scoped_labels {
+                    "priority::"
+                } else {
+                    "priority:"
+                };
+                let pl = format!("{prefix}{p}");
+                if !add_labels.contains(&pl) {
+                    add_labels.push(pl);
+                }
+            }
+            if !add_labels.is_empty() {
+                obj.insert("add_labels".to_owned(), json!(add_labels.join(",")));
             }
             if !patch.remove_labels.is_empty() {
                 obj.insert(
