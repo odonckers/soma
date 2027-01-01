@@ -5574,6 +5574,16 @@ impl SomadNode {
                                     (None, None, None)
                                 };
                             let steer_sid = if let Some(sid) = live_sid {
+                                if target.session_policy_generation
+                                    != Some(policy.policy_generation)
+                                    || target.session_provider_fingerprint.as_deref()
+                                        != provider_fp.as_deref()
+                                {
+                                    return Err(map_err(
+                                        ErrorCode::RevisionConflict,
+                                        "cannot steer turn after policy generation or provider fingerprint changed",
+                                    ));
+                                }
                                 sid
                             } else if let (Some(b), Some(ak), Some(fp), Some(cwd)) = (
                                 stored_binding.as_ref(),
@@ -5661,6 +5671,8 @@ impl SomadNode {
                                     steer_guidance: vec![text],
                                     prompt_text: steered_prompt.clone(),
                                     external_session_id: Some(steer_sid.clone()),
+                                    session_policy_generation: Some(policy.policy_generation),
+                                    session_provider_fingerprint: provider_fp.clone(),
                                 },
                             );
                             if let (Some(ak), Some(fp), Some(cwd)) =
@@ -5798,17 +5810,9 @@ impl SomadNode {
                                     "only turn initiator, room owner, or Approve holder may interrupt",
                                 ));
                             }
-                            target.cancel_token.cancel();
-                            if let Some(m) = active.get_mut(&thread_id) {
-                                m.remove(&tid);
-                            }
-                            let queue: Vec<_> = active
-                                .get(&thread_id)
-                                .map(|m| m.values().map(|t| t.to_wire(policy.host_id)).collect())
-                                .unwrap_or_default();
-                            drop(active);
-                            self.failed_turns.write().await.insert(tid);
-                            let _ = self.thread_resync_tx.send((thread_id, tid));
+                            let interrupt_cancel = target.cancel_token.clone();
+                            // Commit WAL BEFORE cancelling or mutating live state so a failed
+                            // interrupt leaves the running turn untouched.
                             let origin = EventStore::local_human_origin(
                                 &policy.daemon_name,
                                 &ctx.principal_id,
@@ -5832,6 +5836,17 @@ impl SomadNode {
                                     Some((ctx.principal_uuid, command_id, full_digest)),
                                 )
                                 .map_err(|c| map_err(c, "group chat interrupt commit failed"))?;
+                            interrupt_cancel.cancel();
+                            if let Some(m) = active.get_mut(&thread_id) {
+                                m.remove(&tid);
+                            }
+                            let queue: Vec<_> = active
+                                .get(&thread_id)
+                                .map(|m| m.values().map(|t| t.to_wire(policy.host_id)).collect())
+                                .unwrap_or_default();
+                            drop(active);
+                            self.failed_turns.write().await.insert(tid);
+                            let _ = self.thread_resync_tx.send((thread_id, tid));
                             let _ = store.append_room_event(
                                 thread_id,
                                 crate::store::StoredEvent::RoomTurnCancelled {
@@ -5933,6 +5948,8 @@ impl SomadNode {
                                     steer_guidance: Vec::new(),
                                     prompt_text: text.clone(),
                                     external_session_id: None,
+                                    session_policy_generation: None,
+                                    session_provider_fingerprint: None,
                                 },
                             );
                             scheduled.push((bot_id, bot_turn_id, cancel_token));
@@ -9278,6 +9295,8 @@ impl SomadNode {
         let tx_deltas = self.turn_deltas_tx.clone();
         let delta_bot_id = Some(bot_id);
         let delta_node = Arc::clone(self);
+        let launch_policy_generation = policy.policy_generation;
+        let launch_provider_fingerprint = provider_fp.clone();
         let delta_task = tokio::spawn(async move {
             let mut idx = 0u32;
             while let Some(ev) = ev_rx.recv().await {
@@ -9293,6 +9312,9 @@ impl SomadNode {
                             .and_then(|m| m.get_mut(&turn_id))
                         {
                             t.external_session_id = Some(external_session_id);
+                            t.session_policy_generation = Some(launch_policy_generation);
+                            t.session_provider_fingerprint =
+                                Some(launch_provider_fingerprint.clone());
                         }
                     }
                     HarnessEvent::TextDelta { text } => {
@@ -9345,6 +9367,8 @@ impl SomadNode {
             let map = active.entry(thread_id).or_default();
             if let Some(existing) = map.get_mut(&turn_id) {
                 "running".clone_into(&mut existing.state);
+                existing.session_policy_generation = Some(policy.policy_generation);
+                existing.session_provider_fingerprint = Some(provider_fp.clone());
             } else {
                 map.insert(
                     turn_id,
@@ -9364,6 +9388,8 @@ impl SomadNode {
                         steer_guidance: Vec::new(),
                         prompt_text: prompt_text.clone(),
                         external_session_id: None,
+                        session_policy_generation: Some(policy.policy_generation),
+                        session_provider_fingerprint: Some(provider_fp.clone()),
                     },
                 );
             }

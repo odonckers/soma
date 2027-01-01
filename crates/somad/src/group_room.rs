@@ -42,6 +42,8 @@ pub struct ActiveRoomTurn {
     pub steer_guidance: Vec<String>,
     pub prompt_text: String,
     pub external_session_id: Option<String>,
+    pub session_policy_generation: Option<u64>,
+    pub session_provider_fingerprint: Option<String>,
 }
 
 impl ActiveRoomTurn {

@@ -952,6 +952,8 @@ tier = "chat"
                 steer_guidance: Vec::new(),
                 prompt_text: String::new(),
                 external_session_id: None,
+                session_policy_generation: None,
+                session_provider_fingerprint: None,
             },
         );
     }
