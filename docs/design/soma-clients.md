@@ -469,7 +469,7 @@ Create opens a sheet or full editor (`c`) with project, optional parent and stag
 
 #### Activity log and Waterfall Trace (OOS-50)
 
-When `run_observability` is negotiated, an assigned task's active attempt opens in the **primary panel** as a Waterfall Trace. The compact Auxiliary log and ordinary Issue Detail log offer **Open trace** with return to the invoking row. An authorized inline routing receipt opens the hidden routing attempt on demand, preserving the chat anchor. Opening a trace MUST NOT start, reroute or approve work. Keep the queued state and retry behavior below. Reset the entire trace on attempt change.
+When `run_observability` is negotiated, an assigned task's active attempt opens in the **primary panel** as a Waterfall Trace. The compact Auxiliary log and ordinary Issue Detail log offer **Open trace** with return to the invoking row. An authorized inline routing receipt calls `resolve_routing_receipt_trace(receipt_id, routing_revision)` to open its specific bound hidden routing attempt on demand (preserving the chat anchor), showing explicit `no_run` when triage spawned no attempt and `revision_conflict` if rerouted mid-lookup — never substituting the shared thread's latest run. Opening a trace MUST NOT start, reroute or approve work. Keep the queued state and retry behavior below. Reset the entire trace on attempt change.
 
 Use [SOMA-SPEC-OBSERVABILITY](../architecture/observability.md) for all values, search, paging and access checks. Keep authorized console lines available separately. Distinguish loading, no steps, partial capture, expired history, unavailable access and no search matches. Never reveal a protected project through an empty state. Apply §8.1 follow and reconnect behavior to the trace's own sequence.
 
@@ -491,14 +491,16 @@ The following rows use one ASCII space between columns. Step includes the two ma
 
 | Terminal | Trace region (1-based) | Step + gap + track + gap + At + gap + Time | Body rows | Inline drawer |
 | --- | --- | --- | --- | --- |
-| 120×36 | Main 24–77 | 22 + 1 + 14 + 1 + 8 + 1 + 7 = 54 | 30 | Stacked, 54 each |
+| 120×36 (Modes 1 & 3a) | Main 24–77 | 22 + 1 + 14 + 1 + 8 + 1 + 7 = 54 | 30 | Stacked, 54 each |
+| 120×36 (Modes 2 & 3b) | Detail 79–120 | 18 + 1 + 10 + 1 + 6 + 1 + 5 = 42 | 30 | Stacked, 42 each |
 | 80×24 | 1–80 | 30 + 1 + 30 + 1 + 9 + 1 + 8 = 80 | 18 | 39 + divider + 40 |
 | 60×16 | 1–60 | 24 + 1 + 18 + 1 + 8 + 1 + 7 = 60 | 10 | Stacked, 60 each |
 
-ASCII row fixtures for a 50 s command starting 30 s into a 110 s run, in table order. Dots mark unused track cells.
+ASCII row fixtures for a 50 s command starting 30 s into a 110 s run, in table order (Modes 2 & 3b abbreviates the badge to `!S` to fit the 18-cell `Step` column). Dots mark unused track cells.
 
 ```text
 >*exec_command Slowest ...########...   +00:30     50s
+>*exec_command !S  ...####... +00:30   50s
 >*exec_command Slowest         ........##############........    +00:30      50s
 >*exec_command Slowest   ....##########....   +00:30     50s
 ```
@@ -1065,7 +1067,7 @@ Because this checkout is spec-only (no native client code exists yet), **PR evid
   - Captures in **`NO_COLOR=1`** and **ASCII** fallback modes.
   - Keyboard transcript proving the walkthrough assertions above.
 
-For OOS-50, capture the same failed attempt in GPUI and real Ratatui PTYs at the three §6.5 sizes. Compare the actual buffer cell widths with the fixtures, including wide graphemes and ASCII fallback. Exercise search beyond the preview, a filtered Slowest jump, drawer pagination, focus return, retry and mid-fetch revocation. Confirm the 120-column shell retains dividers at 23 and 78 and no drawer covers the key bar.
+For OOS-50, capture the same failed attempt in GPUI and real Ratatui PTYs at the three §6.5 sizes, including both `120×36` Modes 1/3a (`54`-col Main) and Modes 2/3b (`42`-col Detail). Compare the actual buffer cell widths with the fixtures, including wide graphemes and ASCII fallback. Exercise search beyond the preview, a filtered Slowest jump, drawer pagination, focus return, retry and mid-fetch revocation. Confirm the 120-column shell retains dividers at 23 and 78 and no drawer covers the key bar.
 
 ### 10.3 Boundary and Interruption Tests
 
