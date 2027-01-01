@@ -5,8 +5,8 @@
 | **Spec ID** | `SOMA-SPEC-CLIENTS` |
 | **Version** | `1.0.0` |
 | **Status** | Living Specification |
-| **Governing ADRs** | [ADR-0003](../adr/0003-synapse-open-wire-protocol.md), [ADR-0004](../adr/0004-unified-soma-canonical-naming.md), [ADR-0005](../adr/0005-engram-dual-scope-documents-and-vaults.md), [ADR-0007](../adr/0007-apple-first-local-node-and-tailscale-networking.md), [ADR-0008](../adr/0008-cognitect-adrs-and-openid-living-specifications.md), [ADR-0009](../adr/0009-glass-box-xdg-and-zero-friction-ux.md), [ADR-0010](../adr/0010-interoperable-task-backends.md), [ADR-0011](../adr/0011-shared-terminology-and-context-aware-glossaries.md), [ADR-0012](../adr/0012-profiles-spaces-and-bot-configurable-layout.md), [ADR-0013](../adr/0013-pairing-mode-multi-human-group-chat.md) |
-| **Normative References** | RFC 2119, RFC 8174, [`.ael/system.k`](../../.ael/system.k), [DESIGN.md](../../DESIGN.md), [synapse.md](../protocol/synapse.md), [authorization.md](../architecture/authorization.md), [onboarding-discovery.md](../architecture/onboarding-discovery.md), [terminology.md](../architecture/terminology.md), [profiles-spaces.md](../architecture/profiles-spaces.md), [group-chat-pairing.md](../architecture/group-chat-pairing.md) |
+| **Governing ADRs** | [ADR-0003](../adr/0003-synapse-open-wire-protocol.md), [ADR-0004](../adr/0004-unified-soma-canonical-naming.md), [ADR-0005](../adr/0005-engram-dual-scope-documents-and-vaults.md), [ADR-0007](../adr/0007-apple-first-local-node-and-tailscale-networking.md), [ADR-0008](../adr/0008-cognitect-adrs-and-openid-living-specifications.md), [ADR-0009](../adr/0009-glass-box-xdg-and-zero-friction-ux.md), [ADR-0010](../adr/0010-interoperable-task-backends.md), [ADR-0011](../adr/0011-shared-terminology-and-context-aware-glossaries.md), [ADR-0012](../adr/0012-profiles-spaces-and-bot-configurable-layout.md), [ADR-0013](../adr/0013-pairing-mode-multi-human-group-chat.md), [ADR-0014](../adr/0014-structured-run-observability-and-waterfall-trace.md) |
+| **Normative References** | RFC 2119, RFC 8174, [`.ael/system.k`](../../.ael/system.k), [DESIGN.md](../../DESIGN.md), [synapse.md](../protocol/synapse.md), [authorization.md](../architecture/authorization.md), [onboarding-discovery.md](../architecture/onboarding-discovery.md), [terminology.md](../architecture/terminology.md), [profiles-spaces.md](../architecture/profiles-spaces.md), [group-chat-pairing.md](../architecture/group-chat-pairing.md), [observability.md](../architecture/observability.md) |
 
 Canonical Phase 3 design and interaction contract for **Soma Desktop** (`apps/desktop`, Rust + GPUI desktop client / macOS `Soma.app`) and **Soma TUI** (`soma` / `apps/tui`, Rust + Ratatui terminal client) in **soma**.
 
@@ -467,6 +467,44 @@ Create opens a sheet or full editor (`c`) with project, optional parent and stag
 | Exit / Focus return | `Esc` exits editor first, then collapses inspector / pops detail back to source row with scroll intact | `Esc` exits compose → exits log/thread → pops back to source row |
 | Loading / Empty / Denied / Offline | Shared rules; missing `engram` doc links render an inline `engram unavailable` badge without failing `somad` metadata | Shared rules |
 
+#### Activity log and Waterfall Trace (OOS-50)
+
+When `run_observability` is negotiated, an assigned task's active attempt opens in the **primary panel** as a Waterfall Trace. The compact Auxiliary log and ordinary Issue Detail log offer **Open trace** with return to the invoking row. An authorized inline routing receipt calls `resolve_routing_receipt_trace(receipt_id, routing_revision)` to open its specific bound hidden routing attempt on demand (preserving the chat anchor), showing explicit `no_run` when triage spawned no attempt and `revision_conflict` if rerouted mid-lookup — never substituting the shared thread's latest run. Opening a trace MUST NOT start, reroute or approve work. Keep the queued state and retry behavior below. Reset the entire trace on attempt change.
+
+Use [SOMA-SPEC-OBSERVABILITY](../architecture/observability.md) for all values, search, paging and access checks. Keep authorized console lines available separately. Distinguish loading, no steps, partial capture, expired history, unavailable access and no search matches. Never reveal a protected project through an empty state. Apply §8.1 follow and reconnect behavior to the trace's own sequence.
+
+**Desktop (GPUI).** Keep the run identity and status above a three-part strip. Use tabular numerals for durations and usage, secondary labels for the breakdown and the existing focus ring for actionable content.
+
+1. **Duration** shows Total with Model and Tools below. Mark active estimates as live.
+2. **Cost & tokens** shows USD, total tokens and % cached. Display each missing measure as `unreported`. Only reported zero renders as `$0.00`.
+3. **Slowest step** shows the name, duration and jump action. Click or Return pauses follow, reveals and focuses the matching row with a textual **Slowest** badge. Disable the action until a timed step finishes. If filtered out, temporarily reveal the row with **Return to results** preserving the query and prior scroll position.
+
+Place **Search this run** (`⌘F`) beside full-run chips for `N files +added/−removed`, `N commands`, `N steps` and kind/status filters. Present matching steps separately from totals. Search commands, inputs, results and published reasoning beyond loaded pages. Return moves to a hit, expands the matching field and scrolls to the highlighted range. Reject obsolete queries even when the attempt is unchanged.
+
+Keep **Step | 0s … Total | At | Time** pinned above virtualized rows in start order. Indent child steps. Align horizontal bars to a shared scale using offset and duration divided by Total. Clamp to the track, use a hairline for subpixel spans and omit bars when Total is zero or timing unknown. Show start offset under At and elapsed duration under Time. Interleave published reasoning as wrapping text with timestamp. Announce kind, name, status, offset, duration and Slowest in reading order without relying on color or bar width.
+
+Click or Return toggles one **inline** inspector directly beneath the step. Preserve its row anchor as results stream. Use equal **INPUT** and **RESULT** panes with selectable inert `mono 12/18 pt` text, separate **Copy** controls for displayed sanitized text and **Show all** for paged retrieval. Mark partial copies explicitly. Show inline retry on failed fetch. At less than two 240 pt text areas plus a 1 pt divider, stack fields, wrap the strip and move At/Time beneath the step label. Reflow at enlarged text sizes. Esc closes the inspector and restores step focus.
+
+**TUI (Ratatui).** In trace browse focus, `/` searches, `s` jumps to Slowest, `j/k` or arrows move, Return toggles the inline drawer and `f` resumes follow. Tab traverses filters, fields, Copy and Show all. Return activates the focused control. Use explicit user-initiated copy only where a clipboard is available. Esc leaves search editing, then drawer or temporary reveal, then trace in reverse opening order. Text entry consumes printable shortcuts. Keep bar marks and the Slowest label legible in monochrome.
+
+The following rows use one ASCII space between columns. Step includes the two marker cells from §4.3. At and Time are right-aligned. Use the remaining body rows for scrolling, keeping the focused step visible above its drawer. Reserve one line each for identity, search/filters and the column header, two for wrapping KPIs/chips and the bottom key bar on its own line. Cycle overflowing summary fields with Tab.
+
+| Terminal | Trace region (1-based) | Step + gap + track + gap + At + gap + Time | Body rows | Inline drawer |
+| --- | --- | --- | --- | --- |
+| 120×36 (Modes 1 & 3a) | Main 24–77 | 22 + 1 + 14 + 1 + 8 + 1 + 7 = 54 | 30 | Stacked, 54 each |
+| 120×36 (Modes 2 & 3b) | Detail 79–120 | 18 + 1 + 10 + 1 + 6 + 1 + 5 = 42 | 30 | Stacked, 42 each |
+| 80×24 | 1–80 | 30 + 1 + 30 + 1 + 9 + 1 + 8 = 80 | 18 | 39 + divider + 40 |
+| 60×16 | 1–60 | 24 + 1 + 18 + 1 + 8 + 1 + 7 = 60 | 10 | Stacked, 60 each |
+
+ASCII row fixtures for a 50 s command starting 30 s into a 110 s run, in table order (Modes 2 & 3b abbreviates the badge to `!S` to fit the 18-cell `Step` column). Dots mark unused track cells.
+
+```text
+>*exec_command Slowest ...########...   +00:30     50s
+>*exec_command !S  ...####... +00:30   50s
+>*exec_command Slowest         ........##############........    +00:30      50s
+>*exec_command Slowest   ....##########....   +00:30     50s
+```
+
 #### Bot View: Three Synapse-Driven Modes (`OOS-49`), `Main chat` (`OOS-48`), & Hidden Internal Routing Threads
 
 Opening any bot enters **Bot View**, governed by Synapse capability `"profiles_spaces"` ([profiles-spaces.md](../architecture/profiles-spaces.md) §5). Layout mode, entry focus, execution slots, and drop behavior are driven strictly by **`bot_role: "worker" | "lead"`** and **`direct_chat_allowed: bool`**:
@@ -662,6 +700,7 @@ Clients never reach directly into daemon storage or infer permissions locally. *
 | Docs / Vaults (`mounted_dir`, `workspace_docs`, `--base-revision`, effective access, `VisibilityRevoked`) | `engram` over `synapse` | Flag `engram unavailable` inline on doc refs; keep `somad` Issues/Chat usable; purge cache on `VisibilityRevoked` |
 | Shared Terminology (`lookup_term`, `list_terminology`, `upsert_term`, capability `"engram_terminology_gateway"`) | `engram` via `somad` gateway over `synapse` | When capability `"engram_terminology_gateway"` is absent, hide or disable the pinned **Terminology** collection cleanly; on `VisibilityRevoked`, immediately purge cached definitions and drafts |
 | Circles, Peer Grants, Tailscale reachability | `somad` over `synapse` | Show read-only/unavailable indicator if introspection endpoint is missing; peer loss leaves local node usable |
+| Waterfall, usage, step inspector and full-run search | `somad` over Synapse (`run_observability`) | Hide trace controls when unsupported. Keep separately authorized line logs. Fence all trace data on visibility loss (§6.5). |
 | Favorites grid, Space rail order, Node Panel data, `bot_role`, `direct_chat_allowed`, workload counts (`waiting`/`in_progress`), worker concurrency limits (`max_waiting`/`max_in_progress`), `list_team_assignments`, slot dispatch, `Main chat` orchestrator binding (chat-enabled only), `SessionKind::InternalRoutingThread` routing receipts & `intake_policy`, task stream routing, thread/task cost & usage telemetry, compact activity log, delegation & reach graph (`can_talk_to` / `delegated_by`), and per-bot config | `somad` over `synapse` (`"profiles_spaces"`) & `engram` | When capability `"profiles_spaces"` is absent, fail closed (`UnsupportedCapability`) and hide Favorites/slot/inspector/routing editing; never keep client-only Favorites, cost totals, delegation edges, routing receipts, or limits; distinguish unreported cost from `$0.00`; purge/hide stale tiles, Inspector caches, routing receipts, assignments, delegation rows, and counts immediately on `VisibilityRevoked` or Profile switch |
 | External Trackers (`external_ref`, `bot_assignee`, `tracker_health`, `sync_project`, capability `"external_trackers"`) | `somad` over `synapse` | When capability `"external_trackers"` is absent or `tracker_binding` is `None`, render standard built-in Soma project/issue chrome with zero external badges or `Sync now` controls; never talk directly to GitHub/GitLab/Redmine from clients |
 
@@ -1027,6 +1066,8 @@ Because this checkout is spec-only (no native client code exists yet), **PR evid
   - Live resize test confirming no panics, no broken UTF-8/grapheme splits, and preserved IDs/drafts.
   - Captures in **`NO_COLOR=1`** and **ASCII** fallback modes.
   - Keyboard transcript proving the walkthrough assertions above.
+
+For OOS-50, capture the same failed attempt in GPUI and real Ratatui PTYs at the three §6.5 sizes, including both `120×36` Modes 1/3a (`54`-col Main) and Modes 2/3b (`42`-col Detail). Compare the actual buffer cell widths with the fixtures, including wide graphemes and ASCII fallback. Exercise search beyond the preview, a filtered Slowest jump, drawer pagination, focus return, retry and mid-fetch revocation. Confirm the 120-column shell retains dividers at 23 and 78 and no drawer covers the key bar.
 
 ### 10.3 Boundary and Interruption Tests
 

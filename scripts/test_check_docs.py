@@ -109,6 +109,15 @@ class CheckDocsTests(unittest.TestCase):
         self.assertGreaterEqual(len(LIVING_SPECS), 7)
         self.assertIn("docs/architecture/group-chat-pairing.md", LIVING_SPECS)
 
+    def test_observability_spec_is_required(self) -> None:
+        rel = "docs/architecture/observability.md"
+        self.assertIn(rel, LIVING_SPECS)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_valid_repo(root)
+            (root / rel).unlink()
+            self.assertIn(f"{rel}: missing living specification", validate_repo(root))
+
     def test_missing_and_unknown_frontmatter_keys(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
