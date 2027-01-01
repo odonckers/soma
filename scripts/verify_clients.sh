@@ -50,19 +50,23 @@ done
 
 if [ -z "$OUT_DIR" ]; then
     STAMP="$(date -u +%Y%m%d-%H%M%S)"
-    OUT_DIR="$ROOT/target/verify-artifacts/$STAMP"
+    mkdir -p "$ROOT/target/verify-artifacts"
+    OUT_DIR="$(mktemp -d "$ROOT/target/verify-artifacts/${STAMP}.XXXXXX")"
 fi
 mkdir -p "$OUT_DIR"
 
-TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/soma-verify.XXXXXX")"
+# Short private socket root so macOS SUN_LEN (104 bytes) is never exceeded.
+TMP_ROOT="$(mktemp -d /tmp/soma-v.XXXXXX)"
+chmod 700 "$TMP_ROOT"
 FIXTURE_STATE="$TMP_ROOT/state"
-FIXTURE_SOCK="$TMP_ROOT/somad.sock"
+FIXTURE_SOCK="$TMP_ROOT/s.sock"
 FIXTURE_LOG="$OUT_DIR/fixture-somad.log"
 FIXTURE_FIFO="$TMP_ROOT/fixture.out"
 mkfifo "$FIXTURE_FIFO"
 
 FIXTURE_PID=""
 DESKTOP_PID=""
+TRACK_B_FAIL=0
 
 cleanup() {
     if [ -n "$DESKTOP_PID" ] && kill -0 "$DESKTOP_PID" 2>/dev/null; then
@@ -84,6 +88,9 @@ fi
 
 echo "==> Building verification binaries..."
 cargo build --manifest-path "$ROOT/Cargo.toml" -p somad --example verify_fixture
+if [ "$NO_ENGRAM" -eq 0 ]; then
+    cargo build --manifest-path "$ROOT/Cargo.toml" -p engram
+fi
 if [ "$SKIP_TUI" -eq 0 ]; then
     cargo build --manifest-path "$ROOT/Cargo.toml" -p soma-tui
 fi
@@ -99,7 +106,7 @@ TRACK_A_STATUS="skipped"
 TRACK_A_SUMMARY="skipped"
 if [ "$SKIP_TRACK_A" -eq 0 ]; then
     echo "==> Running Track A: protocol, OBO, and VisibilityRevoked smoke suite..."
-    if "$FIXTURE_BIN" --mode smoke "${ENGRAM_ARGS[@]}" > "$OUT_DIR/track-a-smoke.txt" 2>&1; then
+    if "$FIXTURE_BIN" --mode smoke ${ENGRAM_ARGS[@]+"${ENGRAM_ARGS[@]}"} > "$OUT_DIR/track-a-smoke.txt" 2>&1; then
         TRACK_A_STATUS="PASS"
     else
         TRACK_A_STATUS="FAIL"
@@ -115,7 +122,7 @@ fi
 # Track B needs a live isolated fixture daemon.
 if [ "$SKIP_DESKTOP" -eq 0 ] || [ "$SKIP_TUI" -eq 0 ]; then
     echo "==> Starting isolated fixture somad daemon..."
-    "$FIXTURE_BIN" --mode serve --state-dir "$FIXTURE_STATE" --socket "$FIXTURE_SOCK" "${ENGRAM_ARGS[@]}" \
+    "$FIXTURE_BIN" --mode serve --state-dir "$FIXTURE_STATE" --socket "$FIXTURE_SOCK" ${ENGRAM_ARGS[@]+"${ENGRAM_ARGS[@]}"} \
         > "$FIXTURE_FIFO" 2> "$FIXTURE_LOG" &
     FIXTURE_PID=$!
 
@@ -227,8 +234,9 @@ capture_desktop_case() {
     local png_path="$OUT_DIR/${label}.png"
 
     if [ ! -x "$SPACEMAN_CTL" ]; then
-        echo "Spaceman ctl not found at $SPACEMAN_CTL; skipping Desktop capture." >&2
-        DESKTOP_ROWS="${DESKTOP_ROWS}| \`${label}.png\` | ${theme} | ${width} | skipped | spaceman missing |\n"
+        echo "Spaceman ctl not found at $SPACEMAN_CTL; failing Desktop capture." >&2
+        DESKTOP_ROWS="${DESKTOP_ROWS}| \`${label}.png\` | ${theme} | ${width} pt | - | failed | spaceman missing |\n"
+        TRACK_B_FAIL=1
         return
     fi
 
@@ -263,7 +271,7 @@ capture_desktop_case() {
 PLIST
 
     "$app_macos/soma-desktop" --state-dir "$FIXTURE_STATE" --socket "$FIXTURE_SOCK" \
-        --theme "$theme" --width "$width" "${extra_args[@]}" \
+        --theme "$theme" --width "$width" ${extra_args[@]+"${extra_args[@]}"} \
         > "$OUT_DIR/${label}.log" 2>&1 &
     DESKTOP_PID=$!
 
@@ -273,7 +281,8 @@ PLIST
         kill "$DESKTOP_PID" 2>/dev/null || true
         wait "$DESKTOP_PID" 2>/dev/null || true
         DESKTOP_PID=""
-        DESKTOP_ROWS="${DESKTOP_ROWS}| \`${label}.png\` | ${theme} | ${width} | missing | window not detected |\n"
+        DESKTOP_ROWS="${DESKTOP_ROWS}| \`${label}.png\` | ${theme} | ${width} pt | - | missing | window not detected |\n"
+        TRACK_B_FAIL=1
         return
     fi
 
@@ -284,6 +293,7 @@ PLIST
     # Re-verify workspace and retry capture briefly if macOS returns a blank cold frame.
     local focused_ws="unknown"
     local bytes="0"
+    local dims="unknown"
     local attempt=1
     while [ "$attempt" -le 4 ]; do
         focused_ws="$(python3 -c 'import json,subprocess,sys; s=json.loads(subprocess.check_output([sys.argv[1],"ctl","state"],text=True)); print(s.get("focused",{}).get("workspace","unknown"))' "$SPACEMAN_CTL" 2>/dev/null || echo unknown)"
@@ -300,15 +310,25 @@ PLIST
         attempt=$((attempt + 1))
     done
 
-    if [ -s "$png_path" ] && [ "$bytes" -ge 40000 ]; then
-        echo "    [OK] $label.png (wid=$wid ws=$ws_id focused_ws=$focused_ws bytes=$bytes attempts=$attempt)"
-        DESKTOP_ROWS="${DESKTOP_ROWS}| \`${label}.png\` | ${theme} | ${width} pt | ws ${ws_id} (focused: ${focused_ws}) | ${bytes} bytes |\n"
+    if [ -s "$png_path" ]; then
+        dims="$(sips -g pixelWidth -g pixelHeight "$png_path" 2>/dev/null | awk '/pixelWidth/{w=$2}/pixelHeight/{h=$2}END{if(w&&h)print w"x"h" px";else print "unknown"}')"
+    fi
+
+    if [ -s "$png_path" ] && [ "$bytes" -ge 40000 ] && [ "$ws_id" = "$WORKSPACE_NUM" ]; then
+        echo "    [OK] $label.png (wid=$wid ws=$ws_id focused_ws=$focused_ws dims=$dims bytes=$bytes attempts=$attempt)"
+        DESKTOP_ROWS="${DESKTOP_ROWS}| \`${label}.png\` | ${theme} | ${width} pt | ${dims} | ws ${ws_id} (focused: ${focused_ws}) | ${bytes} bytes |\n"
+    elif [ -s "$png_path" ] && [ "$bytes" -ge 40000 ]; then
+        echo "    [FAIL] $label.png captured on wrong workspace (ws=$ws_id expected=$WORKSPACE_NUM dims=$dims bytes=$bytes)" >&2
+        DESKTOP_ROWS="${DESKTOP_ROWS}| \`${label}.png\` | ${theme} | ${width} pt | ${dims} | ws ${ws_id} (expected ${WORKSPACE_NUM}) | ${bytes} bytes (FAIL: workspace) |\n"
+        TRACK_B_FAIL=1
     elif [ -s "$png_path" ]; then
-        echo "    [WARN] $label.png captured small/blank frame (wid=$wid ws=$ws_id focused_ws=$focused_ws bytes=$bytes)" >&2
-        DESKTOP_ROWS="${DESKTOP_ROWS}| \`${label}.png\` | ${theme} | ${width} pt | ws ${ws_id} (focused: ${focused_ws}) | ${bytes} bytes (small) |\n"
+        echo "    [FAIL] $label.png captured small/blank frame (wid=$wid ws=$ws_id focused_ws=$focused_ws dims=$dims bytes=$bytes)" >&2
+        DESKTOP_ROWS="${DESKTOP_ROWS}| \`${label}.png\` | ${theme} | ${width} pt | ${dims} | ws ${ws_id} (focused: ${focused_ws}) | ${bytes} bytes (FAIL: blank) |\n"
+        TRACK_B_FAIL=1
     else
         echo "    [FAIL] $label.png screencapture failed (wid=$wid ws=$ws_id)" >&2
-        DESKTOP_ROWS="${DESKTOP_ROWS}| \`${label}.png\` | ${theme} | ${width} pt | ws ${ws_id} | screencapture failed |\n"
+        DESKTOP_ROWS="${DESKTOP_ROWS}| \`${label}.png\` | ${theme} | ${width} pt | - | ws ${ws_id} | screencapture failed |\n"
+        TRACK_B_FAIL=1
     fi
 
     kill "$DESKTOP_PID" 2>/dev/null || true
@@ -325,7 +345,7 @@ if [ "$SKIP_DESKTOP" -eq 0 ]; then
     done
 
     if [ "$SKIP_SHOWCASE" -eq 0 ]; then
-        if strings "$DESKTOP_BIN" 2>/dev/null | grep -q -- '--showcase'; then
+        if python3 -c 'import sys; sys.exit(0 if b"--showcase" in open(sys.argv[1], "rb").read() else 1)' "$DESKTOP_BIN"; then
             echo "==> Detected --showcase flag; capturing Light & Dark showcase..."
             capture_desktop_case "desktop-showcase-light" "light" "1440" --showcase
             capture_desktop_case "desktop-showcase-dark" "dark" "1440" --showcase
@@ -491,8 +511,14 @@ with open(txt_out, "w", encoding="utf-8") as f:
     f.write(text)
 PY
         bytes="$(wc -c < "$ansi_out" | tr -d ' ')"
-        echo "    [OK] tui-${dims}.ansi / .txt (bytes=$bytes)"
-        TUI_ROWS="${TUI_ROWS}| \`tui-${dims}.ansi\` / \`tui-${dims}.txt\` | ${cols}×${rows} | ${bytes} bytes |\n"
+        if [ "$bytes" -gt 0 ] && grep -q "soma-fixture" "$txt_out" && grep -q "ONLINE" "$txt_out"; then
+            echo "    [OK] tui-${dims}.ansi / .txt (bytes=$bytes)"
+            TUI_ROWS="${TUI_ROWS}| \`tui-${dims}.ansi\` / \`tui-${dims}.txt\` | ${cols}×${rows} | ${bytes} bytes (ONLINE) |\n"
+        else
+            echo "    [FAIL] tui-${dims} missing connected frame (bytes=$bytes)" >&2
+            TUI_ROWS="${TUI_ROWS}| \`tui-${dims}.ansi\` / \`tui-${dims}.txt\` | ${cols}×${rows} | ${bytes} bytes (FAIL: not connected) |\n"
+            TRACK_B_FAIL=1
+        fi
     done
 fi
 
@@ -507,9 +533,9 @@ cat > "$SUMMARY_PATH" <<EOF
 
 ## Desktop GPUI Captures
 
-| Artifact | Theme | Width | Workspace | Size / Status |
-| --- | --- | --- | --- | --- |
-$(printf '%b' "${DESKTOP_ROWS:-| none | - | - | - | skipped |\n}")
+| Artifact | Theme | Requested Width | Actual Pixels | Workspace | Size / Status |
+| --- | --- | --- | --- | --- | --- |
+$(printf '%b' "${DESKTOP_ROWS:-| none | - | - | - | - | skipped |\n}")
 
 ## TUI PTY Transcripts
 
@@ -519,3 +545,7 @@ $(printf '%b' "${TUI_ROWS:-| none | - | skipped |\n}")
 EOF
 
 echo "==> Done. Manifest written to $SUMMARY_PATH"
+if [ "$TRACK_B_FAIL" -ne 0 ]; then
+    echo "Track B verification failed (one or more required captures failed)." >&2
+    exit 1
+fi

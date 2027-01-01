@@ -217,9 +217,14 @@ targets = ["bot:kit", "bot:vex"]
 tier = "observe"
 
 [[grants.vault]]
-subjects = ["human:owner", "bot:clara"]
-vaults = ["vault:acme-docs", "vault:personal-notes"]
+subjects = ["human:owner"]
+vaults = ["vault:acme-docs", "vault:personal-notes", "vault:ops-secrets"]
 perms = ["read", "write"]
+
+[[grants.vault]]
+subjects = ["bot:clara"]
+vaults = ["vault:acme-docs"]
+perms = ["read"]
 
 [workspaces.acme]
 id = "01950000-0000-7000-8000-00000000b001"
@@ -733,6 +738,7 @@ async fn run_smoke_checks(
     socket: &Path,
     node: &Arc<SomadNode>,
     seed: &SeedSummary,
+    expect_engram: bool,
 ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
     let mut results: Vec<(&'static str, bool, String)> = Vec::new();
     let mut stream = wait_for_socket(socket).await?;
@@ -1026,12 +1032,34 @@ async fn run_smoke_checks(
     };
     record_check(&mut results, "seeded_group_room", roster_ok, roster_detail);
 
-    // 9. Multi-actor OBO + profile vault ceiling narrowing
+    // 9. Multi-actor asymmetric OBO + profile vault ceiling narrowing
     let policy = CompiledPolicy::compile(&node.config, None, 1)?;
     let owner = policy
         .human_principal("owner")
         .ok_or("missing owner principal")?;
     let clara = AuthPrincipal::local_bot(policy.host_id, uuid(BOT_CLARA_ID));
+    let owner_only_ctx = AuthContext {
+        actor: owner,
+        delegators: vec![owner],
+        channel_viewers: [owner].into_iter().collect(),
+        workspace_id: None,
+        profile_id: None,
+        peer_ceiling: None,
+        hops: 0,
+        worker_depth: 0,
+        workers_spawned: 0,
+        active_handoff_ancestors: Vec::new(),
+        policy_generation: 1,
+    };
+    let owner_scoped = evaluate_effective_vault_scope(
+        &policy,
+        &owner_only_ctx,
+        &[
+            "vault:acme-docs".to_owned(),
+            "vault:ops-secrets".to_owned(),
+            "vault:personal-notes".to_owned(),
+        ],
+    );
     let obo_ctx = AuthContext {
         actor: clara,
         delegators: vec![owner],
@@ -1050,19 +1078,59 @@ async fn run_smoke_checks(
         &obo_ctx,
         &[
             "vault:acme-docs".to_owned(),
+            "vault:ops-secrets".to_owned(),
             "vault:personal-notes".to_owned(),
         ],
     );
-    let acme_perms = scoped.get("vault:acme-docs");
-    let obo_ok = acme_perms.is_some_and(|p| {
-        p.contains(&ConfigVaultPerm::Read) && !p.contains(&ConfigVaultPerm::Write)
-    }) && !scoped.contains_key("vault:personal-notes");
+    let owner_has_ops_write = owner_scoped
+        .get("vault:ops-secrets")
+        .is_some_and(|p| p.contains(&ConfigVaultPerm::Write));
+    let obo_ok = owner_has_ops_write
+        && scoped.get("vault:acme-docs").is_some_and(|p| {
+            p.contains(&ConfigVaultPerm::Read) && !p.contains(&ConfigVaultPerm::Write)
+        })
+        && !scoped.contains_key("vault:ops-secrets")
+        && !scoped.contains_key("vault:personal-notes");
     record_check(
         &mut results,
-        "obo_profile_vault_ceiling",
+        "obo_asymmetric_vault_intersection",
         obo_ok,
-        "acme-docs={read}, personal-notes=excluded".to_owned(),
+        format!(
+            "owner_ops_write={owner_has_ops_write} acme_read_only={} ops_excluded={} personal_excluded={}",
+            scoped.get("vault:acme-docs").is_some_and(
+                |p| p.contains(&ConfigVaultPerm::Read) && !p.contains(&ConfigVaultPerm::Write)
+            ),
+            !scoped.contains_key("vault:ops-secrets"),
+            !scoped.contains_key("vault:personal-notes"),
+        ),
     );
+
+    // 9b. Live Engram vault RPC check when Engram is enabled.
+    if expect_engram {
+        let vaults_resp = send_rpc(
+            &mut stream,
+            &mut decoder,
+            12,
+            SomadRequest::ListVaults {
+                profile_id: Some(work_profile_id),
+                workspaces_by_host: std::collections::BTreeMap::new(),
+            },
+        )
+        .await;
+        let (engram_ok, engram_detail) = match vaults_resp {
+            Ok(SomadResponse::Vaults { vaults, .. }) => {
+                (true, format!("engram_vaults={}", vaults.len()))
+            }
+            Ok(other) => (false, format!("unexpected response: {other:?}")),
+            Err(err) => (false, format!("ListVaults failed: {err}")),
+        };
+        record_check(
+            &mut results,
+            "engram_live_vault_rpc",
+            engram_ok,
+            engram_detail,
+        );
+    }
 
     // 10. Private bot isolation for Maya
     let maya = maya_ctx(node);
@@ -1112,11 +1180,21 @@ async fn run_smoke_checks(
             break;
         }
     }
+    let maya_lost_access = node
+        .handle_request(
+            &maya,
+            RequestId(1000),
+            SomadRequest::GetRoomRoster {
+                thread_id: seed.group_room_thread_id,
+            },
+        )
+        .await
+        .is_err();
     record_check(
         &mut results,
         "visibility_revoked_on_member_removal",
-        remove_ok && revoked_seen,
-        format!("removed={remove_ok} resync_revoked={revoked_seen}"),
+        remove_ok && revoked_seen && maya_lost_access,
+        format!("removed={remove_ok} resync_revoked={revoked_seen} maya_denied={maya_lost_access}"),
     );
 
     let passed = results.iter().filter(|(_, ok, _)| *ok).count();
@@ -1138,19 +1216,40 @@ async fn main() -> ExitCode {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
     let auto_temp = cli.state_dir.is_none();
     let state_dir = cli.state_dir.unwrap_or_else(|| {
-        std::env::temp_dir().join(format!("soma-verify-fixture-{}", Uuid::now_v7()))
+        let short_id = &Uuid::now_v7().simple().to_string()[..8];
+        PathBuf::from(format!("/tmp/sv-{short_id}"))
     });
     let _temp_guard = TempDirGuard(auto_temp.then(|| state_dir.clone()));
 
     let socket_path = cli
         .socket
         .unwrap_or_else(|| state_dir.join("run/somad.sock"));
+    if socket_path.as_os_str().len() >= 100 {
+        return Err(format!(
+            "socket path too long for macOS SUN_LEN ({} bytes >= 100): {}",
+            socket_path.as_os_str().len(),
+            socket_path.display()
+        )
+        .into());
+    }
+    if std::fs::symlink_metadata(&socket_path).is_ok() {
+        return Err(format!(
+            "refusing to overwrite existing path at --socket: {}",
+            socket_path.display()
+        )
+        .into());
+    }
     ensure_private_dir(&state_dir)?;
     if let Some(parent) = socket_path.parent() {
-        ensure_private_dir(parent)?;
+        if parent.starts_with(&state_dir) {
+            ensure_private_dir(parent)?;
+        } else if !parent.exists() {
+            std::fs::create_dir_all(parent)?;
+        }
     }
 
     let cfg_path = state_dir.join("somad.toml");
@@ -1175,8 +1274,9 @@ async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error + Send + Sync>>
         Duration::from_secs(1),
     )?;
 
-    let mut _engram_guard: Option<ManagedEngramSupervisor> = None;
-    if !cli.no_engram && raw.engram.effective_mode() == EngramMode::Managed {
+    let mut engram_guard: Option<ManagedEngramSupervisor> = None;
+    let expect_engram = !cli.no_engram && raw.engram.effective_mode() == EngramMode::Managed;
+    if expect_engram {
         let engram_sock = state_dir.join("run/engramd.sock");
         let engram_cfg_path = state_dir.join("engram.toml");
         let content = generate_managed_engram_toml_for_config_with_state_dir(
@@ -1187,16 +1287,14 @@ async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error + Send + Sync>>
         );
         write_private_atomic(&engram_cfg_path, content.as_bytes())?;
         let bin = resolve_engram_bin_path(raw.engram.bin_path.as_deref());
-        match ManagedEngramSupervisor::spawn(&bin, &engram_cfg_path, &engram_sock).await {
-            Ok(sup) => {
-                _engram_guard = Some(sup);
-            }
-            Err(err) => {
-                eprintln!(
-                    "verify_fixture note: managed engram unavailable ({err}); continuing without engram"
-                );
-            }
-        }
+        let sup = ManagedEngramSupervisor::spawn(&bin, &engram_cfg_path, &engram_sock)
+            .await
+            .map_err(|err| {
+                format!(
+                    "managed engram failed to start (build with `cargo build -p engram` or pass --no-engram): {err}"
+                )
+            })?;
+        engram_guard = Some(sup);
     }
 
     let seed = seed_fixture(&node).await?;
@@ -1207,11 +1305,18 @@ async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error + Send + Sync>>
         tokio::spawn(async move { serve_node.serve(serve_socket, Vec::new(), Vec::new()).await });
 
     // Ensure listener is accepting before signaling ready or running checks.
-    let _ = wait_for_socket(&socket_path).await?;
+    if let Err(err) = wait_for_socket(&socket_path).await {
+        server_task.abort();
+        let _ = server_task.await;
+        if let Some(sup) = engram_guard.take() {
+            let _ = sup.shutdown().await;
+        }
+        return Err(err);
+    }
 
-    match cli.mode {
+    let result = match cli.mode {
         Mode::Smoke => {
-            let ok = Box::pin(run_smoke_checks(&socket_path, &node, &seed)).await?;
+            let ok = Box::pin(run_smoke_checks(&socket_path, &node, &seed, expect_engram)).await?;
             server_task.abort();
             let _ = server_task.await;
             Ok(ok)
@@ -1219,15 +1324,39 @@ async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error + Send + Sync>>
         Mode::Serve => {
             println!("READY {} {}", socket_path.display(), state_dir.display());
             let _ = std::io::stdout().flush();
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                res = server_task => {
-                    if let Ok(Err(err)) = res {
-                        return Err(format!("fixture server exited with error: {err}").into());
+            let mut server_task = server_task;
+            let mut sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+            let server_err = tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    server_task.abort();
+                    let _ = server_task.await;
+                    None
+                }
+                _ = sigterm.recv() => {
+                    server_task.abort();
+                    let _ = server_task.await;
+                    None
+                }
+                res = &mut server_task => {
+                    match res {
+                        Ok(Err(err)) => Some(format!("fixture server exited with error: {err}")),
+                        _ => None,
                     }
                 }
+            };
+            if let Some(msg) = server_err {
+                if let Some(sup) = engram_guard.take() {
+                    let _ = sup.shutdown().await;
+                }
+                return Err(msg.into());
             }
             Ok(true)
         }
+    };
+
+    if let Some(sup) = engram_guard.take() {
+        let _ = sup.shutdown().await;
     }
+    result
 }
