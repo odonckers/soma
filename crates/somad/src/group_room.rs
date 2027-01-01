@@ -692,6 +692,7 @@ pub async fn handle_request(
     policy: &CompiledPolicy,
     req: synapse::somad::SomadRequest,
     full_digest: String,
+    owner_conn_id: u64,
 ) -> Result<synapse::somad::SomadResponse, (synapse::error::ErrorCode, String)> {
     use synapse::error::ErrorCode;
     use synapse::ids::{HostId, Sequence, SessionId};
@@ -1828,7 +1829,7 @@ pub async fn handle_request(
                     guard
                         .entry(thread_id)
                         .or_default()
-                        .insert(principal_id.clone(), (activity, expires_at, 0));
+                        .insert(principal_id.clone(), (activity, expires_at, owner_conn_id));
                 }
             }
             let _ = node.room_presence_tx.send(RoomPresenceFrame {

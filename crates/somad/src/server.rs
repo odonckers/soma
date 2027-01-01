@@ -1187,34 +1187,11 @@ impl SomadNode {
                                     .await;
                                     continue;
                                 }
-                                if let SomadRequest::SetRoomPresence { thread_id, activity } = &env.body {
+                                if let SomadRequest::SetRoomPresence { thread_id, .. } = &env.body {
                                     conn_presence_threads.insert(*thread_id);
-                                    let _ = activity;
                                 }
-                                let presence_stamp = match &env.body {
-                                    SomadRequest::SetRoomPresence { thread_id, activity } => {
-                                        Some((*thread_id, *activity))
-                                    }
-                                    _ => None,
-                                };
-                                match Box::pin(self.handle_request(&ctx, env.id, env.body)).await {
+                                match Box::pin(self.handle_request_with_conn(&ctx, env.id, env.body, conn_id)).await {
                                     Ok((resp, delta_frames)) => {
-                                        if let Some((ptid, act)) = presence_stamp
-                                            && act != synapse::somad::RoomPresenceActivity::Idle
-                                        {
-                                            let pol = self.policy.read().await;
-                                            let actor = Self::caller_auth_principal(&pol, &ctx);
-                                            let canon = crate::authz::canonical_viewer_id(pol.host_id, &actor);
-                                            if let Some(entry) = self
-                                                .room_presence
-                                                .write()
-                                                .await
-                                                .get_mut(&ptid)
-                                                .and_then(|m| m.get_mut(&canon))
-                                            {
-                                                entry.2 = conn_id;
-                                            }
-                                        }
                                         let _ = write_async_frame(
                                             &mut stream,
                                             &SomadServerFrame::Response(ResponseEnvelope {
@@ -2126,7 +2103,18 @@ impl SomadNode {
         id: RequestId,
         req: SomadRequest,
     ) -> Result<(SomadResponse, Vec<(ThreadId, TurnId, ItemId, Vec<String>)>), ErrorFrame> {
-        Box::pin(self.handle_request_inner(ctx, id, req)).await
+        self.handle_request_with_conn(ctx, id, req, 0).await
+    }
+
+    #[allow(clippy::too_many_lines, clippy::missing_panics_doc)]
+    async fn handle_request_with_conn(
+        self: &Arc<Self>,
+        ctx: &ConnectionContext,
+        id: RequestId,
+        req: SomadRequest,
+        conn_id: u64,
+    ) -> Result<(SomadResponse, Vec<(ThreadId, TurnId, ItemId, Vec<String>)>), ErrorFrame> {
+        Box::pin(self.handle_request_inner(ctx, id, req, conn_id)).await
     }
 
     #[allow(clippy::too_many_lines, clippy::missing_panics_doc)]
@@ -2135,6 +2123,7 @@ impl SomadNode {
         ctx: &ConnectionContext,
         id: RequestId,
         req: SomadRequest,
+        conn_id: u64,
     ) -> Result<(SomadResponse, Vec<(ThreadId, TurnId, ItemId, Vec<String>)>), ErrorFrame> {
         let map_err = |code: ErrorCode, msg: &str| ErrorFrame::request(id, code, msg, false);
         let policy = self.policy.read().await.clone();
@@ -2163,6 +2152,7 @@ impl SomadNode {
                 &policy,
                 req,
                 full_digest,
+                conn_id,
             ))
             .await
             .map_err(|(code, msg)| map_err(code, &msg))?;
@@ -5563,7 +5553,9 @@ impl SomadNode {
                             ) = (
                                 target.bot_id,
                                 target.delegators.clone(),
-                                format!("{}\n\n[Steer guidance]: {}", target.prompt_text, text),
+                                // Send only the new guidance so the resumed harness session preserves
+                                // completed work instead of repeating the original action (#2).
+                                format!("[Steer guidance]: {text}"),
                                 target.cancel_token.clone(),
                                 target.peer_tainted,
                                 target.initiator,
@@ -5649,13 +5641,12 @@ impl SomadNode {
                             }
                             drop(store);
                             let node = Arc::clone(self);
-                            let caller_uuid = steered_initiator.id;
                             let admission_aud = conf_audience.clone();
                             tokio::spawn(async move {
                                 node.execute_chat_bot_turn_inner(
                                     thread_id,
                                     steered_bot_id,
-                                    caller_uuid,
+                                    steered_initiator,
                                     workspace_id,
                                     steered_prompt,
                                     steered_peer_tainted,
@@ -5664,6 +5655,7 @@ impl SomadNode {
                                         new_cancel,
                                         admission_aud,
                                         roster_revision,
+                                        steered_delegators,
                                     )),
                                 )
                                 .await;
@@ -5898,18 +5890,24 @@ impl SomadNode {
 
                     for (bot_id, bot_turn_id, cancel_token) in scheduled {
                         let node = Arc::clone(self);
-                        let caller_uuid = ctx.principal_uuid;
                         let prompt_text = text.clone();
                         let admission_aud = conf_audience.clone();
+                        let turn_delegators = vec![actor];
                         tokio::spawn(async move {
                             node.execute_chat_bot_turn_inner(
                                 thread_id,
                                 bot_id,
-                                caller_uuid,
+                                actor,
                                 workspace_id,
                                 prompt_text,
                                 peer_tainted,
-                                Some((bot_turn_id, cancel_token, admission_aud, roster_revision)),
+                                Some((
+                                    bot_turn_id,
+                                    cancel_token,
+                                    admission_aud,
+                                    roster_revision,
+                                    turn_delegators,
+                                )),
                             )
                             .await;
                         });
@@ -8887,10 +8885,12 @@ impl SomadNode {
         prompt_text: String,
         peer_tainted: bool,
     ) {
+        let host_id = self.policy.read().await.host_id;
+        let caller = AuthPrincipal::local_human(host_id, caller_uuid);
         self.execute_chat_bot_turn_inner(
             thread_id,
             bot_id,
-            caller_uuid,
+            caller,
             workspace_id,
             prompt_text,
             peer_tainted,
@@ -8899,22 +8899,37 @@ impl SomadNode {
         .await;
     }
 
-    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_lines,
+        clippy::too_many_arguments,
+        clippy::type_complexity
+    )]
     async fn execute_chat_bot_turn_inner(
         self: &Arc<Self>,
         thread_id: ThreadId,
         bot_id: BotId,
-        caller_uuid: Uuid,
+        caller: AuthPrincipal,
         workspace_id: Option<WorkspaceId>,
         prompt_text: String,
         peer_tainted: bool,
-        pre_registered: Option<(TurnId, CancellationToken, BTreeSet<String>, u64)>,
+        pre_registered: Option<(
+            TurnId,
+            CancellationToken,
+            BTreeSet<String>,
+            u64,
+            Vec<AuthPrincipal>,
+        )>,
     ) {
-        let (pre_turn_id, cancel_token, admission_aud_opt, admission_roster_rev_opt) =
-            match pre_registered {
-                Some((tid, tok, aud, rev)) => (Some(tid), tok, Some(aud), Some(rev)),
-                None => (None, CancellationToken::new(), None, None),
-            };
+        let (
+            pre_turn_id,
+            cancel_token,
+            admission_aud_opt,
+            admission_roster_rev_opt,
+            turn_delegators,
+        ) = match pre_registered {
+            Some((tid, tok, aud, rev, del)) => (Some(tid), tok, Some(aud), Some(rev), del),
+            None => (None, CancellationToken::new(), None, None, vec![caller]),
+        };
         if cancel_token.is_cancelled() {
             return;
         }
@@ -8976,7 +8991,6 @@ impl SomadNode {
             proj_slug_hint.as_deref(),
             is_internal_routing,
         );
-        let caller = AuthPrincipal::local_human(policy.host_id, caller_uuid);
         let room_meta = {
             let store = self.store.read().await;
             store
@@ -9021,7 +9035,7 @@ impl SomadNode {
         }
         let auth_ctx = AuthContext {
             actor: AuthPrincipal::local_bot(policy.host_id, bot_id.as_uuid()),
-            delegators: vec![caller],
+            delegators: turn_delegators.clone(),
             channel_viewers: viewers.clone(),
             workspace_id: eff_workspace_id,
             profile_id: eff_profile_id,
@@ -9104,7 +9118,7 @@ impl SomadNode {
             event_text: prompt_text.clone(),
             subject_ids: Vec::new(),
             channel_viewers: viewers.clone(),
-            delegators: vec![caller],
+            delegators: turn_delegators.clone(),
             workspace_id: eff_workspace_id,
             vault_grants: eff_scope.vault_perms.clone(),
             max_classification: {
@@ -9237,7 +9251,7 @@ impl SomadNode {
                         thread_id,
                         bot_id,
                         initiator: caller,
-                        delegators: vec![caller],
+                        delegators: turn_delegators.clone(),
                         conf_audience: admission_aud_opt
                             .clone()
                             .unwrap_or_else(|| viewer_strs.clone()),
@@ -9282,7 +9296,7 @@ impl SomadNode {
             ActiveBotTurn {
                 turn_id,
                 viewers: viewers.clone(),
-                delegators: vec![caller],
+                delegators: turn_delegators.clone(),
                 workspace_id,
                 taint: taint.clone(),
             },
@@ -9301,6 +9315,10 @@ impl SomadNode {
         let outcome = match result {
             Ok(outcome) => outcome,
             Err(err) => {
+                if is_group_room {
+                    self.cleanup_room_turn(thread_id, turn_id, policy.host_id)
+                        .await;
+                }
                 let diag =
                     crate::harness::redact_secrets_with_env(&err.to_string(), &profile_env_for_err);
                 let origin =
@@ -9324,6 +9342,10 @@ impl SomadNode {
             }
         };
         if !outcome.succeeded && !outcome.cancelled {
+            if is_group_room {
+                self.cleanup_room_turn(thread_id, turn_id, policy.host_id)
+                    .await;
+            }
             let diag =
                 crate::harness::redact_secrets_with_env(&outcome.exit_reason, &profile_env_for_err);
             let origin =
@@ -9476,15 +9498,21 @@ impl SomadNode {
                     reply_text: outcome.reply_text,
                 })
                 .await;
-        } else if emitted_delta {
-            // Suppress any queued deltas for this failed turn and clear client in-flight buffers.
-            let mut failed = self.failed_turns.write().await;
-            if failed.len() > 1024 {
-                failed.clear();
+        } else {
+            if is_group_room {
+                self.cleanup_room_turn(thread_id, turn_id, policy.host_id)
+                    .await;
             }
-            failed.insert(turn_id);
-            drop(failed);
-            let _ = self.thread_resync_tx.send((thread_id, turn_id));
+            if emitted_delta {
+                // Suppress any queued deltas for this failed turn and clear client in-flight buffers.
+                let mut failed = self.failed_turns.write().await;
+                if failed.len() > 1024 {
+                    failed.clear();
+                }
+                failed.insert(turn_id);
+                drop(failed);
+                let _ = self.thread_resync_tx.send((thread_id, turn_id));
+            }
         }
     }
 
