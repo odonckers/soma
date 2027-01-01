@@ -841,7 +841,7 @@ impl.Bind(ref.component("heme")) {
 
 impl.Bind(ref.component("soma_desktop")) {
     owns = [
-        impl.glob("apps/desktop/src/*.rs", purpose = "Soma Desktop GPUI client shell, state, bridge, node, and showcase sources"),
+        impl.glob("apps/desktop/src/**", purpose = "Soma Desktop GPUI client sources"),
         impl.glob("apps/desktop/build.rs", purpose = "Embeds macOS Info.plist bundle identifier for dev.odonckers.soma.desktop"),
     ]
     code = [impl.symbol("APP_NAME", file = "apps/desktop/src/main.rs", purpose = "Canonical soma-desktop binary identifier")]

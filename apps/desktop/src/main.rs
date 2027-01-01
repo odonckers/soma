@@ -51,10 +51,22 @@ impl Default for CliOptions {
     }
 }
 
-fn parse_args(args: &[String], env_state_dir: Option<PathBuf>) -> CliOptions {
+fn parse_args(args: &[String], env_state_dir: Option<PathBuf>) -> Result<CliOptions, String> {
     let mut opts = CliOptions {
         state_dir_override: env_state_dir,
         ..CliOptions::default()
+    };
+
+    let mut mode_flag: Option<&str> = None;
+    let mut set_mode = |mode: LaunchMode, flag: &'static str| -> Result<(), String> {
+        if let Some(prev) = mode_flag
+            && prev != flag
+        {
+            return Err(format!("conflicting launch mode flags: {prev} and {flag}"));
+        }
+        mode_flag = Some(flag);
+        opts.mode = mode;
+        Ok(())
     };
 
     let mut i = 0;
@@ -62,7 +74,7 @@ fn parse_args(args: &[String], env_state_dir: Option<PathBuf>) -> CliOptions {
         match args[i].as_str() {
             "-V" | "--version" => {
                 opts.mode = LaunchMode::Version;
-                return opts;
+                return Ok(opts);
             }
             "--state-dir" if i + 1 < args.len() => {
                 opts.state_dir_override = Some(PathBuf::from(&args[i + 1]));
@@ -77,11 +89,11 @@ fn parse_args(args: &[String], env_state_dir: Option<PathBuf>) -> CliOptions {
                 i += 1;
             }
             "--probe-only" => {
-                opts.mode = LaunchMode::ProbeOnly;
+                set_mode(LaunchMode::ProbeOnly, "--probe-only")?;
                 i += 1;
             }
             "--showcase" => {
-                opts.mode = LaunchMode::Showcase;
+                set_mode(LaunchMode::Showcase, "--showcase")?;
                 i += 1;
             }
             "--theme" if i + 1 < args.len() => {
@@ -106,7 +118,7 @@ fn parse_args(args: &[String], env_state_dir: Option<PathBuf>) -> CliOptions {
             }
         }
     }
-    opts
+    Ok(opts)
 }
 
 fn main() {
@@ -114,7 +126,13 @@ fn main() {
     let env_state_dir = std::env::var_os("SOMA_STATE_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    let opts = parse_args(&args, env_state_dir);
+    let opts = match parse_args(&args, env_state_dir) {
+        Ok(opts) => opts,
+        Err(msg) => {
+            eprintln!("{APP_NAME}: {msg}");
+            std::process::exit(2);
+        }
+    };
 
     if opts.mode == LaunchMode::Version {
         println!("{APP_NAME} {}", env!("CARGO_PKG_VERSION"));
@@ -184,7 +202,7 @@ mod tests {
 
     #[test]
     fn parse_args_normal_defaults() {
-        let opts = parse_args(&[], Some(PathBuf::from("/tmp/env-state")));
+        let opts = parse_args(&[], Some(PathBuf::from("/tmp/env-state"))).expect("valid args");
         assert_eq!(opts.mode, LaunchMode::Normal);
         assert_eq!(opts.theme, ThemeMode::Light);
         assert_eq!(opts.initial_width, 1440.0);
@@ -206,7 +224,8 @@ mod tests {
                 "--probe-only",
             ]),
             None,
-        );
+        )
+        .expect("valid args");
         assert_eq!(opts.mode, LaunchMode::ProbeOnly);
         assert!(opts.no_engram);
         assert_eq!(opts.state_dir_override, Some(PathBuf::from("/tmp/s1")));
@@ -218,9 +237,16 @@ mod tests {
         let opts = parse_args(
             &vec_s(&["--showcase", "--theme", "dark", "--width", "800"]),
             None,
-        );
+        )
+        .expect("valid args");
         assert_eq!(opts.mode, LaunchMode::Showcase);
         assert_eq!(opts.theme, ThemeMode::Dark);
         assert_eq!(opts.initial_width, 800.0);
+    }
+
+    #[test]
+    fn parse_args_rejects_conflicting_modes_in_both_orders() {
+        assert!(parse_args(&vec_s(&["--showcase", "--probe-only"]), None).is_err());
+        assert!(parse_args(&vec_s(&["--probe-only", "--showcase"]), None).is_err());
     }
 }

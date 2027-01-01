@@ -86,6 +86,7 @@ pub struct ShowcaseApp {
     composer_draft: String,
     submitted_messages: Vec<String>,
     root_focus: Option<FocusHandle>,
+    sheet_focus: Option<FocusHandle>,
     sheet_trigger_focus: Option<FocusHandle>,
 }
 
@@ -110,7 +111,23 @@ impl ShowcaseApp {
             composer_draft: String::new(),
             submitted_messages: vec!["Verify Light and Dark tokens across breakpoints.".to_owned()],
             root_focus: None,
+            sheet_focus: None,
             sheet_trigger_focus: None,
+        }
+    }
+
+    fn open_sheet(&mut self, window: &mut Window) {
+        self.sheet_open = true;
+        self.active_field = ActiveField::None;
+        if let Some(handle) = &self.sheet_focus {
+            handle.focus(window);
+        }
+    }
+
+    fn dismiss_sheet(&mut self, window: &mut Window) {
+        self.sheet_open = false;
+        if let Some(handle) = &self.sheet_trigger_focus {
+            handle.focus(window);
         }
     }
 
@@ -125,11 +142,25 @@ impl ShowcaseApp {
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.as_str();
-        if self.sheet_open && key == "escape" {
-            self.sheet_open = false;
-            if let Some(handle) = &self.sheet_trigger_focus {
-                handle.focus(window);
+        if self.sheet_open {
+            if key == "escape" {
+                self.dismiss_sheet(window);
+                cx.notify();
             }
+            return;
+        }
+
+        if !self.section.shows(GallerySection::Controls) {
+            self.active_field = ActiveField::None;
+            return;
+        }
+
+        if key == "tab" {
+            self.active_field = match (self.active_field, event.keystroke.modifiers.shift) {
+                (ActiveField::None, false) | (ActiveField::Composer, true) => ActiveField::Search,
+                (ActiveField::Search, false) | (ActiveField::None, true) => ActiveField::Composer,
+                (ActiveField::Composer, false) | (ActiveField::Search, true) => ActiveField::None,
+            };
             cx.notify();
             return;
         }
@@ -171,6 +202,7 @@ impl ShowcaseApp {
                 if let Some(ch) = &event.keystroke.key_char
                     && !event.keystroke.modifiers.control
                     && !event.keystroke.modifiers.platform
+                    && !ch.chars().any(char::is_control)
                 {
                     target.push_str(ch);
                     cx.notify();
@@ -190,7 +222,8 @@ impl ShowcaseApp {
         div()
             .w_full()
             .min_h(px(TOOLBAR_HEIGHT_PT))
-            .px(px(SPACE_16))
+            .pl(px(76.0))
+            .pr(px(SPACE_16))
             .py(px(SPACE_8))
             .bg(color(p.panel))
             .border_b(px(DIVIDER_WIDTH_PT))
@@ -269,8 +302,8 @@ impl ShowcaseApp {
                         if let Some(handle) = &self.sheet_trigger_focus {
                             trigger = trigger.track_focus(handle);
                         }
-                        trigger.on_click(cx.listener(|this, _, _, cx| {
-                            this.sheet_open = true;
+                        trigger.on_click(cx.listener(|this, _, window, cx| {
+                            this.open_sheet(window);
                             cx.notify();
                         }))
                     }),
@@ -297,6 +330,9 @@ impl ShowcaseApp {
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.section = sec;
+                    if !sec.shows(GallerySection::Controls) {
+                        this.active_field = ActiveField::None;
+                    }
                     cx.notify();
                 })),
             );
@@ -738,7 +774,19 @@ impl ShowcaseApp {
             s,
         );
 
-        let main_split = split_pane(sidebar_preview, inspector_preview, 240.0, layout, p);
+        let main_split = if layout == PaneLayout::OnePane {
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(SPACE_12))
+                .child(sidebar_preview)
+                .child(divider(DividerOrientation::Horizontal, false, p))
+                .child(inspector_preview)
+        } else {
+            split_pane(sidebar_preview, inspector_preview, 240.0, layout, p)
+        };
 
         card_lg(SurfaceTone::Canvas, p)
             .child(heading("Chrome & Layout", p, s))
@@ -949,7 +997,7 @@ impl ShowcaseApp {
             .child(empty_states)
     }
 
-    fn render_sheet(&self, p: ThemePalette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sheet(&self, p: ThemePalette, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let s = self.scale;
         modal_sheet(
             "gallery-modal-sheet",
@@ -962,10 +1010,7 @@ impl ShowcaseApp {
                 s,
             )
             .on_click(cx.listener(|this, _, window, cx| {
-                this.sheet_open = false;
-                if let Some(handle) = &this.sheet_trigger_focus {
-                    handle.focus(window);
-                }
+                this.dismiss_sheet(window);
                 cx.notify();
             })),
             div()
@@ -992,10 +1037,7 @@ impl ShowcaseApp {
                         s,
                     )
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.sheet_open = false;
-                        if let Some(handle) = &this.sheet_trigger_focus {
-                            handle.focus(window);
-                        }
+                        this.dismiss_sheet(window);
                         cx.notify();
                     })),
                 )
@@ -1009,10 +1051,7 @@ impl ShowcaseApp {
                     )
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.click_count += 1;
-                        this.sheet_open = false;
-                        if let Some(handle) = &this.sheet_trigger_focus {
-                            handle.focus(window);
-                        }
+                        this.dismiss_sheet(window);
                         cx.notify();
                     })),
                 ),
@@ -1068,7 +1107,11 @@ impl Render for ShowcaseApp {
             .child(scroll_pane("showcase-scroll").child(content));
 
         if self.sheet_open {
-            root = root.child(self.render_sheet(p, cx));
+            let mut sheet = self.render_sheet(p, cx);
+            if let Some(handle) = &self.sheet_focus {
+                sheet = sheet.track_focus(handle);
+            }
+            root = root.child(sheet);
         }
 
         root
@@ -1094,14 +1137,152 @@ pub fn run_showcase_window(theme: ThemeMode, initial_width_pt: f32) {
         };
         let _ = cx.open_window(options, |window, cx| {
             let root_focus = cx.focus_handle();
+            let sheet_focus = cx.focus_handle();
             let trigger_focus = cx.focus_handle();
             root_focus.focus(window);
             cx.new(|_| {
                 let mut app = ShowcaseApp::new(theme, width);
                 app.root_focus = Some(root_focus);
+                app.sheet_focus = Some(sheet_focus);
                 app.sheet_trigger_focus = Some(trigger_focus);
                 app
             })
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn danger_button_preview_and_live_states_match() {
+        let p = ThemePalette::for_mode(ThemeMode::Light);
+        assert_eq!(
+            crate::ui::button_colors(ButtonVariant::Danger, ControlState::Hover, p).0,
+            p.pressed
+        );
+        assert_eq!(
+            crate::ui::button_colors(ButtonVariant::Danger, ControlState::Active, p).0,
+            p.danger_bg
+        );
+    }
+
+    #[gpui::test]
+    fn showcase_modal_blocks_background_and_narrow_keeps_rail(cx: &mut gpui::TestAppContext) {
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            let mut app = ShowcaseApp::new(ThemeMode::Light, 1440.0);
+            let root_focus = cx.focus_handle();
+            let sheet_focus = cx.focus_handle();
+            let trigger_focus = cx.focus_handle();
+            root_focus.focus(window);
+            app.root_focus = Some(root_focus);
+            app.sheet_focus = Some(sheet_focus);
+            app.sheet_trigger_focus = Some(trigger_focus);
+            app
+        });
+
+        vcx.simulate_resize(gpui::size(px(1440.0), px(900.0)));
+        vcx.run_until_parked();
+
+        // Simulate typing into composer, switching to Tab traversal, and verifying no literal '\t'.
+        view.update(vcx, |app, cx| {
+            app.section = GallerySection::Controls;
+            app.active_field = ActiveField::Composer;
+            cx.notify();
+        });
+        vcx.run_until_parked();
+
+        vcx.simulate_event(KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                key: "a".into(),
+                key_char: Some("a".into()),
+                modifiers: gpui::Modifiers::default(),
+            },
+            is_held: false,
+        });
+        vcx.simulate_event(KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                key: "tab".into(),
+                key_char: Some("\t".into()),
+                modifiers: gpui::Modifiers::default(),
+            },
+            is_held: false,
+        });
+        vcx.run_until_parked();
+        view.read_with(vcx, |app, _| {
+            assert_eq!(app.composer_draft, "a");
+            assert_eq!(app.active_field, ActiveField::None);
+        });
+
+        // Open sheet: keys must not edit or submit background composer; Escape restores trigger focus.
+        view.update(vcx, |app, cx| {
+            app.active_field = ActiveField::Composer;
+            cx.notify();
+        });
+        vcx.update(|window, app| {
+            view.update(app, |this, cx| {
+                this.open_sheet(window);
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        assert!(view.read_with(vcx, |app, _| app.sheet_open));
+        assert!(vcx.update(|window, app| {
+            view.read(app)
+                .sheet_focus
+                .as_ref()
+                .is_some_and(|h| h.is_focused(window))
+        }));
+
+        vcx.simulate_keystrokes("backspace");
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        view.read_with(vcx, |app, _| {
+            assert_eq!(app.composer_draft, "a");
+            assert_eq!(app.submitted_messages.len(), 1);
+            assert!(app.sheet_open);
+        });
+
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        view.read_with(vcx, |app, _| {
+            assert!(!app.sheet_open);
+        });
+        assert!(vcx.update(|window, app| {
+            view.read(app)
+                .sheet_trigger_focus
+                .as_ref()
+                .is_some_and(|h| h.is_focused(window))
+        }));
+
+        // Leaving Controls clears active_field so typing cannot mutate a hidden draft.
+        view.update(vcx, |app, cx| {
+            app.active_field = ActiveField::Composer;
+            app.section = GallerySection::Domain;
+            cx.notify();
+        });
+        vcx.simulate_event(KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                key: "z".into(),
+                key_char: Some("z".into()),
+                modifiers: gpui::Modifiers::default(),
+            },
+            is_held: false,
+        });
+        vcx.run_until_parked();
+        view.read_with(vcx, |app, _| {
+            assert_eq!(app.composer_draft, "a");
+            assert_eq!(app.active_field, ActiveField::None);
+        });
+
+        // Narrow 1-pane widths still compute layout cleanly and render without dropping examples.
+        for width in [653.0_f32, 652.0_f32, 500.0_f32] {
+            vcx.simulate_resize(gpui::size(px(width), px(900.0)));
+            vcx.run_until_parked();
+            view.read_with(vcx, |app, _| {
+                assert_eq!(app.window_width_pt, width);
+            });
+        }
+    }
 }

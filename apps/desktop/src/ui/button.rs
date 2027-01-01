@@ -151,16 +151,8 @@ pub const fn button_colors(
 /// Renders a reusable button element with hover, active, focus, and disabled styling.
 pub fn button(props: ButtonProps, p: ThemePalette, scale: f32) -> Stateful<Div> {
     let (bg, border, fg) = button_colors(props.variant, props.state, p);
-    let hover_bg = match props.variant {
-        ButtonVariant::Primary => p.accent_hover,
-        ButtonVariant::Danger => p.danger_bg,
-        ButtonVariant::Secondary | ButtonVariant::Ghost => p.hover,
-    };
-    let active_bg = match props.variant {
-        ButtonVariant::Primary => p.accent_pressed,
-        ButtonVariant::Danger => p.danger_bg,
-        ButtonVariant::Secondary | ButtonVariant::Ghost => p.pressed,
-    };
+    let (hover_bg, _, _) = button_colors(props.variant, ControlState::Hover, p);
+    let (active_bg, _, _) = button_colors(props.variant, ControlState::Active, p);
 
     let mut el = div()
         .id(props.id)

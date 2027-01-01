@@ -469,7 +469,7 @@
         "apps::desktop::src::main::tests::parse_args_showcase_theme_and_width": {
           "file": "apps/desktop/src/main.rs",
           "signature_hash": "88945d1bff39410162d8a6546dd948e82667deedb90f6a351210edd2ea49e2ea",
-          "body_hash": "c39adb82182a7d9a2da62f6053a78336a618df071ff28c4000a5988a52349442"
+          "body_hash": "d326a9885980cdca6dc9e5475e738235d59761bf0befe338939bc4ffc62f9c3f"
         }
       }
     },

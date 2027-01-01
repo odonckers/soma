@@ -80,6 +80,7 @@ pub fn modal_sheet<H: IntoElement, B: IntoElement, F: IntoElement>(
 
     div()
         .id(id.into())
+        .occlude()
         .absolute()
         .top_0()
         .right_0()
