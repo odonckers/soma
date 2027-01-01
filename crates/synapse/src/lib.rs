@@ -14,6 +14,7 @@ pub mod handshake;
 pub mod ids;
 pub mod replay;
 pub mod schema;
+pub mod security_kernel;
 pub mod somad;
 pub mod tracker;
 pub mod visibility;

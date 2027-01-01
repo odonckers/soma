@@ -83,20 +83,25 @@ pub enum VaultPerm {
     Admin,
 }
 
-/// Normalizes a Vault permission set per `docs/architecture/authorization.md` §3.2:
+/// Normalizes a Vault permission set per `docs/architecture/authorization.md` §1.5 & §3.2:
 ///
-/// 1. `prime ∈ P => read ∈ P` (strips `prime` when `read` is absent).
-/// 2. `read_only => P ⊆ {read, prime}`.
+/// 1. When `!allow_admin`, strips `admin` before expansion so bots/peers cannot widen via `admin`.
+/// 2. `admin` implies `{read, prime, write, admin}`.
+/// 3. `prime ∈ P => read ∈ P` (strips `prime` when `read` is absent).
+/// 4. `read_only => P ⊆ {read, prime}`.
+pub fn normalize_vault_perms_for_subject(
+    perms: &BTreeSet<VaultPerm>,
+    read_only: bool,
+    allow_admin: bool,
+) -> BTreeSet<VaultPerm> {
+    crate::security_kernel::VaultPermSet::from_engram_set(perms)
+        .normalize(read_only, allow_admin)
+        .to_engram_set()
+}
+
+/// Normalizes a Vault permission set allowing `admin` expansion (for human principals).
 pub fn normalize_vault_perms(perms: &BTreeSet<VaultPerm>, read_only: bool) -> BTreeSet<VaultPerm> {
-    let mut out = perms.clone();
-    if !out.contains(&VaultPerm::Read) {
-        out.remove(&VaultPerm::Prime);
-    }
-    if read_only {
-        out.remove(&VaultPerm::Write);
-        out.remove(&VaultPerm::Admin);
-    }
-    out
+    normalize_vault_perms_for_subject(perms, read_only, true)
 }
 
 /// Ordered data classification tiers (`Public < Internal < Confidential < Restricted`).
