@@ -84,6 +84,15 @@ pub enum StoredEvent {
     AutopilotUpserted(AutopilotRecord),
     SessionCreated(SessionRecord),
     SessionUpdated(SessionRecord),
+    RoomTurnCancelled {
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        reason: synapse::somad::RoomTurnCancelReason,
+    },
+    RoomTurnQueueUpdated {
+        thread_id: ThreadId,
+        queue: Vec<synapse::somad::QueuedRoomTurnView>,
+    },
     ProjectChatSessionCreated {
         session: SessionRecord,
         owner_principal: Uuid,
@@ -492,6 +501,7 @@ impl StoreState {
             StoredEvent::SessionUpdated(sess) => {
                 self.sessions.insert(sess.thread_id, sess);
             }
+            StoredEvent::RoomTurnCancelled { .. } | StoredEvent::RoomTurnQueueUpdated { .. } => {}
             StoredEvent::ProjectChatSessionCreated {
                 session,
                 owner_principal,
@@ -3745,6 +3755,24 @@ impl EventStore {
             inbox_principal: None,
         });
         Ok((turn, seq))
+    }
+
+    /// Appends a single durable room event with its own strictly monotonic `Sequence(u64)`.
+    pub fn append_room_event(
+        &mut self,
+        thread_id: ThreadId,
+        stored: StoredEvent,
+        event: SomadEvent,
+    ) -> Result<Sequence, ErrorCode> {
+        let seq = self.append(stored).map_err(|_| ErrorCode::Internal)?;
+        self.record_broadcast(BroadcastEvent {
+            sequence: seq,
+            target_hint: EventTargetHint::Thread(thread_id),
+            event,
+            peer_tainted: false,
+            inbox_principal: None,
+        });
+        Ok(seq)
     }
 
     /// Creates a durable `SessionKind::GroupRoom` and records the caller's command receipt.

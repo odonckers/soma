@@ -534,6 +534,7 @@ impl ConnectionInner {
             || prev_fp.as_ref() != new_tls_fp
     }
 
+    #[allow(clippy::too_many_lines)]
     fn handle_hello_on_connect(
         &self,
         new_hello: &ServerHello,
@@ -590,18 +591,48 @@ impl ConnectionInner {
                 continue;
             }
             let after = match &sub.cursor {
-                Some(cursor) => match validate_client_resume(cursor, new_hello, new_tls_fp) {
-                    ClientResumeDecision::Resume => Some(cursor.sequence),
-                    ClientResumeDecision::SnapshotOnly
-                    | ClientResumeDecision::DiscardAllAndSnapshot => {
-                        sub.cursor = None;
-                        sub.projection
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .reset();
-                        None
+                Some(cursor) => {
+                    let decision = if matches!(sub.target, SomadSubscriptionTarget::Thread { .. }) {
+                        let (cur_roster_rev, cur_policy_gen) = {
+                            let proj = sub
+                                .projection
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            match proj.state() {
+                                ProjectionState::Thread(t) => (
+                                    t.roster.as_ref().map(|r| r.roster_revision),
+                                    cursor.policy_generation,
+                                ),
+                                _ => (None, None),
+                            }
+                        };
+                        if cur_roster_rev.is_some() || cursor.roster_revision.is_some() {
+                            synapse::replay::validate_thread_client_resume(
+                                cursor,
+                                new_hello,
+                                new_tls_fp,
+                                cur_roster_rev,
+                                cur_policy_gen,
+                            )
+                        } else {
+                            validate_client_resume(cursor, new_hello, new_tls_fp)
+                        }
+                    } else {
+                        validate_client_resume(cursor, new_hello, new_tls_fp)
+                    };
+                    match decision {
+                        ClientResumeDecision::Resume => Some(cursor.sequence),
+                        ClientResumeDecision::SnapshotOnly
+                        | ClientResumeDecision::DiscardAllAndSnapshot => {
+                            sub.cursor = None;
+                            sub.projection
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .reset();
+                            None
+                        }
                     }
-                },
+                }
                 None => None,
             };
             let req_id = self.next_request_id();
@@ -638,6 +669,7 @@ impl ConnectionInner {
         resubscribes
     }
 
+    #[allow(clippy::too_many_lines)]
     fn handle_server_frame(
         &self,
         frame: SomadServerFrame,
@@ -928,7 +960,16 @@ impl ConnectionInner {
                     .on_snapshot(at_sequence, snapshot.clone());
                 sub.cursor = match (at_sequence, hello_pair) {
                     (Some(seq), Some((hello, fp))) => {
-                        Some(Self::cursor_from_hello(&hello, fp.as_ref(), seq))
+                        let mut c = Self::cursor_from_hello(&hello, fp.as_ref(), seq);
+                        if let ProjectionState::Thread(t) = sub
+                            .projection
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .state()
+                        {
+                            c.roster_revision = t.roster.as_ref().map(|r| r.roster_revision);
+                        }
+                        Some(c)
                     }
                     _ => None,
                 };
@@ -1043,8 +1084,16 @@ impl ConnectionInner {
                 match step {
                     ProjectionStep::Applied => {
                         if let Some((hello, fp)) = hello_pair {
-                            sub.cursor =
-                                Some(Self::cursor_from_hello(&hello, fp.as_ref(), sequence));
+                            let mut c = Self::cursor_from_hello(&hello, fp.as_ref(), sequence);
+                            if let ProjectionState::Thread(t) = sub
+                                .projection
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .state()
+                            {
+                                c.roster_revision = t.roster.as_ref().map(|r| r.roster_revision);
+                            }
+                            sub.cursor = Some(c);
                         }
                     }
                     ProjectionStep::Duplicate => return,

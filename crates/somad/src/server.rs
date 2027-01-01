@@ -388,6 +388,7 @@ pub struct SomadNode {
     pub active_room_turns:
         Mutex<BTreeMap<ThreadId, BTreeMap<TurnId, crate::group_room::ActiveRoomTurn>>>,
     /// Ephemeral zero-WAL room presence (`thread_id -> canonical_principal_id -> (activity, expires_at)`).
+    #[allow(clippy::type_complexity)]
     pub room_presence: RwLock<
         BTreeMap<
             ThreadId,
@@ -1710,6 +1711,41 @@ impl SomadNode {
                     {
                         continue;
                     }
+                    if let SomadSubscriptionTarget::Thread { thread_id } = &req.target
+                        && let synapse::somad::SomadEvent::TurnCommitted { conf_audience, .. } =
+                            &evt.event
+                        && let Some(session) = store.state().sessions.get(thread_id)
+                        && let SessionKind::GroupRoom {
+                            history_visibility,
+                            human_members,
+                            ..
+                        } = &session.kind
+                    {
+                        let Some(member) = human_members.iter().find(|m| {
+                            crate::group_room::principal_ref_to_auth(&m.principal) == actor
+                        }) else {
+                            continue;
+                        };
+                        if *history_visibility == synapse::somad::HistoryVisibilityMode::FromJoin
+                            && evt.sequence.0 < member.join_sequence
+                        {
+                            continue;
+                        }
+                        if !conf_audience.is_empty() {
+                            let live_obs = self.live_room_observers(*thread_id).await;
+                            let v_now_ids: BTreeSet<String> =
+                                crate::group_room::room_viewers(human_members, &live_obs)
+                                    .iter()
+                                    .map(|p| crate::authz::canonical_viewer_id(policy.host_id, p))
+                                    .collect();
+                            if !v_now_ids.is_subset(conf_audience)
+                                && *history_visibility
+                                    != synapse::somad::HistoryVisibilityMode::FullRoomHistory
+                            {
+                                continue;
+                            }
+                        }
+                    }
                     let frame = SomadServerFrame::Event(EventEnvelope {
                         subscription_id,
                         previous: prev,
@@ -1809,6 +1845,49 @@ impl SomadNode {
                         })?
                 };
                 match &mut snapshot {
+                    SomadSnapshot::Thread {
+                        session,
+                        turns,
+                        roster,
+                        scope_summary,
+                        live_presence,
+                        turn_queue,
+                    } => {
+                        if matches!(session.kind, SessionKind::GroupRoom { .. }) {
+                            let tid = session.thread_id;
+                            let live_obs = self.live_room_observers(tid).await;
+                            let v_now_ids: BTreeSet<String> = match &session.kind {
+                                SessionKind::GroupRoom { human_members, .. } => {
+                                    crate::group_room::room_viewers(human_members, &live_obs)
+                                        .iter()
+                                        .map(|p| {
+                                            crate::authz::canonical_viewer_id(policy.host_id, p)
+                                        })
+                                        .collect()
+                                }
+                                _ => BTreeSet::new(),
+                            };
+                            turns.retain(|t| {
+                                crate::group_room::is_turn_visible_to_member(
+                                    session, t, &actor, &v_now_ids,
+                                )
+                            });
+                            let presence = self.read_live_presence(tid).await;
+                            let queue = self.read_room_turn_queue(tid, policy.host_id).await;
+                            let built_roster = crate::group_room::build_roster_view(
+                                &policy,
+                                session,
+                                &actor,
+                                &live_obs,
+                                presence.clone(),
+                                queue.clone(),
+                            );
+                            *scope_summary = built_roster.as_ref().map(|r| r.scope_summary.clone());
+                            *roster = built_roster;
+                            *live_presence = presence;
+                            *turn_queue = queue;
+                        }
+                    }
                     SomadSnapshot::Workspace { projects, .. } => {
                         let store = self.store.read().await;
                         projects.retain(|p| {
@@ -5405,11 +5484,20 @@ impl SomadNode {
                             if !target.delegators.contains(&actor) {
                                 target.delegators.push(actor);
                             }
+                            let (steered_bot_id, steered_delegators) =
+                                (target.bot_id.as_uuid(), target.delegators.clone());
                             let queue: Vec<_> = active
                                 .get(&thread_id)
                                 .map(|m| m.values().map(|t| t.to_wire(policy.host_id)).collect())
                                 .unwrap_or_default();
                             drop(active);
+                            // Propagate narrowed delegators immediately to active_bot_turns (#4).
+                            if let Some(bot_turns) =
+                                self.active_bot_turns.lock().await.get_mut(&steered_bot_id)
+                                && let Some(bt) = bot_turns.iter_mut().find(|b| b.turn_id == tid)
+                            {
+                                bt.delegators = steered_delegators;
+                            }
                             let origin = EventStore::local_human_origin(
                                 &policy.daemon_name,
                                 &ctx.principal_id,
@@ -5433,16 +5521,17 @@ impl SomadNode {
                                     Some((ctx.principal_uuid, command_id, full_digest)),
                                 )
                                 .map_err(|c| map_err(c, "group chat steer commit failed"))?;
-                            store.record_broadcast(crate::store::BroadcastEvent {
-                                sequence: seq,
-                                target_hint: crate::store::EventTargetHint::Thread(thread_id),
-                                event: synapse::somad::SomadEvent::RoomTurnQueueUpdated {
+                            let _ = store.append_room_event(
+                                thread_id,
+                                crate::store::StoredEvent::RoomTurnQueueUpdated {
+                                    thread_id,
+                                    queue: queue.clone(),
+                                },
+                                synapse::somad::SomadEvent::RoomTurnQueueUpdated {
                                     thread_id,
                                     queue,
                                 },
-                                peer_tainted: false,
-                                inbox_principal: None,
-                            });
+                            );
                             for evt in store.drain_broadcasts() {
                                 let _ = self.events_tx.send(evt);
                             }
@@ -5492,8 +5581,7 @@ impl SomadNode {
                             let target_bot_slug = bot_participants
                                 .iter()
                                 .find(|b| b.bot_id == target.bot_id)
-                                .map(|b| b.slug.as_str())
-                                .unwrap_or("");
+                                .map_or("", |b| b.slug.as_str());
                             let has_approve = ctx.trust != TransportTrust::PeerTls
                                 && actor.issuer == policy.host_id
                                 && actor.kind == crate::config::PrincipalKind::Human
@@ -5542,27 +5630,30 @@ impl SomadNode {
                                     Some((ctx.principal_uuid, command_id, full_digest)),
                                 )
                                 .map_err(|c| map_err(c, "group chat interrupt commit failed"))?;
-                            store.record_broadcast(crate::store::BroadcastEvent {
-                                sequence: seq,
-                                target_hint: crate::store::EventTargetHint::Thread(thread_id),
-                                event: synapse::somad::SomadEvent::RoomTurnCancelled {
+                            let _ = store.append_room_event(
+                                thread_id,
+                                crate::store::StoredEvent::RoomTurnCancelled {
                                     thread_id,
                                     turn_id: tid,
                                     reason: synapse::somad::RoomTurnCancelReason::Interrupted,
                                 },
-                                peer_tainted: false,
-                                inbox_principal: None,
-                            });
-                            store.record_broadcast(crate::store::BroadcastEvent {
-                                sequence: seq,
-                                target_hint: crate::store::EventTargetHint::Thread(thread_id),
-                                event: synapse::somad::SomadEvent::RoomTurnQueueUpdated {
+                                synapse::somad::SomadEvent::RoomTurnCancelled {
+                                    thread_id,
+                                    turn_id: tid,
+                                    reason: synapse::somad::RoomTurnCancelReason::Interrupted,
+                                },
+                            );
+                            let _ = store.append_room_event(
+                                thread_id,
+                                crate::store::StoredEvent::RoomTurnQueueUpdated {
+                                    thread_id,
+                                    queue: queue.clone(),
+                                },
+                                synapse::somad::SomadEvent::RoomTurnQueueUpdated {
                                     thread_id,
                                     queue,
                                 },
-                                peer_tainted: false,
-                                inbox_principal: None,
-                            });
+                            );
                             for evt in store.drain_broadcasts() {
                                 let _ = self.events_tx.send(evt);
                             }
@@ -5592,7 +5683,7 @@ impl SomadNode {
                             text.clone(),
                             peer_tainted,
                             roster_revision,
-                            conf_audience,
+                            conf_audience.clone(),
                             parsed_mentions.clone(),
                             reply_to_turn_id,
                             Some(dispatch_override),
@@ -5608,12 +5699,6 @@ impl SomadNode {
                         turn_id: turn.turn_id,
                         sequence: seq,
                     };
-                    drop(store);
-
-                    // Clear sender's typing presence on send (zero WAL write).
-                    let sender_id = crate::authz::canonical_viewer_id(policy.host_id, &actor);
-                    self.clear_room_presence(thread_id, &sender_id).await;
-
                     let target_bots = crate::group_room::select_target_bots(
                         trigger_mode,
                         lead_bot_id,
@@ -5621,18 +5706,53 @@ impl SomadNode {
                         &parsed_mentions,
                         human_only,
                     );
-                    for bot_id in target_bots {
+                    // Pre-register every queued bot turn BEFORE dropping `store` so a concurrent
+                    // AddRoomMember cancels queued/priming turns atomically (#2).
+                    let mut scheduled = Vec::with_capacity(target_bots.len());
+                    if !target_bots.is_empty() {
+                        let mut active = self.active_room_turns.lock().await;
+                        let room_map = active.entry(thread_id).or_default();
+                        for bot_id in target_bots {
+                            let bot_turn_id = TurnId::new_v4();
+                            let cancel_token = CancellationToken::new();
+                            room_map.insert(
+                                bot_turn_id,
+                                crate::group_room::ActiveRoomTurn {
+                                    turn_id: bot_turn_id,
+                                    thread_id,
+                                    bot_id,
+                                    initiator: actor,
+                                    delegators: vec![actor],
+                                    conf_audience: conf_audience.clone(),
+                                    roster_revision,
+                                    cancel_token: cancel_token.clone(),
+                                    peer_tainted,
+                                    state: "queued".to_owned(),
+                                },
+                            );
+                            scheduled.push((bot_id, bot_turn_id, cancel_token));
+                        }
+                    }
+                    drop(store);
+
+                    // Clear sender's typing presence on send (zero WAL write).
+                    let sender_id = crate::authz::canonical_viewer_id(policy.host_id, &actor);
+                    self.clear_room_presence(thread_id, &sender_id).await;
+
+                    for (bot_id, bot_turn_id, cancel_token) in scheduled {
                         let node = Arc::clone(self);
                         let caller_uuid = ctx.principal_uuid;
                         let prompt_text = text.clone();
+                        let admission_aud = conf_audience.clone();
                         tokio::spawn(async move {
-                            node.execute_chat_bot_turn(
+                            node.execute_chat_bot_turn_inner(
                                 thread_id,
                                 bot_id,
                                 caller_uuid,
                                 workspace_id,
                                 prompt_text,
                                 peer_tainted,
+                                Some((bot_turn_id, cancel_token, admission_aud, roster_revision)),
                             )
                             .await;
                         });
@@ -8457,6 +8577,10 @@ impl SomadNode {
             ask_before: bot
                 .as_ref()
                 .map_or_else(Vec::new, |b| b.ask_before.iter().cloned().collect()),
+            thread_id: None,
+            bound_roster_revision: None,
+            initiator_principal_id: Some(caller.id),
+            require_distinct_approver: false,
         });
 
         self.register_active_bot_turn(
@@ -8606,6 +8730,37 @@ impl SomadNode {
         prompt_text: String,
         peer_tainted: bool,
     ) {
+        self.execute_chat_bot_turn_inner(
+            thread_id,
+            bot_id,
+            caller_uuid,
+            workspace_id,
+            prompt_text,
+            peer_tainted,
+            None,
+        )
+        .await;
+    }
+
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    async fn execute_chat_bot_turn_inner(
+        self: &Arc<Self>,
+        thread_id: ThreadId,
+        bot_id: BotId,
+        caller_uuid: Uuid,
+        workspace_id: Option<WorkspaceId>,
+        prompt_text: String,
+        peer_tainted: bool,
+        pre_registered: Option<(TurnId, CancellationToken, BTreeSet<String>, u64)>,
+    ) {
+        let (pre_turn_id, cancel_token, admission_aud_opt, admission_roster_rev_opt) =
+            match pre_registered {
+                Some((tid, tok, aud, rev)) => (Some(tid), tok, Some(aud), Some(rev)),
+                None => (None, CancellationToken::new(), None, None),
+            };
+        if cancel_token.is_cancelled() {
+            return;
+        }
         let lock = {
             let mut map = self.thread_turn_locks.lock().await;
             map.entry(thread_id)
@@ -8613,8 +8768,14 @@ impl SomadNode {
                 .clone()
         };
         let _turn_guard = lock.lock().await;
+        if cancel_token.is_cancelled() {
+            return;
+        }
         let bot_lock = self.bot_turn_lock(bot_id.as_uuid()).await;
         let _bot_guard = bot_lock.lock().await;
+        if cancel_token.is_cancelled() {
+            return;
+        }
 
         let (policy, live_cfg) = {
             let p = self.policy.read().await.clone();
@@ -8669,13 +8830,19 @@ impl SomadNode {
                     SessionKind::GroupRoom {
                         roster_revision,
                         human_members,
+                        require_distinct_approver,
                         ..
-                    } => Some((*roster_revision, human_members.clone())),
+                    } => Some((
+                        *roster_revision,
+                        human_members.clone(),
+                        *require_distinct_approver,
+                    )),
                     _ => None,
                 })
         };
         let is_group_room = room_meta.is_some();
-        let viewers: BTreeSet<AuthPrincipal> = if let Some((_, ref members)) = room_meta {
+        let require_distinct_approver = room_meta.as_ref().is_some_and(|(_, _, d)| *d);
+        let viewers: BTreeSet<AuthPrincipal> = if let Some((_, ref members, _)) = room_meta {
             let live_obs = self.live_room_observers(thread_id).await;
             crate::group_room::room_viewers(members, &live_obs)
         } else {
@@ -8688,6 +8855,13 @@ impl SomadNode {
             .iter()
             .map(|p| crate::authz::canonical_viewer_id(policy.host_id, p))
             .collect();
+        // If this queued turn was admitted under an older audience that no longer covers V_now,
+        // abort before priming or dispatch (#2).
+        if let Some(ref adm_aud) = admission_aud_opt
+            && !viewer_strs.is_subset(adm_aud)
+        {
+            return;
+        }
         let auth_ctx = AuthContext {
             actor: AuthPrincipal::local_bot(policy.host_id, bot_id.as_uuid()),
             delegators: vec![caller],
@@ -8760,7 +8934,10 @@ impl SomadNode {
             .unwrap_or_else(|| aud_hash.clone());
         let force_no_standing_hash = resume_session_id.is_none();
 
-        let turn_id = TurnId::new_v4();
+        let turn_id = pre_turn_id.unwrap_or_else(TurnId::new_v4);
+        if cancel_token.is_cancelled() {
+            return;
+        }
         let prime_input = PrimeTurnInput {
             bot_id,
             bot_slug: bot.slug.clone(),
@@ -8852,6 +9029,11 @@ impl SomadNode {
             idx > 0
         });
 
+        if cancel_token.is_cancelled() {
+            return;
+        }
+        let bound_roster_rev_for_approval =
+            admission_roster_rev_opt.or_else(|| room_meta.as_ref().map(|(r, _, _)| *r));
         let mediator: Arc<dyn HarnessPermissionMediator> = Arc::new(NodeApprovalMediator {
             node: Arc::clone(self),
             bot_slug: bot.slug.clone(),
@@ -8859,6 +9041,10 @@ impl SomadNode {
             effective_tier: eff_scope.tier,
             permission_mode: effective_permission_mode(profile.permission_mode, eff_scope.tier),
             ask_before: bot.ask_before.iter().cloned().collect(),
+            thread_id: is_group_room.then_some(thread_id),
+            bound_roster_revision: bound_roster_rev_for_approval,
+            initiator_principal_id: Some(caller.id),
+            require_distinct_approver,
         });
         let profile_env_for_err = profile.env.clone();
         let req = HarnessTurnRequest {
@@ -8877,14 +9063,13 @@ impl SomadNode {
             ask_before: bot.ask_before.iter().cloned().collect(),
         };
 
-        let cancel_token = CancellationToken::new();
-        if let Some((roster_rev, _)) = &room_meta {
-            self.active_room_turns
-                .lock()
-                .await
-                .entry(thread_id)
-                .or_default()
-                .insert(
+        if let Some((roster_rev, _, _)) = &room_meta {
+            let mut active = self.active_room_turns.lock().await;
+            let map = active.entry(thread_id).or_default();
+            if let Some(existing) = map.get_mut(&turn_id) {
+                "running".clone_into(&mut existing.state);
+            } else {
+                map.insert(
                     turn_id,
                     crate::group_room::ActiveRoomTurn {
                         turn_id,
@@ -8892,13 +9077,16 @@ impl SomadNode {
                         bot_id,
                         initiator: caller,
                         delegators: vec![caller],
-                        conf_audience: viewer_strs.clone(),
-                        roster_revision: *roster_rev,
+                        conf_audience: admission_aud_opt
+                            .clone()
+                            .unwrap_or_else(|| viewer_strs.clone()),
+                        roster_revision: admission_roster_rev_opt.unwrap_or(*roster_rev),
                         cancel_token: cancel_token.clone(),
                         peer_tainted,
                         state: "running".to_owned(),
                     },
                 );
+            }
         }
         self.register_active_bot_turn(
             bot_id.as_uuid(),
@@ -8921,9 +9109,7 @@ impl SomadNode {
             if active.get(&thread_id).is_some_and(BTreeMap::is_empty) {
                 active.remove(&thread_id);
             }
-            removed
-                .map(|t| t.delegators)
-                .unwrap_or_else(|| vec![caller])
+            removed.map_or_else(|| vec![caller], |t| t.delegators)
         } else {
             vec![caller]
         };
@@ -10300,6 +10486,10 @@ struct NodeApprovalMediator {
     effective_tier: crate::config::BotCapTier,
     permission_mode: crate::config::HarnessPermissionMode,
     ask_before: Vec<String>,
+    thread_id: Option<ThreadId>,
+    bound_roster_revision: Option<u64>,
+    initiator_principal_id: Option<Uuid>,
+    require_distinct_approver: bool,
 }
 
 impl HarnessPermissionMediator for NodeApprovalMediator {
@@ -10368,10 +10558,10 @@ impl HarnessPermissionMediator for NodeApprovalMediator {
                 held_run: None,
                 approved_by: None,
                 approved_at: None,
-                thread_id: None,
-                bound_roster_revision: None,
-                initiator_principal_id: None,
-                require_distinct_approver: false,
+                thread_id: self.thread_id,
+                bound_roster_revision: self.bound_roster_revision,
+                initiator_principal_id: self.initiator_principal_id,
+                require_distinct_approver: self.require_distinct_approver,
             };
             let (tx, rx) = tokio::sync::oneshot::channel();
             self.node

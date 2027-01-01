@@ -322,6 +322,7 @@ fn inv_pair_03_from_join_and_conf_audience_filter_pre_join_turns() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn inv_pair_06_six_check_group_approval_enforces_tier_roster_and_distinct_approver() {
     let (policy, owen_id, maya_id, leo_id, _hearth_id) = test_policy_and_ids();
     let owen = AuthPrincipal::local_human(policy.host_id, owen_id);
@@ -451,6 +452,7 @@ fn inv_pair_06_six_check_group_approval_enforces_tier_roster_and_distinct_approv
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn inv_pair_07_oracle_free_scope_summary_and_turn_taking_mentions() {
     let (policy, owen_id, _maya_id, leo_id, hearth_id) = test_policy_and_ids();
     let host = HostId::from_uuid(policy.host_id);
@@ -518,7 +520,7 @@ fn inv_pair_07_oracle_free_scope_summary_and_turn_taking_mentions() {
     assert_eq!(owen_summary.effective_vaults, leo_summary.effective_vaults);
     // Owen sees parents-finance excluded; Leo sees ZERO excluded vaults (no oracle leak!).
     assert_eq!(owen_summary.excluded_caller_vaults.len(), 1);
-    assert!(leo_summary.excluded_caller_vaults.is_empty());
+    assert_eq!(leo_summary.excluded_caller_vaults, []);
 
     // Mention parsing & lead_auto human-only suppression.
     let human_members = match &session.kind {
@@ -528,30 +530,30 @@ fn inv_pair_07_oracle_free_scope_summary_and_turn_taking_mentions() {
     let human_aside = parse_mentions(
         "@leo pass the salt",
         &human_members,
-        &[bot_member.clone()],
+        std::slice::from_ref(&bot_member),
         &[],
     );
     assert_eq!(human_aside.len(), 1);
     assert_eq!(human_aside[0].kind, RoomMentionKind::Human);
-    assert!(
+    assert_eq!(
         select_target_bots(
             RoomTriggerMode::LeadAuto,
             Some(bot_id),
-            &[bot_member.clone()],
+            std::slice::from_ref(&bot_member),
             &human_aside,
             false
-        )
-        .is_empty()
+        ),
+        []
     );
-    assert!(
+    assert_eq!(
         select_target_bots(
             RoomTriggerMode::LeadAuto,
             Some(bot_id),
-            &[bot_member.clone()],
+            std::slice::from_ref(&bot_member),
             &[],
             true
-        )
-        .is_empty()
+        ),
+        []
     );
     assert_eq!(
         select_target_bots(
@@ -599,6 +601,7 @@ fn inv_pair_07_oracle_free_scope_summary_and_turn_taking_mentions() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn inv_pair_05_and_07_live_rpc_presence_zero_wal_and_revision_conflict() {
     let dir = temp_dir("live-rpc");
     let sock = dir.join("soma.sock");
@@ -673,7 +676,7 @@ contact = "public"
 
     // Ephemeral RoomPresence MUST NOT grow WAL or advance Sequence(u64).
     let wal_path = dir.join("state").join("events.wal.jsonl");
-    let wal_before = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    let wal_before = std::fs::metadata(&wal_path).map_or(0, |m| m.len());
     let hw_before = node.store.read().await.high_water();
 
     let ttl = match node
@@ -694,7 +697,7 @@ contact = "public"
     };
     assert!(ttl > 0 && ttl <= 8_000);
 
-    let wal_after = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    let wal_after = std::fs::metadata(&wal_path).map_or(0, |m| m.len());
     let hw_after = node.store.read().await.high_water();
     assert_eq!(wal_before, wal_after, "RoomPresence must not append to WAL");
     assert_eq!(
@@ -835,5 +838,220 @@ contact = "public"
     assert_eq!(fetched.trigger_mode, RoomTriggerMode::MentionOnly);
 
     let _ = Arc::strong_count(&node);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn vex_regressions_queued_cancel_lead_removal_and_durable_events() {
+    let dir = temp_dir("vex-reg");
+    let sock = dir.join("soma.sock");
+    let host_id = Uuid::new_v4();
+    let owen_id = Uuid::new_v4();
+    let leo_id = Uuid::new_v4();
+    let hearth_id = Uuid::new_v4();
+    let cfg_toml = format!(
+        r#"
+schema_version = 1
+mode = "standard"
+
+[host]
+id = "{host_id}"
+name = "home"
+key_file = "{}"
+listen_unix = "{}"
+default_device_role = "operator"
+
+[principals.owen]
+id = "{owen_id}"
+kind = "human"
+display_name = "Owen"
+
+[principals.leo]
+id = "{leo_id}"
+kind = "human"
+display_name = "Leo"
+
+[bots.hearth]
+id = "{hearth_id}"
+display_name = "Hearth"
+contact = "public"
+
+[[grants.bot]]
+subjects = ["human:owen"]
+targets = ["bot:hearth"]
+tier = "approve"
+
+[[grants.bot]]
+subjects = ["human:leo"]
+targets = ["bot:hearth"]
+tier = "chat"
+"#,
+        dir.join("host.key").display(),
+        sock.display(),
+    );
+    let cfg: SomadConfig = toml::from_str(&cfg_toml).expect("valid config");
+    let node =
+        SomadNode::open(cfg, &dir, dir.join("state"), None, Duration::ZERO).expect("open somad");
+    let ctx = ConnectionContext {
+        trust: TransportTrust::LocalUnixOwner,
+        role: ConnectionRole::Operator,
+        principal_id: "human:owen".to_owned(),
+        principal_uuid: owen_id,
+        scoped_bot: None,
+        delegators: Vec::new(),
+        capabilities: somad_offered_capabilities(),
+    };
+    let bot_id = BotId::from_uuid(hearth_id);
+    let (session, roster) = match node
+        .handle_request(
+            &ctx,
+            RequestId(1),
+            SomadRequest::CreateGroupRoom {
+                command_id: CommandId::new_v4(),
+                title: "Lead Room".to_owned(),
+                workspace_id: None,
+                project_id: None,
+                human_members: vec![],
+                bot_participants: vec![bot_id],
+                trigger_mode: RoomTriggerMode::LeadAuto,
+                lead_bot_id: Some(bot_id),
+                history_visibility: HistoryVisibilityMode::FromJoin,
+                require_distinct_approver: true,
+            },
+        )
+        .await
+        .expect("create group room")
+        .0
+    {
+        SomadResponse::GroupRoom { session, roster } => (session, roster),
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert_eq!(roster.trigger_mode, RoomTriggerMode::LeadAuto);
+    assert_eq!(roster.settings_revision, 1);
+
+    // Subscribe to events before adding Leo while a queued turn exists.
+    let mut rx = node.events_tx.subscribe();
+    let queued_tid = TurnId::new_v4();
+    let queued_cancel = somad::harness::CancellationToken::new();
+    {
+        let mut active = node.active_room_turns.lock().await;
+        active.entry(session.thread_id).or_default().insert(
+            queued_tid,
+            somad::group_room::ActiveRoomTurn {
+                turn_id: queued_tid,
+                thread_id: session.thread_id,
+                bot_id,
+                initiator: AuthPrincipal::local_human(host_id, owen_id),
+                delegators: vec![AuthPrincipal::local_human(host_id, owen_id)],
+                conf_audience: [format!("person:{owen_id}")].into_iter().collect(),
+                roster_revision: 1,
+                cancel_token: queued_cancel.clone(),
+                peer_tainted: false,
+                state: "queued".to_owned(),
+            },
+        );
+    }
+
+    // Adding Leo MUST cancel queued_tid AND emit durable RoomTurnCancelled + RoomTurnQueueUpdated
+    // with strictly distinct monotonic Sequence(u64) values (#2, #5).
+    let leo_ref = PrincipalRef {
+        host_id: HostId::from_uuid(host_id),
+        kind: RoomPrincipalKind::Human,
+        id: leo_id,
+        slug: "leo".to_owned(),
+    };
+    node.handle_request(
+        &ctx,
+        RequestId(2),
+        SomadRequest::AddRoomMember {
+            command_id: CommandId::new_v4(),
+            thread_id: session.thread_id,
+            base_roster_revision: 1,
+            member: leo_ref,
+            role: RoomRole::Member,
+        },
+    )
+    .await
+    .expect("add leo");
+    assert!(
+        queued_cancel.is_cancelled(),
+        "queued turn must be cancelled on narrowing join"
+    );
+
+    let mut seen_seqs = BTreeSet::new();
+    let mut saw_cancelled = false;
+    let mut saw_queue = false;
+    while let Ok(evt) = rx.try_recv() {
+        assert!(
+            seen_seqs.insert(evt.sequence.0),
+            "duplicate sequence {}",
+            evt.sequence.0
+        );
+        match evt.event {
+            synapse::somad::SomadEvent::RoomTurnCancelled { turn_id, .. }
+                if turn_id == queued_tid =>
+            {
+                saw_cancelled = true;
+            }
+            synapse::somad::SomadEvent::RoomTurnQueueUpdated { .. } => {
+                saw_queue = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_cancelled,
+        "RoomTurnCancelled must be broadcast with distinct seq"
+    );
+    assert!(
+        saw_queue,
+        "RoomTurnQueueUpdated must be broadcast with distinct seq"
+    );
+
+    // Removing the lead bot MUST bump settings_revision and emit GroupRoomUpdated (#9).
+    let removed = match node
+        .handle_request(
+            &ctx,
+            RequestId(3),
+            SomadRequest::RemoveRoomBot {
+                command_id: CommandId::new_v4(),
+                thread_id: session.thread_id,
+                base_roster_revision: 2,
+                bot_id,
+            },
+        )
+        .await
+        .expect("remove lead bot")
+        .0
+    {
+        SomadResponse::RoomRoster { roster } => roster,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert_eq!(removed.roster_revision, 3);
+    assert_eq!(removed.settings_revision, 2);
+    assert_eq!(removed.trigger_mode, RoomTriggerMode::MentionOnly);
+    assert_eq!(removed.lead_bot_id, None);
+
+    let mut saw_room_updated = false;
+    while let Ok(evt) = rx.try_recv() {
+        if let synapse::somad::SomadEvent::GroupRoomUpdated {
+            settings_revision,
+            trigger_mode,
+            lead_bot_id,
+            ..
+        } = evt.event
+        {
+            assert_eq!(settings_revision, 2);
+            assert_eq!(trigger_mode, RoomTriggerMode::MentionOnly);
+            assert_eq!(lead_bot_id, None);
+            saw_room_updated = true;
+        }
+    }
+    assert!(
+        saw_room_updated,
+        "RemoveRoomBot must emit durable GroupRoomUpdated"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }

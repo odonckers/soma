@@ -452,12 +452,12 @@ pub fn select_target_bots(
         return targets;
     }
 
-    if trigger_mode == RoomTriggerMode::LeadAuto && !saw_human_mention {
-        if let Some(lead) = lead_bot_id
-            && bot_participants.iter().any(|b| b.bot_id == lead)
-        {
-            targets.push(lead);
-        }
+    if trigger_mode == RoomTriggerMode::LeadAuto
+        && !saw_human_mention
+        && let Some(lead) = lead_bot_id
+        && bot_participants.iter().any(|b| b.bot_id == lead)
+    {
+        targets.push(lead);
     }
 
     targets
@@ -645,6 +645,7 @@ fn resolve_bot_member(
 }
 
 /// Dispatches all `"group_chat_pairing"` `SomadRequest` variants.
+#[allow(clippy::too_many_lines)]
 pub async fn handle_request(
     node: &crate::server::SomadNode,
     ctx: &crate::server::ConnectionContext,
@@ -1171,7 +1172,7 @@ pub async fn handle_request(
                 )
             })?;
             let resp = SomadResponse::RoomRoster { roster };
-            let seq = store
+            let _seq = store
                 .update_group_room_session(
                     session,
                     event,
@@ -1179,27 +1180,30 @@ pub async fn handle_request(
                 )
                 .map_err(|c| (c, "failed to add room member".to_owned()))?;
             for tid in cancelled_turns {
-                store.record_broadcast(crate::store::BroadcastEvent {
-                    sequence: seq,
-                    target_hint: crate::store::EventTargetHint::Thread(thread_id),
-                    event: SomadEvent::RoomTurnCancelled {
+                let _ = store.append_room_event(
+                    thread_id,
+                    crate::store::StoredEvent::RoomTurnCancelled {
                         thread_id,
                         turn_id: tid,
                         reason: RoomTurnCancelReason::ScopeNarrowedOnMemberJoin,
                     },
-                    peer_tainted: false,
-                    inbox_principal: None,
-                });
-                store.record_broadcast(crate::store::BroadcastEvent {
-                    sequence: seq,
-                    target_hint: crate::store::EventTargetHint::Thread(thread_id),
-                    event: SomadEvent::RoomTurnQueueUpdated {
+                    SomadEvent::RoomTurnCancelled {
+                        thread_id,
+                        turn_id: tid,
+                        reason: RoomTurnCancelReason::ScopeNarrowedOnMemberJoin,
+                    },
+                );
+                let _ = store.append_room_event(
+                    thread_id,
+                    crate::store::StoredEvent::RoomTurnQueueUpdated {
                         thread_id,
                         queue: remaining_queue.clone(),
                     },
-                    peer_tainted: false,
-                    inbox_principal: None,
-                });
+                    SomadEvent::RoomTurnQueueUpdated {
+                        thread_id,
+                        queue: remaining_queue.clone(),
+                    },
+                );
             }
             for evt in store.drain_broadcasts() {
                 let _ = node.events_tx.send(evt);
@@ -1444,7 +1448,7 @@ pub async fn handle_request(
                 )
             })?;
             let resp = SomadResponse::RoomRoster { roster };
-            let seq = store
+            let _seq = store
                 .update_group_room_session(
                     session,
                     event,
@@ -1452,27 +1456,30 @@ pub async fn handle_request(
                 )
                 .map_err(|c| (c, "failed to remove room member".to_owned()))?;
             for tid in cancelled_turns {
-                store.record_broadcast(crate::store::BroadcastEvent {
-                    sequence: seq,
-                    target_hint: crate::store::EventTargetHint::Thread(thread_id),
-                    event: SomadEvent::RoomTurnCancelled {
+                let _ = store.append_room_event(
+                    thread_id,
+                    crate::store::StoredEvent::RoomTurnCancelled {
                         thread_id,
                         turn_id: tid,
                         reason: RoomTurnCancelReason::MemberRemoved,
                     },
-                    peer_tainted: false,
-                    inbox_principal: None,
-                });
-                store.record_broadcast(crate::store::BroadcastEvent {
-                    sequence: seq,
-                    target_hint: crate::store::EventTargetHint::Thread(thread_id),
-                    event: SomadEvent::RoomTurnQueueUpdated {
+                    SomadEvent::RoomTurnCancelled {
+                        thread_id,
+                        turn_id: tid,
+                        reason: RoomTurnCancelReason::MemberRemoved,
+                    },
+                );
+                let _ = store.append_room_event(
+                    thread_id,
+                    crate::store::StoredEvent::RoomTurnQueueUpdated {
                         thread_id,
                         queue: remaining_queue.clone(),
                     },
-                    peer_tainted: false,
-                    inbox_principal: None,
-                });
+                    SomadEvent::RoomTurnQueueUpdated {
+                        thread_id,
+                        queue: remaining_queue.clone(),
+                    },
+                );
             }
             for evt in store.drain_broadcasts() {
                 let _ = node.events_tx.send(evt);
@@ -1600,14 +1607,17 @@ pub async fn handle_request(
                 .get(&thread_id)
                 .cloned()
                 .ok_or_else(|| (ErrorCode::NotFound, "group room not found".to_owned()))?;
-            let event = {
+            let (event, updated_settings) = {
                 let SessionKind::GroupRoom {
                     workspace_id,
                     ref mut roster_revision,
+                    ref mut settings_revision,
                     ref human_members,
                     ref mut bot_participants,
                     ref mut lead_bot_id,
                     ref mut trigger_mode,
+                    history_visibility,
+                    archived,
                     ..
                 } = session.kind
                 else {
@@ -1630,10 +1640,20 @@ pub async fn handle_request(
                 if bot_participants.len() == before_len {
                     return Err((ErrorCode::NotFound, "bot not in room".to_owned()));
                 }
-                if *lead_bot_id == Some(bot_id) {
+                let lead_changed = if *lead_bot_id == Some(bot_id) {
                     *lead_bot_id = None;
                     *trigger_mode = RoomTriggerMode::MentionOnly;
-                }
+                    *settings_revision += 1;
+                    Some((
+                        *settings_revision,
+                        *trigger_mode,
+                        *lead_bot_id,
+                        history_visibility,
+                        archived,
+                    ))
+                } else {
+                    None
+                };
                 *roster_revision += 1;
                 recompute_bot_room_tiers(
                     policy,
@@ -1642,14 +1662,15 @@ pub async fn handle_request(
                     bot_participants,
                     &[],
                 );
-                SomadEvent::GroupRoomRosterChanged {
+                let ev = SomadEvent::GroupRoomRosterChanged {
                     thread_id,
                     roster_revision: *roster_revision,
                     human_members: human_members.clone(),
                     bot_participants: bot_participants.clone(),
                     added_principal_id: None,
                     removed_principal_id: Some(format!("bot:{bot_id}")),
-                }
+                };
+                (ev, lead_changed)
             };
             let live_obs = node.live_room_observers(thread_id).await;
             let live_presence = node.read_live_presence(thread_id).await;
@@ -1665,11 +1686,25 @@ pub async fn handle_request(
             let resp = SomadResponse::RoomRoster { roster };
             store
                 .update_group_room_session(
-                    session,
+                    session.clone(),
                     event,
                     Some((ctx.principal_uuid, command_id, full_digest, resp.clone())),
                 )
                 .map_err(|c| (c, "failed to remove room bot".to_owned()))?;
+            if let Some((settings_rev, trig, lead, vis, arch)) = updated_settings {
+                let _ = store.append_room_event(
+                    thread_id,
+                    crate::store::StoredEvent::SessionUpdated(session.clone()),
+                    SomadEvent::GroupRoomUpdated {
+                        session,
+                        settings_revision: settings_rev,
+                        trigger_mode: trig,
+                        lead_bot_id: lead,
+                        history_visibility: vis,
+                        archived: arch,
+                    },
+                );
+            }
             for evt in store.drain_broadcasts() {
                 let _ = node.events_tx.send(evt);
             }

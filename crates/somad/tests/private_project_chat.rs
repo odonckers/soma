@@ -206,6 +206,13 @@ name = "Alpha"
                 command_id: CommandId::new_v7(),
                 thread_id,
                 text: "blocked".to_owned(),
+                mentions: Vec::new(),
+                reply_to_turn_id: None,
+                delivery_mode: synapse::somad::ChatDeliveryMode::Queue,
+                target_turn_id: None,
+                human_only: false,
+                expected_roster_revision: None,
+                expected_settings_revision: None,
             },
         )
         .await
@@ -704,6 +711,13 @@ name = "Team"
             command_id: CommandId::new_v7(),
             thread_id: standing,
             text: "FIRST".to_owned(),
+            mentions: Vec::new(),
+            reply_to_turn_id: None,
+            delivery_mode: synapse::somad::ChatDeliveryMode::Queue,
+            target_turn_id: None,
+            human_only: false,
+            expected_roster_revision: None,
+            expected_settings_revision: None,
         },
     )
     .await
@@ -715,6 +729,13 @@ name = "Team"
             command_id: CommandId::new_v7(),
             thread_id: project,
             text: "SECOND".to_owned(),
+            mentions: Vec::new(),
+            reply_to_turn_id: None,
+            delivery_mode: synapse::somad::ChatDeliveryMode::Queue,
+            target_turn_id: None,
+            human_only: false,
+            expected_roster_revision: None,
+            expected_settings_revision: None,
         },
     )
     .await

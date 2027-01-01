@@ -272,6 +272,8 @@ pub struct ThreadProjection {
     pub scope_summary: Option<RoomScopeSummary>,
     /// Ephemeral live presence entries keyed by canonical principal ID.
     pub live_presence: BTreeMap<String, RoomPresenceEntry>,
+    /// Monotonic expiry deadlines corresponding to `live_presence` entries (`INV-PAIR-05`).
+    presence_expiry: BTreeMap<String, std::time::Instant>,
     /// Active/queued bot turns inside the group room.
     pub turn_queue: Vec<QueuedRoomTurnView>,
 }
@@ -292,29 +294,67 @@ impl ThreadProjection {
         live_presence: Vec<RoomPresenceEntry>,
         turn_queue: Vec<QueuedRoomTurnView>,
     ) {
+        let now = std::time::Instant::now();
         self.session = Some(session);
         self.turns = turns;
         self.streaming_buffers.clear();
         self.roster = roster;
         self.scope_summary = scope_summary;
-        self.live_presence = live_presence
-            .into_iter()
-            .map(|p| (p.principal_id.clone(), p))
-            .collect();
+        self.live_presence.clear();
+        self.presence_expiry.clear();
+        for p in live_presence {
+            if p.expires_in_ms > 0 {
+                self.presence_expiry.insert(
+                    p.principal_id.clone(),
+                    now + std::time::Duration::from_millis(p.expires_in_ms),
+                );
+                self.live_presence.insert(p.principal_id.clone(), p);
+            }
+        }
         self.turn_queue = turn_queue;
+    }
+
+    /// Removes any presence entries whose TTL has elapsed.
+    pub fn prune_expired_presence(&mut self) {
+        let now = std::time::Instant::now();
+        let expired: Vec<String> = self
+            .presence_expiry
+            .iter()
+            .filter(|(_, deadline)| **deadline <= now)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired {
+            self.presence_expiry.remove(&id);
+            self.live_presence.remove(&id);
+        }
+    }
+
+    /// Returns currently active (non-expired) presence entries.
+    pub fn active_presence(&mut self) -> &BTreeMap<String, RoomPresenceEntry> {
+        self.prune_expired_presence();
+        &self.live_presence
     }
 
     /// Applies an ephemeral `RoomPresenceFrame` without modifying replay cursors.
     pub fn apply_room_presence(&mut self, frame: &RoomPresenceFrame) {
+        self.prune_expired_presence();
         if frame.activity == RoomPresenceActivity::Idle || frame.expires_in_ms == 0 {
             self.live_presence.remove(&frame.principal_id);
+            self.presence_expiry.remove(&frame.principal_id);
         } else {
+            let ttl_ms = frame
+                .expires_in_ms
+                .min(synapse::somad::MAX_ROOM_PRESENCE_TTL_MS);
+            self.presence_expiry.insert(
+                frame.principal_id.clone(),
+                std::time::Instant::now() + std::time::Duration::from_millis(ttl_ms),
+            );
             self.live_presence.insert(
                 frame.principal_id.clone(),
                 RoomPresenceEntry {
                     principal_id: frame.principal_id.clone(),
                     activity: frame.activity,
-                    expires_in_ms: frame.expires_in_ms,
+                    expires_in_ms: ttl_ms,
                 },
             );
         }
@@ -328,10 +368,11 @@ impl ThreadProjection {
         self.roster = None;
         self.scope_summary = None;
         self.live_presence.clear();
+        self.presence_expiry.clear();
         self.turn_queue.clear();
     }
 
-    #[allow(clippy::missing_panics_doc)]
+    #[allow(clippy::missing_panics_doc, clippy::too_many_lines)]
     pub fn apply_event(&mut self, sequence: Sequence, event: &SomadEvent) {
         match event {
             SomadEvent::TurnCommitted {
@@ -411,22 +452,23 @@ impl ThreadProjection {
                     } = &mut session.kind
                 {
                     *s_rev = *roster_revision;
-                    *s_humans = human_members.clone();
-                    *s_bots = bot_participants.clone();
+                    s_humans.clone_from(human_members);
+                    s_bots.clone_from(bot_participants);
                 }
                 if let Some(roster) = &mut self.roster {
                     roster.roster_revision = *roster_revision;
-                    roster.human_members = human_members.clone();
-                    roster.bot_participants = bot_participants.clone();
+                    roster.human_members.clone_from(human_members);
+                    roster.bot_participants.clone_from(bot_participants);
                 }
                 if let Some(removed) = removed_principal_id {
                     self.live_presence.remove(removed);
+                    self.presence_expiry.remove(removed);
                 }
             }
             SomadEvent::RoomTurnQueueUpdated { queue, .. } => {
-                self.turn_queue = queue.clone();
+                self.turn_queue.clone_from(queue);
                 if let Some(roster) = &mut self.roster {
-                    roster.turn_queue = queue.clone();
+                    roster.turn_queue.clone_from(queue);
                 }
             }
             SomadEvent::RoomTurnCancelled { turn_id, .. } => {
@@ -894,7 +936,7 @@ impl ProjectionState {
         }
     }
 
-    #[allow(clippy::missing_panics_doc)]
+    #[allow(clippy::missing_panics_doc, clippy::too_many_lines)]
     pub fn apply_event(&mut self, sequence: Sequence, event: &SomadEvent) {
         match self {
             Self::Directory(proj) => proj.apply_event(event),

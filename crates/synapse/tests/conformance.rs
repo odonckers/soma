@@ -2119,6 +2119,7 @@ fn profiles_spaces_wire_contracts_and_capability_pairing() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn group_chat_pairing_wire_and_cursor_binding_round_trip() {
     use synapse::ids::{ItemId, SessionId, ThreadId, Timestamp, TurnId};
     use synapse::replay::validate_thread_client_resume;

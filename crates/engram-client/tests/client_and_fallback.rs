@@ -224,6 +224,8 @@ async fn unix_standing_cache_degradation_and_security_propagation() {
         sequence: synapse::ids::Sequence(5),
         profile_id: None,
         workspaces_by_host: std::collections::BTreeMap::new(),
+        roster_revision: None,
+        policy_generation: None,
     };
     assert_eq!(
         client.validate_cursor(&old_cursor),

@@ -292,6 +292,8 @@ async fn unix_socket_and_paired_tls_enforce_pairing_and_operator_isolation() {
         body: SomadRequest::CreatePairingCode {
             command_id: CommandId::new_v4(),
             label: "ipad".to_owned(),
+            person_id: None,
+            role: None,
         },
     });
     write_async_frame(&mut client, &pair_req, MAX_FRAME_BYTES)
