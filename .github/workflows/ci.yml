@@ -38,6 +38,9 @@ jobs:
       - name: Test
         run: cargo test --workspace --exclude soma-desktop
 
+      - name: Test Engram priming latency (release)
+        run: cargo test --release -p engram --test security_and_authz priming_m8_person_refusal_standing_hash_audit_and_latency
+
       - name: Check Cargo dependency boundaries
         run: |
           python3 -m unittest discover -s scripts -p 'test_*.py' -v
