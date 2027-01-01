@@ -1,5 +1,6 @@
 //! Glass-Box structured run observability journal, OTel fold, search, paging, and retention (`ADR-0014`).
 
+pub mod otlp;
 pub mod scrubber;
 pub mod service;
 
