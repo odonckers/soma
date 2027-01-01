@@ -3869,6 +3869,46 @@ impl EventStore {
         sender_device_id: Option<String>,
         command: Option<(Uuid, CommandId, String)>,
     ) -> Result<(TurnRecord, Sequence), ErrorCode> {
+        self.commit_group_room_turn_with_events(
+            thread_id,
+            turn_id,
+            item_id,
+            origin,
+            text,
+            peer_tainted,
+            roster_revision,
+            conf_audience,
+            mentions,
+            reply_to_turn_id,
+            dispatch_override,
+            sender_host_id,
+            sender_device_id,
+            command,
+            Vec::new(),
+        )
+    }
+
+    /// Commits a `GroupRoom` turn, its optional idempotency receipt, and any companion room events
+    /// as ONE atomic, synced WAL line with strictly increasing durable sequence numbers (`INV-PAIR-05`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_group_room_turn_with_events(
+        &mut self,
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        item_id: ItemId,
+        origin: Origin,
+        text: String,
+        peer_tainted: bool,
+        roster_revision: u64,
+        conf_audience: BTreeSet<String>,
+        mentions: Vec<synapse::somad::RoomMention>,
+        reply_to_turn_id: Option<TurnId>,
+        dispatch_override: Option<synapse::somad::DispatchOverrideWire>,
+        sender_host_id: Option<HostId>,
+        sender_device_id: Option<String>,
+        command: Option<(Uuid, CommandId, String)>,
+        extra_events: Vec<(StoredEvent, SomadEvent)>,
+    ) -> Result<(TurnRecord, Sequence), ErrorCode> {
         if !self.state.sessions.contains_key(&thread_id) {
             return Err(ErrorCode::NotFound);
         }
@@ -3889,13 +3929,22 @@ impl EventStore {
             sender_host_id,
             sender_device_id: sender_device_id.clone(),
         };
-        let event = if let Some((principal, command_id, request_digest)) = command {
-            StoredEvent::Batch(vec![
-                StoredEvent::TurnCommitted {
-                    turn: turn.clone(),
-                    peer_tainted,
-                },
-                StoredEvent::CommandRecorded {
+        let extra_stored: Vec<StoredEvent> = extra_events.iter().map(|(s, _)| s.clone()).collect();
+        let extra_wire: Vec<SomadEvent> = extra_events.into_iter().map(|(_, w)| w).collect();
+        let span = 1 + extra_wire.len() as u64;
+        let event = if command.is_none() && extra_stored.is_empty() {
+            StoredEvent::TurnCommitted {
+                turn: turn.clone(),
+                peer_tainted,
+            }
+        } else {
+            let mut batch = Vec::with_capacity(2 + extra_stored.len());
+            batch.push(StoredEvent::TurnCommitted {
+                turn: turn.clone(),
+                peer_tainted,
+            });
+            if let Some((principal, command_id, request_digest)) = command {
+                batch.push(StoredEvent::CommandRecorded {
                     principal,
                     command_id: command_id.as_uuid(),
                     request_digest,
@@ -3903,15 +3952,14 @@ impl EventStore {
                         turn_id,
                         sequence: next_seq,
                     },
-                },
-            ])
-        } else {
-            StoredEvent::TurnCommitted {
-                turn: turn.clone(),
-                peer_tainted,
+                });
             }
+            batch.extend(extra_stored);
+            StoredEvent::Batch(batch)
         };
-        let seq = self.append(event).map_err(|_| ErrorCode::Internal)?;
+        let seq = self
+            .append_with_span(event, span)
+            .map_err(|_| ErrorCode::Internal)?;
         self.record_broadcast(BroadcastEvent {
             sequence: seq,
             target_hint: EventTargetHint::Thread(thread_id),
@@ -3932,6 +3980,15 @@ impl EventStore {
             peer_tainted,
             inbox_principal: None,
         });
+        for (idx, wire_event) in extra_wire.into_iter().enumerate() {
+            self.record_broadcast(BroadcastEvent {
+                sequence: Sequence(seq.0 + 1 + idx as u64),
+                target_hint: EventTargetHint::Thread(thread_id),
+                event: wire_event,
+                peer_tainted: false,
+                inbox_principal: None,
+            });
+        }
         Ok((turn, seq))
     }
 

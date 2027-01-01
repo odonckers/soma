@@ -5623,19 +5623,47 @@ impl SomadNode {
                                 target.peer_tainted,
                                 target.initiator,
                             );
-                            // Commit WAL BEFORE cancelling the original or mutating queue state (#1).
+                            // Pre-build the steered replacement and queue snapshot BEFORE committing
+                            // the message + receipt + RoomTurnQueueUpdated in ONE atomic WAL batch.
+                            let new_bot_turn_id = TurnId::new_v4();
+                            let new_cancel = CancellationToken::new();
+                            let new_active_turn = crate::group_room::ActiveRoomTurn {
+                                turn_id: new_bot_turn_id,
+                                thread_id,
+                                bot_id: steered_bot_id,
+                                initiator: steered_initiator,
+                                delegators: steered_delegators.clone(),
+                                conf_audience: conf_audience.clone(),
+                                roster_revision,
+                                cancel_token: new_cancel.clone(),
+                                peer_tainted: steered_peer_tainted,
+                                state: "queued".to_owned(),
+                                steer_guidance: vec![text.clone()],
+                                prompt_text: steered_prompt.clone(),
+                                external_session_id: Some(steer_sid.clone()),
+                                session_policy_generation: Some(policy.policy_generation),
+                                session_provider_fingerprint: provider_fp.clone(),
+                            };
+                            let mut queue: Vec<_> = active
+                                .get(&thread_id)
+                                .into_iter()
+                                .flat_map(|m| m.values())
+                                .filter(|t| t.turn_id != tid)
+                                .map(|t| t.to_wire(policy.host_id))
+                                .collect();
+                            queue.push(new_active_turn.to_wire(policy.host_id));
                             let origin = EventStore::local_human_origin(
                                 &policy.daemon_name,
                                 &ctx.principal_id,
                                 ctx.principal_uuid,
                             );
                             let (turn, seq) = store
-                                .commit_group_room_turn_with_ids(
+                                .commit_group_room_turn_with_events(
                                     thread_id,
                                     TurnId::new_v4(),
                                     ItemId::new_v4(),
                                     origin,
-                                    text.clone(),
+                                    text,
                                     session_snapshot.as_ref().is_some_and(|s| s.peer_tainted),
                                     roster_revision,
                                     conf_audience.clone(),
@@ -5645,36 +5673,28 @@ impl SomadNode {
                                     Some(HostId::from_uuid(policy.host_id)),
                                     None,
                                     Some((ctx.principal_uuid, command_id, full_digest)),
+                                    vec![(
+                                        crate::store::StoredEvent::RoomTurnQueueUpdated {
+                                            thread_id,
+                                            queue: queue.clone(),
+                                        },
+                                        synapse::somad::SomadEvent::RoomTurnQueueUpdated {
+                                            thread_id,
+                                            queue,
+                                        },
+                                    )],
                                 )
                                 .map_err(|c| map_err(c, "group chat steer commit failed"))?;
-                            // Now that WAL commit succeeded, cancel the unsteered turn, replace it
-                            // in active_room_turns, and unconditionally bind the live session (#2).
+                            // Now that the atomic WAL batch succeeded, cancel the unsteered turn,
+                            // replace it in active_room_turns, and unconditionally bind the live session.
                             steered_cancel.cancel();
                             if let Some(m) = active.get_mut(&thread_id) {
                                 m.remove(&tid);
                             }
-                            let new_bot_turn_id = TurnId::new_v4();
-                            let new_cancel = CancellationToken::new();
-                            active.entry(thread_id).or_default().insert(
-                                new_bot_turn_id,
-                                crate::group_room::ActiveRoomTurn {
-                                    turn_id: new_bot_turn_id,
-                                    thread_id,
-                                    bot_id: steered_bot_id,
-                                    initiator: steered_initiator,
-                                    delegators: steered_delegators.clone(),
-                                    conf_audience: conf_audience.clone(),
-                                    roster_revision,
-                                    cancel_token: new_cancel.clone(),
-                                    peer_tainted: steered_peer_tainted,
-                                    state: "queued".to_owned(),
-                                    steer_guidance: vec![text],
-                                    prompt_text: steered_prompt.clone(),
-                                    external_session_id: Some(steer_sid.clone()),
-                                    session_policy_generation: Some(policy.policy_generation),
-                                    session_provider_fingerprint: provider_fp.clone(),
-                                },
-                            );
+                            active
+                                .entry(thread_id)
+                                .or_default()
+                                .insert(new_bot_turn_id, new_active_turn);
                             if let (Some(ak), Some(fp), Some(cwd)) =
                                 (adapter_kind, provider_fp, aud_cwd)
                             {
@@ -5691,10 +5711,6 @@ impl SomadNode {
                                     },
                                 );
                             }
-                            let queue: Vec<_> = active
-                                .get(&thread_id)
-                                .map(|m| m.values().map(|t| t.to_wire(policy.host_id)).collect())
-                                .unwrap_or_default();
                             drop(active);
                             self.failed_turns.write().await.insert(tid);
                             let _ = self.thread_resync_tx.send((thread_id, tid));
@@ -5708,17 +5724,6 @@ impl SomadNode {
                             {
                                 bt.delegators.clone_from(&steered_delegators);
                             }
-                            let _ = store.append_room_event(
-                                thread_id,
-                                crate::store::StoredEvent::RoomTurnQueueUpdated {
-                                    thread_id,
-                                    queue: queue.clone(),
-                                },
-                                synapse::somad::SomadEvent::RoomTurnQueueUpdated {
-                                    thread_id,
-                                    queue,
-                                },
-                            );
                             for evt in store.drain_broadcasts() {
                                 let _ = self.events_tx.send(evt);
                             }
@@ -5811,15 +5816,22 @@ impl SomadNode {
                                 ));
                             }
                             let interrupt_cancel = target.cancel_token.clone();
-                            // Commit WAL BEFORE cancelling or mutating live state so a failed
-                            // interrupt leaves the running turn untouched.
+                            let queue: Vec<_> = active
+                                .get(&thread_id)
+                                .into_iter()
+                                .flat_map(|m| m.values())
+                                .filter(|t| t.turn_id != tid)
+                                .map(|t| t.to_wire(policy.host_id))
+                                .collect();
+                            // Commit message + receipt + RoomTurnCancelled + RoomTurnQueueUpdated
+                            // in ONE atomic WAL batch BEFORE cancelling or mutating live state.
                             let origin = EventStore::local_human_origin(
                                 &policy.daemon_name,
                                 &ctx.principal_id,
                                 ctx.principal_uuid,
                             );
                             let (turn, seq) = store
-                                .commit_group_room_turn_with_ids(
+                                .commit_group_room_turn_with_events(
                                     thread_id,
                                     TurnId::new_v4(),
                                     ItemId::new_v4(),
@@ -5834,43 +5846,39 @@ impl SomadNode {
                                     Some(HostId::from_uuid(policy.host_id)),
                                     None,
                                     Some((ctx.principal_uuid, command_id, full_digest)),
+                                    vec![
+                                        (
+                                            crate::store::StoredEvent::RoomTurnCancelled {
+                                                thread_id,
+                                                turn_id: tid,
+                                                reason: synapse::somad::RoomTurnCancelReason::Interrupted,
+                                            },
+                                            synapse::somad::SomadEvent::RoomTurnCancelled {
+                                                thread_id,
+                                                turn_id: tid,
+                                                reason: synapse::somad::RoomTurnCancelReason::Interrupted,
+                                            },
+                                        ),
+                                        (
+                                            crate::store::StoredEvent::RoomTurnQueueUpdated {
+                                                thread_id,
+                                                queue: queue.clone(),
+                                            },
+                                            synapse::somad::SomadEvent::RoomTurnQueueUpdated {
+                                                thread_id,
+                                                queue,
+                                            },
+                                        ),
+                                    ],
                                 )
                                 .map_err(|c| map_err(c, "group chat interrupt commit failed"))?;
                             interrupt_cancel.cancel();
                             if let Some(m) = active.get_mut(&thread_id) {
                                 m.remove(&tid);
                             }
-                            let queue: Vec<_> = active
-                                .get(&thread_id)
-                                .map(|m| m.values().map(|t| t.to_wire(policy.host_id)).collect())
-                                .unwrap_or_default();
                             drop(active);
                             self.failed_turns.write().await.insert(tid);
                             let _ = self.thread_resync_tx.send((thread_id, tid));
-                            let _ = store.append_room_event(
-                                thread_id,
-                                crate::store::StoredEvent::RoomTurnCancelled {
-                                    thread_id,
-                                    turn_id: tid,
-                                    reason: synapse::somad::RoomTurnCancelReason::Interrupted,
-                                },
-                                synapse::somad::SomadEvent::RoomTurnCancelled {
-                                    thread_id,
-                                    turn_id: tid,
-                                    reason: synapse::somad::RoomTurnCancelReason::Interrupted,
-                                },
-                            );
-                            let _ = store.append_room_event(
-                                thread_id,
-                                crate::store::StoredEvent::RoomTurnQueueUpdated {
-                                    thread_id,
-                                    queue: queue.clone(),
-                                },
-                                synapse::somad::SomadEvent::RoomTurnQueueUpdated {
-                                    thread_id,
-                                    queue,
-                                },
-                            );
                             for evt in store.drain_broadcasts() {
                                 let _ = self.events_tx.send(evt);
                             }
@@ -5891,8 +5899,60 @@ impl SomadNode {
                     );
                     let peer_tainted = session_snapshot.as_ref().is_some_and(|s| s.peer_tainted)
                         || ctx.trust == TransportTrust::PeerTls;
+                    let target_bots = crate::group_room::select_target_bots(
+                        trigger_mode,
+                        lead_bot_id,
+                        &bot_participants,
+                        &parsed_mentions,
+                        human_only,
+                    );
+                    // Pre-build queued bot turns and commit TurnCommitted + receipt +
+                    // RoomTurnQueueUpdated in ONE atomic WAL batch BEFORE mutating active_room_turns.
+                    let mut staged_turns = Vec::with_capacity(target_bots.len());
+                    for bot_id in target_bots {
+                        let bot_turn_id = TurnId::new_v4();
+                        let cancel_token = CancellationToken::new();
+                        staged_turns.push(crate::group_room::ActiveRoomTurn {
+                            turn_id: bot_turn_id,
+                            thread_id,
+                            bot_id,
+                            initiator: actor,
+                            delegators: vec![actor],
+                            conf_audience: conf_audience.clone(),
+                            roster_revision,
+                            cancel_token,
+                            peer_tainted,
+                            state: "queued".to_owned(),
+                            steer_guidance: Vec::new(),
+                            prompt_text: text.clone(),
+                            external_session_id: None,
+                            session_policy_generation: None,
+                            session_provider_fingerprint: None,
+                        });
+                    }
+                    let mut active = self.active_room_turns.lock().await;
+                    let extra_events = if staged_turns.is_empty() {
+                        Vec::new()
+                    } else {
+                        let mut queue: Vec<_> = active
+                            .get(&thread_id)
+                            .into_iter()
+                            .flat_map(|m| m.values())
+                            .map(|t| t.to_wire(policy.host_id))
+                            .collect();
+                        for t in &staged_turns {
+                            queue.push(t.to_wire(policy.host_id));
+                        }
+                        vec![(
+                            crate::store::StoredEvent::RoomTurnQueueUpdated {
+                                thread_id,
+                                queue: queue.clone(),
+                            },
+                            synapse::somad::SomadEvent::RoomTurnQueueUpdated { thread_id, queue },
+                        )]
+                    };
                     let (turn, seq) = store
-                        .commit_group_room_turn_with_ids(
+                        .commit_group_room_turn_with_events(
                             thread_id,
                             TurnId::new_v4(),
                             ItemId::new_v4(),
@@ -5907,8 +5967,18 @@ impl SomadNode {
                             Some(HostId::from_uuid(policy.host_id)),
                             None,
                             Some((ctx.principal_uuid, command_id, full_digest)),
+                            extra_events,
                         )
                         .map_err(|c| map_err(c, "group chat commit failed"))?;
+                    let mut scheduled = Vec::with_capacity(staged_turns.len());
+                    if !staged_turns.is_empty() {
+                        let room_map = active.entry(thread_id).or_default();
+                        for t in staged_turns {
+                            scheduled.push((t.bot_id, t.turn_id, t.cancel_token.clone()));
+                            room_map.insert(t.turn_id, t);
+                        }
+                    }
+                    drop(active);
                     for evt in store.drain_broadcasts() {
                         let _ = self.events_tx.send(evt);
                     }
@@ -5916,61 +5986,6 @@ impl SomadNode {
                         turn_id: turn.turn_id,
                         sequence: seq,
                     };
-                    let target_bots = crate::group_room::select_target_bots(
-                        trigger_mode,
-                        lead_bot_id,
-                        &bot_participants,
-                        &parsed_mentions,
-                        human_only,
-                    );
-                    // Pre-register every queued bot turn BEFORE dropping `store` so a concurrent
-                    // AddRoomMember cancels queued/priming turns atomically (#2).
-                    let mut scheduled = Vec::with_capacity(target_bots.len());
-                    if !target_bots.is_empty() {
-                        let mut active = self.active_room_turns.lock().await;
-                        let room_map = active.entry(thread_id).or_default();
-                        for bot_id in target_bots {
-                            let bot_turn_id = TurnId::new_v4();
-                            let cancel_token = CancellationToken::new();
-                            room_map.insert(
-                                bot_turn_id,
-                                crate::group_room::ActiveRoomTurn {
-                                    turn_id: bot_turn_id,
-                                    thread_id,
-                                    bot_id,
-                                    initiator: actor,
-                                    delegators: vec![actor],
-                                    conf_audience: conf_audience.clone(),
-                                    roster_revision,
-                                    cancel_token: cancel_token.clone(),
-                                    peer_tainted,
-                                    state: "queued".to_owned(),
-                                    steer_guidance: Vec::new(),
-                                    prompt_text: text.clone(),
-                                    external_session_id: None,
-                                    session_policy_generation: None,
-                                    session_provider_fingerprint: None,
-                                },
-                            );
-                            scheduled.push((bot_id, bot_turn_id, cancel_token));
-                        }
-                        let queue: Vec<_> = room_map
-                            .values()
-                            .map(|t| t.to_wire(policy.host_id))
-                            .collect();
-                        drop(active);
-                        let _ = store.append_room_event(
-                            thread_id,
-                            crate::store::StoredEvent::RoomTurnQueueUpdated {
-                                thread_id,
-                                queue: queue.clone(),
-                            },
-                            synapse::somad::SomadEvent::RoomTurnQueueUpdated { thread_id, queue },
-                        );
-                        for evt in store.drain_broadcasts() {
-                            let _ = self.events_tx.send(evt);
-                        }
-                    }
                     drop(store);
 
                     // Clear sender's typing presence on send (zero WAL write).
