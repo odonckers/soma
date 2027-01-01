@@ -712,11 +712,15 @@ impl SomaDesktopApp {
                 "Reconnected".clone_into(&mut self.state.last_synced_label);
                 self.state.status_banner = None;
             }
-            BridgeEvent::ProfilesLoaded(profiles) => {
+            BridgeEvent::ProfilesLoaded {
+                profiles,
+                all_spaces,
+            } => {
                 if self.state.ps.active_profile_id.is_none() {
                     self.state.ps.active_profile_id = profiles.first().map(|p| p.profile_id);
                 }
                 self.state.ps.profiles = profiles;
+                self.state.ps.all_spaces = all_spaces;
             }
             BridgeEvent::CatalogResnapshot {
                 fence_epoch,
@@ -744,6 +748,49 @@ impl SomaDesktopApp {
                         {
                             self.state.synced = true;
                         }
+                        let pending_bots: Vec<_> = self
+                            .state
+                            .ps
+                            .fence
+                            .quarantined_targets
+                            .iter()
+                            .copied()
+                            .collect();
+                        let profile_id = self.state.ps.active_profile_id;
+                        for (host_id, bot_id) in pending_bots {
+                            let _ = self.send_command(BridgeCommand::RevalidateBot {
+                                profile_id,
+                                host_id,
+                                bot_id,
+                                fence_epoch,
+                            });
+                        }
+                    }
+                }
+            }
+            BridgeEvent::BotRevalidated {
+                fence_epoch,
+                host_id,
+                bot_id,
+                authorized,
+            } => {
+                if let Some(still_authorized) = authorized
+                    && self.state.ps.fence.record_bot_revalidation(
+                        fence_epoch,
+                        host_id,
+                        bot_id,
+                        still_authorized,
+                    )
+                {
+                    let (revoked_bots, _revoked_threads) =
+                        self.state.ps.fence.take_confirmed_revoked();
+                    for (hid, bid) in revoked_bots {
+                        self.state.ps.catalog.bots.remove(&(hid, bid));
+                    }
+                    if !self.state.ps.fence.quarantine_active
+                        && !self.state.ps.fence.sends_suspended
+                    {
+                        self.state.synced = true;
                     }
                 }
             }
@@ -771,6 +818,9 @@ impl SomaDesktopApp {
                         self.state
                             .sessions
                             .retain(|s| !revoked_threads.contains(&s.thread_id));
+                        self.state
+                            .project_chats
+                            .retain(|_, (_, s)| !revoked_threads.contains(&s.thread_id));
                         for tid in &revoked_threads {
                             self.state.thread_turns.remove(tid);
                         }
@@ -1938,10 +1988,19 @@ impl SomaDesktopApp {
                                 .text_size(px(scaled_pt(TYPE_META_PT, scale)))
                                 .text_color(color(p.text))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if this.state.ps.active_profile_id != Some(pid) {
+                                    let profile_changed =
+                                        this.state.ps.active_profile_id != Some(pid);
+                                    if profile_changed {
                                         this.state.ps.switch_profile(pid);
                                     }
                                     this.state.ps.switch_space(sid);
+                                    if profile_changed {
+                                        let _ =
+                                            this.send_command(BridgeCommand::ResubscribeCatalog {
+                                                profile_id: Some(pid),
+                                                fence_epoch: this.state.ps.fence.client_fence_epoch,
+                                            });
+                                    }
                                     cx.notify();
                                 }))
                                 .child(label),
@@ -3176,17 +3235,32 @@ impl SomaDesktopApp {
                 session_id: session.session_id,
                 thread_id: session.thread_id,
             };
-            let draft_text = self.state.draft_for(&key).to_owned();
-            let delivery_label = match self.state.chat_delivery.get(&key) {
-                Some(ChatDeliveryState::Sending { .. }) => "Sending…",
-                Some(ChatDeliveryState::Delivered { .. }) => "Delivered",
-                Some(ChatDeliveryState::Failed { .. }) => "Failed — safe to retry",
-                Some(ChatDeliveryState::UnknownReceipt { .. }) => {
-                    "Unknown receipt — retry reuses CommandId"
-                }
-                _ => "Draft ready",
+            let quarantined = self.state.ps.fence.quarantine_active
+                || self.state.ps.fence.sends_suspended
+                || self.state.ps.fence.is_thread_quarantined(session.thread_id);
+            let draft_text = if quarantined {
+                String::new()
+            } else {
+                self.state.draft_for(&key).to_owned()
             };
-            let turns = self.state.thread_turns.get(&session.thread_id);
+            let delivery_label = if quarantined {
+                "Verifying access — sends suspended"
+            } else {
+                match self.state.chat_delivery.get(&key) {
+                    Some(ChatDeliveryState::Sending { .. }) => "Sending…",
+                    Some(ChatDeliveryState::Delivered { .. }) => "Delivered",
+                    Some(ChatDeliveryState::Failed { .. }) => "Failed — safe to retry",
+                    Some(ChatDeliveryState::UnknownReceipt { .. }) => {
+                        "Unknown receipt — retry reuses CommandId"
+                    }
+                    _ => "Draft ready",
+                }
+            };
+            let turns = if quarantined {
+                None
+            } else {
+                self.state.thread_turns.get(&session.thread_id)
+            };
             if let Some(turn_list) = turns
                 && !turn_list.is_empty()
             {

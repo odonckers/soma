@@ -90,6 +90,12 @@ pub enum BridgeCommand {
         thread_id: ThreadId,
         fence_epoch: u64,
     },
+    RevalidateBot {
+        profile_id: Option<uuid::Uuid>,
+        host_id: synapse::ids::HostId,
+        bot_id: synapse::ids::BotId,
+        fence_epoch: u64,
+    },
     Resync,
 }
 
@@ -167,7 +173,10 @@ pub enum BridgeEvent {
         reason: String,
     },
     Reconnected(Box<ServerHello>),
-    ProfilesLoaded(Vec<synapse::somad::ProfileSummary>),
+    ProfilesLoaded {
+        profiles: Vec<synapse::somad::ProfileSummary>,
+        all_spaces: Vec<synapse::somad::CatalogSpaceEntry>,
+    },
     CatalogResnapshot {
         fence_epoch: u64,
         snapshot: SomadSnapshot,
@@ -177,6 +186,12 @@ pub enum BridgeEvent {
         thread_id: ThreadId,
         /// `Some(true)` = authorized, `Some(false)` = confirmed denied (`Forbidden`/`NotFound`),
         /// `None` = unresolved (timeout/disconnect; keep hidden and suspended).
+        authorized: Option<bool>,
+    },
+    BotRevalidated {
+        fence_epoch: u64,
+        host_id: synapse::ids::HostId,
+        bot_id: synapse::ids::BotId,
         authorized: Option<bool>,
     },
     StateReset,
@@ -415,7 +430,30 @@ async fn fetch_and_send_snapshot(
     if let Ok(synapse::somad::SomadResponse::Profiles { profiles, .. }) = conn.list_profiles().await
     {
         active_profile_id = profiles.first().map(|p| p.profile_id);
-        let _ = tx.send(BridgeEvent::ProfilesLoaded(profiles));
+        let mut all_spaces = Vec::new();
+        for p in &profiles {
+            if let Ok(synapse::somad::SomadResponse::Spaces { spaces, .. }) =
+                conn.list_spaces(p.profile_id).await
+            {
+                for s in spaces {
+                    all_spaces.push(synapse::somad::CatalogSpaceEntry {
+                        profile_id: s.profile_id,
+                        space_id: s.space_id,
+                        name: s.name,
+                        cue: s.cue,
+                        accent_token: s.accent_token,
+                        sort_order: s.sort_order,
+                        layout_revision: s.layout_revision,
+                        source_host_ids: Vec::new(),
+                        visible_counts: synapse::somad::CatalogCounts::default(),
+                    });
+                }
+            }
+        }
+        let _ = tx.send(BridgeEvent::ProfilesLoaded {
+            profiles,
+            all_spaces,
+        });
     }
     if let Ok(synapse::somad::SomadResponse::Catalog {
         catalog_revision,
@@ -954,6 +992,36 @@ async fn sync_and_stream(
                         let _ = tx.send(BridgeEvent::ThreadRevalidated {
                             fence_epoch,
                             thread_id,
+                            authorized,
+                        });
+                    }
+                    BridgeCommand::RevalidateBot {
+                        profile_id,
+                        host_id,
+                        bot_id,
+                        fence_epoch,
+                    } => {
+                        let authorized = if let Some(pid) = profile_id {
+                            match conn.get_bot_config(pid, host_id, bot_id).await {
+                                Ok(_) => Some(true),
+                                Err(soma_client::ClientError::Server(frame))
+                                    if matches!(
+                                        frame.code,
+                                        synapse::error::ErrorCode::Forbidden
+                                            | synapse::error::ErrorCode::NotFound
+                                    ) =>
+                                {
+                                    Some(false)
+                                }
+                                Err(_) => None,
+                            }
+                        } else {
+                            None
+                        };
+                        let _ = tx.send(BridgeEvent::BotRevalidated {
+                            fence_epoch,
+                            host_id,
+                            bot_id,
                             authorized,
                         });
                     }

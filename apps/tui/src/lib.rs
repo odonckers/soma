@@ -410,11 +410,33 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
                 app.docs_unavailable = unavailable;
             }
         }
-        BackendMsg::ProfilesLoaded { profiles } => {
+        BackendMsg::ProfilesLoaded {
+            profiles,
+            all_spaces,
+        } => {
             if app.ps.active_profile_id.is_none() {
                 app.ps.active_profile_id = profiles.first().map(|p| p.profile_id);
             }
             app.ps.profiles = profiles;
+            app.ps.all_spaces = all_spaces;
+        }
+        BackendMsg::BotViewLoaded {
+            inspector,
+            assigned_tasks,
+            config,
+        } => {
+            if let Some(snap) = inspector {
+                app.ps.bot_inspector.apply_snapshot(snap);
+            }
+            if let Some(tasks) = assigned_tasks {
+                app.ps.bot_assigned_tasks = Some(tasks);
+            }
+            if let Some(cfg) = config {
+                app.ps.bot_config = Some(cfg);
+            }
+        }
+        BackendMsg::NodePanelLoaded { panel } => {
+            app.ps.node_panel = Some(panel);
         }
         BackendMsg::CatalogResnapshot {
             fence_epoch,
@@ -471,6 +493,10 @@ pub fn apply_backend_msg(app: &mut App, msg: BackendMsg) -> Vec<BackendCmd> {
                         .retain(|k, _| !revoked_threads.contains(&k.thread_id));
                     app.sessions
                         .retain(|s| !revoked_threads.contains(&s.thread_id));
+                    app.project_chats
+                        .retain(|_, (_, s)| !revoked_threads.contains(&s.thread_id));
+                    app.project_threads
+                        .retain(|_, tid| !revoked_threads.contains(tid));
                     for tid in &revoked_threads {
                         app.turns_by_thread.remove(tid);
                         app.streaming_by_thread.remove(tid);

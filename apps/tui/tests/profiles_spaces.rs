@@ -1204,3 +1204,179 @@ fn vex_third_review_findings_fixed() {
         "sidebar_cursor must match restored sibling kit"
     );
 }
+
+#[allow(clippy::too_many_lines)]
+#[test]
+fn vex_fourth_review_findings_fixed() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use soma_tui::apply_backend_msg;
+    use soma_tui::client::{BackendCmd, BackendMsg};
+    use soma_tui::input::handle_key;
+    use soma_tui::state::{DraftKey, MainView};
+    use synapse::ids::{ProjectId, Sequence, SessionId};
+    use synapse::replay::ResyncReason;
+    use synapse::somad::{ProjectChatBinding, SessionKind, SessionRecord, TurnRecord};
+    use synapse::visibility::Origin;
+
+    let (mut app, local, _peer, work, personal, _acme, clara, _kit, _vex, _egg, _squad) =
+        make_fixture();
+    let proj_id = ProjectId::from_uuid(uuid_n(0xc001));
+    let proj_session = SessionId::from_uuid(uuid_n(0x8880));
+    let proj_thread = ThreadId::from_uuid(uuid_n(0x8881));
+    app.active_project_id = Some(proj_id);
+    app.main_view = MainView::ProjectChat;
+    let ws_id = WorkspaceId::from_uuid(uuid_n(0xb001));
+    app.upsert_project_chat(
+        ProjectChatBinding {
+            project_id: proj_id,
+            workspace_id: ws_id,
+            session_id: proj_session,
+            thread_id: proj_thread,
+            lead_bot_id: clara,
+            lead_bot_slug: synapse::ids::AgentSlug::parse("clara").unwrap(),
+            lead_display_name: "clara".to_string(),
+            peer_tainted: false,
+            policy_generation: 12,
+        },
+        SessionRecord {
+            session_id: proj_session,
+            thread_id: proj_thread,
+            kind: SessionKind::ProjectChat {
+                workspace_id: ws_id,
+                project_id: proj_id,
+                lead_bot_id: clara,
+            },
+            title: "Project".to_string(),
+            peer_tainted: false,
+            latest_sequence: Sequence(1),
+        },
+    );
+    app.turns_by_thread.insert(
+        proj_thread,
+        vec![TurnRecord {
+            turn_id: synapse::ids::TurnId::from_uuid(uuid_n(0x5551)),
+            thread_id: proj_thread,
+            item_id: ItemId::from_uuid(uuid_n(0x5552)),
+            origin: Origin {
+                author: "owen".to_string(),
+                principal: synapse::visibility::Principal {
+                    subject: synapse::visibility::PrincipalSubject::Person {
+                        id: synapse::ids::PersonId::from_uuid(uuid_n(0x0001)),
+                    },
+                    display_name: None,
+                },
+                via: DaemonName::parse("soma-local").unwrap(),
+                on_behalf_of: Vec::new(),
+            },
+            text: "SECRET_TURN_TEXT".to_string(),
+            sequence: Sequence(1),
+            created_at: ts(),
+        }],
+    );
+    app.drafts.insert(
+        DraftKey {
+            account_id: "owen".into(),
+            profile_id: Some(work),
+            host_id: local,
+            workspace_id: WorkspaceId::from_uuid(uuid_n(0xb001)),
+            session_id: proj_session,
+            thread_id: proj_thread,
+        },
+        "proj-draft".into(),
+    );
+
+    // Finding 2: Quarantine hides transcript text as well as draft.
+    let _ = apply_backend_msg(
+        &mut app,
+        BackendMsg::Resync {
+            reason: ResyncReason::VisibilityRevoked,
+            high_water: Some(Sequence(2200)),
+        },
+    );
+    app.cols = 120;
+    app.rows = 36;
+    let mut term = Terminal::new(TestBackend::new(120, 36)).unwrap();
+    term.draw(|f| render(f, &mut app, Theme::no_color_ascii()))
+        .unwrap();
+    let full: String = (0..36)
+        .map(|y| {
+            (0..120)
+                .map(|x| term.backend().buffer()[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !full.contains("SECRET_TURN_TEXT"),
+        "quarantined transcript must be hidden:\n{full}"
+    );
+
+    // Finding 1: Confirmed denial clears project_chats & project_threads so Ctrl-G sends nothing.
+    let fence_epoch = app.ps.fence.client_fence_epoch;
+    let _ = apply_backend_msg(
+        &mut app,
+        BackendMsg::ThreadRevalidated {
+            fence_epoch,
+            thread_id: proj_thread,
+            authorized: Some(false),
+        },
+    );
+    assert!(!app.project_chats.contains_key(&proj_id));
+    assert!(!app.project_threads.contains_key(&proj_id));
+    app.focus = FocusPane::Main;
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+    );
+    let send_cmds = handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+    );
+    assert!(
+        !send_cmds
+            .iter()
+            .any(|c| matches!(c, BackendCmd::SendChat { .. })),
+        "denied project chat must not accept sends"
+    );
+
+    // Finding 4 & 5: Enter on Kit emits OpenBotView; Enter on NodeHeader emits LoadNodePanel;
+    // Enter on SpaceHeading switches Profile and emits ResubscribeCatalog.
+    let (mut nav, local2, _peer2, _w, _p, _a, _c, kit2, _v, _e, _s) = make_fixture();
+    nav.focus = FocusPane::Sidebar;
+    let rows = nav.ps.build_sidebar_rows("oos");
+    nav.sidebar_cursor = rows
+        .iter()
+        .position(|r| matches!(r, SidebarRow::Bot { entry, .. } if entry.bot_id == kit2))
+        .unwrap();
+    let bot_cmds = handle_key(&mut nav, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        bot_cmds
+            .iter()
+            .any(|c| matches!(c, BackendCmd::OpenBotView { bot_id, .. } if *bot_id == kit2)),
+        "expected OpenBotView on Enter"
+    );
+
+    nav.focus = FocusPane::Sidebar;
+    nav.sidebar_cursor = rows
+        .iter()
+        .position(|r| matches!(r, SidebarRow::NodeHeader { host, .. } if host.host_id == local2))
+        .unwrap();
+    let node_cmds = handle_key(&mut nav, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        node_cmds
+            .iter()
+            .any(|c| matches!(c, BackendCmd::LoadNodePanel { host_id, .. } if *host_id == local2)),
+        "expected LoadNodePanel on Enter"
+    );
+
+    nav.focus = FocusPane::Sidebar;
+    nav.sidebar_cursor = 0; // SpaceHeading
+    let switch_cmds = handle_key(&mut nav, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(nav.ps.active_profile_id, Some(personal));
+    assert!(
+        switch_cmds
+            .iter()
+            .any(|c| matches!(c, BackendCmd::ResubscribeCatalog { profile_id, .. } if *profile_id == Some(personal))),
+        "expected ResubscribeCatalog on cross-Profile switch"
+    );
+}

@@ -825,7 +825,9 @@ fn render_chat(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme, compa
     let transcript_h = h.saturating_sub(composer_h + 2);
 
     let mut transcript: Vec<String> = Vec::new();
-    if let Some(session) = app.active_session() {
+    if app.is_active_draft_quarantined() {
+        transcript.push(" [Verifying access — transcript hidden]".to_owned());
+    } else if let Some(session) = app.active_session() {
         let turns = app
             .turns_by_thread
             .get(&session.thread_id)

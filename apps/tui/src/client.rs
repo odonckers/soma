@@ -121,10 +121,21 @@ pub enum BackendCmd {
         bot_id: synapse::ids::BotId,
         fence_epoch: u64,
     },
+    OpenBotView {
+        profile_id: uuid::Uuid,
+        host_id: HostId,
+        bot_id: synapse::ids::BotId,
+        selection_generation: u64,
+    },
+    LoadNodePanel {
+        profile_id: uuid::Uuid,
+        host_id: HostId,
+    },
     Reconnect,
 }
 
 /// Messages delivered from the background `soma-client` worker to the UI loop.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum BackendMsg {
     Connected {
@@ -224,6 +235,15 @@ pub enum BackendMsg {
     },
     ProfilesLoaded {
         profiles: Vec<synapse::somad::ProfileSummary>,
+        all_spaces: Vec<synapse::somad::CatalogSpaceEntry>,
+    },
+    BotViewLoaded {
+        inspector: Option<synapse::somad::BotInspectorSnapshotData>,
+        assigned_tasks: Option<synapse::somad::BotAssignedTasksView>,
+        config: Option<synapse::somad::BotConfigView>,
+    },
+    NodePanelLoaded {
+        panel: synapse::somad::NodePanelView,
     },
     CatalogResnapshot {
         fence_epoch: u64,
@@ -455,7 +475,30 @@ async fn bootstrap_initial(
     if let Ok(synapse::somad::SomadResponse::Profiles { profiles, .. }) = conn.list_profiles().await
     {
         active_profile_id = profiles.first().map(|p| p.profile_id);
-        let _ = tx.send(BackendMsg::ProfilesLoaded { profiles });
+        let mut all_spaces = Vec::new();
+        for p in &profiles {
+            if let Ok(synapse::somad::SomadResponse::Spaces { spaces, .. }) =
+                conn.list_spaces(p.profile_id).await
+            {
+                for s in spaces {
+                    all_spaces.push(synapse::somad::CatalogSpaceEntry {
+                        profile_id: s.profile_id,
+                        space_id: s.space_id,
+                        name: s.name,
+                        cue: s.cue,
+                        accent_token: s.accent_token,
+                        sort_order: s.sort_order,
+                        layout_revision: s.layout_revision,
+                        source_host_ids: Vec::new(),
+                        visible_counts: synapse::somad::CatalogCounts::default(),
+                    });
+                }
+            }
+        }
+        let _ = tx.send(BackendMsg::ProfilesLoaded {
+            profiles,
+            all_spaces,
+        });
     }
     if let Ok(synapse::somad::SomadResponse::Catalog {
         catalog_revision,
@@ -639,7 +682,30 @@ async fn handle_cmd(
                 conn.list_profiles().await
             {
                 active_profile_id = profiles.first().map(|p| p.profile_id);
-                let _ = tx.send(BackendMsg::ProfilesLoaded { profiles });
+                let mut all_spaces = Vec::new();
+                for p in &profiles {
+                    if let Ok(synapse::somad::SomadResponse::Spaces { spaces, .. }) =
+                        conn.list_spaces(p.profile_id).await
+                    {
+                        for s in spaces {
+                            all_spaces.push(synapse::somad::CatalogSpaceEntry {
+                                profile_id: s.profile_id,
+                                space_id: s.space_id,
+                                name: s.name,
+                                cue: s.cue,
+                                accent_token: s.accent_token,
+                                sort_order: s.sort_order,
+                                layout_revision: s.layout_revision,
+                                source_host_ids: Vec::new(),
+                                visible_counts: synapse::somad::CatalogCounts::default(),
+                            });
+                        }
+                    }
+                }
+                let _ = tx.send(BackendMsg::ProfilesLoaded {
+                    profiles,
+                    all_spaces,
+                });
             }
             if let Ok(synapse::somad::SomadResponse::Catalog {
                 catalog_revision,
@@ -733,6 +799,64 @@ async fn handle_cmd(
                 thread_id,
                 authorized,
             });
+        }
+        BackendCmd::OpenBotView {
+            profile_id,
+            host_id,
+            bot_id,
+            selection_generation,
+        } => {
+            let selection = synapse::somad::InspectorSelection::MainThread { thread_id: None };
+            let inspector = match conn
+                .get_bot_inspector_snapshot(
+                    profile_id,
+                    host_id,
+                    bot_id,
+                    selection_generation,
+                    selection.clone(),
+                )
+                .await
+            {
+                Ok(synapse::somad::SomadResponse::BotInspectorSnapshot { snapshot }) => {
+                    Some(snapshot)
+                }
+                _ => None,
+            };
+            let assigned_tasks = match conn
+                .get_bot_assigned_tasks(profile_id, host_id, bot_id)
+                .await
+            {
+                Ok(synapse::somad::SomadResponse::BotAssignedTasks { tasks }) => Some(tasks),
+                _ => None,
+            };
+            let config = match conn.get_bot_config(profile_id, host_id, bot_id).await {
+                Ok(synapse::somad::SomadResponse::BotConfig { config }) => Some(config),
+                _ => None,
+            };
+            let _ = conn
+                .subscribe_bot_inspector(
+                    profile_id,
+                    host_id,
+                    bot_id,
+                    selection_generation,
+                    selection,
+                )
+                .await;
+            let _ = tx.send(BackendMsg::BotViewLoaded {
+                inspector,
+                assigned_tasks,
+                config,
+            });
+        }
+        BackendCmd::LoadNodePanel {
+            profile_id,
+            host_id,
+        } => {
+            if let Ok(synapse::somad::SomadResponse::NodePanel { panel }) =
+                conn.get_node_panel(profile_id, host_id).await
+            {
+                let _ = tx.send(BackendMsg::NodePanelLoaded { panel });
+            }
         }
         BackendCmd::RevalidateBot {
             profile_id,

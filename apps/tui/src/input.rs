@@ -237,6 +237,7 @@ fn handle_browse_esc(app: &mut App) -> Vec<BackendCmd> {
     Vec::new()
 }
 
+#[allow(clippy::too_many_lines)]
 fn handle_sidebar_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
     if !app.ps.catalog.hosts.is_empty() || !app.ps.profiles.is_empty() {
         use crate::profiles_spaces::SidebarRow;
@@ -288,16 +289,38 @@ fn handle_sidebar_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
                     app.ps.open_bot_fresh(entry.host_id, entry.bot_id);
                     app.main_view = MainView::BotView;
                     app.focus = FocusPane::Main;
+                    if let Some(profile_id) = app.ps.active_profile_id {
+                        return vec![BackendCmd::OpenBotView {
+                            profile_id,
+                            host_id: entry.host_id,
+                            bot_id: entry.bot_id,
+                            selection_generation: app.ps.bot_inspector.active_selection_generation,
+                        }];
+                    }
                 }
                 SidebarRow::Favorite { entry, .. } => {
                     app.ps.open_bot_fresh(entry.target_host_id, entry.bot_id);
                     app.main_view = MainView::BotView;
                     app.focus = FocusPane::Main;
+                    if let Some(profile_id) = app.ps.active_profile_id {
+                        return vec![BackendCmd::OpenBotView {
+                            profile_id,
+                            host_id: entry.target_host_id,
+                            bot_id: entry.bot_id,
+                            selection_generation: app.ps.bot_inspector.active_selection_generation,
+                        }];
+                    }
                 }
                 SidebarRow::NodeHeader { host, .. } => {
                     app.ps.open_node_panel_host = Some(host.host_id);
                     app.main_view = MainView::NodePanel;
                     app.focus = FocusPane::Main;
+                    if let Some(profile_id) = app.ps.active_profile_id {
+                        return vec![BackendCmd::LoadNodePanel {
+                            profile_id,
+                            host_id: host.host_id,
+                        }];
+                    }
                 }
                 SidebarRow::SpaceHeading { .. } => {
                     let grouped = app.ps.spaces_grouped_by_profile();
@@ -310,10 +333,18 @@ fn handle_sidebar_key(app: &mut App, key: KeyEvent) -> Vec<BackendCmd> {
                         .position(|(_, sid)| Some(*sid) == app.ps.active_space_id)
                     {
                         let (next_profile, next_space) = all_spaces[(pos + 1) % all_spaces.len()];
-                        if app.ps.active_profile_id != Some(next_profile) {
+                        let profile_changed = app.ps.active_profile_id != Some(next_profile);
+                        if profile_changed {
                             app.ps.switch_profile(next_profile);
                         }
                         app.ps.switch_space(next_space);
+                        if profile_changed {
+                            return vec![BackendCmd::ResubscribeCatalog {
+                                profile_id: Some(next_profile),
+                                space_id: Some(next_space),
+                                fence_epoch: app.ps.fence.client_fence_epoch,
+                            }];
+                        }
                     }
                 }
             },

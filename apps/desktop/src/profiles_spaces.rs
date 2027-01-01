@@ -350,6 +350,7 @@ pub struct ProfilesSpacesState {
     pub profiles: Vec<ProfileSummary>,
     pub active_profile_id: Option<Uuid>,
     pub active_space_id: Option<Uuid>,
+    pub all_spaces: Vec<CatalogSpaceEntry>,
     pub catalog: CatalogProjection,
     pub collapsed_folders: BTreeSet<(HostId, SquadId)>,
     pub workspaces_by_host: BTreeMap<HostId, WorkspaceId>,
@@ -408,8 +409,13 @@ impl ProfilesSpacesState {
 
     #[must_use]
     pub fn spaces_grouped_by_profile(&self) -> Vec<(Uuid, Vec<&CatalogSpaceEntry>)> {
+        let source = if self.all_spaces.is_empty() {
+            &self.catalog.spaces
+        } else {
+            &self.all_spaces
+        };
         let mut by_profile: BTreeMap<Uuid, Vec<&CatalogSpaceEntry>> = BTreeMap::new();
-        for s in &self.catalog.spaces {
+        for s in source {
             by_profile.entry(s.profile_id).or_default().push(s);
         }
         for list in by_profile.values_mut() {
@@ -445,9 +451,9 @@ impl ProfilesSpacesState {
             .favorites
             .retain(|f| f.profile_id == profile_id);
         self.active_space_id = self
-            .catalog
-            .spaces
+            .all_spaces
             .iter()
+            .chain(self.catalog.spaces.iter())
             .filter(|s| s.profile_id == profile_id)
             .min_by_key(|s| (s.sort_order, s.space_id))
             .map(|s| s.space_id);
