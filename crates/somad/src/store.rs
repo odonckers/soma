@@ -759,6 +759,22 @@ pub type SquadMoveOutcome = (
 );
 
 /// Single-writer durable event store backed by `snapshot.json` + `events.wal.jsonl`.
+/// RAII reservation holding an in-flight `(principal, command_id) -> request_digest` claim.
+pub struct CommandReservationGuard {
+    map: std::sync::Arc<std::sync::Mutex<BTreeMap<String, String>>>,
+    key: String,
+}
+
+impl Drop for CommandReservationGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.remove(&self.key);
+    }
+}
+
 pub struct EventStore {
     wal_path: PathBuf,
     snapshot_path: PathBuf,
@@ -766,6 +782,7 @@ pub struct EventStore {
     wal_entries_since_compact: u64,
     retained_events: VecDeque<BroadcastEvent>,
     pending_broadcasts: Vec<BroadcastEvent>,
+    in_flight_commands: std::sync::Arc<std::sync::Mutex<BTreeMap<String, String>>>,
 }
 
 impl EventStore {
@@ -959,6 +976,7 @@ impl EventStore {
             wal_entries_since_compact,
             retained_events: VecDeque::new(),
             pending_broadcasts: Vec::new(),
+            in_flight_commands: std::sync::Arc::default(),
         };
 
         // ADR-0010 startup recovery: any in-flight ExternalCreateIntent becomes unknown_outcome.
@@ -1819,8 +1837,33 @@ impl EventStore {
         Ok(session)
     }
 
-    /// Checks `CommandId` idempotency rules.
+    /// Checks `CommandId` idempotency rules, including active in-flight reservations.
     pub fn check_command(
+        &self,
+        principal: Uuid,
+        command_id: CommandId,
+        request_digest: &str,
+    ) -> Result<Option<SomadResponse>, ErrorCode> {
+        if let Some(cached) = self.check_persisted_command(principal, command_id, request_digest)? {
+            return Ok(Some(cached));
+        }
+        let cmd_key = command_map_key(principal, command_id.as_uuid());
+        let guard = self
+            .in_flight_commands
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing_digest) = guard.get(&cmd_key) {
+            if existing_digest != request_digest {
+                return Err(ErrorCode::CommandIdTaken);
+            }
+            return Err(ErrorCode::Unavailable);
+        }
+        Ok(None)
+    }
+
+    /// Checks persisted `CommandId` state (receipts, create intents, uncertain comments)
+    /// without checking the caller's own in-process reservation.
+    pub fn check_persisted_command(
         &self,
         principal: Uuid,
         command_id: CommandId,
@@ -1866,6 +1909,34 @@ impl EventStore {
             return Err(ErrorCode::Unavailable);
         }
         Ok(None)
+    }
+
+    /// Reserves `(principal, command_id)` with `request_digest` before any provider I/O.
+    ///
+    /// Returns `CommandIdTaken` if a concurrent request already holds the same ID with a
+    /// different digest, or `Unavailable` if an identical concurrent request is in flight.
+    pub fn reserve_command(
+        &self,
+        principal: Uuid,
+        command_id: CommandId,
+        request_digest: &str,
+    ) -> Result<CommandReservationGuard, ErrorCode> {
+        let key = command_map_key(principal, command_id.as_uuid());
+        let mut guard = self
+            .in_flight_commands
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing_digest) = guard.get(&key) {
+            if existing_digest != request_digest {
+                return Err(ErrorCode::CommandIdTaken);
+            }
+            return Err(ErrorCode::Unavailable);
+        }
+        guard.insert(key.clone(), request_digest.to_owned());
+        Ok(CommandReservationGuard {
+            map: std::sync::Arc::clone(&self.in_flight_commands),
+            key,
+        })
     }
 
     /// Records a completed command response for future idempotent retries.

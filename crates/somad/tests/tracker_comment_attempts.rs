@@ -158,43 +158,46 @@ fn round17_atomic_initial_comment_attempt_and_flush_marker() {
 
 #[test]
 fn round19_concurrent_command_reservation_and_receipt_immutability() {
-    use somad::tracker_sync::TrackerCoordinator;
     use synapse::error::ErrorCode;
 
-    let coord = TrackerCoordinator::new();
-    let principal = Uuid::new_v4();
+    let dir = temp_dir("round19-receipt");
+    let (mut store, owner, _) = setup_store_and_issue(&dir);
     let cmd = CommandId::new_v7();
-    let guard = coord
-        .reserve_command(principal, cmd, "digest-first")
+    let guard = store
+        .reserve_command(owner, cmd, "digest-first")
         .expect("first reservation must succeed");
     assert_eq!(
-        coord.reserve_command(principal, cmd, "digest-second").err(),
+        store.check_command(owner, cmd, "digest-second"),
+        Err(ErrorCode::CommandIdTaken),
+        "shared check_command must reject conflicting concurrent RPC with CommandIdTaken"
+    );
+    assert_eq!(
+        store.check_command(owner, cmd, "digest-first"),
+        Err(ErrorCode::Unavailable),
+        "shared check_command must return Unavailable for identical in-flight RPC"
+    );
+    assert_eq!(
+        store.reserve_command(owner, cmd, "digest-second").err(),
         Some(ErrorCode::CommandIdTaken),
         "concurrent conflicting RPC reusing command ID must fail with CommandIdTaken"
     );
     assert_eq!(
-        coord.reserve_command(principal, cmd, "digest-first").err(),
+        store.reserve_command(owner, cmd, "digest-first").err(),
         Some(ErrorCode::Unavailable),
         "concurrent identical RPC while first is in flight must return Unavailable"
     );
     let other = CommandId::new_v7();
     assert!(
-        coord
-            .reserve_command(principal, other, "digest-second")
-            .is_ok(),
+        store.reserve_command(owner, other, "digest-second").is_ok(),
         "distinct command IDs must run concurrently"
     );
     drop(guard);
     assert!(
-        coord
-            .reserve_command(principal, cmd, "digest-first")
-            .is_ok(),
+        store.reserve_command(owner, cmd, "digest-first").is_ok(),
         "dropping reservation guard must release the command ID"
     );
 
     // Defense-in-depth: CommandRecorded never overwrites an existing receipt.
-    let dir = temp_dir("round19-receipt");
-    let (mut store, owner, _) = setup_store_and_issue(&dir);
     let rcmd = CommandId::new_v7();
     store
         .record_command(

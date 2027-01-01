@@ -362,56 +362,11 @@ pub struct TrackerCoordinator {
     pub mutation_locks: Mutex<BTreeMap<IssueId, Arc<Mutex<()>>>>,
     health: Mutex<BTreeMap<ProjectId, ProjectHealthState>>,
     last_sync_outcomes: Mutex<BTreeMap<ProjectId, SyncOutcome>>,
-    in_flight_commands: Arc<std::sync::Mutex<BTreeMap<String, String>>>,
-}
-
-/// RAII reservation holding an in-flight `(principal, command_id) -> request_digest` claim.
-pub struct CommandReservationGuard {
-    map: Arc<std::sync::Mutex<BTreeMap<String, String>>>,
-    key: String,
-}
-
-impl Drop for CommandReservationGuard {
-    fn drop(&mut self) {
-        let mut guard = self
-            .map
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.remove(&self.key);
-    }
 }
 
 impl TrackerCoordinator {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Reserves `(principal, command_id)` with `request_digest` before any provider I/O.
-    ///
-    /// Returns `CommandIdTaken` if a concurrent request already holds the same ID with a
-    /// different digest, or `Unavailable` if an identical concurrent request is in flight.
-    pub fn reserve_command(
-        &self,
-        principal: Uuid,
-        command_id: synapse::ids::CommandId,
-        request_digest: &str,
-    ) -> Result<CommandReservationGuard, synapse::error::ErrorCode> {
-        let key = crate::store::command_map_key(principal, command_id.as_uuid());
-        let mut guard = self
-            .in_flight_commands
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing_digest) = guard.get(&key) {
-            if existing_digest != request_digest {
-                return Err(synapse::error::ErrorCode::CommandIdTaken);
-            }
-            return Err(synapse::error::ErrorCode::Unavailable);
-        }
-        guard.insert(key.clone(), request_digest.to_owned());
-        Ok(CommandReservationGuard {
-            map: Arc::clone(&self.in_flight_commands),
-            key,
-        })
     }
 
     /// Synchronously registers a provider during `SomadNode::open` (before accepting connections).
