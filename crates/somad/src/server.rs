@@ -2549,6 +2549,7 @@ impl SomadNode {
                 let mut ext_comment_id: Option<String> = None;
                 let mut ext_comment_sync = synapse::tracker::IssueSyncState::Native;
                 let mut pending_thread_record: Option<(String, String, String)> = None;
+                let mut mark_initial_flush_in_flight = false;
                 if let Some(issue) = store.state().issues.get(&resolved_id)
                     && let Some(binding) = policy.project_trackers.get(&issue.project_id)
                 {
@@ -2621,6 +2622,11 @@ impl SomadNode {
                                     }
                                     ext_comment_id = Some(receipt.comment.external_comment_id);
                                     ext_comment_sync = synapse::tracker::IssueSyncState::Synced;
+                                }
+                                Err(e) if is_outbox && e.outcome_unknown => {
+                                    ext_comment_sync =
+                                        synapse::tracker::IssueSyncState::PendingPush;
+                                    mark_initial_flush_in_flight = true;
                                 }
                                 Err(e) if is_outbox && e.code == ErrorCode::Unavailable => {
                                     ext_comment_sync =
@@ -2699,6 +2705,12 @@ impl SomadNode {
                     self.tracker_coord
                         .set_pending_outbox_count(proj_id, cnt)
                         .await;
+                }
+                if mark_initial_flush_in_flight {
+                    let _ = store.append(crate::store::StoredEvent::CommentFlushAttempted {
+                        comment_id: comment.comment_id,
+                        in_flight: true,
+                    });
                 }
                 if let Some((tracker_alias, external_comment_id, thread_id)) = pending_thread_record
                 {
@@ -2894,6 +2906,10 @@ impl SomadNode {
                                     })
                                 })
                             };
+                            if cmt.parent_comment_id.is_some() && parent_ext.is_none() {
+                                // Keep dependent replies queued until the parent's upstream ID/thread is known.
+                                continue;
+                            }
                             // Persist a durable in-flight delivery attempt BEFORE calling POST so
                             // uncertain outcomes (lost ack / post-POST WAL failure) never repost.
                             {
@@ -3375,6 +3391,10 @@ impl SomadNode {
                             synapse::ids::IssueId,
                             BTreeSet<synapse::ids::IssueId>,
                         > = BTreeMap::new();
+                        let mut upstream_blocker_owners: BTreeMap<
+                            (synapse::ids::IssueId, synapse::ids::IssueId),
+                            synapse::ids::IssueId,
+                        > = BTreeMap::new();
                         let mut upstream_parents: BTreeMap<
                             synapse::ids::IssueId,
                             synapse::ids::IssueId,
@@ -3396,12 +3416,14 @@ impl SomadNode {
                                             .entry(dst_id)
                                             .or_default()
                                             .insert(src_id);
+                                        upstream_blocker_owners.insert((dst_id, src_id), src_id);
                                     }
                                     synapse::tracker::NormalizedRelationKind::BlockedBy => {
                                         upstream_blocked_by
                                             .entry(src_id)
                                             .or_default()
                                             .insert(dst_id);
+                                        upstream_blocker_owners.insert((src_id, dst_id), src_id);
                                     }
                                     synapse::tracker::NormalizedRelationKind::Parent => {
                                         upstream_parents.insert(src_id, dst_id);
@@ -3418,16 +3440,26 @@ impl SomadNode {
                                         iss.blocked_by.push(b);
                                         changed = true;
                                     }
-                                    if !store
+                                    let owner =
+                                        upstream_blocker_owners.get(&(*blocked_id, b)).copied();
+                                    let owner_key = format!("{blocked_id}:{b}");
+                                    let needs_meta = !store
                                         .state()
                                         .upstream_blocked_by
                                         .get(blocked_id)
                                         .is_some_and(|s| s.contains(&b))
-                                    {
+                                        || store
+                                            .state()
+                                            .upstream_blocker_owners
+                                            .get(&owner_key)
+                                            .copied()
+                                            != owner;
+                                    if needs_meta {
                                         batch.push(crate::store::StoredEvent::UpstreamBlockerSet {
                                             blocked_issue_id: *blocked_id,
                                             blocker_issue_id: b,
                                             from_upstream: true,
+                                            owner_issue_id: owner,
                                         });
                                     }
                                 }
@@ -3520,13 +3552,21 @@ impl SomadNode {
                                         .cloned()
                                         .unwrap_or_default();
                                     for bid in tracked {
-                                        if pulled_ids.contains(&bid) && !kept.contains(&bid) {
+                                        let owner_key = format!("{iss_id}:{bid}");
+                                        let owner = store
+                                            .state()
+                                            .upstream_blocker_owners
+                                            .get(&owner_key)
+                                            .copied()
+                                            .unwrap_or(bid);
+                                        if pulled_ids.contains(&owner) && !kept.contains(&bid) {
                                             iss.blocked_by.retain(|x| *x != bid);
                                             batch.push(
                                                 crate::store::StoredEvent::UpstreamBlockerSet {
                                                     blocked_issue_id: iss_id,
                                                     blocker_issue_id: bid,
                                                     from_upstream: false,
+                                                    owner_issue_id: None,
                                                 },
                                             );
                                             changed = true;

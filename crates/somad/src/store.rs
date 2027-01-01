@@ -162,6 +162,8 @@ pub enum StoredEvent {
         blocked_issue_id: IssueId,
         blocker_issue_id: IssueId,
         from_upstream: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner_issue_id: Option<IssueId>,
     },
     /// Tracks an in-flight/uncertain outbox comment delivery attempt so retries never repost blindly.
     CommentFlushAttempted {
@@ -259,6 +261,9 @@ pub struct StoreState {
     /// Upstream-originated `blocked_by` edges (`blocked -> set of blockers`).
     #[serde(default)]
     pub upstream_blocked_by: BTreeMap<IssueId, BTreeSet<IssueId>>,
+    /// Reporting/owning issue for each upstream `blocked_by` edge (`"<blocked>:<blocker>" -> owner`).
+    #[serde(default)]
+    pub upstream_blocker_owners: BTreeMap<String, IssueId>,
     /// Comments with an in-flight or uncertain upstream delivery attempt (do not blindly repost).
     #[serde(default)]
     pub in_flight_comment_flushes: BTreeSet<ItemId>,
@@ -348,6 +353,7 @@ impl StoreState {
             external_comment_threads: BTreeMap::new(),
             upstream_parent_ids: BTreeSet::new(),
             upstream_blocked_by: BTreeMap::new(),
+            upstream_blocker_owners: BTreeMap::new(),
             in_flight_comment_flushes: BTreeSet::new(),
             issue_redirects: BTreeMap::new(),
             issue_upstream_versions: BTreeMap::new(),
@@ -538,16 +544,24 @@ impl StoreState {
                 blocked_issue_id,
                 blocker_issue_id,
                 from_upstream,
+                owner_issue_id,
             } => {
+                let owner_key = format!("{blocked_issue_id}:{blocker_issue_id}");
                 if from_upstream {
                     self.upstream_blocked_by
                         .entry(blocked_issue_id)
                         .or_default()
                         .insert(blocker_issue_id);
-                } else if let Some(set) = self.upstream_blocked_by.get_mut(&blocked_issue_id) {
-                    set.remove(&blocker_issue_id);
-                    if set.is_empty() {
-                        self.upstream_blocked_by.remove(&blocked_issue_id);
+                    if let Some(owner) = owner_issue_id {
+                        self.upstream_blocker_owners.insert(owner_key, owner);
+                    }
+                } else {
+                    self.upstream_blocker_owners.remove(&owner_key);
+                    if let Some(set) = self.upstream_blocked_by.get_mut(&blocked_issue_id) {
+                        set.remove(&blocker_issue_id);
+                        if set.is_empty() {
+                            self.upstream_blocked_by.remove(&blocked_issue_id);
+                        }
                     }
                 }
             }
