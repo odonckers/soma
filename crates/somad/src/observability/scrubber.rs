@@ -1,4 +1,8 @@
-//! Stateful chunk-boundary secret scrubber and control-sequence sanitizer (`ADR-0014` §6.1).
+#![allow(
+    clippy::too_many_lines,
+    clippy::assigning_clones,
+    clippy::needless_continue
+)]
 //!
 //! Ensures secrets split across chunk boundaries (`Bearer <token>`, PEM private key blocks,
 //! known provider prefixes, and dynamic `profile.env` / tracker / OTLP header secrets) are

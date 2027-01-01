@@ -1931,79 +1931,72 @@ impl SomadNode {
                         None => (None, None),
                     };
                     let (summary, retention, through_run_seq, evaluated_epochs, replay_muts) =
-                        match maybe_state {
-                            Some(state) => {
-                                let epochs = crate::observability::service::authorize_trace_access(
-                                    self,
-                                    ctx,
-                                    profile_id,
-                                    target_host_id,
-                                    &state.provenance,
-                                )
-                                .await
-                                .map_err(|e| {
-                                    ErrorFrame::request(req.id, e.code, &e.message, false)
-                                })?;
-                                let muts = state.mutations_after(after_run_seq);
-                                (
-                                    state.build_summary(),
-                                    self.trace_journal.retention_info(false).await,
-                                    state.through_run_seq,
-                                    epochs,
-                                    muts,
-                                )
-                            }
-                            None => {
-                                let Some((prov, _trace_id, _gen)) =
-                                    self.trace_journal.get_expired_tombstone(run_id).await
-                                else {
-                                    return Err(ErrorFrame::request(
-                                        req.id,
-                                        ErrorCode::NotFound,
-                                        "trace not found",
-                                        false,
-                                    ));
-                                };
-                                let epochs = crate::observability::service::authorize_trace_access(
-                                    self,
-                                    ctx,
-                                    profile_id,
-                                    target_host_id,
-                                    &prov,
-                                )
-                                .await
-                                .map_err(|e| {
-                                    ErrorFrame::request(req.id, e.code, &e.message, false)
-                                })?;
-                                (
-                                    synapse::somad::RunTraceSummary {
-                                        summary_revision: 1,
-                                        coverage: synapse::somad::TraceCoverage::Unavailable,
-                                        otlp_export_coverage: None,
-                                        status: synapse::somad::TraceRunStatus::Expired,
-                                        total_ms: None,
-                                        model_ms: None,
-                                        tools_ms: None,
-                                        slowest_step_id: None,
-                                        step_count: 0,
-                                        files_changed: None,
-                                        lines_added: None,
-                                        lines_removed: None,
-                                        commands_count: None,
-                                        tokens_in: None,
-                                        tokens_out: None,
-                                        tokens_cached: None,
-                                        total_tokens: None,
-                                        cached_percent: None,
-                                        cost_status: synapse::somad::CostStatusWire::Unreported,
-                                        cost_usd: None,
-                                    },
-                                    self.trace_journal.retention_info(true).await,
-                                    0,
-                                    epochs,
-                                    Vec::new(),
-                                )
-                            }
+                        if let Some(state) = maybe_state {
+                            let epochs = crate::observability::service::authorize_trace_access(
+                                self,
+                                ctx,
+                                profile_id,
+                                target_host_id,
+                                &state.provenance,
+                            )
+                            .await
+                            .map_err(|e| ErrorFrame::request(req.id, e.code, &e.message, false))?;
+                            let muts = state.mutations_after(after_run_seq);
+                            (
+                                state.build_summary(),
+                                self.trace_journal.retention_info(false).await,
+                                state.through_run_seq,
+                                epochs,
+                                muts,
+                            )
+                        } else {
+                            let Some((prov, _trace_id, _gen)) =
+                                self.trace_journal.get_expired_tombstone(run_id).await
+                            else {
+                                return Err(ErrorFrame::request(
+                                    req.id,
+                                    ErrorCode::NotFound,
+                                    "trace not found",
+                                    false,
+                                ));
+                            };
+                            let epochs = crate::observability::service::authorize_trace_access(
+                                self,
+                                ctx,
+                                profile_id,
+                                target_host_id,
+                                &prov,
+                            )
+                            .await
+                            .map_err(|e| ErrorFrame::request(req.id, e.code, &e.message, false))?;
+                            (
+                                synapse::somad::RunTraceSummary {
+                                    summary_revision: 1,
+                                    coverage: synapse::somad::TraceCoverage::Unavailable,
+                                    otlp_export_coverage: None,
+                                    status: synapse::somad::TraceRunStatus::Expired,
+                                    total_ms: None,
+                                    model_ms: None,
+                                    tools_ms: None,
+                                    slowest_step_id: None,
+                                    step_count: 0,
+                                    files_changed: None,
+                                    lines_added: None,
+                                    lines_removed: None,
+                                    commands_count: None,
+                                    tokens_in: None,
+                                    tokens_out: None,
+                                    tokens_cached: None,
+                                    total_tokens: None,
+                                    cached_percent: None,
+                                    cost_status: synapse::somad::CostStatusWire::Unreported,
+                                    cost_usd: None,
+                                },
+                                self.trace_journal.retention_info(true).await,
+                                0,
+                                epochs,
+                                Vec::new(),
+                            )
                         };
                     let resumed = after_run_seq > 0 || after_summary_revision.is_some();
                     let ack = SomadServerFrame::Subscribed {
@@ -2043,7 +2036,7 @@ impl SomadNode {
                                 target_host_id,
                                 run_id,
                                 selection_generation,
-                                mutation,
+                                mutation: Box::new(mutation),
                                 summary: Some(summary.clone()),
                                 evaluated_epochs: evaluated_epochs.clone(),
                             },

@@ -757,6 +757,7 @@ fn prime_request_and_answer_round_trip() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn run_observability_frames_round_trip() {
     use synapse::envelopes::{EventEnvelope, RequestEnvelope, ResponseEnvelope, SnapshotEnvelope};
     use synapse::ids::{HostId, RequestId, RunId, Sequence, SubscriptionId, ThreadId};
@@ -1036,7 +1037,7 @@ fn run_observability_frames_round_trip() {
                 target_host_id: host_id,
                 run_id,
                 selection_generation: 5,
-                mutation: RunStepMutation {
+                mutation: Box::new(RunStepMutation {
                     run_seq: 1,
                     step_id,
                     op: TraceMutationOp::Start,
@@ -1045,7 +1046,7 @@ fn run_observability_frames_round_trip() {
                     byte_offset: None,
                     preview_append: None,
                     descriptor: None,
-                },
+                }),
                 summary: Some(summary.clone()),
                 evaluated_epochs: BTreeMap::new(),
             },

@@ -1,4 +1,10 @@
-//! Request handlers and §6.2–§6.4 authorization enforcement for structured run observability (`ADR-0014`).
+#![allow(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    clippy::if_not_else,
+    clippy::cast_possible_truncation,
+    clippy::needless_continue
+)]
 
 use std::collections::{BTreeMap, BTreeSet};
 

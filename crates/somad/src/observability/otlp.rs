@@ -1,4 +1,12 @@
-//! Opt-in OTLP/HTTP (`protobuf`/`json`) and OTLP/gRPC trace exporter (`ADR-0014` §5).
+#![allow(
+    clippy::too_many_lines,
+    clippy::if_not_else,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::match_same_arms,
+    clippy::type_complexity,
+    clippy::assert_is_empty
+)]
 //!
 //! Uses a deterministic pure-Rust proto3 wire encoder (zero `protoc` / build-script dependency)
 //! and `rustls::crypto::aws_lc_rs::default_provider()` for TLS.

@@ -3128,7 +3128,7 @@ pub enum SomadEvent {
         target_host_id: HostId,
         run_id: RunId,
         selection_generation: u64,
-        mutation: RunStepMutation,
+        mutation: Box<RunStepMutation>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summary: Option<RunTraceSummary>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

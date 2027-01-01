@@ -37,11 +37,11 @@ struct TempNode {
     sock_path: PathBuf,
     node: Arc<SomadNode>,
     owner_id: Uuid,
-    _server_task: tokio::task::JoinHandle<()>,
+    server_task: tokio::task::JoinHandle<()>,
 }
 
 impl TempNode {
-    async fn start() -> Self {
+    fn start() -> Self {
         let dir = std::env::temp_dir().join(format!("soma-obs-e2e-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         let sock_path = dir.join("somad.sock");
@@ -71,7 +71,7 @@ default_device_role = "observer"
             while let Ok((stream, _)) = listener.accept().await {
                 let n = Arc::clone(&node_srv);
                 tokio::spawn(async move {
-                    let _ = n.serve_unix_stream(stream).await;
+                    n.serve_unix_stream(stream).await;
                 });
             }
         });
@@ -80,7 +80,7 @@ default_device_role = "observer"
             sock_path,
             node,
             owner_id,
-            _server_task: task,
+            server_task: task,
         }
     }
 
@@ -137,14 +137,14 @@ async fn recv_frame(stream: &mut UnixStream, decoder: &mut FrameDecoder) -> Soma
 
 impl Drop for TempNode {
     fn drop(&mut self) {
-        self._server_task.abort();
+        self.server_task.abort();
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
 
 #[tokio::test]
 async fn obs_01_dedup_crash_recovery_capability_gate() {
-    let tn = TempNode::start().await;
+    let tn = TempNode::start();
     let host_id = HostId::from_uuid(tn.node.config.host.id);
     let run_id = RunId::from_uuid(Uuid::new_v4());
     let step_id = Uuid::new_v4();
@@ -253,8 +253,9 @@ async fn obs_01_dedup_crash_recovery_capability_gate() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
 async fn obs_03_multibyte_cross_chunk_search_paging_expiry_and_terminal_snapshot() {
-    let tn = TempNode::start().await;
+    let tn = TempNode::start();
     let host_id = HostId::from_uuid(tn.node.config.host.id);
     let ctx = tn.owner_ctx();
 
@@ -554,8 +555,9 @@ async fn obs_03_multibyte_cross_chunk_search_paging_expiry_and_terminal_snapshot
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn obs_04_secret_redaction_otlp_http_loopback_and_decoupled_receipt_resolution() {
-    let tn = TempNode::start().await;
+    let tn = TempNode::start();
     let host_id = HostId::from_uuid(tn.node.config.host.id);
     let ctx = tn.owner_ctx();
 

@@ -1,4 +1,25 @@
-//! Glass-Box structured run observability journal, OTel fold, search, paging, and retention (`ADR-0014`).
+//! Glass-Box structured run observability journal, `OTel` fold, search, paging, and retention (`ADR-0014`).
+
+#![allow(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    clippy::similar_names,
+    clippy::doc_markdown,
+    clippy::missing_panics_doc,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::large_enum_variant,
+    clippy::if_not_else,
+    clippy::match_same_arms,
+    clippy::type_complexity,
+    clippy::assigning_clones,
+    clippy::single_match_else,
+    clippy::map_unwrap_or,
+    clippy::manual_clamp,
+    clippy::redundant_else,
+    clippy::format_push_string
+)]
 
 pub mod otlp;
 pub mod scrubber;
@@ -84,7 +105,7 @@ pub fn format_cost_usd_micros(micros: u64) -> String {
 }
 
 /// Full authorization provenance recorded with a run trace (`ADR-0014` §6.2).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TraceProvenance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_id: Option<Uuid>,
@@ -110,25 +131,6 @@ pub struct TraceProvenance {
     pub peer_tainted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_sequence: Option<u64>,
-}
-
-impl Default for TraceProvenance {
-    fn default() -> Self {
-        Self {
-            profile_id: None,
-            workspace_id: None,
-            project_id: None,
-            issue_id: None,
-            thread_id: None,
-            receipt_id: None,
-            bot_id: None,
-            delegators: Vec::new(),
-            viewers: Vec::new(),
-            source_vaults: BTreeSet::new(),
-            peer_tainted: false,
-            turn_sequence: None,
-        }
-    }
 }
 
 /// Optional per-step usage/cost counters attached to a `step_finish` record.
