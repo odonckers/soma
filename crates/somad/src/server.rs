@@ -304,6 +304,7 @@ impl SomadNode {
 
     /// Initializes a `SomadNode` with an explicit `config_path` for atomic `0600` TOML
     /// persistence on Synapse config mutations (`ADR-0009`).
+    #[allow(clippy::too_many_lines)]
     pub fn open_with_config_path(
         config: SomadConfig,
         config_base_dir: &Path,
@@ -383,6 +384,16 @@ impl SomadNode {
         let (thread_resync_tx, _) = broadcast::channel(128);
         let (resync_tx, _) = broadcast::channel(64);
 
+        let secret_broker: Arc<dyn crate::tracker_secrets::SecretBroker> =
+            Arc::new(crate::tracker_secrets::LocalSecretBroker::new());
+        let tracker_coord = Arc::new(crate::tracker_sync::TrackerCoordinator::new());
+        for (alias, tc) in &policy.trackers {
+            if let Ok(provider) =
+                crate::tracker_sync::build_provider_from_config(tc, secret_broker.as_ref())
+            {
+                tracker_coord.register_provider_sync(alias.clone(), provider);
+            }
+        }
         let live_config = RwLock::new(config.clone());
         Ok(Arc::new(Self {
             state_dir,
@@ -416,8 +427,8 @@ impl SomadNode {
             active_bot_turns: Mutex::new(BTreeMap::new()),
             in_flight_handoffs: Mutex::new(BTreeSet::new()),
             active_peer_conns: Mutex::new(BTreeMap::new()),
-            tracker_coord: Arc::new(crate::tracker_sync::TrackerCoordinator::new()),
-            secret_broker: Arc::new(crate::tracker_secrets::LocalSecretBroker::new()),
+            tracker_coord,
+            secret_broker,
         }))
     }
 
@@ -1092,7 +1103,6 @@ impl SomadNode {
                             if previous.is_some_and(|p| evt.sequence <= p) {
                                 continue;
                             }
-                            sub.stream_cursor = Some(evt.sequence);
                             let event_body = match &evt.event {
                                 synapse::somad::SomadEvent::CommentAdded { comment }
                                     if !Self::can_view_comment(
@@ -1174,6 +1184,7 @@ impl SomadNode {
                                 }
                                 other => other.clone(),
                             };
+                            sub.stream_cursor = Some(evt.sequence);
                             out_frames.push(SomadServerFrame::Event(EventEnvelope {
                                 subscription_id: sub_id,
                                 previous,
@@ -1802,6 +1813,148 @@ impl SomadNode {
                 {
                     return Ok((cached, Vec::new()));
                 }
+                if let Some(binding) = policy.project_trackers.get(&project_id).cloned()
+                    && binding.tracker != "soma"
+                {
+                    let eff = crate::tracker_sync::evaluate_effective_tracker_perms(
+                        &policy,
+                        &binding.tracker,
+                        &actor,
+                        &ctx.delegators,
+                        &[],
+                        None,
+                    );
+                    if !eff.contains(&crate::config::TrackerPerm::Write) {
+                        return Err(map_err(ErrorCode::NotFound, "project not found"));
+                    }
+                    let Some(provider) = self.tracker_coord.provider(&binding.tracker).await else {
+                        return Err(map_err(
+                            ErrorCode::Unavailable,
+                            "external tracker provider is offline; refusing unconfirmed create",
+                        ));
+                    };
+                    if provider.kind() != synapse::tracker::TrackerProviderKind::Soma {
+                        let tracker_uuid = synapse::ids::derive_tracker_uuid(
+                            HostId::from_uuid(policy.host_id),
+                            &binding.tracker,
+                        );
+                        let correlation_marker = synapse::ids::derive_tracker_correlation_marker(
+                            tracker_uuid,
+                            project_id,
+                            &ctx.principal_id,
+                            command_id,
+                        )
+                        .to_string();
+                        let intent_id = Uuid::now_v7();
+                        let mut intent = crate::tracker_sync::ExternalCreateIntentRecord {
+                            intent_id,
+                            principal_uuid: ctx.principal_uuid,
+                            principal_id: ctx.principal_id.clone(),
+                            command_id,
+                            request_digest: full_digest.clone(),
+                            tracker_alias: binding.tracker.clone(),
+                            project_id,
+                            correlation_marker: correlation_marker.clone(),
+                            draft: crate::tracker_sync::ExternalCreateIntentDraft {
+                                title: title.clone(),
+                                description: description.clone(),
+                                priority,
+                                parent_id,
+                                stage,
+                                labels: labels.clone(),
+                                human_assignees: human_assignees.clone(),
+                                bot_assignee,
+                            },
+                            state: synapse::tracker::ExternalCreateIntentState::InFlight,
+                            created_at: crate::fs_util::now_timestamp(),
+                            resolved_issue_id: None,
+                            successor_intent_id: None,
+                            diagnostic: None,
+                        };
+                        store
+                            .upsert_create_intent(intent.clone())
+                            .map_err(|c| map_err(c, "failed to persist create intent"))?;
+                        drop(store);
+
+                        let draft = synapse::tracker::NormalizedTaskDraft {
+                            title: title.clone(),
+                            body: Some(description.clone()),
+                            status: synapse::tracker::NormalizedStatusTarget {
+                                state: synapse::tracker::NormalizedTaskState::Open,
+                                status_key: "todo".to_owned(),
+                                state_reason: None,
+                                remove_status_labels: Vec::new(),
+                            },
+                            labels: labels.clone(),
+                            assignee_ids: Vec::new(),
+                            priority: None,
+                        };
+                        let obo = synapse::tracker::OboProvenance {
+                            actor_principal_id: ctx.principal_uuid,
+                            delegators: ctx.delegators.iter().map(|d| d.id).collect(),
+                            on_behalf_of_external_user_id: None,
+                            effective_perms: crate::tracker_sync::perms_to_wire(&eff),
+                        };
+                        match provider
+                            .create_task(command_id.as_uuid(), &correlation_marker, &draft, &obo)
+                            .await
+                        {
+                            Ok(receipt) => {
+                                let mut store = self.store.write().await;
+                                let mut issue = store
+                                    .materialize_external_task(
+                                        tracker_uuid,
+                                        &binding.tracker,
+                                        provider.kind(),
+                                        project_id,
+                                        &receipt.task,
+                                        synapse::engram::authz::IntegrityTier::T1VerifiedHuman,
+                                    )
+                                    .map_err(|c| {
+                                        map_err(c, "failed to materialize created issue")
+                                    })?;
+                                issue.human_assignees = human_assignees;
+                                issue.bot_assignee = bot_assignee;
+                                intent.state =
+                                    synapse::tracker::ExternalCreateIntentState::Committed;
+                                intent.resolved_issue_id = Some(issue.issue_id);
+                                let resp = SomadResponse::Issue {
+                                    issue: issue.clone(),
+                                };
+                                store
+                                    .append(crate::store::StoredEvent::Batch(vec![
+                                        crate::store::StoredEvent::IssueUpdated(issue),
+                                        crate::store::StoredEvent::CreateIntentUpserted(intent),
+                                        crate::store::StoredEvent::CommandRecorded {
+                                            principal: ctx.principal_uuid,
+                                            command_id: command_id.as_uuid(),
+                                            request_digest: full_digest,
+                                            response: resp.clone(),
+                                        },
+                                    ]))
+                                    .map_err(|_| {
+                                        map_err(ErrorCode::Internal, "failed to commit create")
+                                    })?;
+                                for evt in store.drain_broadcasts() {
+                                    let _ = self.events_tx.send(evt);
+                                }
+                                return Ok((resp, Vec::new()));
+                            }
+                            Err(e) => {
+                                let diag = crate::harness::redact_secrets(&e.message);
+                                intent.state = if e.outcome_unknown {
+                                    synapse::tracker::ExternalCreateIntentState::UnknownOutcome
+                                } else {
+                                    synapse::tracker::ExternalCreateIntentState::Rejected
+                                };
+                                intent.diagnostic = Some(diag.clone());
+                                let mut store = self.store.write().await;
+                                let _ = store.upsert_create_intent(intent);
+                                return Err(map_err(e.code, &diag));
+                            }
+                        }
+                    }
+                }
                 let (issue, _) = store
                     .create_issue_with_command_and_fields(
                         project_id,
@@ -1966,6 +2119,13 @@ impl SomadNode {
                     return Ok((cached, Vec::new()));
                 }
                 let resolved_id = store.resolve_issue_id(issue_id);
+                let mut ext_transition: Option<(
+                    soma_trackers::SharedTrackerProvider,
+                    String,
+                    String,
+                    synapse::tracker::NormalizedStatusTarget,
+                    synapse::tracker::OboProvenance,
+                )> = None;
                 if let Some(existing) = store.state().issues.get(&resolved_id)
                     && let Some(binding) = policy.project_trackers.get(&existing.project_id)
                 {
@@ -1980,17 +2140,73 @@ impl SomadNode {
                     if !eff.contains(&crate::config::TrackerPerm::Write) {
                         return Err(map_err(ErrorCode::NotFound, "issue not found"));
                     }
-                    if self
-                        .tracker_coord
-                        .provider(&binding.tracker)
-                        .await
-                        .is_none()
-                    {
+                    let Some(provider) = self.tracker_coord.provider(&binding.tracker).await else {
                         return Err(map_err(
                             ErrorCode::Unavailable,
                             "external tracker provider is offline; refusing unconfirmed transition",
                         ));
+                    };
+                    if provider.kind() != synapse::tracker::TrackerProviderKind::Soma
+                        && let Some(ext_ref) = &existing.external_ref
+                    {
+                        let expected_version = store
+                            .state()
+                            .issue_upstream_versions
+                            .get(&resolved_id)
+                            .cloned();
+                        let state = if matches!(to_status.as_str(), "done" | "cancelled") {
+                            synapse::tracker::NormalizedTaskState::Closed
+                        } else {
+                            synapse::tracker::NormalizedTaskState::Open
+                        };
+                        let state_reason = match to_status.as_str() {
+                            "done" => Some(synapse::tracker::StateReason::Completed),
+                            "cancelled" => Some(synapse::tracker::StateReason::NotPlanned),
+                            _ => None,
+                        };
+                        let remove_status_labels: Vec<String> = existing
+                            .labels
+                            .iter()
+                            .filter(|l| l.starts_with("status:") || l.starts_with("status::"))
+                            .cloned()
+                            .collect();
+                        let target = synapse::tracker::NormalizedStatusTarget {
+                            state,
+                            status_key: to_status.clone(),
+                            state_reason,
+                            remove_status_labels,
+                        };
+                        let obo = synapse::tracker::OboProvenance {
+                            actor_principal_id: ctx.principal_uuid,
+                            delegators: ctx.delegators.iter().map(|d| d.id).collect(),
+                            on_behalf_of_external_user_id: None,
+                            effective_perms: crate::tracker_sync::perms_to_wire(&eff),
+                        };
+                        ext_transition = Some((
+                            provider,
+                            ext_ref.external_id.clone(),
+                            expected_version.unwrap_or_default(),
+                            target,
+                            obo,
+                        ));
                     }
+                }
+                if let Some((provider, ext_id, expected_ver, target, obo)) = ext_transition {
+                    drop(store);
+                    let mut_lock = self.tracker_coord.mutation_lock(resolved_id).await;
+                    let _mut_guard = mut_lock.lock().await;
+                    let exp_opt = (!expected_ver.is_empty()).then_some(expected_ver.as_str());
+                    let receipt = provider
+                        .transition_task(command_id.as_uuid(), &ext_id, exp_opt, &target, &obo)
+                        .await
+                        .map_err(|e| {
+                            map_err(e.code, &crate::harness::redact_secrets(&e.message))
+                        })?;
+                    store = self.store.write().await;
+                    let _ = store.append(crate::store::StoredEvent::IssueUpstreamVersionRecorded {
+                        issue_id: resolved_id,
+                        upstream_version: receipt.upstream_version,
+                    });
                 }
                 let (issue, auto_run, _) = store
                     .transition_issue_with_command_and_host(
@@ -2151,9 +2367,51 @@ impl SomadNode {
                             "external tracker provider is not connected",
                         ));
                     };
-                    let _sync_guard = self.tracker_coord.sync_lock(project_id).await;
+                    let sync_lock = self.tracker_coord.sync_lock(project_id).await;
+                    let _sync_guard = sync_lock.lock().await;
+                    if let Some(rl) = self.tracker_coord.active_rate_limit(project_id).await {
+                        return Ok((
+                            SomadResponse::ProjectSynced {
+                                project_id,
+                                applied_events: 0,
+                                tracker_health: rl,
+                            },
+                            Vec::new(),
+                        ));
+                    }
+                    let mut applied_events = 0u64;
                     match provider.pull_delta(None, None, 50).await {
-                        Ok(_page) => {
+                        Ok(page) => {
+                            let tracker_uuid = synapse::ids::derive_tracker_uuid(
+                                HostId::from_uuid(policy.host_id),
+                                &binding.tracker,
+                            );
+                            let provider_kind = provider.kind();
+                            let mut store = self.store.write().await;
+                            for task in &page.tasks {
+                                let integrity = crate::tracker_sync::classify_task_changes(
+                                    &policy,
+                                    &binding.tracker,
+                                    task,
+                                );
+                                if store
+                                    .materialize_external_task(
+                                        tracker_uuid,
+                                        &binding.tracker,
+                                        provider_kind,
+                                        project_id,
+                                        task,
+                                        integrity,
+                                    )
+                                    .is_ok()
+                                {
+                                    applied_events += 1;
+                                }
+                            }
+                            for evt in store.drain_broadcasts() {
+                                let _ = self.events_tx.send(evt);
+                            }
+                            drop(store);
                             let now = crate::fs_util::now_timestamp();
                             self.tracker_coord.set_online(project_id, now).await;
                         }
@@ -2178,6 +2436,15 @@ impl SomadNode {
                             ));
                         }
                     }
+                    let health = self.tracker_coord.get_health(project_id).await;
+                    return Ok((
+                        SomadResponse::ProjectSynced {
+                            project_id,
+                            applied_events,
+                            tracker_health: health,
+                        },
+                        Vec::new(),
+                    ));
                 } else if !self
                     .store
                     .read()
@@ -2187,10 +2454,9 @@ impl SomadNode {
                     .contains_key(&project_id)
                 {
                     return Err(map_err(ErrorCode::NotFound, "project not found"));
-                } else {
-                    let now = crate::fs_util::now_timestamp();
-                    self.tracker_coord.set_online(project_id, now).await;
                 }
+                let now = crate::fs_util::now_timestamp();
+                self.tracker_coord.set_online(project_id, now).await;
                 let health = self.tracker_coord.get_health(project_id).await;
                 Ok((
                     SomadResponse::ProjectSynced {
@@ -2366,6 +2632,7 @@ impl SomadNode {
                             successor_intent_id: None,
                             diagnostic: None,
                         };
+                        let successor_clone = successor.clone();
                         intent.state = synapse::tracker::ExternalCreateIntentState::Discarded;
                         intent.successor_intent_id = Some(new_intent_id);
                         let r = SomadResponse::CreateIntentResolved {
@@ -2374,19 +2641,90 @@ impl SomadNode {
                             issue_id: None,
                             successor_intent_id: Some(new_intent_id),
                         };
-                        (
-                            r.clone(),
-                            vec![
-                                crate::store::StoredEvent::CreateIntentUpserted(intent),
-                                crate::store::StoredEvent::CreateIntentUpserted(successor),
-                                crate::store::StoredEvent::CommandRecorded {
-                                    principal: ctx.principal_uuid,
-                                    command_id: command_id.as_uuid(),
-                                    request_digest: full_digest,
-                                    response: r,
+                        let batch = vec![
+                            crate::store::StoredEvent::CreateIntentUpserted(intent),
+                            crate::store::StoredEvent::CreateIntentUpserted(successor),
+                            crate::store::StoredEvent::CommandRecorded {
+                                principal: ctx.principal_uuid,
+                                command_id: command_id.as_uuid(),
+                                request_digest: full_digest,
+                                response: r.clone(),
+                            },
+                        ];
+                        store
+                            .append(crate::store::StoredEvent::Batch(batch))
+                            .map_err(|_| {
+                                map_err(ErrorCode::Internal, "failed to resolve create intent")
+                            })?;
+                        drop(store);
+                        if let Some(provider) = self
+                            .tracker_coord
+                            .provider(&successor_clone.tracker_alias)
+                            .await
+                            && provider.kind() != synapse::tracker::TrackerProviderKind::Soma
+                        {
+                            let draft = synapse::tracker::NormalizedTaskDraft {
+                                title: successor_clone.draft.title.clone(),
+                                body: Some(successor_clone.draft.description.clone()),
+                                status: synapse::tracker::NormalizedStatusTarget {
+                                    state: synapse::tracker::NormalizedTaskState::Open,
+                                    status_key: "todo".to_owned(),
+                                    state_reason: None,
+                                    remove_status_labels: Vec::new(),
                                 },
-                            ],
-                        )
+                                labels: successor_clone.draft.labels.clone(),
+                                assignee_ids: Vec::new(),
+                                priority: None,
+                            };
+                            let obo = synapse::tracker::OboProvenance {
+                                actor_principal_id: ctx.principal_uuid,
+                                delegators: ctx.delegators.iter().map(|d| d.id).collect(),
+                                on_behalf_of_external_user_id: None,
+                                effective_perms: crate::tracker_sync::perms_to_wire(&eff),
+                            };
+                            let mut succ = successor_clone;
+                            match provider
+                                .create_task(
+                                    succ.command_id.as_uuid(),
+                                    &succ.correlation_marker,
+                                    &draft,
+                                    &obo,
+                                )
+                                .await
+                            {
+                                Ok(receipt) => {
+                                    let mut store = self.store.write().await;
+                                    if let Ok(issue) = store.materialize_external_task(
+                                        tracker_uuid,
+                                        &succ.tracker_alias,
+                                        provider.kind(),
+                                        succ.project_id,
+                                        &receipt.task,
+                                        synapse::engram::authz::IntegrityTier::T1VerifiedHuman,
+                                    ) {
+                                        succ.state =
+                                            synapse::tracker::ExternalCreateIntentState::Committed;
+                                        succ.resolved_issue_id = Some(issue.issue_id);
+                                        let _ = store.upsert_create_intent(succ);
+                                    }
+                                    for evt in store.drain_broadcasts() {
+                                        let _ = self.events_tx.send(evt);
+                                    }
+                                }
+                                Err(e) => {
+                                    let mut store = self.store.write().await;
+                                    succ.state = if e.outcome_unknown {
+                                        synapse::tracker::ExternalCreateIntentState::UnknownOutcome
+                                    } else {
+                                        synapse::tracker::ExternalCreateIntentState::Rejected
+                                    };
+                                    succ.diagnostic =
+                                        Some(crate::harness::redact_secrets(&e.message));
+                                    let _ = store.upsert_create_intent(succ);
+                                }
+                            }
+                        }
+                        return Ok((r, Vec::new()));
                     }
                 };
                 store
@@ -5244,6 +5582,20 @@ impl SomadNode {
                         synapse::engram::IntegrityTier::T4UntrustedExternal
                     }
                 };
+                if folded.restricted_source {
+                    taint
+                        .sensitive_tags
+                        .insert(synapse::engram::SensitiveTag::RestrictedSource);
+                }
+                if !folded.conf_audience.is_empty() {
+                    let narrowed: BTreeSet<String> =
+                        folded.conf_audience.iter().map(Uuid::to_string).collect();
+                    taint.conf_audience = taint
+                        .conf_audience
+                        .intersection(&narrowed)
+                        .cloned()
+                        .collect();
+                }
             }
         }
 

@@ -1043,9 +1043,9 @@ pub enum SomadRequest {
         parent_id: Option<IssueId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stage: Option<u32>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         labels: Vec<String>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         human_assignees: Vec<PersonId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bot_assignee: Option<BotId>,
@@ -1089,7 +1089,7 @@ pub enum SomadRequest {
         body: String,
         #[serde(default)]
         actions: Vec<ReplyAction>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "is_default_comment_visibility")]
         visibility: CommentVisibility,
     },
     SyncProject {

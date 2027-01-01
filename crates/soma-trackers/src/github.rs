@@ -9,9 +9,10 @@ use sha2::Sha256;
 use synapse::tracker::{
     CommentReceipt, CommentVisibility, ExternalAuthor, MutationReceipt, NormalizedComment,
     NormalizedStatusTarget, NormalizedTask, NormalizedTaskDraft, NormalizedTaskPatch,
-    NormalizedTaskState, OboProvenance, ProviderDescriptor, RateLimitPolicy, RelationReceipt, StateReason, StatusMode, SyncDeltaPage,
-    TaskFetchResult, TrackerCapabilities, TrackerProviderKind, WebhookPoke, embed_intent_marker,
-    extract_intent_marker, extract_parent_comment_marker, format_flat_reply, validate_external_url,
+    NormalizedTaskState, OboProvenance, ProviderDescriptor, RateLimitPolicy, RelationReceipt,
+    StateReason, StatusMode, SyncDeltaPage, TaskFetchResult, TrackerCapabilities,
+    TrackerProviderKind, WebhookPoke, embed_intent_marker, extract_intent_marker,
+    extract_parent_comment_marker, format_flat_reply, validate_external_url,
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -299,8 +300,8 @@ impl TrackerProvider for GitHubProvider {
             native_threads: false,
             scoped_labels: false,
             custom_statuses: tier_b,
-            sub_issues: true,
-            blocking_relations: true,
+            sub_issues: false,
+            blocking_relations: false,
             private_notes: false,
             optimistic_lock: false,
             webhooks: self.cfg.webhook_secret.is_some(),

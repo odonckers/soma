@@ -331,6 +331,13 @@ impl TrackerCoordinator {
         Self::default()
     }
 
+    /// Synchronously registers a provider during `SomadNode::open` (before accepting connections).
+    pub fn register_provider_sync(&self, alias: String, provider: SharedTrackerProvider) {
+        if let Ok(mut map) = self.providers.try_lock() {
+            map.insert(alias, provider);
+        }
+    }
+
     pub async fn register_provider(&self, alias: String, provider: SharedTrackerProvider) {
         self.providers.lock().await.insert(alias, provider);
     }
@@ -424,6 +431,111 @@ impl TrackerCoordinator {
             return Some(state.health.clone());
         }
         None
+    }
+}
+
+/// Builds a [`SharedTrackerProvider`] from a validated [`crate::config::TrackerConfig`]
+/// using the supplied [`crate::tracker_secrets::SecretBroker`].
+pub fn build_provider_from_config(
+    cfg: &crate::config::TrackerConfig,
+    broker: &dyn crate::tracker_secrets::SecretBroker,
+) -> Result<SharedTrackerProvider, String> {
+    use soma_trackers::builtin::BuiltinProvider;
+    use soma_trackers::github::{GitHubConfig, GitHubProvider};
+    use soma_trackers::gitlab::{GitLabConfig, GitLabProvider};
+    use soma_trackers::plugin::PluginTrackerStub;
+    use soma_trackers::redmine::{RedmineConfig, RedmineProvider};
+    use synapse::tracker::TrackerProviderKind;
+
+    match cfg.kind {
+        TrackerProviderKind::Soma => Ok(Arc::new(BuiltinProvider::new())),
+        TrackerProviderKind::Plugin => {
+            let cmd = cfg
+                .plugin_command
+                .clone()
+                .ok_or_else(|| "plugin tracker requires plugin_command".to_owned())?;
+            Ok(Arc::new(PluginTrackerStub::new(
+                cmd,
+                cfg.plugin_args.clone(),
+            )))
+        }
+        TrackerProviderKind::Github => {
+            let auth_ref = cfg
+                .auth
+                .as_ref()
+                .ok_or_else(|| "github tracker requires auth SecretRef".to_owned())?;
+            let token = broker.load(auth_ref).map_err(|e| e.to_string())?;
+            let base_url = cfg.base_url.as_deref().unwrap_or("https://api.github.com");
+            let owner = cfg
+                .owner
+                .as_deref()
+                .ok_or_else(|| "github tracker requires owner".to_owned())?;
+            let repo = cfg
+                .repo
+                .as_deref()
+                .ok_or_else(|| "github tracker requires repo".to_owned())?;
+            let mut gh_cfg = GitHubConfig::new(base_url, owner, repo);
+            if let Some(prefix) = &cfg.status_prefix {
+                gh_cfg.status_prefix.clone_from(prefix);
+            }
+            if let Some(ws_ref) = &cfg.webhook_secret {
+                let ws = broker.load(ws_ref).map_err(|e| e.to_string())?;
+                gh_cfg.webhook_secret = Some(ws);
+            }
+            let provider = GitHubProvider::new(gh_cfg, token.as_str().to_owned())
+                .map_err(|e| e.to_string())?;
+            Ok(Arc::new(provider))
+        }
+        TrackerProviderKind::Gitlab => {
+            let auth_ref = cfg
+                .auth
+                .as_ref()
+                .ok_or_else(|| "gitlab tracker requires auth SecretRef".to_owned())?;
+            let token = broker.load(auth_ref).map_err(|e| e.to_string())?;
+            let base_url = cfg.base_url.as_deref().unwrap_or("https://gitlab.com");
+            let project_path = cfg
+                .project_path
+                .as_deref()
+                .ok_or_else(|| "gitlab tracker requires project_path".to_owned())?;
+            let mut gl_cfg = GitLabConfig::new(base_url, project_path);
+            gl_cfg.scoped_labels = cfg.scoped_labels;
+            if let Some(prefix) = &cfg.status_prefix {
+                gl_cfg.status_prefix.clone_from(prefix);
+            }
+            if let Some(ws_ref) = &cfg.webhook_secret {
+                let ws = broker.load(ws_ref).map_err(|e| e.to_string())?;
+                gl_cfg.webhook_token = Some(ws);
+            }
+            let provider = GitLabProvider::new(gl_cfg, token.as_str().to_owned())
+                .map_err(|e| e.to_string())?;
+            Ok(Arc::new(provider))
+        }
+        TrackerProviderKind::Redmine => {
+            let auth_ref = cfg
+                .auth
+                .as_ref()
+                .ok_or_else(|| "redmine tracker requires auth SecretRef".to_owned())?;
+            let api_key = broker.load(auth_ref).map_err(|e| e.to_string())?;
+            let base_url = cfg
+                .base_url
+                .as_deref()
+                .ok_or_else(|| "redmine tracker requires base_url".to_owned())?;
+            let project_id = cfg
+                .project_identifier
+                .as_deref()
+                .ok_or_else(|| "redmine tracker requires project_identifier".to_owned())?;
+            let mut rm_cfg = RedmineConfig::new(base_url, project_id);
+            rm_cfg.optimistic_lock = cfg.optimistic_lock;
+            rm_cfg.status_id_map = cfg.status_id_map.clone();
+            rm_cfg.closed_status_ids.clone_from(&cfg.closed_status_ids);
+            if let Some(ws_ref) = &cfg.webhook_secret {
+                let ws = broker.load(ws_ref).map_err(|e| e.to_string())?;
+                rm_cfg.webhook_token = Some(ws);
+            }
+            let provider = RedmineProvider::new(rm_cfg, api_key.as_str().to_owned())
+                .map_err(|e| e.to_string())?;
+            Ok(Arc::new(provider))
+        }
     }
 }
 

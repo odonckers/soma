@@ -1095,6 +1095,143 @@ impl EventStore {
             .collect()
     }
 
+    /// Materializes a [`synapse::tracker::NormalizedTask`] into `EventStore`, recording its
+    /// durable external-ID alias, upstream version, and `IssueCreated` / `IssueUpdated` event.
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::missing_panics_doc
+    )]
+    pub fn materialize_external_task(
+        &mut self,
+        tracker_uuid: Uuid,
+        tracker_alias: &str,
+        provider_kind: synapse::tracker::TrackerProviderKind,
+        project_id: ProjectId,
+        task: &synapse::tracker::NormalizedTask,
+        source_integrity: synapse::engram::authz::IntegrityTier,
+    ) -> Result<IssueRecord, ErrorCode> {
+        if let Some(moved_to) = &task.moved_to_external_id {
+            let _ = self.reconcile_external_move(tracker_uuid, &task.external_id, moved_to)?;
+        }
+        let alias_key = Self::external_alias_key(tracker_uuid, &task.external_id);
+        let canonical_id = self
+            .lookup_external_issue_id(tracker_uuid, &task.external_id)
+            .unwrap_or_else(|| {
+                synapse::ids::derive_tracker_issue_id(tracker_uuid, &task.external_id)
+            });
+
+        let sync_state = if task.status_conflict.as_ref().is_some_and(|c| !c.is_empty()) {
+            synapse::tracker::IssueSyncState::Conflict
+        } else {
+            synapse::tracker::IssueSyncState::Synced
+        };
+        let priority = match task.priority.as_deref() {
+            Some("urgent") => IssuePriority::Urgent,
+            Some("high") => IssuePriority::High,
+            Some("low") => IssuePriority::Low,
+            Some("none") => IssuePriority::None,
+            _ => IssuePriority::Medium,
+        };
+        let ext_ref = synapse::tracker::ExternalIssueRef {
+            provider: provider_kind,
+            tracker_alias: tracker_alias.to_owned(),
+            external_id: task.external_id.clone(),
+            display: task.display.clone(),
+            url: task.url.clone(),
+        };
+        let updated_at =
+            synapse::ids::Timestamp::parse(&task.updated_at).unwrap_or_else(|_| now_timestamp());
+
+        let (issue, is_new) = if let Some(mut existing) =
+            self.state.issues.get(&canonical_id).cloned()
+        {
+            existing.title.clone_from(&task.title);
+            if let Some(b) = &task.body {
+                existing.description.clone_from(b);
+            }
+            existing.status.clone_from(&task.status_key);
+            existing.labels.clone_from(&task.labels);
+            existing.priority = priority;
+            existing.external_ref = Some(ext_ref);
+            existing.sync_state = sync_state;
+            existing.source_integrity = source_integrity;
+            existing.revision = existing.revision.saturating_add(1);
+            existing.updated_at = updated_at;
+            (existing, false)
+        } else {
+            let key_prefix = self
+                .state
+                .projects
+                .get(&project_id)
+                .map_or_else(|| "EXT".to_owned(), |p| p.key_prefix.clone());
+            let next_num = self
+                .state
+                .issue_counters
+                .get(&project_id)
+                .copied()
+                .unwrap_or(0)
+                + 1;
+            let key_str = format!("{key_prefix}-{next_num}");
+            let key = IssueKey::parse(&key_str)
+                .unwrap_or_else(|_| IssueKey::parse("EXT-1").expect("static fallback key valid"));
+            let rec = IssueRecord {
+                issue_id: canonical_id,
+                key,
+                project_id,
+                title: task.title.clone(),
+                description: task.body.clone().unwrap_or_default(),
+                status: task.status_key.clone(),
+                priority,
+                parent_id: None,
+                stage: None,
+                blocked_by: Vec::new(),
+                properties: BTreeMap::new(),
+                external_ref: Some(ext_ref),
+                human_assignees: Vec::new(),
+                bot_assignee: None,
+                labels: task.labels.clone(),
+                sync_state,
+                source_integrity,
+                revision: 1,
+                updated_at,
+            };
+            (rec, true)
+        };
+
+        let mut batch = vec![
+            StoredEvent::ExternalAliasRecorded {
+                alias_key,
+                canonical_issue_id: canonical_id,
+            },
+            StoredEvent::IssueUpstreamVersionRecorded {
+                issue_id: canonical_id,
+                upstream_version: task.upstream_version.clone(),
+            },
+        ];
+        if is_new {
+            batch.push(StoredEvent::IssueCreated(issue.clone()));
+        } else {
+            batch.push(StoredEvent::IssueUpdated(issue.clone()));
+        }
+        let seq = self
+            .append(StoredEvent::Batch(batch))
+            .map_err(|_| ErrorCode::Internal)?;
+        self.record_broadcast(BroadcastEvent {
+            sequence: seq,
+            target_hint: EventTargetHint::Issue {
+                project_id,
+                issue_id: canonical_id,
+            },
+            event: SomadEvent::IssueUpdated {
+                issue: issue.clone(),
+            },
+            peer_tainted: false,
+            inbox_principal: None,
+        });
+        Ok(issue)
+    }
+
     /// Appends a mutation event together with its `CommandRecorded` entry in a single atomic WAL line.
     pub fn append_with_command(
         &mut self,

@@ -70,18 +70,23 @@ impl GitLabProvider {
         })
     }
 
-    fn record_iid(&self, global_id: &str, iid: &str) {
+    /// Registers a durable `global_id -> project_iid` mapping (used after restart).
+    pub fn register_iid(&self, global_id: &str, iid: &str) {
         if let Ok(mut map) = self.id_to_iid.lock() {
             map.insert(global_id.to_owned(), iid.to_owned());
         }
     }
 
-    fn resolve_iid(&self, external_id: &str) -> String {
+    fn resolve_iid(&self, external_id: &str) -> Result<String, TrackerError> {
         self.id_to_iid
             .lock()
             .ok()
             .and_then(|map| map.get(external_id).cloned())
-            .unwrap_or_else(|| external_id.to_owned())
+            .ok_or_else(|| {
+                TrackerError::not_found(format!(
+                    "GitLab project IID unknown for global issue id '{external_id}'; sync project first"
+                ))
+            })
     }
 
     fn auth_headers(&self) -> BTreeMap<String, String> {
@@ -120,7 +125,7 @@ impl GitLabProvider {
                     .or_else(|| v.as_str().map(str::to_owned))
             })
             .unwrap_or_else(|| external_id.clone());
-        self.record_iid(&external_id, &iid);
+        self.register_iid(&external_id, &iid);
         let title = raw
             .get("title")
             .and_then(Value::as_str)
@@ -280,7 +285,7 @@ impl TrackerProvider for GitLabProvider {
             native_threads: true,
             scoped_labels: self.cfg.scoped_labels,
             custom_statuses: false,
-            sub_issues: true,
+            sub_issues: false,
             blocking_relations: true,
             private_notes: true,
             optimistic_lock: false,
@@ -368,7 +373,7 @@ impl TrackerProvider for GitLabProvider {
         if_none_match: Option<&'a str>,
     ) -> TrackerFuture<'a, TaskFetchResult> {
         Box::pin(async move {
-            let iid = self.resolve_iid(external_id);
+            let iid = self.resolve_iid(external_id)?;
             let issue_path = format!(
                 "{}/issues/{}",
                 self.project_api_path(),
@@ -475,7 +480,7 @@ impl TrackerProvider for GitLabProvider {
         _obo: &'a OboProvenance,
     ) -> TrackerFuture<'a, MutationReceipt> {
         Box::pin(async move {
-            let iid = self.resolve_iid(external_id);
+            let iid = self.resolve_iid(external_id)?;
             let issue_path = format!(
                 "{}/issues/{}",
                 self.project_api_path(),
@@ -533,7 +538,7 @@ impl TrackerProvider for GitLabProvider {
         _obo: &'a OboProvenance,
     ) -> TrackerFuture<'a, MutationReceipt> {
         Box::pin(async move {
-            let iid = self.resolve_iid(external_id);
+            let iid = self.resolve_iid(external_id)?;
             let issue_path = format!(
                 "{}/issues/{}",
                 self.project_api_path(),
@@ -614,7 +619,7 @@ impl TrackerProvider for GitLabProvider {
     ) -> TrackerFuture<'a, CommentReceipt> {
         Box::pin(async move {
             let internal = visibility == CommentVisibility::Internal;
-            let iid = self.resolve_iid(external_id);
+            let iid = self.resolve_iid(external_id)?;
             let path = if let Some(discussion_id) = parent_external_comment_id {
                 format!(
                     "{}/issues/{}/discussions/{}/notes",
@@ -721,12 +726,12 @@ impl TrackerProvider for GitLabProvider {
                     "GitLab parent Work Item relation writes require GraphQL; keep parent in somad local overlay",
                 ));
             }
-            let iid = self.resolve_iid(external_id);
+            let iid = self.resolve_iid(external_id)?;
             let headers = self.auth_headers();
             let mut relations = Vec::new();
             let mut last_rl = synapse::tracker::RateLimitSnapshot::default();
             for blocker in blocked_by_external_ids {
-                let target_iid = self.resolve_iid(blocker);
+                let target_iid = self.resolve_iid(blocker)?;
                 let path = format!(
                     "{}/issues/{}/links",
                     self.project_api_path(),

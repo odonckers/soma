@@ -1469,14 +1469,12 @@
             },
             "human_assignees": {
               "type": "array",
-              "default": [],
               "items": {
                 "$ref": "#/$defs/PersonId"
               }
             },
             "labels": {
               "type": "array",
-              "default": [],
               "items": {
                 "type": "string"
               }
@@ -1690,8 +1688,7 @@
               ]
             },
             "visibility": {
-              "$ref": "#/$defs/CommentVisibility",
-              "default": "public"
+              "$ref": "#/$defs/CommentVisibility"
             }
           },
           "required": [
