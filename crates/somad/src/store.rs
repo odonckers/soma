@@ -1045,6 +1045,7 @@ impl EventStore {
                     alias_key: dst_key,
                 },
             ];
+            let mut merged_broadcast = None;
             if let Some(dst_issue) = self.state.issues.get(&existing_dst).cloned()
                 && let Some(mut merged) = self.state.issues.get(&canonical_id).cloned()
             {
@@ -1057,10 +1058,35 @@ impl EventStore {
                 merged.priority = dst_issue.priority;
                 merged.updated_at = dst_issue.updated_at;
                 merged.revision = merged.revision.saturating_add(1);
+                if let Some(dst_ver) = self
+                    .state
+                    .issue_upstream_versions
+                    .get(&existing_dst)
+                    .cloned()
+                {
+                    batch.push(StoredEvent::IssueUpstreamVersionRecorded {
+                        issue_id: canonical_id,
+                        upstream_version: dst_ver,
+                    });
+                }
+                merged_broadcast = Some(merged.clone());
                 batch.push(StoredEvent::IssueUpdated(merged));
             }
-            self.append(StoredEvent::Batch(batch))
+            let seq = self
+                .append(StoredEvent::Batch(batch))
                 .map_err(|_| ErrorCode::Internal)?;
+            if let Some(issue) = merged_broadcast {
+                self.record_broadcast(BroadcastEvent {
+                    sequence: seq,
+                    target_hint: EventTargetHint::Issue {
+                        project_id: issue.project_id,
+                        issue_id: canonical_id,
+                    },
+                    event: SomadEvent::IssueUpdated { issue },
+                    peer_tainted: false,
+                    inbox_principal: None,
+                });
+            }
         } else {
             self.append(StoredEvent::Batch(vec![
                 StoredEvent::ExternalAliasRecorded {

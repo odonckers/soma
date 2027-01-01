@@ -407,6 +407,7 @@ impl TrackerProvider for GitLabProvider {
             } else {
                 let headers = self.auth_headers();
                 let mut found_iid = None;
+                let mut more_pages_remaining = false;
                 let mut last_rate_limit = synapse::tracker::RateLimitSnapshot::default();
                 for page in 1..=20u32 {
                     let list_path = format!(
@@ -459,11 +460,17 @@ impl TrackerProvider for GitLabProvider {
                             }
                         }
                     }
-                    if found_iid.is_some() || (next_page_hdr.is_none() && item_count < 100) {
+                    more_pages_remaining = next_page_hdr.is_some() || item_count >= 100;
+                    if found_iid.is_some() || !more_pages_remaining {
                         break;
                     }
                 }
                 let Some(resolved) = found_iid else {
+                    if more_pages_remaining {
+                        return Err(TrackerError::unavailable(format!(
+                            "GitLab IID lookup for '{external_id}' exceeded page limit with more pages remaining"
+                        )));
+                    }
                     return Ok(TaskFetchResult {
                         not_modified: false,
                         task: None,
