@@ -595,7 +595,7 @@ pub async fn handle_resolve_routing_receipt_trace(
         .as_ref()
         .is_some_and(|o| o.owner_id == ctx.principal_uuid);
 
-    let (receipt, bound) = {
+    let receipt = {
         let store = node.store.read().await;
         let receipt = store
             .state()
@@ -624,12 +624,7 @@ pub async fn handle_resolve_routing_receipt_trace(
         {
             return Err(TraceError::not_found());
         }
-        let bound = store
-            .state()
-            .routing_receipt_runs
-            .get(&(receipt_id, routing_revision))
-            .copied();
-        (receipt, bound)
+        receipt
     };
 
     // Check revision conflict AFTER authorization succeeds.
@@ -644,6 +639,34 @@ pub async fn handle_resolve_routing_receipt_trace(
     let epoch = node.epoch_store.lock().await.generation();
     let mut evaluated_epochs = BTreeMap::new();
     evaluated_epochs.insert(local_host_id, epoch);
+
+    // Revalidate receipt status, revision, and binding after awaiting locks so a
+    // concurrent reroute during lookup fails closed with RevisionConflict/NotFound.
+    let (receipt, bound) = {
+        let store = node.store.read().await;
+        let fresh = store
+            .state()
+            .routing_receipts
+            .get(&receipt_id)
+            .cloned()
+            .ok_or_else(TraceError::not_found)?;
+        if fresh.status == RoutingReceiptStatus::Revoked {
+            return Err(TraceError::not_found());
+        }
+        let fresh_bound = store
+            .state()
+            .routing_receipt_runs
+            .get(&(receipt_id, routing_revision))
+            .copied();
+        (fresh, fresh_bound)
+    };
+    if receipt.routing_revision != routing_revision
+        || receipt.status == RoutingReceiptStatus::Superseded
+    {
+        return Err(TraceError::conflict(
+            "routing receipt revision mismatch or superseded",
+        ));
+    }
 
     let outcome = match bound {
         Some((internal_thread_id, run_id)) => {

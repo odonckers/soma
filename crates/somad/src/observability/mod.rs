@@ -945,7 +945,16 @@ impl RunTraceState {
                     self.coverage = TraceCoverage::Partial;
                     return None;
                 }
-                desc.content_type = *content_type;
+                // Concatenating two separate JSON documents produces invalid JSON; downgrade to
+                // TextPlain so `complete && !truncated && ApplicationJson` always parses cleanly.
+                if !buf.is_empty()
+                    && desc.content_type == TraceContentType::ApplicationJson
+                    && *content_type == TraceContentType::ApplicationJson
+                {
+                    desc.content_type = TraceContentType::TextPlain;
+                } else {
+                    desc.content_type = *content_type;
+                }
                 let prev_preview_len = desc.preview.len();
                 buf.push_str(data);
                 desc.byte_length = buf.len() as u64;
@@ -1016,7 +1025,25 @@ impl RunTraceState {
                 folded.span.input.complete = true;
                 folded.span.result.complete = true;
                 folded.span.latest_run_seq = *run_seq;
-                folded.usage = usage.clone();
+                folded.usage = match (folded.usage.take(), usage.clone()) {
+                    (Some(mut prev), Some(next)) => {
+                        if next.tokens_in.is_some() {
+                            prev.tokens_in = next.tokens_in;
+                        }
+                        if next.tokens_out.is_some() {
+                            prev.tokens_out = next.tokens_out;
+                        }
+                        if next.tokens_cached.is_some() {
+                            prev.tokens_cached = next.tokens_cached;
+                        }
+                        if next.cost_usd_micros.is_some() {
+                            prev.cost_usd_micros = next.cost_usd_micros;
+                        }
+                        prev.billable |= next.billable;
+                        Some(prev)
+                    }
+                    (prev, next) => next.or(prev),
+                };
                 folded.counters = counters.clone();
                 self.through_run_seq = (*run_seq).max(self.through_run_seq);
                 self.summary_revision = self.summary_revision.saturating_add(1);
@@ -1419,13 +1446,7 @@ impl TraceJournalManager {
         attributes: BTreeMap<String, serde_json::Value>,
     ) -> Option<RunStepMutation> {
         let mut runs = self.runs.write().await;
-        let total_wal_bytes: u64 = runs.values().map(|s| s.wal_size_bytes).sum();
         let state = runs.get_mut(&run_id)?;
-        if total_wal_bytes >= self.max_bytes {
-            state.coverage = TraceCoverage::Partial;
-            state.summary_revision = state.summary_revision.saturating_add(1);
-            return None;
-        }
         if let Some(sid) = &source_event_id
             && state.seen_source_event_ids.contains(sid)
         {
@@ -1464,11 +1485,14 @@ impl TraceJournalManager {
         let encoded_len = serde_json::to_vec(&record)
             .map(|b| (b.len() + 1) as u64)
             .unwrap_or(0);
-        if total_wal_bytes.saturating_add(encoded_len) > self.max_bytes {
-            state.coverage = TraceCoverage::Partial;
-            state.summary_revision = state.summary_revision.saturating_add(1);
+        if !self.reserve_wal_space(&mut runs, encoded_len).await {
+            if let Some(state) = runs.get_mut(&run_id) {
+                state.coverage = TraceCoverage::Partial;
+                state.summary_revision = state.summary_revision.saturating_add(1);
+            }
             return None;
         }
+        let state = runs.get_mut(&run_id)?;
         match self.append_wal_line(run_id, &record) {
             Ok(n) => state.wal_size_bytes = state.wal_size_bytes.saturating_add(n),
             Err(_) => {
@@ -1502,13 +1526,7 @@ impl TraceJournalManager {
         raw_chunk: &str,
     ) -> Option<RunStepMutation> {
         let mut runs = self.runs.write().await;
-        let total_wal_bytes: u64 = runs.values().map(|s| s.wal_size_bytes).sum();
         let state = runs.get_mut(&run_id)?;
-        if total_wal_bytes >= self.max_bytes {
-            state.coverage = TraceCoverage::Partial;
-            state.summary_revision = state.summary_revision.saturating_add(1);
-            return None;
-        }
         if let Some(sid) = &source_event_id
             && state.seen_source_event_ids.contains(sid)
         {
@@ -1558,11 +1576,14 @@ impl TraceJournalManager {
         let encoded_len = serde_json::to_vec(&record)
             .map(|b| (b.len() + 1) as u64)
             .unwrap_or(0);
-        if total_wal_bytes.saturating_add(encoded_len) > self.max_bytes {
-            state.coverage = TraceCoverage::Partial;
-            state.summary_revision = state.summary_revision.saturating_add(1);
+        if !self.reserve_wal_space(&mut runs, encoded_len).await {
+            if let Some(state) = runs.get_mut(&run_id) {
+                state.coverage = TraceCoverage::Partial;
+                state.summary_revision = state.summary_revision.saturating_add(1);
+            }
             return None;
         }
+        let state = runs.get_mut(&run_id)?;
         match self.append_wal_line(run_id, &record) {
             Ok(n) => state.wal_size_bytes = state.wal_size_bytes.saturating_add(n),
             Err(_) => {
@@ -1684,6 +1705,17 @@ impl TraceJournalManager {
             usage,
             counters,
         };
+        let encoded_len = serde_json::to_vec(&record)
+            .map(|b| (b.len() + 1) as u64)
+            .unwrap_or(0);
+        if !self.reserve_wal_space(&mut runs, encoded_len).await {
+            if let Some(state) = runs.get_mut(&run_id) {
+                state.coverage = TraceCoverage::Partial;
+                state.summary_revision = state.summary_revision.saturating_add(1);
+            }
+            return None;
+        }
+        let state = runs.get_mut(&run_id)?;
         match self.append_wal_line(run_id, &record) {
             Ok(n) => state.wal_size_bytes = state.wal_size_bytes.saturating_add(n),
             Err(_) => {
@@ -1754,6 +1786,45 @@ impl TraceJournalManager {
             .collect();
         let mut sealed_muts = Vec::new();
         for open_step_id in open_steps {
+            // Flush any buffered scrubber tails before sealing the interrupted step.
+            let (flushed_in, flushed_res, in_ct, res_ct, in_off, res_off) = {
+                let Some(folded) = state.steps.get_mut(&open_step_id) else {
+                    continue;
+                };
+                (
+                    folded.input_scrubber.finish(),
+                    folded.result_scrubber.finish(),
+                    folded.span.input.content_type,
+                    folded.span.result.content_type,
+                    folded.input_bytes.len() as u64,
+                    folded.result_bytes.len() as u64,
+                )
+            };
+            for (field, ct, off, data) in [
+                (TracePayloadField::Input, in_ct, in_off, flushed_in),
+                (TracePayloadField::Result, res_ct, res_off, flushed_res),
+            ] {
+                if !data.is_empty() {
+                    let seq = state.through_run_seq.saturating_add(1);
+                    let chunk_rec = TraceWalRecord::Chunk {
+                        schema_version: TRACE_WAL_SCHEMA_VERSION,
+                        run_id,
+                        step_id: open_step_id,
+                        run_seq: seq,
+                        source_event_id: None,
+                        field,
+                        content_type: ct,
+                        byte_offset: off,
+                        data,
+                    };
+                    if let Ok(n) = self.append_wal_line(run_id, &chunk_rec) {
+                        state.wal_size_bytes = state.wal_size_bytes.saturating_add(n);
+                        if let Some(m) = state.apply_record(&chunk_rec) {
+                            sealed_muts.push(m);
+                        }
+                    }
+                }
+            }
             let seq = state.through_run_seq.saturating_add(1);
             let fin_rec = TraceWalRecord::Finish {
                 schema_version: TRACE_WAL_SCHEMA_VERSION,
@@ -1876,6 +1947,71 @@ impl TraceJournalManager {
             .or_insert_with(|| broadcast::channel(512).0);
         let rx = tx.subscribe();
         Some((state, rx))
+    }
+
+    /// Reclaims oldest completed attempts (never live `Running` ones) until `needed` bytes fit
+    /// within `self.max_bytes`, returning `false` if live attempts alone exceed the budget.
+    async fn reserve_wal_space(
+        &self,
+        runs: &mut BTreeMap<RunId, RunTraceState>,
+        needed: u64,
+    ) -> bool {
+        let now_ms = now_unix_ms();
+        let cutoff_ms = now_ms.saturating_sub(self.retention_secs.saturating_mul(1000));
+        let expired: Vec<RunId> = runs
+            .values()
+            .filter(|s| {
+                s.status != TraceRunStatus::Running
+                    && s.finished_at_ms.is_some_and(|f| f < cutoff_ms)
+            })
+            .map(|s| s.run_id)
+            .collect();
+        for id in expired {
+            if let Some(removed) = runs.remove(&id) {
+                let mut rgen = self.retention_generation.write().await;
+                *rgen = rgen.saturating_add(1);
+                let new_gen = *rgen;
+                drop(rgen);
+                let _ = fs::remove_file(self.wal_path(id));
+                self.tombstones.write().await.insert(
+                    id,
+                    ExpiredTombstone {
+                        provenance: removed.provenance,
+                        trace_id: removed.trace_id,
+                        retention_generation: new_gen,
+                    },
+                );
+            }
+        }
+        loop {
+            let total: u64 = runs.values().map(|s| s.wal_size_bytes).sum();
+            if total.saturating_add(needed) <= self.max_bytes {
+                return true;
+            }
+            let oldest = runs
+                .values()
+                .filter(|s| s.status != TraceRunStatus::Running)
+                .min_by_key(|s| (s.finished_at_ms.unwrap_or(s.started_at_ms), s.run_id))
+                .map(|s| s.run_id);
+            let Some(victim) = oldest else {
+                return false;
+            };
+            if let Some(removed) = runs.remove(&victim) {
+                let mut rgen = self.retention_generation.write().await;
+                *rgen = rgen.saturating_add(1);
+                let new_gen = *rgen;
+                drop(rgen);
+                let _ = fs::remove_file(self.wal_path(victim));
+                self.tombstones.write().await.insert(
+                    victim,
+                    ExpiredTombstone {
+                        provenance: removed.provenance,
+                        trace_id: removed.trace_id,
+                        retention_generation: new_gen,
+                    },
+                );
+            }
+        }
     }
 
     /// Explicitly expires a completed attempt (used by retention and `OBS-03` tests).

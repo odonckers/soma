@@ -8927,9 +8927,15 @@ impl SomadNode {
             } else {
                 synapse::somad::TraceRunStatus::Failed
             };
+            let coverage_override = self
+                .trace_journal
+                .get_state(run_id)
+                .await
+                .filter(|s| s.span_count() == 0)
+                .map(|_| synapse::somad::TraceCoverage::Unavailable);
             let _ = self
                 .trace_journal
-                .finish_run(run_id, trace_status, None)
+                .finish_run(run_id, trace_status, coverage_override)
                 .await;
             self.maybe_spawn_otlp_export(run_id);
             return Ok(run);
@@ -9394,11 +9400,13 @@ impl SomadNode {
                             let _ = node_for_events.events_tx.send(evt);
                         }
                         drop(store);
-                        // Only emit a Model span when the harness reported real usage or cost.
-                        if usage.input_tokens > 0
-                            || usage.output_tokens > 0
-                            || usage.cached_input_tokens > 0
-                            || usage.cost_usd_micros.is_some()
+                        // Only emit a fallback Model span when codex/acp did not already emit
+                        // an authoritative Option<u64> TraceObservation for `model:usage`.
+                        if !call_steps.contains_key("model:usage")
+                            && (usage.input_tokens > 0
+                                || usage.output_tokens > 0
+                                || usage.cached_input_tokens > 0
+                                || usage.cost_usd_micros.is_some())
                         {
                             let usage_step_id = Uuid::new_v5(&run_id.as_uuid(), b"model:usage");
                             let mut attrs = BTreeMap::new();

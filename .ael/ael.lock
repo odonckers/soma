@@ -295,7 +295,7 @@
         "crates::somad::src::observability::service::handle_resolve_routing_receipt_trace": {
           "file": "crates/somad/src/observability/service.rs",
           "signature_hash": "495745d5dd9929ef536ff49a2e15274d6737abd3bd5c91a527921b5cc7ee6f9f",
-          "body_hash": "b0df1eeaebf813bfe5495ba650081e0f570d458d11e0c6248a07d6d9676e2b4d"
+          "body_hash": "3babcef937d703814ff305cd0ea1f3954a5fdd8a5fd4e4273f55d8288a04a931"
         }
       }
     },
