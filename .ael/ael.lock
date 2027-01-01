@@ -208,7 +208,7 @@
         "crates::somad::src::profiles_spaces::handle_request": {
           "file": "crates/somad/src/profiles_spaces.rs",
           "signature_hash": "f4a93d5eb341852aad93a509c2fa04e63b8f90d620168a1e6d183387d6761f86",
-          "body_hash": "774504fbdd6b25892ea713a58f3f0237a72dd48c2ec14d5cb5deee2934f479ee"
+          "body_hash": "232d78866642e91e69767960e9a4d3623f75eb91a636bc78c0584bedcc5e71d8"
         },
         "crates::synapse::src::handshake::validate_extension_capabilities": {
           "file": "crates/synapse/src/handshake.rs",

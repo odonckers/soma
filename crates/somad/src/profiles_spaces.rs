@@ -4626,12 +4626,31 @@ pub async fn handle_request(
                             evicted_bots.push(other_bid);
                         }
                     }
-                    let (outcome, started_run) = {
+                    let (outcome, started_run, updated_issue_opt) = {
                         let Some(issue_rec) = store.state().issues.get(issue_id) else {
                             return Err((ErrorCode::NotFound, "issue not found".to_owned()));
                         };
                         let issue_project_id = issue_rec.project_id;
-                        match target_section {
+                        let bid_str = bid.to_string();
+                        let updated_issue = if issue_rec.bot_assignee != Some(*bid)
+                            || issue_rec.properties.get("assignee_bot_id") != Some(&bid_str)
+                        {
+                            let mut updated = issue_rec.clone();
+                            updated.bot_assignee = Some(*bid);
+                            updated
+                                .properties
+                                .insert("assignee_bot_id".to_owned(), bid_str);
+                            updated.revision += 1;
+                            updated.updated_at = Ok::<_, String>(format_unix_secs(now_unix_secs()))
+                                .unwrap_or_else(|_| {
+                                    synapse::ids::Timestamp::parse("2026-12-31T00:00:00Z")
+                                        .expect("valid")
+                                });
+                            Some(updated)
+                        } else {
+                            None
+                        };
+                        let (outcome, started_run) = match target_section {
                             SlotTargetSection::Waiting => {
                                 let max_w = conc.and_then(|c| c.max_waiting);
                                 if max_w.is_some_and(|m| waiting.len() as u32 >= m) {
@@ -4670,8 +4689,12 @@ pub async fn handle_request(
                                 }
                             }
                             SlotTargetSection::SquadIntake => unreachable!(),
-                        }
+                        };
+                        (outcome, started_run, updated_issue)
                     };
+                    if let Some(ref updated) = updated_issue_opt {
+                        batch.push(crate::store::StoredEvent::IssueUpdated(updated.clone()));
+                    }
                     let started_run_id = started_run.as_ref().map(|(r, _)| r.run_id);
                     batch.push(crate::store::StoredEvent::BotSlotQueueUpdated {
                         bot_id: *bid,
@@ -4718,6 +4741,15 @@ pub async fn handle_request(
                                 format!("slot assign atomic WAL write failed: {e}"),
                             )
                         })?;
+                    if let Some(issue) = updated_issue_opt {
+                        store.push_broadcast(crate::store::BroadcastEvent {
+                            sequence: seq,
+                            target_hint: crate::store::EventTargetHint::Project(issue.project_id),
+                            event: SomadEvent::IssueUpdated { issue },
+                            peer_tainted: false,
+                            inbox_principal: None,
+                        });
+                    }
                     if let Some((run, issue_project_id)) = started_run {
                         store.push_broadcast(crate::store::BroadcastEvent {
                             sequence: seq,
