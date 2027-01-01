@@ -413,6 +413,7 @@ fn lost_ack_send_marks_unknown_and_blocks_blind_resend() {
         thread_id,
         turn_id,
         item_id,
+        bot_id: None,
         chunk_index: 0,
         text_delta: "partial ".to_owned(),
     });
@@ -421,6 +422,7 @@ fn lost_ack_send_marks_unknown_and_blocks_blind_resend() {
         thread_id,
         turn_id,
         item_id,
+        bot_id: None,
         chunk_index: 1,
         text_delta: "reply".to_owned(),
     });

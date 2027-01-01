@@ -839,6 +839,13 @@ fn handle_rpc(id: RequestId, req: SomadRequest, state: &MockState) -> SomadServe
                 text: "hi".to_owned(),
                 sequence: Sequence(1),
                 created_at: ts(),
+                roster_revision: None,
+                conf_audience: Default::default(),
+                mentions: vec![],
+                reply_to_turn_id: None,
+                dispatch_override: None,
+                sender_host_id: None,
+                sender_device_id: None,
             }],
         },
         SomadRequest::ListSquads { workspace_id } => SomadResponse::Squads {
