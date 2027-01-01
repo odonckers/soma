@@ -171,12 +171,14 @@ if let list = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: An
     return None
 
 def find_spaceman_entry(state, cg_wid):
+    # Strictly match this run's CGWindowID so parallel capture runs never collide.
+    if cg_wid is None:
+        return None, None, None
     for ws in state.get("workspaces", []):
         for w in ws.get("windows", []):
             wid = w.get("id")
-            bid = w.get("bundle_id", "")
-            if (cg_wid is not None and wid == cg_wid) or bid in ("dev.odonckers.soma.desktop", "dev.soma.desktop"):
-                return ws.get("id"), wid, bid
+            if wid == cg_wid:
+                return ws.get("id"), wid, w.get("bundle_id", "")
     return None, None, None
 
 deadline = time.time() + 12.0
@@ -230,7 +232,37 @@ capture_desktop_case() {
         return
     fi
 
-    "$DESKTOP_BIN" --state-dir "$FIXTURE_STATE" --socket "$FIXTURE_SOCK" \
+    # Launch via a per-run temp .app bundle with LSUIElement=true and the host Spaceman
+    # bundle identifier so initial spawn avoids Dock activation flash and routes to ws 7.
+    # Note: gpui 0.2.2 overrides activationPolicy to Regular inside did_finish_launching;
+    # see docs/development/verification.md for the post-merge capture-mode follow-up.
+    local app_bundle="$TMP_ROOT/SomaVerify-${label}.app"
+    local app_macos="$app_bundle/Contents/MacOS"
+    rm -rf "$app_bundle"
+    mkdir -p "$app_macos"
+    ln -sf "$DESKTOP_BIN" "$app_macos/soma-desktop"
+    cat > "$app_bundle/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key>
+    <string>soma-desktop</string>
+    <key>CFBundleIdentifier</key>
+    <string>dev.odonckers.soma.desktop</string>
+    <key>CFBundleName</key>
+    <string>Soma</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+</dict>
+</plist>
+PLIST
+
+    "$app_macos/soma-desktop" --state-dir "$FIXTURE_STATE" --socket "$FIXTURE_SOCK" \
         --theme "$theme" --width "$width" "${extra_args[@]}" \
         > "$OUT_DIR/${label}.log" 2>&1 &
     DESKTOP_PID=$!

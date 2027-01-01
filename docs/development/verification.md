@@ -46,3 +46,22 @@ Common flags for `scripts/verify_clients.sh`:
 - `--workspace <num>`: Spaceman workspace number (default: `7`).
 - `--skip-track-a`, `--skip-desktop`, `--skip-tui`, `--skip-showcase`: skip individual phases.
 - `--no-engram`: skip spawning managed `engram` inside the fixture daemon.
+
+## Headless Capture Evaluation (`gpui_headless` vs Parallel Fallback)
+
+Evaluated against our pinned `gpui = "0.2.2"` and `rust-version = "1.99"`:
+
+- `gpui_headless = "0.1.0"` requires `gpui = "0.3"` and `gpui_platform = "0.3"` (incompatible with `gpui 0.2.2`).
+- `gpui_remote = "0.1.1"` requires `gpui = "0.3"`, `gpui_platform = "0.3"`, `gpui_renderer_wgpu = "0.3"`, and `rust-version = "1.100"`.
+- In `gpui 0.2.2`, `platform/mac/platform.rs` (`did_finish_launching`) unconditionally calls `app.setActivationPolicy_(NSApplicationActivationPolicyRegular)` right before invoking the `Application::run` callback.
+
+Current parallel-safe fallback in `scripts/verify_clients.sh`:
+
+- Launches `soma-desktop` through a per-run temp `.app` bundle with `LSUIElement = true` and `CFBundleIdentifier = dev.odonckers.soma.desktop` (prevents Dock activation flash on spawn and matches the host Spaceman workspace-7 rule).
+- Matches windows strictly by per-PID `CGWindowID` (`kCGWindowOwnerPID == $DESKTOP_PID`) so concurrent capture runs never grab another run's window.
+
+Follow-up after Clara's `apps/desktop/src/app.rs` refactor merges:
+
+- Either upgrade to `gpui 0.3` (unlocking `gpui_headless` offscreen RGBA/PNG rendering), **or**
+- Add an explicit post-`did_finish_launching` `NSApplicationActivationPolicyAccessory` call under a tightly scoped `capture_mode` (note: workspace `Cargo.toml` sets `unsafe_code = "forbid"`, so it requires an explicit decision/allowance if implemented via AppKit/Obj-C).
+
