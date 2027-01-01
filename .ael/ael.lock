@@ -424,7 +424,7 @@
       },
       "verifier_files": {
         "crates/soma-trackers/tests/adapters.rs": {
-          "content_hash": "99fd6a6b53c163101732d3bea856e7146fae8118459364c23e24601c9e1d3b76"
+          "content_hash": "3ad125f685695c8a18dbafeeb827d40fe153dd078a75e26219f0ff27c2efe2d5"
         }
       }
     },

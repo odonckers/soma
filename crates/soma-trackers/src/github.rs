@@ -327,11 +327,21 @@ impl TrackerProvider for GitHubProvider {
     ) -> TrackerFuture<'a, SyncDeltaPage> {
         Box::pin(async move {
             let per_page = limit.clamp(1, 100);
+            let (since_opt, page_in) = match cursor {
+                Some(c) => match c.split_once('|') {
+                    Some((ts, pg)) => (
+                        (!ts.is_empty()).then_some(ts),
+                        pg.parse::<u32>().unwrap_or(1).max(1),
+                    ),
+                    None => (Some(c), 1),
+                },
+                None => (None, 1),
+            };
             let mut path = format!(
-                "{}/issues?state=all&sort=updated&direction=asc&per_page={per_page}",
+                "{}/issues?state=all&sort=updated&direction=asc&per_page={per_page}&page={page_in}",
                 self.repo_path()
             );
-            if let Some(since) = cursor {
+            if let Some(since) = since_opt {
                 path.push_str("&since=");
                 path.push_str(&encode_path_segment(since));
             }
@@ -361,10 +371,10 @@ impl TrackerProvider for GitHubProvider {
             }
             let raw_issues: Vec<Value> = resp.json(&self.secrets)?;
             let mut tasks = Vec::new();
-            let mut next_cursor = cursor.map(str::to_owned);
+            let mut last_ts = since_opt.map(str::to_owned);
             for raw in &raw_issues {
                 if let Some(ts) = raw.get("updated_at").and_then(Value::as_str) {
-                    next_cursor = Some(ts.to_owned());
+                    last_ts = Some(ts.to_owned());
                 }
                 if raw.get("pull_request").is_some() {
                     continue;
@@ -372,8 +382,16 @@ impl TrackerProvider for GitHubProvider {
                 let task = self.map_issue(raw, None)?;
                 tasks.push(task);
             }
-            let made_progress = next_cursor.as_deref() != cursor;
-            let has_more = raw_issues.len() >= per_page as usize && made_progress;
+            let has_more = raw_issues.len() >= per_page as usize;
+            let next_cursor = if has_more {
+                Some(format!(
+                    "{}|{}",
+                    since_opt.unwrap_or(""),
+                    page_in.saturating_add(1)
+                ))
+            } else {
+                last_ts
+            };
             Ok(SyncDeltaPage {
                 not_modified: false,
                 tasks,

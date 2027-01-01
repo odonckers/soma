@@ -540,3 +540,197 @@ fn secret_redaction_covers_all_eight_prefixes_and_dynamic_values() {
         );
     }
 }
+
+#[tokio::test]
+async fn gitlab_register_external_iid_ignores_other_project_and_routes_replies_to_discussion() {
+    let (base_url, recorded) = spawn_mock_server(|req| {
+        if req.method == "POST" && req.path_and_query.ends_with("/issues/42/discussions") {
+            let body = json!({
+                "id": "disc-702",
+                "notes": [{
+                    "id": 9001,
+                    "body": "root",
+                    "author": { "id": 1, "username": "alice" },
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "updated_at": "2026-01-01T00:00:00Z",
+                    "internal": false,
+                    "discussion_id": "disc-702"
+                }]
+            });
+            return (StatusCode::CREATED, vec![], body.to_string());
+        }
+        if req.method == "POST"
+            && req
+                .path_and_query
+                .ends_with("/issues/42/discussions/disc-702/notes")
+        {
+            let body = json!({
+                "id": 9002,
+                "body": "reply",
+                "author": { "id": 1, "username": "alice" },
+                "created_at": "2026-01-01T00:01:00Z",
+                "updated_at": "2026-01-01T00:01:00Z",
+                "internal": false
+            });
+            return (StatusCode::CREATED, vec![], body.to_string());
+        }
+        (StatusCode::NOT_FOUND, vec![], "{}".to_owned())
+    })
+    .await;
+
+    let gl = GitLabProvider::new(
+        GitLabConfig {
+            base_url,
+            project_path: "group/second".to_owned(),
+            scoped_labels: true,
+            status_prefix: "status".to_owned(),
+            webhook_token: None,
+        },
+        "glpat-test".to_owned(),
+    )
+    .unwrap();
+
+    // Must ignore IIDs belonging to a different project path after rebinding.
+    gl.register_external_iid("9999", "group/first#7");
+    let wrong_err = gl
+        .add_comment(
+            Uuid::now_v7(),
+            "9999",
+            None,
+            "should fail",
+            CommentVisibility::Public,
+            &test_obo(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(wrong_err.code, ErrorCode::NotFound);
+
+    // Matching project path succeeds and seeds the IID mapping.
+    gl.register_external_iid("500", "group/second#42");
+    let root = gl
+        .add_comment(
+            Uuid::now_v7(),
+            "500",
+            None,
+            "root",
+            CommentVisibility::Public,
+            &test_obo(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(root.comment.external_comment_id, "9001");
+    assert_eq!(root.comment.thread_id.as_deref(), Some("disc-702"));
+
+    // Replying with the returned note ID resolves to discussion ID `disc-702`.
+    let reply = gl
+        .add_comment(
+            Uuid::now_v7(),
+            "500",
+            Some("9001"),
+            "reply",
+            CommentVisibility::Public,
+            &test_obo(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.comment.external_comment_id, "9002");
+    assert_eq!(reply.comment.thread_id.as_deref(), Some("disc-702"));
+
+    let paths: Vec<String> = recorded
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.path_and_query.clone())
+        .collect();
+    assert!(
+        paths
+            .iter()
+            .any(|p| p.ends_with("/issues/42/discussions/disc-702/notes")),
+        "expected reply posted to discussion endpoint, got: {paths:?}"
+    );
+}
+
+#[tokio::test]
+async fn github_pull_delta_uses_lossless_page_cursor_for_timestamp_ties() {
+    let (base_url, recorded) = spawn_mock_server(|req| {
+        let is_page_2 = req.path_and_query.contains("&page=2");
+        let items = if is_page_2 {
+            json!([
+                {
+                    "number": 3,
+                    "title": "Issue 3",
+                    "body": "",
+                    "state": "open",
+                    "labels": [],
+                    "assignees": [],
+                    "updated_at": "2026-01-01T00:00:00Z",
+                    "html_url": "https://example.test/3"
+                }
+            ])
+        } else {
+            json!([
+                {
+                    "number": 1,
+                    "title": "Issue 1",
+                    "body": "",
+                    "state": "open",
+                    "labels": [],
+                    "assignees": [],
+                    "updated_at": "2026-01-01T00:00:00Z",
+                    "html_url": "https://example.test/1"
+                },
+                {
+                    "number": 2,
+                    "title": "Issue 2",
+                    "body": "",
+                    "state": "open",
+                    "labels": [],
+                    "assignees": [],
+                    "updated_at": "2026-01-01T00:00:00Z",
+                    "html_url": "https://example.test/2"
+                }
+            ])
+        };
+        (StatusCode::OK, vec![], items.to_string())
+    })
+    .await;
+
+    let gh = GitHubProvider::new(
+        GitHubConfig {
+            base_url,
+            owner: "acme".to_owned(),
+            repo: "widgets".to_owned(),
+            status_prefix: "status:".to_owned(),
+            projects_v2_status_field: None,
+            webhook_secret: None,
+        },
+        "ghp_test".to_owned(),
+    )
+    .unwrap();
+
+    let p1 = gh
+        .pull_delta(Some("2026-01-01T00:00:00Z"), None, 2)
+        .await
+        .unwrap();
+    assert_eq!(p1.tasks.len(), 2);
+    assert!(p1.has_more);
+    assert_eq!(p1.next_cursor.as_deref(), Some("2026-01-01T00:00:00Z|2"));
+
+    let p2 = gh
+        .pull_delta(p1.next_cursor.as_deref(), None, 2)
+        .await
+        .unwrap();
+    assert_eq!(p2.tasks.len(), 1);
+    assert_eq!(p2.tasks[0].external_id, "3");
+    assert!(!p2.has_more);
+    assert_eq!(p2.next_cursor.as_deref(), Some("2026-01-01T00:00:00Z"));
+
+    let reqs: Vec<String> = recorded
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.path_and_query.clone())
+        .collect();
+    assert!(reqs[0].contains("&page=1"));
+    assert!(reqs[1].contains("&page=2"));
+}

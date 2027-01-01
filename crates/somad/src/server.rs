@@ -1908,7 +1908,7 @@ impl SomadNode {
                             },
                             labels: labels.clone(),
                             assignee_ids: Vec::new(),
-                            priority: None,
+                            priority: Some(Self::priority_to_wire(priority).to_owned()),
                         };
                         let obo = synapse::tracker::OboProvenance {
                             actor_principal_id: ctx.principal_uuid,
@@ -2079,7 +2079,7 @@ impl SomadNode {
                             add_labels: add_labels.clone(),
                             remove_labels: remove_labels.clone(),
                             assignee_ids: None,
-                            priority: None,
+                            priority: priority.map(|p| Self::priority_to_wire(p).to_owned()),
                         };
                         let obo = synapse::tracker::OboProvenance {
                             actor_principal_id: ctx.principal_uuid,
@@ -2095,6 +2095,16 @@ impl SomadNode {
                         let ext_id = ext_ref.external_id.clone();
                         drop(store);
                         drop(inv_guard);
+                        if let Some(expected) = expected_ver.as_deref()
+                            && let Ok(fetch) = provider.get_task(&ext_id, None).await
+                            && let Some(remote) = fetch.task
+                            && remote.upstream_version != expected
+                        {
+                            return Err(map_err(
+                                ErrorCode::RevisionConflict,
+                                "upstream issue changed; sync before updating",
+                            ));
+                        }
                         let receipt = provider
                             .update_task(
                                 command_id.as_uuid(),
@@ -2190,7 +2200,26 @@ impl SomadNode {
                         "observers cannot transition issues",
                     ));
                 }
+                if ctx.scoped_bot.is_some()
+                    && self
+                        .active_bot_turns
+                        .lock()
+                        .await
+                        .get(&ctx.principal_uuid)
+                        .is_none_or(Vec::is_empty)
+                {
+                    return Err(map_err(
+                        ErrorCode::Forbidden,
+                        "scoped bot cannot mutate issues without an active turn",
+                    ));
+                }
                 let actor = Self::caller_auth_principal(&policy, ctx);
+                let resolved_pre = {
+                    let s = self.store.read().await;
+                    s.resolve_issue_id(issue_id)
+                };
+                let mut_lock = self.tracker_coord.mutation_lock(resolved_pre).await;
+                let _mut_guard = mut_lock.lock().await;
                 let (inv_guard, mut store) = self
                     .lock_store_for_command(id, ctx, policy.host_id, command_id)
                     .await?;
@@ -2286,9 +2315,17 @@ impl SomadNode {
                 if let Some((provider, ext_id, expected_ver, target, obo)) = ext_transition {
                     drop(store);
                     drop(inv_guard);
-                    let mut_lock = self.tracker_coord.mutation_lock(resolved_id).await;
-                    let _mut_guard = mut_lock.lock().await;
                     let exp_opt = (!expected_ver.is_empty()).then_some(expected_ver.as_str());
+                    if let Some(expected) = exp_opt
+                        && let Ok(fetch) = provider.get_task(&ext_id, None).await
+                        && let Some(remote) = fetch.task
+                        && remote.upstream_version != expected
+                    {
+                        return Err(map_err(
+                            ErrorCode::RevisionConflict,
+                            "upstream issue changed; sync before transitioning",
+                        ));
+                    }
                     let receipt = provider
                         .transition_task(command_id.as_uuid(), &ext_id, exp_opt, &target, &obo)
                         .await
@@ -2847,6 +2884,17 @@ impl SomadNode {
                                 "referenced external issue is not materialized in store",
                             ));
                         }
+                        if store.state().create_intents.values().any(|other| {
+                            other.intent_id != intent.intent_id
+                                && other.state
+                                    == synapse::tracker::ExternalCreateIntentState::Committed
+                                && other.resolved_issue_id == Some(canonical_id)
+                        }) {
+                            return Err(map_err(
+                                ErrorCode::RevisionConflict,
+                                "external issue is already claimed by another committed intent",
+                            ));
+                        }
                         intent.state = synapse::tracker::ExternalCreateIntentState::Committed;
                         intent.resolved_issue_id = Some(canonical_id);
                         let alias_key = EventStore::external_alias_key(tracker_uuid, &external_id);
@@ -2856,7 +2904,26 @@ impl SomadNode {
                             issue_id: Some(canonical_id),
                             successor_intent_id: None,
                         };
-                        let attached_issue = store.state().issues.get(&canonical_id).cloned();
+                        let mut updated_overlay = None;
+                        let attached_issue = store.state().issues.get(&canonical_id).map(|iss| {
+                            let mut patched = iss.clone();
+                            let changed = patched.parent_id != intent.draft.parent_id
+                                || patched.stage != intent.draft.stage
+                                || patched.human_assignees != intent.draft.human_assignees
+                                || patched.bot_assignee != intent.draft.bot_assignee;
+                            if changed {
+                                patched.parent_id = intent.draft.parent_id;
+                                patched.stage = intent.draft.stage;
+                                patched
+                                    .human_assignees
+                                    .clone_from(&intent.draft.human_assignees);
+                                patched.bot_assignee = intent.draft.bot_assignee;
+                                patched.revision = patched.revision.saturating_add(1);
+                                patched.updated_at = crate::fs_util::now_timestamp();
+                                updated_overlay = Some(patched.clone());
+                            }
+                            patched
+                        });
                         let mut v = vec![
                             crate::store::StoredEvent::ExternalAliasRecorded {
                                 alias_key,
@@ -2870,6 +2937,9 @@ impl SomadNode {
                                 response: r.clone(),
                             },
                         ];
+                        if let Some(patched) = updated_overlay {
+                            v.push(crate::store::StoredEvent::IssueUpdated(patched));
+                        }
                         if let Some(iss) = attached_issue {
                             v.push(crate::store::StoredEvent::CommandRecorded {
                                 principal: intent.principal_uuid,
@@ -2953,7 +3023,10 @@ impl SomadNode {
                                 },
                                 labels: successor_clone.draft.labels.clone(),
                                 assignee_ids: Vec::new(),
-                                priority: None,
+                                priority: Some(
+                                    Self::priority_to_wire(successor_clone.draft.priority)
+                                        .to_owned(),
+                                ),
                             };
                             let obo = synapse::tracker::OboProvenance {
                                 actor_principal_id: ctx.principal_uuid,
@@ -6840,6 +6913,118 @@ impl SomadNode {
         })
     }
 
+    const fn priority_to_wire(priority: synapse::somad::IssuePriority) -> &'static str {
+        match priority {
+            synapse::somad::IssuePriority::Urgent => "urgent",
+            synapse::somad::IssuePriority::High => "high",
+            synapse::somad::IssuePriority::Medium => "medium",
+            synapse::somad::IssuePriority::Low => "low",
+            synapse::somad::IssuePriority::None => "none",
+        }
+    }
+
+    fn project_tracker_summary(
+        policy: &CompiledPolicy,
+        project_id: synapse::ids::ProjectId,
+    ) -> Option<synapse::tracker::ProjectTrackerSummary> {
+        let binding = policy.project_trackers.get(&project_id)?;
+        let cfg = policy.trackers.get(&binding.tracker)?;
+        let (display_target, capabilities) = match cfg.kind {
+            synapse::tracker::TrackerProviderKind::Soma => (
+                "soma-local".to_owned(),
+                synapse::tracker::TrackerCapabilities::builtin(),
+            ),
+            synapse::tracker::TrackerProviderKind::Github => {
+                let target = match (&cfg.owner, &cfg.repo) {
+                    (Some(owner), Some(repo)) => format!("{owner}/{repo}"),
+                    _ => cfg.base_url.clone().unwrap_or_else(|| "github".to_owned()),
+                };
+                let caps = synapse::tracker::TrackerCapabilities {
+                    status_mode: synapse::tracker::StatusMode::EmulatedLabels,
+                    native_threads: false,
+                    scoped_labels: false,
+                    custom_statuses: false,
+                    sub_issues: false,
+                    blocking_relations: false,
+                    private_notes: false,
+                    optimistic_lock: false,
+                    webhooks: cfg.webhook_secret.is_some(),
+                };
+                (target, caps)
+            }
+            synapse::tracker::TrackerProviderKind::Gitlab => {
+                let target = cfg
+                    .project_path
+                    .clone()
+                    .or_else(|| cfg.base_url.clone())
+                    .unwrap_or_else(|| "gitlab".to_owned());
+                let status_mode = if cfg.scoped_labels {
+                    synapse::tracker::StatusMode::NativeScopedLabels
+                } else {
+                    synapse::tracker::StatusMode::EmulatedLabels
+                };
+                let caps = synapse::tracker::TrackerCapabilities {
+                    status_mode,
+                    native_threads: true,
+                    scoped_labels: cfg.scoped_labels,
+                    custom_statuses: false,
+                    sub_issues: false,
+                    blocking_relations: true,
+                    private_notes: true,
+                    optimistic_lock: false,
+                    webhooks: cfg.webhook_secret.is_some(),
+                };
+                (target, caps)
+            }
+            synapse::tracker::TrackerProviderKind::Redmine => {
+                let target = cfg
+                    .project_identifier
+                    .clone()
+                    .or_else(|| cfg.base_url.clone())
+                    .unwrap_or_else(|| "redmine".to_owned());
+                let caps = synapse::tracker::TrackerCapabilities {
+                    status_mode: synapse::tracker::StatusMode::NativeFields,
+                    native_threads: false,
+                    scoped_labels: false,
+                    custom_statuses: true,
+                    sub_issues: true,
+                    blocking_relations: true,
+                    private_notes: true,
+                    optimistic_lock: cfg.optimistic_lock,
+                    webhooks: cfg.webhook_secret.is_some(),
+                };
+                (target, caps)
+            }
+            synapse::tracker::TrackerProviderKind::Plugin => {
+                let target = cfg
+                    .plugin_command
+                    .clone()
+                    .unwrap_or_else(|| "plugin".to_owned());
+                let caps = synapse::tracker::TrackerCapabilities {
+                    status_mode: synapse::tracker::StatusMode::BinaryOnly,
+                    native_threads: false,
+                    scoped_labels: false,
+                    custom_statuses: false,
+                    sub_issues: false,
+                    blocking_relations: false,
+                    private_notes: false,
+                    optimistic_lock: false,
+                    webhooks: false,
+                };
+                (target, caps)
+            }
+        };
+        Some(synapse::tracker::ProjectTrackerSummary {
+            tracker_alias: binding.tracker.clone(),
+            provider: cfg.kind,
+            display_target,
+            write_mode: binding.write_mode,
+            post_run_summary_comment: binding.post_run_summary_comment,
+            status_mode: capabilities.status_mode,
+            capabilities,
+        })
+    }
+
     fn decorate_project_for_caller(
         policy: &CompiledPolicy,
         ctx: &ConnectionContext,
@@ -6851,6 +7036,7 @@ impl SomadNode {
         let binding = Self::compute_project_chat_binding(policy, ctx, actor, store, project);
         decorated.lead_thread_id = binding.as_ref().map(|b| b.thread_id);
         decorated.private_chat = binding;
+        decorated.tracker_binding = Self::project_tracker_summary(policy, project.project_id);
         decorated
     }
 

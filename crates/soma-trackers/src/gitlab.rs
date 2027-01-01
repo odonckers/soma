@@ -52,6 +52,7 @@ pub struct GitLabProvider {
     token: Zeroizing<String>,
     secrets: Vec<String>,
     id_to_iid: std::sync::Mutex<BTreeMap<String, String>>,
+    note_to_discussion: std::sync::Mutex<BTreeMap<String, String>>,
 }
 
 impl GitLabProvider {
@@ -67,6 +68,7 @@ impl GitLabProvider {
             token: Zeroizing::new(token),
             secrets,
             id_to_iid: std::sync::Mutex::new(BTreeMap::new()),
+            note_to_discussion: std::sync::Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -627,6 +629,7 @@ impl TrackerProvider for GitLabProvider {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     fn add_comment<'a>(
         &'a self,
         _idempotency_key: Uuid,
@@ -639,7 +642,14 @@ impl TrackerProvider for GitLabProvider {
         Box::pin(async move {
             let internal = visibility == CommentVisibility::Internal;
             let iid = self.resolve_iid(external_id)?;
-            let path = if let Some(discussion_id) = parent_external_comment_id {
+            let resolved_disc = parent_external_comment_id.map(|pid| {
+                self.note_to_discussion
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(pid).cloned())
+                    .unwrap_or_else(|| pid.to_owned())
+            });
+            let path = if let Some(ref discussion_id) = resolved_disc {
                 format!(
                     "{}/issues/{}/discussions/{}/notes",
                     self.project_api_path(),
@@ -687,16 +697,23 @@ impl TrackerProvider for GitLabProvider {
                 .get("id")
                 .and_then(Value::as_str)
                 .map(str::to_owned)
-                .or_else(|| parent_external_comment_id.map(str::to_owned));
+                .or_else(|| resolved_disc.clone());
+            let ext_comment_id = note
+                .get("id")
+                .and_then(|v| {
+                    v.as_u64()
+                        .map(|n| n.to_string())
+                        .or_else(|| v.as_str().map(str::to_owned))
+                })
+                .unwrap_or_default();
+            if let Some(ref disc_id) = thread_id
+                && !ext_comment_id.is_empty()
+                && let Ok(mut map) = self.note_to_discussion.lock()
+            {
+                map.insert(ext_comment_id.clone(), disc_id.clone());
+            }
             let comment = NormalizedComment {
-                external_comment_id: note
-                    .get("id")
-                    .and_then(|v| {
-                        v.as_u64()
-                            .map(|n| n.to_string())
-                            .or_else(|| v.as_str().map(str::to_owned))
-                    })
-                    .unwrap_or_default(),
+                external_comment_id: ext_comment_id,
                 task_external_id: external_id.to_owned(),
                 parent_external_comment_id: parent_external_comment_id.map(str::to_owned),
                 thread_id,
@@ -830,7 +847,8 @@ impl TrackerProvider for GitLabProvider {
     }
 
     fn register_external_iid(&self, global_id: &str, display: &str) {
-        if let Some((_, iid)) = display.rsplit_once('#')
+        if let Some((proj, iid)) = display.rsplit_once('#')
+            && proj == self.cfg.project_path
             && !iid.is_empty()
             && iid.bytes().all(|b| b.is_ascii_digit())
         {
