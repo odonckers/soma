@@ -3849,6 +3849,17 @@ pub async fn handle_request(
                 )
             })?;
             let next_seq = synapse::ids::Sequence(seq.0 + 1);
+            // Record superseded receipt at `seq` before all `next_seq` events so
+            // `retained_events` remains strictly grouped in ascending sequence order.
+            store.record_broadcast(crate::store::BroadcastEvent {
+                sequence: seq,
+                target_hint: crate::store::EventTargetHint::BotInspector(old_receipt.lead_bot_id),
+                event: SomadEvent::RoutingReceiptUpdated {
+                    receipt: old_receipt,
+                },
+                peer_tainted: false,
+                inbox_principal: None,
+            });
             if let Some((pid, issue)) = pending_issue_evt {
                 store.record_broadcast(crate::store::BroadcastEvent {
                     sequence: next_seq,
@@ -3907,15 +3918,6 @@ pub async fn handle_request(
                     inbox_principal: None,
                 });
             }
-            store.record_broadcast(crate::store::BroadcastEvent {
-                sequence: seq,
-                target_hint: crate::store::EventTargetHint::BotInspector(old_receipt.lead_bot_id),
-                event: SomadEvent::RoutingReceiptUpdated {
-                    receipt: old_receipt,
-                },
-                peer_tainted: false,
-                inbox_principal: None,
-            });
             store.record_broadcast(crate::store::BroadcastEvent {
                 sequence: next_seq,
                 target_hint: crate::store::EventTargetHint::BotInspector(new_receipt.lead_bot_id),
