@@ -950,6 +950,7 @@ tier = "chat"
                 peer_tainted: false,
                 state: "queued".to_owned(),
                 steer_guidance: Vec::new(),
+                prompt_text: String::new(),
             },
         );
     }

@@ -40,6 +40,7 @@ pub struct ActiveRoomTurn {
     pub peer_tainted: bool,
     pub state: String,
     pub steer_guidance: Vec<String>,
+    pub prompt_text: String,
 }
 
 impl ActiveRoomTurn {
@@ -501,7 +502,7 @@ impl crate::server::SomadNode {
         };
         entries
             .iter()
-            .filter_map(|(principal_id, (activity, expires_at))| {
+            .filter_map(|(principal_id, (activity, expires_at, _conn_id))| {
                 if *expires_at <= now {
                     return None;
                 }
@@ -526,6 +527,44 @@ impl crate::server::SomadNode {
                 .get_mut(&thread_id)
                 .and_then(|m| m.remove(canonical_id))
                 .is_some();
+            if guard.get(&thread_id).is_some_and(BTreeMap::is_empty) {
+                guard.remove(&thread_id);
+            }
+            was_present
+        };
+        if removed {
+            let _ = self
+                .room_presence_tx
+                .send(synapse::somad::RoomPresenceFrame {
+                    thread_id,
+                    principal_id: canonical_id.to_owned(),
+                    activity: synapse::somad::RoomPresenceActivity::Idle,
+                    expires_in_ms: 0,
+                });
+        }
+    }
+
+    /// Clears a principal's ephemeral room presence only when owned by `owner_conn_id` (#8).
+    pub async fn clear_room_presence_if_owner(
+        &self,
+        thread_id: ThreadId,
+        canonical_id: &str,
+        owner_conn_id: u64,
+    ) {
+        let removed = {
+            let mut guard = self.room_presence.write().await;
+            let matches_owner = guard
+                .get(&thread_id)
+                .and_then(|m| m.get(canonical_id))
+                .is_some_and(|(_, _, cid)| *cid == owner_conn_id);
+            let was_present = if matches_owner {
+                guard
+                    .get_mut(&thread_id)
+                    .and_then(|m| m.remove(canonical_id))
+                    .is_some()
+            } else {
+                false
+            };
             if guard.get(&thread_id).is_some_and(BTreeMap::is_empty) {
                 guard.remove(&thread_id);
             }
@@ -1789,7 +1828,7 @@ pub async fn handle_request(
                     guard
                         .entry(thread_id)
                         .or_default()
-                        .insert(principal_id.clone(), (activity, expires_at));
+                        .insert(principal_id.clone(), (activity, expires_at, 0));
                 }
             }
             let _ = node.room_presence_tx.send(RoomPresenceFrame {
