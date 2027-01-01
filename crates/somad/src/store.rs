@@ -152,6 +152,17 @@ pub enum StoredEvent {
         external_comment_id: String,
         thread_id: String,
     },
+    /// Tracks whether an issue's `parent_id` originated from an upstream tracker sync.
+    UpstreamParentSet {
+        child_issue_id: IssueId,
+        from_upstream: bool,
+    },
+    /// Tracks whether a `(blocked_issue_id, blocker_issue_id)` edge originated from upstream sync.
+    UpstreamBlockerSet {
+        blocked_issue_id: IssueId,
+        blocker_issue_id: IssueId,
+        from_upstream: bool,
+    },
     /// Atomic alias merge reparenting a provisional destination issue onto the canonical source issue.
     ExternalAliasMerged {
         provisional_issue_id: IssueId,
@@ -237,6 +248,12 @@ pub struct StoreState {
     /// Durable external comment-to-thread mappings (`"<tracker_alias>:<external_comment_id>" -> thread_id`).
     #[serde(default)]
     pub external_comment_threads: BTreeMap<String, String>,
+    /// Child issues whose `parent_id` was imported from an external tracker.
+    #[serde(default)]
+    pub upstream_parent_ids: BTreeSet<IssueId>,
+    /// Upstream-originated `blocked_by` edges (`blocked -> set of blockers`).
+    #[serde(default)]
+    pub upstream_blocked_by: BTreeMap<IssueId, BTreeSet<IssueId>>,
     /// Forwarding tombstones after order-independent move merge (`provisional -> canonical`).
     #[serde(default)]
     pub issue_redirects: BTreeMap<IssueId, IssueId>,
@@ -321,6 +338,8 @@ impl StoreState {
             harness_sessions: BTreeMap::new(),
             external_aliases: BTreeMap::new(),
             external_comment_threads: BTreeMap::new(),
+            upstream_parent_ids: BTreeSet::new(),
+            upstream_blocked_by: BTreeMap::new(),
             issue_redirects: BTreeMap::new(),
             issue_upstream_versions: BTreeMap::new(),
             create_intents: BTreeMap::new(),
@@ -495,6 +514,33 @@ impl StoreState {
             } => {
                 self.external_comment_threads
                     .insert(format!("{tracker_alias}:{external_comment_id}"), thread_id);
+            }
+            StoredEvent::UpstreamParentSet {
+                child_issue_id,
+                from_upstream,
+            } => {
+                if from_upstream {
+                    self.upstream_parent_ids.insert(child_issue_id);
+                } else {
+                    self.upstream_parent_ids.remove(&child_issue_id);
+                }
+            }
+            StoredEvent::UpstreamBlockerSet {
+                blocked_issue_id,
+                blocker_issue_id,
+                from_upstream,
+            } => {
+                if from_upstream {
+                    self.upstream_blocked_by
+                        .entry(blocked_issue_id)
+                        .or_default()
+                        .insert(blocker_issue_id);
+                } else if let Some(set) = self.upstream_blocked_by.get_mut(&blocked_issue_id) {
+                    set.remove(&blocker_issue_id);
+                    if set.is_empty() {
+                        self.upstream_blocked_by.remove(&blocked_issue_id);
+                    }
+                }
             }
             StoredEvent::ExternalAliasMerged {
                 provisional_issue_id,

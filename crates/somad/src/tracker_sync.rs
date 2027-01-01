@@ -376,6 +376,28 @@ impl TrackerCoordinator {
         }
     }
 
+    /// Synchronously seeds `pending_outbox_count` from replayed WAL state during `SomadNode::open`.
+    pub fn set_pending_outbox_count_sync(&self, project_id: ProjectId, pending_outbox_count: u32) {
+        if pending_outbox_count == 0 {
+            return;
+        }
+        if let Ok(mut map) = self.health.try_lock() {
+            map.insert(
+                project_id,
+                ProjectHealthState {
+                    health: TrackerHealth {
+                        state: TrackerHealthState::Offline,
+                        last_synced_at: None,
+                        retry_after_at: None,
+                        pending_outbox_count,
+                        diagnostic: None,
+                    },
+                    retry_after_unix: None,
+                },
+            );
+        }
+    }
+
     pub async fn register_provider(&self, alias: String, provider: SharedTrackerProvider) {
         self.providers.lock().await.insert(alias, provider);
     }

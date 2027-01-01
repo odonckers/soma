@@ -407,6 +407,27 @@ impl SomadNode {
                 tracker_coord.register_provider_sync(alias.clone(), provider);
             }
         }
+        for project_id in policy.project_trackers.keys() {
+            let mut cnt = 0u32;
+            for iss in store.state().issues.values() {
+                if iss.project_id == *project_id
+                    && let Some(comments) = store.state().comments.get(&iss.issue_id)
+                {
+                    cnt = cnt.saturating_add(
+                        u32::try_from(
+                            comments
+                                .iter()
+                                .filter(|c| {
+                                    c.sync_state == synapse::tracker::IssueSyncState::PendingPush
+                                })
+                                .count(),
+                        )
+                        .unwrap_or(u32::MAX),
+                    );
+                }
+            }
+            tracker_coord.set_pending_outbox_count_sync(*project_id, cnt);
+        }
         let live_config = RwLock::new(config.clone());
         Ok(Arc::new(Self {
             state_dir,
@@ -2869,6 +2890,25 @@ impl SomadNode {
                                     })
                                 })
                             };
+                            // Pre-flight WAL durability check before POST so read-only/failing WAL
+                            // never sends an irreversible upstream POST that cannot be committed.
+                            {
+                                let mut s = self.store.write().await;
+                                if s.append(crate::store::StoredEvent::CommentAdded(cmt.clone()))
+                                    .is_err()
+                                {
+                                    let msg = "failed to persist pre-flight flush attempt to WAL"
+                                        .to_owned();
+                                    drop(s);
+                                    self.tracker_coord
+                                        .record_sync_outcome(
+                                            project_id,
+                                            Err((ErrorCode::Internal, msg.clone())),
+                                        )
+                                        .await;
+                                    return Err(map_err(ErrorCode::Internal, &msg));
+                                }
+                            }
                             match provider
                                 .add_comment(
                                     cmt.comment_id.as_uuid(),
@@ -3350,32 +3390,49 @@ impl SomadNode {
                         }
                         for (blocked_id, blockers) in &upstream_blocked_by {
                             if let Some(mut iss) = store.state().issues.get(blocked_id).cloned() {
+                                let mut batch = Vec::new();
                                 let mut changed = false;
                                 for &b in blockers {
                                     if !iss.blocked_by.contains(&b) {
                                         iss.blocked_by.push(b);
                                         changed = true;
                                     }
+                                    if !store
+                                        .state()
+                                        .upstream_blocked_by
+                                        .get(blocked_id)
+                                        .is_some_and(|s| s.contains(&b))
+                                    {
+                                        batch.push(crate::store::StoredEvent::UpstreamBlockerSet {
+                                            blocked_issue_id: *blocked_id,
+                                            blocker_issue_id: b,
+                                            from_upstream: true,
+                                        });
+                                    }
                                 }
                                 if changed {
                                     iss.revision = iss.revision.saturating_add(1);
-                                    if let Ok(seq) = store.append(
-                                        crate::store::StoredEvent::IssueUpdated(iss.clone()),
-                                    ) {
-                                        applied_events += 1;
-                                        store.record_broadcast(crate::store::BroadcastEvent {
-                                            sequence: seq,
-                                            target_hint: crate::store::EventTargetHint::Issue {
-                                                project_id: iss.project_id,
-                                                issue_id: iss.issue_id,
-                                            },
-                                            event: synapse::somad::SomadEvent::IssueUpdated {
-                                                issue: iss,
-                                            },
-                                            peer_tainted: false,
-                                            inbox_principal: None,
-                                        });
-                                    }
+                                    batch
+                                        .push(crate::store::StoredEvent::IssueUpdated(iss.clone()));
+                                }
+                                if !batch.is_empty()
+                                    && let Ok(seq) =
+                                        store.append(crate::store::StoredEvent::Batch(batch))
+                                    && changed
+                                {
+                                    applied_events += 1;
+                                    store.record_broadcast(crate::store::BroadcastEvent {
+                                        sequence: seq,
+                                        target_hint: crate::store::EventTargetHint::Issue {
+                                            project_id: iss.project_id,
+                                            issue_id: iss.issue_id,
+                                        },
+                                        event: synapse::somad::SomadEvent::IssueUpdated {
+                                            issue: iss,
+                                        },
+                                        peer_tainted: false,
+                                        inbox_principal: None,
+                                    });
                                 }
                             }
                         }
@@ -3385,8 +3442,14 @@ impl SomadNode {
                             {
                                 child.parent_id = Some(parent_id);
                                 child.revision = child.revision.saturating_add(1);
-                                if let Ok(seq) = store
-                                    .append(crate::store::StoredEvent::IssueUpdated(child.clone()))
+                                if let Ok(seq) =
+                                    store.append(crate::store::StoredEvent::Batch(vec![
+                                        crate::store::StoredEvent::UpstreamParentSet {
+                                            child_issue_id: child_id,
+                                            from_upstream: true,
+                                        },
+                                        crate::store::StoredEvent::IssueUpdated(child.clone()),
+                                    ]))
                                 {
                                     applied_events += 1;
                                     store.record_broadcast(crate::store::BroadcastEvent {
@@ -3409,41 +3472,50 @@ impl SomadNode {
                                 .iter()
                                 .map(|(_, iss)| iss.issue_id)
                                 .collect();
-                            let same_tracker_ids: BTreeSet<synapse::ids::IssueId> = store
-                                .state()
-                                .issues
-                                .values()
-                                .filter(|iss| {
-                                    iss.external_ref
-                                        .as_ref()
-                                        .is_some_and(|r| r.tracker_alias == binding.tracker)
-                                })
-                                .map(|iss| iss.issue_id)
-                                .collect();
                             for &iss_id in &pulled_ids {
                                 if let Some(mut iss) = store.state().issues.get(&iss_id).cloned() {
+                                    let mut batch = Vec::new();
                                     let mut changed = false;
-                                    if let Some(pid) = iss.parent_id
-                                        && same_tracker_ids.contains(&pid)
+                                    if iss.parent_id.is_some()
+                                        && store.state().upstream_parent_ids.contains(&iss_id)
                                         && !upstream_parents.contains_key(&iss_id)
                                     {
                                         iss.parent_id = None;
+                                        batch.push(crate::store::StoredEvent::UpstreamParentSet {
+                                            child_issue_id: iss_id,
+                                            from_upstream: false,
+                                        });
                                         changed = true;
                                     }
                                     let empty = BTreeSet::new();
                                     let kept = upstream_blocked_by.get(&iss_id).unwrap_or(&empty);
-                                    let before = iss.blocked_by.len();
-                                    iss.blocked_by.retain(|bid| {
-                                        !same_tracker_ids.contains(bid) || kept.contains(bid)
-                                    });
-                                    if iss.blocked_by.len() != before {
-                                        changed = true;
+                                    let tracked = store
+                                        .state()
+                                        .upstream_blocked_by
+                                        .get(&iss_id)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    for bid in tracked {
+                                        if pulled_ids.contains(&bid) && !kept.contains(&bid) {
+                                            iss.blocked_by.retain(|x| *x != bid);
+                                            batch.push(
+                                                crate::store::StoredEvent::UpstreamBlockerSet {
+                                                    blocked_issue_id: iss_id,
+                                                    blocker_issue_id: bid,
+                                                    from_upstream: false,
+                                                },
+                                            );
+                                            changed = true;
+                                        }
                                     }
                                     if changed {
                                         iss.revision = iss.revision.saturating_add(1);
-                                        if let Ok(seq) = store.append(
-                                            crate::store::StoredEvent::IssueUpdated(iss.clone()),
-                                        ) {
+                                        batch.push(crate::store::StoredEvent::IssueUpdated(
+                                            iss.clone(),
+                                        ));
+                                        if let Ok(seq) =
+                                            store.append(crate::store::StoredEvent::Batch(batch))
+                                        {
                                             applied_events += 1;
                                             store.record_broadcast(crate::store::BroadcastEvent {
                                                 sequence: seq,
