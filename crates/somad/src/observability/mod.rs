@@ -1429,7 +1429,7 @@ impl TraceJournalManager {
             for id in expired {
                 self.evict_run_sync(&mut guard, id);
             }
-            let _ = self.prune_orphan_quarantines(&guard);
+            let _ = self.prune_orphan_quarantines(&guard, 0);
             loop {
                 let total: u64 = guard.values().map(|s| s.wal_size_bytes).sum();
                 if total <= self.max_bytes {
@@ -1449,7 +1449,11 @@ impl TraceJournalManager {
         Ok(())
     }
 
-    fn prune_orphan_quarantines(&self, runs: &BTreeMap<RunId, RunTraceState>) -> usize {
+    fn prune_orphan_quarantines(
+        &self,
+        runs: &BTreeMap<RunId, RunTraceState>,
+        needed: u64,
+    ) -> usize {
         let Ok(entries) = fs::read_dir(&self.runs_dir) else {
             return 0;
         };
@@ -1461,16 +1465,10 @@ impl TraceJournalManager {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            let Some(stem) = name.strip_suffix(".jsonl") else {
+            let Some(run_id) = parse_quarantine_run_id(name) else {
                 continue;
             };
-            if !stem.contains(".corrupt") {
-                continue;
-            }
-            let id_prefix = stem.split(".corrupt").next().unwrap_or("");
-            if let Ok(uuid) = Uuid::parse_str(id_prefix)
-                && runs.contains_key(&RunId::from_uuid(uuid))
-            {
+            if runs.contains_key(&run_id) {
                 // Sidecar is already accounted for in its active/completed run's wal_size_bytes.
                 continue;
             }
@@ -1498,7 +1496,11 @@ impl TraceJournalManager {
         let active_bytes: u64 = runs.values().map(|s| s.wal_size_bytes).sum();
         let mut orphan_bytes: u64 = kept.iter().map(|(_, _, len)| *len).sum();
         for (_, path, len) in kept {
-            if active_bytes.saturating_add(orphan_bytes) <= self.max_bytes {
+            if active_bytes
+                .saturating_add(orphan_bytes)
+                .saturating_add(needed)
+                <= self.max_bytes
+            {
                 break;
             }
             if fs::remove_file(&path).is_ok() {
@@ -2699,6 +2701,7 @@ impl TraceJournalManager {
         if live_bytes.saturating_add(needed) > self.max_bytes {
             return false;
         }
+        let _ = self.prune_orphan_quarantines(runs, needed);
         loop {
             let total: u64 = runs.values().map(|s| s.wal_size_bytes).sum();
             if total.saturating_add(needed) <= self.max_bytes {
@@ -2774,7 +2777,7 @@ impl TraceJournalManager {
     pub async fn enforce_retention(&self) -> usize {
         let mut evicted = {
             let runs = self.runs.read().await;
-            self.prune_orphan_quarantines(&runs)
+            self.prune_orphan_quarantines(&runs, 0)
         };
         let now_ms = now_unix_ms();
         let cutoff_ms = now_ms.saturating_sub(self.retention_secs.saturating_mul(1000));
@@ -2852,6 +2855,20 @@ fn live_terminal_headroom(runs: &BTreeMap<RunId, RunTraceState>) -> u64 {
                 .saturating_add(cov_reserve)
         })
         .sum()
+}
+
+fn parse_quarantine_run_id(name: &str) -> Option<RunId> {
+    let stem = name.strip_suffix(".jsonl")?;
+    let (id_str, suffix) = stem.split_once(".corrupt")?;
+    if !suffix.is_empty()
+        && !suffix
+            .strip_prefix('.')
+            .is_some_and(|ts| !ts.is_empty() && ts.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let uuid = Uuid::parse_str(id_str).ok()?;
+    Some(RunId::from_uuid(uuid))
 }
 
 fn ensure_private_runs_dir(dir: &Path) -> io::Result<()> {
