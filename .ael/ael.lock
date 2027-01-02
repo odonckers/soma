@@ -275,7 +275,7 @@
         "crates::somad::src::observability::TraceJournalManager::start_run": {
           "file": "crates/somad/src/observability/mod.rs",
           "signature_hash": "189f464b4a48cceb1ec707ff05ef391ef036fe183c41927ebb05c2a530282ab3",
-          "body_hash": "0e7d97ba224ced5eb6ef191cee1a003bd5215003ad027c154438e6c5f7d8594b"
+          "body_hash": "a6f879671b30e21c7cd07afd18d34dbad66f7522c9e77d65260e051d3f41e3d7"
         },
         "crates::somad::src::observability::otlp::select_exportable_spans": {
           "file": "crates/somad/src/observability/otlp.rs",

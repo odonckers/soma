@@ -170,16 +170,25 @@ pub struct StepWorkCounters {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum TraceWalRecord {
     RunStart {
+        #[serde(rename = "v")]
         schema_version: u32,
+        #[serde(rename = "rid")]
         run_id: RunId,
+        #[serde(rename = "tid")]
         trace_id: String,
+        #[serde(rename = "inc")]
         incarnation_id: String,
+        #[serde(rename = "tms")]
         started_at_ms: u64,
+        #[serde(rename = "tns")]
         start_time_unix_nano: u64,
+        #[serde(rename = "prov")]
         provenance: TraceProvenance,
     },
     RunSource {
+        #[serde(rename = "v")]
         schema_version: u32,
+        #[serde(rename = "rid")]
         run_id: RunId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         vault_id: Option<String>,
@@ -189,9 +198,13 @@ pub enum TraceWalRecord {
         peer_tainted: bool,
     },
     Start {
+        #[serde(rename = "v")]
         schema_version: u32,
+        #[serde(rename = "rid")]
         run_id: RunId,
+        #[serde(rename = "sid")]
         step_id: Uuid,
+        #[serde(rename = "seq")]
         run_seq: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source_event_id: Option<String>,
@@ -199,37 +212,52 @@ pub enum TraceWalRecord {
         parent_step_id: Option<Uuid>,
         kind: TraceStepKind,
         name: String,
+        #[serde(rename = "tms")]
         started_at_ms: u64,
+        #[serde(rename = "oms")]
         offset_ms: u64,
+        #[serde(rename = "tns")]
         start_time_unix_nano: u64,
+        #[serde(rename = "ict")]
         input_content_type: TraceContentType,
+        #[serde(rename = "rct")]
         result_content_type: TraceContentType,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         attributes: BTreeMap<String, serde_json::Value>,
     },
     Chunk {
+        #[serde(rename = "v")]
         schema_version: u32,
+        #[serde(rename = "rid")]
         run_id: RunId,
+        #[serde(rename = "sid")]
         step_id: Uuid,
+        #[serde(rename = "seq")]
         run_seq: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source_event_id: Option<String>,
         field: TracePayloadField,
+        #[serde(rename = "ct")]
         content_type: TraceContentType,
+        #[serde(rename = "off")]
         byte_offset: u64,
         data: String,
     },
     Finish {
+        #[serde(rename = "v")]
         schema_version: u32,
+        #[serde(rename = "rid")]
         run_id: RunId,
+        #[serde(rename = "sid")]
         step_id: Uuid,
+        #[serde(rename = "seq")]
         run_seq: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source_event_id: Option<String>,
         status: TraceStepStatus,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "dms", default, skip_serializing_if = "Option::is_none")]
         duration_ms: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "ens", default, skip_serializing_if = "Option::is_none")]
         end_time_unix_nano: Option<u64>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         attributes: BTreeMap<String, serde_json::Value>,
@@ -249,23 +277,30 @@ pub enum TraceWalRecord {
         result_dropped: bool,
     },
     Coverage {
+        #[serde(rename = "v")]
         schema_version: u32,
+        #[serde(rename = "rid")]
         run_id: RunId,
+        #[serde(rename = "cov")]
         coverage: TraceCoverage,
     },
     RunEnd {
+        #[serde(rename = "v")]
         schema_version: u32,
+        #[serde(rename = "rid")]
         run_id: RunId,
         status: TraceRunStatus,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "dms", default, skip_serializing_if = "Option::is_none")]
         total_ms: Option<u64>,
+        #[serde(rename = "fms")]
         finished_at_ms: u64,
+        #[serde(rename = "cov")]
         coverage: TraceCoverage,
         #[serde(rename = "otlp_cov", default, skip_serializing_if = "Option::is_none")]
         otlp_export_coverage: Option<TraceCoverage>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         authoritative_cost_usd_micros: Option<u64>,
-        #[serde(default)]
+        #[serde(rename = "acr", default)]
         authoritative_cost_reported: bool,
         #[serde(rename = "srev", default, skip_serializing_if = "Option::is_none")]
         summary_revision: Option<u64>,
@@ -1466,8 +1501,10 @@ impl TraceJournalManager {
             .map(|b| (b.len() + 1) as u64)
             .unwrap_or(0);
         let mut runs = self.runs.write().await;
-        // Account for this new run's run_end reserve plus all existing live runs' closing reserves.
-        let headroom = live_terminal_headroom(&runs).saturating_add(RUN_END_RESERVE_BYTES);
+        // Account for this new run's run_end + coverage reserves plus existing live reserves.
+        let headroom = live_terminal_headroom(&runs)
+            .saturating_add(RUN_END_RESERVE_BYTES)
+            .saturating_add(COVERAGE_RESERVE_BYTES);
         if !self
             .reserve_wal_space(&mut runs, encoded_len.saturating_add(headroom))
             .await
@@ -1533,7 +1570,8 @@ impl TraceJournalManager {
                 let cov_len = serde_json::to_vec(&cov_rec)
                     .map(|b| (b.len() + 1) as u64)
                     .unwrap_or(0);
-                let cov_headroom = live_terminal_headroom(&runs);
+                let cov_headroom =
+                    live_terminal_headroom(&runs).saturating_sub(COVERAGE_RESERVE_BYTES);
                 let persisted_cov = if self
                     .reserve_wal_space(&mut runs, cov_len.saturating_add(cov_headroom))
                     .await
@@ -1643,8 +1681,14 @@ impl TraceJournalManager {
         let encoded_len = serde_json::to_vec(&record)
             .map(|b| (b.len() + 1) as u64)
             .unwrap_or(0);
-        // Reserve headroom for all live runs' closing records plus this new step's Finish.
-        let headroom = live_terminal_headroom(&runs).saturating_add(FINISH_RESERVE_BYTES);
+        // Reserve headroom for all live runs' closing records plus this new step's Finish
+        // (including usage metrics headroom for Model steps).
+        let step_finish_reserve = if kind == TraceStepKind::Model {
+            MODEL_FINISH_RESERVE_BYTES
+        } else {
+            FINISH_RESERVE_BYTES
+        };
+        let headroom = live_terminal_headroom(&runs).saturating_add(step_finish_reserve);
         if !self
             .reserve_wal_space(&mut runs, encoded_len.saturating_add(headroom))
             .await
@@ -1661,7 +1705,8 @@ impl TraceJournalManager {
                 let cov_len = serde_json::to_vec(&cov_rec)
                     .map(|b| (b.len() + 1) as u64)
                     .unwrap_or(0);
-                let cov_headroom = live_terminal_headroom(&runs);
+                let cov_headroom =
+                    live_terminal_headroom(&runs).saturating_sub(COVERAGE_RESERVE_BYTES);
                 let persisted_cov = if self
                     .reserve_wal_space(&mut runs, cov_len.saturating_add(cov_headroom))
                     .await
@@ -1840,7 +1885,8 @@ impl TraceJournalManager {
                 let cov_len = serde_json::to_vec(&cov_rec)
                     .map(|b| (b.len() + 1) as u64)
                     .unwrap_or(0);
-                let cov_headroom = live_terminal_headroom(&runs);
+                let cov_headroom =
+                    live_terminal_headroom(&runs).saturating_sub(COVERAGE_RESERVE_BYTES);
                 let persisted_cov = if self
                     .reserve_wal_space(&mut runs, cov_len.saturating_add(cov_headroom))
                     .await
@@ -1999,7 +2045,6 @@ impl TraceJournalManager {
                         }
                         if state.coverage != TraceCoverage::Partial {
                             state.coverage = TraceCoverage::Partial;
-                            state.summary_revision = state.summary_revision.saturating_add(1);
                         }
                     }
                     continue;
@@ -2064,8 +2109,13 @@ impl TraceJournalManager {
         let encoded_len = serde_json::to_vec(&record)
             .map(|b| (b.len() + 1) as u64)
             .unwrap_or(0);
+        let step_finish_reserve = state
+            .steps
+            .get(&step_id)
+            .filter(|s| s.span.kind == TraceStepKind::Model)
+            .map_or(FINISH_RESERVE_BYTES, |_| MODEL_FINISH_RESERVE_BYTES);
         // Reserve room for other live runs' closing records (minus this step's own Finish reserve).
-        let other_headroom = live_terminal_headroom(&runs).saturating_sub(FINISH_RESERVE_BYTES);
+        let other_headroom = live_terminal_headroom(&runs).saturating_sub(step_finish_reserve);
         if !self
             .reserve_wal_space(&mut runs, encoded_len.saturating_add(other_headroom))
             .await
@@ -2108,7 +2158,6 @@ impl TraceJournalManager {
             }
             if let Some(state) = runs.get_mut(&run_id) {
                 state.coverage = worse_coverage(state.coverage, TraceCoverage::Partial);
-                state.summary_revision = state.summary_revision.saturating_add(1);
             }
         }
         let state = runs.get_mut(&run_id)?;
@@ -2157,23 +2206,35 @@ impl TraceJournalManager {
         let encoded_len = serde_json::to_vec(&record)
             .map(|b| (b.len() + 1) as u64)
             .unwrap_or(0);
-        let headroom = live_terminal_headroom(&runs);
-        if self
+        let headroom =
+            if state.coverage == TraceCoverage::Complete && coverage != TraceCoverage::Complete {
+                live_terminal_headroom(&runs).saturating_sub(COVERAGE_RESERVE_BYTES)
+            } else {
+                live_terminal_headroom(&runs)
+            };
+        let persisted = if self
             .reserve_wal_space(&mut runs, encoded_len.saturating_add(headroom))
             .await
             && let Some(state) = runs.get_mut(&run_id)
             && let Ok(n) = self.append_wal_line(run_id, &record)
         {
             state.wal_size_bytes = state.wal_size_bytes.saturating_add(n);
-        }
+            true
+        } else {
+            false
+        };
         let Some(state) = runs.get_mut(&run_id) else {
             return;
         };
-        state.apply_record(&record);
+        if persisted {
+            state.apply_record(&record);
+        } else {
+            state.coverage = worse_coverage(state.coverage, coverage);
+        }
         let summary = state.build_summary();
         let through = state.through_run_seq;
         drop(runs);
-        if let Some(tx) = self.channels.read().await.get(&run_id) {
+        if persisted && let Some(tx) = self.channels.read().await.get(&run_id) {
             let _ = tx.send(TraceLiveUpdate::Summary {
                 through_run_seq: through,
                 summary,
@@ -2630,21 +2691,35 @@ impl TraceJournalManager {
     }
 }
 
-const FINISH_RESERVE_BYTES: u64 = 254;
-const RUN_END_RESERVE_BYTES: u64 = 240;
+const COVERAGE_RESERVE_BYTES: u64 = 90;
+const FINISH_RESERVE_BYTES: u64 = 220;
+const MODEL_FINISH_RESERVE_BYTES: u64 = 310;
+const RUN_END_RESERVE_BYTES: u64 = 190;
 
 fn live_terminal_headroom(runs: &BTreeMap<RunId, RunTraceState>) -> u64 {
     runs.values()
         .filter(|s| s.status == TraceRunStatus::Running)
         .map(|s| {
-            let open_steps = s
+            let open_reserve: u64 = s
                 .steps
                 .values()
                 .filter(|st| st.span.status == TraceStepStatus::Running)
-                .count() as u64;
-            open_steps
-                .saturating_mul(FINISH_RESERVE_BYTES)
+                .map(|st| {
+                    if st.span.kind == TraceStepKind::Model {
+                        MODEL_FINISH_RESERVE_BYTES
+                    } else {
+                        FINISH_RESERVE_BYTES
+                    }
+                })
+                .sum();
+            let cov_reserve = if s.coverage == TraceCoverage::Complete {
+                COVERAGE_RESERVE_BYTES
+            } else {
+                0
+            };
+            open_reserve
                 .saturating_add(RUN_END_RESERVE_BYTES)
+                .saturating_add(cov_reserve)
         })
         .sum()
 }
