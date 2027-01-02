@@ -6,8 +6,8 @@ use gpui::{
 };
 
 use crate::ui::theme::{
-    CONTROL_RADIUS_PT, ControlState, FOCUS_RING_WIDTH_PT, MIN_HIT_AREA_PT, SPACE_8, SPACE_12,
-    SPACE_16, TYPE_BODY_PT, TYPE_META_PT, ThemePalette, color, scaled_pt,
+    CONTROL_RADIUS_PT, ControlState, FOCUS_RING_GAP_PT, FOCUS_RING_WIDTH_PT, MIN_HIT_AREA_PT,
+    SPACE_8, SPACE_12, SPACE_16, TYPE_BODY_PT, TYPE_META_PT, ThemePalette, color, scaled_pt,
 };
 
 /// Visual prominence variant for `Button`.
@@ -154,8 +154,7 @@ pub fn button(props: ButtonProps, p: ThemePalette, scale: f32) -> Stateful<Div> 
     let (hover_bg, _, _) = button_colors(props.variant, ControlState::Hover, p);
     let (active_bg, _, _) = button_colors(props.variant, ControlState::Active, p);
 
-    let mut el = div()
-        .id(props.id)
+    let inner = div()
         .min_h(px(props.size.min_height()))
         .px(px(props.size.padding_x()))
         .rounded(px(CONTROL_RADIUS_PT))
@@ -170,12 +169,22 @@ pub fn button(props: ButtonProps, p: ThemePalette, scale: f32) -> Stateful<Div> 
         .text_color(color(fg))
         .child(props.label);
 
-    if props.state.is_focused() {
-        el = el.border_2().border_color(color(p.focus_ring));
-    }
+    let mut el = if props.state.is_focused() {
+        div()
+            .id(props.id)
+            .p(px(FOCUS_RING_GAP_PT))
+            .rounded(px(CONTROL_RADIUS_PT + FOCUS_RING_GAP_PT))
+            .border(px(FOCUS_RING_WIDTH_PT))
+            .border_color(color(p.focus_ring))
+            .child(inner)
+    } else {
+        inner.id(props.id)
+    };
 
     if props.state.is_disabled() {
         el = el.opacity(0.65);
+    } else if props.state.is_focused() {
+        el = el.cursor_pointer();
     } else {
         el = el
             .cursor_pointer()

@@ -3,10 +3,10 @@
 #[cfg(test)]
 pub use crate::tokens::contrast_ratio;
 pub use crate::tokens::{
-    CONTROL_RADIUS_PT, DARK_PALETTE, DIVIDER_WIDTH_PT, FOCUS_RING_WIDTH_PT, LIGHT_PALETTE,
-    MIN_HIT_AREA_PT, PaneLayout, ROW_HEIGHT_PT, SHEET_RADIUS_PT, SPACE_4, SPACE_8, SPACE_12,
-    SPACE_16, TYPE_BODY_PT, TYPE_HEADING_PT, TYPE_META_PT, TYPE_MONO_PT, ThemeMode, ThemePalette,
-    color, color_alpha, scaled_pt,
+    CONTROL_RADIUS_PT, DARK_PALETTE, DIVIDER_WIDTH_PT, FOCUS_RING_GAP_PT, FOCUS_RING_WIDTH_PT,
+    LIGHT_PALETTE, MIN_HIT_AREA_PT, PaneLayout, ROW_HEIGHT_PT, SHEET_RADIUS_PT, SPACE_4, SPACE_8,
+    SPACE_12, SPACE_16, TYPE_BODY_PT, TYPE_HEADING_PT, TYPE_META_PT, TYPE_MONO_PT, ThemeMode,
+    ThemePalette, color, color_alpha, scaled_pt,
 };
 
 /// Explicit visual interaction state for stateful primitives and gallery previews.

@@ -90,6 +90,10 @@ pub struct ShowcaseApp {
     sheet_trigger_focus: Option<FocusHandle>,
     search_focus: Option<FocusHandle>,
     composer_focus: Option<FocusHandle>,
+    scroll_handle: gpui::ScrollHandle,
+    search_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    composer_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    pending_reveal: std::rc::Rc<std::cell::Cell<Option<ActiveField>>>,
 }
 
 impl ShowcaseApp {
@@ -117,6 +121,10 @@ impl ShowcaseApp {
             sheet_trigger_focus: None,
             search_focus: None,
             composer_focus: None,
+            scroll_handle: gpui::ScrollHandle::new(),
+            search_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
+            composer_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
+            pending_reveal: std::rc::Rc::new(std::cell::Cell::new(None)),
         }
     }
 
@@ -201,8 +209,14 @@ impl ShowcaseApp {
                 (ActiveField::Search, false) | (ActiveField::None, true) => ActiveField::Composer,
                 (ActiveField::Composer, false) | (ActiveField::Search, true) => ActiveField::None,
             };
-            if next != ActiveField::None && self.section == GallerySection::All {
-                self.section = GallerySection::Controls;
+            if next == ActiveField::None {
+                self.pending_reveal.set(None);
+            } else {
+                if self.section == GallerySection::All {
+                    self.section = GallerySection::Controls;
+                    self.scroll_handle.set_offset(gpui::point(px(0.0), px(0.0)));
+                }
+                self.pending_reveal.set(Some(next));
             }
             self.set_active_field(next, window);
             cx.stop_propagation();
@@ -332,6 +346,7 @@ impl ShowcaseApp {
                             p,
                             s,
                         )
+                        .debug_selector(|| "showcase-scale-btn".into())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.scale = if (this.scale - 1.0).abs() < 0.01 {
                                 1.25
@@ -385,6 +400,8 @@ impl ShowcaseApp {
                 .debug_selector(move || format!("showcase-sec-{}", sec.label()))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.section = sec;
+                    this.scroll_handle.set_offset(gpui::point(px(0.0), px(0.0)));
+                    this.pending_reveal.set(None);
                     this.set_active_field(ActiveField::None, window);
                     cx.notify();
                 })),
@@ -687,10 +704,35 @@ impl ShowcaseApp {
                 if let Some(handle) = &self.search_focus {
                     input = input.track_focus(handle);
                 }
-                input.on_click(cx.listener(|this, _, window, cx| {
-                    this.set_active_field(ActiveField::Search, window);
-                    cx.notify();
-                }))
+                input
+                    .debug_selector(|| "showcase-search-input".into())
+                    .relative()
+                    .child({
+                        let cell = std::rc::Rc::clone(&self.search_bounds);
+                        let scroll = self.scroll_handle.clone();
+                        let pending = std::rc::Rc::clone(&self.pending_reveal);
+                        let entity_id = cx.entity_id();
+                        gpui::canvas(
+                            move |bounds, window, cx| {
+                                cell.set(Some(bounds));
+                                if pending.get() == Some(ActiveField::Search) {
+                                    reveal_in_scroll(
+                                        bounds, &scroll, &pending, window, cx, entity_id,
+                                    );
+                                }
+                            },
+                            |_, (), _, _| {},
+                        )
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .bottom_0()
+                        .left_0()
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.set_active_field(ActiveField::Search, window);
+                        cx.notify();
+                    }))
             })
             .child(text_input(
                 TextInputProps::new("gallery-disabled-input", "Read-only value", "Disabled")
@@ -727,6 +769,29 @@ impl ShowcaseApp {
                     comp = comp.track_focus(handle);
                 }
                 comp.debug_selector(|| "showcase-composer".into())
+                    .relative()
+                    .child({
+                        let cell = std::rc::Rc::clone(&self.composer_bounds);
+                        let scroll = self.scroll_handle.clone();
+                        let pending = std::rc::Rc::clone(&self.pending_reveal);
+                        let entity_id = cx.entity_id();
+                        gpui::canvas(
+                            move |bounds, window, cx| {
+                                cell.set(Some(bounds));
+                                if pending.get() == Some(ActiveField::Composer) {
+                                    reveal_in_scroll(
+                                        bounds, &scroll, &pending, window, cx, entity_id,
+                                    );
+                                }
+                            },
+                            |_, (), _, _| {},
+                        )
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .bottom_0()
+                        .left_0()
+                    })
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.set_active_field(ActiveField::Composer, window);
                         cx.notify();
@@ -1177,7 +1242,12 @@ impl Render for ShowcaseApp {
         root = root
             .on_key_down(cx.listener(Self::handle_key_down))
             .child(self.render_header(layout, p, cx))
-            .child(scroll_pane("showcase-scroll").child(content));
+            .child(
+                scroll_pane("showcase-scroll")
+                    .debug_selector(|| "showcase-scroll".into())
+                    .track_scroll(&self.scroll_handle)
+                    .child(content),
+            );
 
         if self.sheet_open {
             let mut sheet = self.render_sheet(p, cx);
@@ -1189,6 +1259,37 @@ impl Render for ShowcaseApp {
 
         root
     }
+}
+
+fn reveal_in_scroll(
+    target: gpui::Bounds<gpui::Pixels>,
+    scroll: &gpui::ScrollHandle,
+    pending: &std::rc::Rc<std::cell::Cell<Option<ActiveField>>>,
+    window: &mut Window,
+    cx: &mut App,
+    entity_id: gpui::EntityId,
+) {
+    let viewport = scroll.bounds();
+    if viewport.size.height <= px(0.0) {
+        return;
+    }
+    let margin = px(SPACE_16);
+    let min_top = viewport.top() + margin;
+    let max_bottom = viewport.bottom() - margin;
+    let delta = if target.top() < min_top {
+        min_top - target.top()
+    } else if target.bottom() > max_bottom {
+        max_bottom - target.bottom()
+    } else {
+        pending.set(None);
+        return;
+    };
+    let mut offset = scroll.offset();
+    offset.y = (offset.y + delta).min(px(0.0));
+    scroll.set_offset(offset);
+    pending.set(None);
+    window.refresh();
+    cx.defer(move |cx| cx.notify(entity_id));
 }
 
 /// Launches the standalone Component Gallery window at the requested theme and width.
@@ -1482,5 +1583,93 @@ mod tests {
             f32::from(blurred_bounds.size.height) < focused_height,
             "composer kept focused border height after blur"
         );
+    }
+
+    #[gpui::test]
+    fn showcase_tab_traversal_matrix_keeps_all_fields_visible(cx: &mut gpui::TestAppContext) {
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            let mut app = ShowcaseApp::new(ThemeMode::Light, 1440.0);
+            let root_focus = cx.focus_handle();
+            let sheet_focus = cx.focus_handle();
+            let trigger_focus = cx.focus_handle();
+            let search_focus = cx.focus_handle();
+            let composer_focus = cx.focus_handle();
+            root_focus.focus(window);
+            app.root_focus = Some(root_focus);
+            app.sheet_focus = Some(sheet_focus);
+            app.sheet_trigger_focus = Some(trigger_focus);
+            app.search_focus = Some(search_focus);
+            app.composer_focus = Some(composer_focus);
+            app
+        });
+
+        let click = |vcx: &mut gpui::VisualTestContext, selector: &'static str| {
+            let bounds = vcx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("missing debug bounds for {selector}"));
+            vcx.simulate_click(bounds.center(), gpui::Modifiers::default());
+            vcx.run_until_parked();
+        };
+
+        for width in [1440.0, 1014.0, 800.0, 653.0, 652.0, 500.0] {
+            vcx.simulate_resize(gpui::size(px(width), px(900.0)));
+            vcx.run_until_parked();
+            for scale in [1.0_f32, 1.25_f32, 1.5_f32] {
+                assert!((view.read_with(vcx, |s, _| s.scale) - scale).abs() < 0.01);
+                for reverse in [false, true] {
+                    view.update(vcx, |app, cx| {
+                        app.scroll_handle.set_offset(gpui::point(px(0.0), px(0.0)));
+                        cx.notify();
+                    });
+                    vcx.run_until_parked();
+                    click(vcx, "showcase-sec-All");
+                    assert_eq!(
+                        view.read_with(vcx, |s, _| s.section),
+                        GallerySection::All,
+                        "failed to switch to All w={width} scale={scale} reverse={reverse}"
+                    );
+                    for i in 0..2 {
+                        vcx.simulate_event(KeyDownEvent {
+                            keystroke: gpui::Keystroke {
+                                key: "tab".into(),
+                                key_char: Some("\t".into()),
+                                modifiers: gpui::Modifiers {
+                                    shift: reverse,
+                                    ..gpui::Modifiers::default()
+                                },
+                            },
+                            is_held: false,
+                        });
+                        vcx.run_until_parked();
+                        let field = vcx.update(|win, cx| view.read(cx).focused_field(win));
+                        let is_search = (i == 0) != reverse;
+                        assert_eq!(
+                            field,
+                            if is_search {
+                                ActiveField::Search
+                            } else {
+                                ActiveField::Composer
+                            },
+                            "wrong field w={width} scale={scale} reverse={reverse} i={i}"
+                        );
+                        let target = vcx
+                            .debug_bounds(if is_search {
+                                "showcase-search-input"
+                            } else {
+                                "showcase-composer"
+                            })
+                            .expect("focused field bounds");
+                        let pane = vcx
+                            .debug_bounds("showcase-scroll")
+                            .expect("scroll pane bounds");
+                        assert!(
+                            target.top() >= pane.top() && target.bottom() <= pane.bottom(),
+                            "clipped w={width} scale={scale} reverse={reverse} {field:?}: target={target:?} pane={pane:?}"
+                        );
+                    }
+                }
+                click(vcx, "showcase-scale-btn");
+            }
+        }
     }
 }
