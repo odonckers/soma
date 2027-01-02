@@ -747,6 +747,14 @@ impl ConnectionInner {
                 self.on_subscribed(id, ack);
             }
             SomadServerFrame::Unsubscribed { id, ack } => {
+                self.revocation_wave_ids
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&ack.subscription_id);
+                self.revocation_pending_counts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&ack.subscription_id);
                 if let Some(active) = self
                     .active_subs
                     .lock()
@@ -926,6 +934,7 @@ impl ConnectionInner {
         self.retire_stale_wire_sub(sub_id, retire_tx);
     }
 
+    #[allow(clippy::too_many_lines)]
     fn on_subscribed(&self, req_id: RequestId, ack: SubscribedAck) {
         let pending = self
             .pending_subscribes
@@ -948,6 +957,16 @@ impl ConnectionInner {
                 && let Some(tx) = pending.tx
             {
                 let _ = tx.send(Err(ClientError::RevocationFenced));
+            }
+            if !synapse::security_kernel::admit_in_flight_epoch(
+                pending.sent_epoch,
+                cur_epoch,
+                overflowed,
+            ) {
+                self.revocation_wave_ids
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(ack.subscription_id);
             }
             self.retire_stale_wire_sub(ack.subscription_id, pending.retire_tx);
             return;
@@ -972,6 +991,16 @@ impl ConnectionInner {
             }
         };
         if !has_saved {
+            if !synapse::security_kernel::admit_in_flight_epoch(
+                pending.sent_epoch,
+                cur_epoch,
+                overflowed,
+            ) {
+                self.revocation_wave_ids
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(ack.subscription_id);
+            }
             self.retire_stale_wire_sub(ack.subscription_id, pending.retire_tx);
             return;
         }
