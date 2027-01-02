@@ -21,5 +21,8 @@ synapse = { path = "../../crates/synapse" }
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 uuid = { version = "1", features = ["v7"] }
 
+[dev-dependencies]
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "runtime_shaders", "test-support"] }
+
 [lints]
 workspace = true
