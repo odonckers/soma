@@ -257,7 +257,8 @@ pub(crate) struct ConnectionInner {
         Mutex<HashMap<RequestId, oneshot::Sender<Result<UnsubscribedAck, ClientError>>>>,
     active_subs: Mutex<HashMap<SubscriptionId, ActiveSubscription>>,
     retired_subs: Mutex<std::collections::BTreeSet<SubscriptionId>>,
-    revocation_retired_subs: Mutex<std::collections::BTreeSet<SubscriptionId>>,
+    revocation_wave_ids: Mutex<std::collections::BTreeSet<SubscriptionId>>,
+    revocation_pending_counts: Mutex<HashMap<SubscriptionId, usize>>,
     early_frames: Mutex<HashMap<SubscriptionId, Vec<EarlySubFrame>>>,
     saved_subs: Mutex<HashMap<u64, SavedSubscription>>,
     last_hello: Mutex<Option<(ServerHello, Option<CertFingerprint>)>>,
@@ -348,7 +349,11 @@ impl ConnectionInner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
-        self.revocation_retired_subs
+        self.revocation_wave_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.revocation_pending_counts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
@@ -1292,15 +1297,27 @@ impl ConnectionInner {
     ) {
         let mut resubs = Vec::new();
         if reason == ResyncReason::VisibilityRevoked {
-            // Coalesce per-subscription VisibilityRevoked fan-out from the same policy change:
-            // only skip when this exact subscription ID was invalidated by an earlier
-            // VisibilityRevoked wave (not by a Behind/TooLarge gap resync), independent of
-            // whether `high_water` is `Some(_)` or `None`.
-            let coalesced = self
-                .revocation_retired_subs
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&sub_id);
+            // Coalesce per-subscription VisibilityRevoked fan-out per wave in O(N) even
+            // across consecutive reloads before acknowledgements arrive: each wave marks
+            // all currently known revocation-wave sibling IDs with one pending fan-out
+            // count. IDs retired solely by Behind/TooLarge gap resyncs are never recorded
+            // in `revocation_wave_ids`, so a later VisibilityRevoked always fences them.
+            let coalesced = {
+                let mut counts = self
+                    .revocation_pending_counts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(rem) = counts.get_mut(&sub_id) {
+                    if *rem > 1 {
+                        *rem -= 1;
+                    } else {
+                        counts.remove(&sub_id);
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
             if coalesced {
                 let _ = self.events_tx.send(ConnectionEvent::Resync {
                     subscription_id: sub_id,
@@ -1347,19 +1364,33 @@ impl ConnectionInner {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let keys: Vec<u64> = saved.keys().copied().collect();
-            for key in keys {
-                if let Some(sub) = saved.get_mut(&key) {
-                    if let Some(old_id) = *sub
-                        .current_sub_id
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        && old_id != sub_id
-                    {
-                        self.revocation_retired_subs
+            {
+                let mut wave_ids = self
+                    .revocation_wave_ids
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for key in &keys {
+                    if let Some(sub) = saved.get(key)
+                        && let Some(old_id) = *sub
+                            .current_sub_id
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .insert(old_id);
+                    {
+                        wave_ids.insert(old_id);
                     }
+                }
+                let mut counts = self
+                    .revocation_pending_counts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for &sibling in wave_ids.iter() {
+                    if sibling != sub_id {
+                        *counts.entry(sibling).or_insert(0) += 1;
+                    }
+                }
+            }
+            for key in keys {
+                if let Some(sub) = saved.get_mut(&key) {
                     sub.resync_in_flight = false;
                     if let Some(req) = self.start_gap_resync(key, sub) {
                         resubs.push(req);
@@ -1434,7 +1465,8 @@ impl HostConnection {
             pending_unsubscribes: Mutex::new(HashMap::new()),
             active_subs: Mutex::new(HashMap::new()),
             retired_subs: Mutex::new(std::collections::BTreeSet::new()),
-            revocation_retired_subs: Mutex::new(std::collections::BTreeSet::new()),
+            revocation_wave_ids: Mutex::new(std::collections::BTreeSet::new()),
+            revocation_pending_counts: Mutex::new(HashMap::new()),
             early_frames: Mutex::new(HashMap::new()),
             saved_subs: Mutex::new(HashMap::new()),
             last_hello: Mutex::new(Some((hello.clone(), peer_fp))),
