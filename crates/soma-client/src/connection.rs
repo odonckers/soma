@@ -142,6 +142,7 @@ impl SubscriptionHandle {
 
 struct PendingSubscribe {
     local_key: u64,
+    sent_epoch: u64,
     tx: Option<oneshot::Sender<Result<(SubscriptionId, bool), ClientError>>>,
     abandoned: bool,
     retire_tx: Option<oneshot::Sender<Result<UnsubscribedAck, ClientError>>>,
@@ -255,6 +256,9 @@ pub(crate) struct ConnectionInner {
     pending_unsubscribes:
         Mutex<HashMap<RequestId, oneshot::Sender<Result<UnsubscribedAck, ClientError>>>>,
     active_subs: Mutex<HashMap<SubscriptionId, ActiveSubscription>>,
+    retired_subs: Mutex<std::collections::BTreeSet<SubscriptionId>>,
+    revocation_wave_ids: Mutex<std::collections::BTreeSet<SubscriptionId>>,
+    revocation_pending_counts: Mutex<HashMap<SubscriptionId, usize>>,
     early_frames: Mutex<HashMap<SubscriptionId, Vec<EarlySubFrame>>>,
     saved_subs: Mutex<HashMap<u64, SavedSubscription>>,
     last_hello: Mutex<Option<(ServerHello, Option<CertFingerprint>)>>,
@@ -263,6 +267,7 @@ pub(crate) struct ConnectionInner {
     next_ping_nonce: AtomicU64,
     conn_epoch: AtomicU64,
     client_fence_epoch: AtomicU64,
+    fence_overflowed: AtomicBool,
     closed: AtomicBool,
     shutdown: Notify,
 }
@@ -337,6 +342,18 @@ impl ConnectionInner {
             let _ = tx.send(Err(err_kind()));
         }
         self.active_subs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.retired_subs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.revocation_wave_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.revocation_pending_counts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
@@ -434,15 +451,22 @@ impl ConnectionInner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (hid, epoch_gen) in epochs {
-            if let Some(&prev) = known.get(hid)
-                && *epoch_gen < prev
+            if synapse::security_kernel::check_and_advance_host_generation(
+                known.get(hid).copied(),
+                *epoch_gen,
+            )
+            .is_none()
             {
                 return false;
             }
         }
         for (hid, epoch_gen) in epochs {
-            let entry = known.entry(*hid).or_insert(*epoch_gen);
-            *entry = (*entry).max(*epoch_gen);
+            if let Some(next) = synapse::security_kernel::check_and_advance_host_generation(
+                known.get(hid).copied(),
+                *epoch_gen,
+            ) {
+                known.insert(*hid, next);
+            }
         }
         true
     }
@@ -454,15 +478,22 @@ impl ConnectionInner {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for h in hosts {
-                if let Some(&prev) = known.get(&h.host_id)
-                    && h.policy_generation < prev
+                if synapse::security_kernel::check_and_advance_host_generation(
+                    known.get(&h.host_id).copied(),
+                    h.policy_generation,
+                )
+                .is_none()
                 {
                     return false;
                 }
             }
             for h in hosts {
-                let entry = known.entry(h.host_id).or_insert(h.policy_generation);
-                *entry = (*entry).max(h.policy_generation);
+                if let Some(next) = synapse::security_kernel::check_and_advance_host_generation(
+                    known.get(&h.host_id).copied(),
+                    h.policy_generation,
+                ) {
+                    known.insert(h.host_id, next);
+                }
             }
         }
         true
@@ -480,22 +511,36 @@ impl ConnectionInner {
                 host,
                 ..
             } => {
-                if let Some(&prev) = known.get(host_id)
-                    && *policy_generation < prev
+                if synapse::security_kernel::check_and_advance_host_generation(
+                    known.get(host_id).copied(),
+                    *policy_generation,
+                )
+                .is_none()
                 {
                     return false;
                 }
                 if let Some(h) = host
-                    && let Some(&prev) = known.get(&h.host_id)
-                    && h.policy_generation < prev
+                    && synapse::security_kernel::check_and_advance_host_generation(
+                        known.get(&h.host_id).copied(),
+                        h.policy_generation,
+                    )
+                    .is_none()
                 {
                     return false;
                 }
-                let entry = known.entry(*host_id).or_insert(*policy_generation);
-                *entry = (*entry).max(*policy_generation);
-                if let Some(h) = host {
-                    let e = known.entry(h.host_id).or_insert(h.policy_generation);
-                    *e = (*e).max(h.policy_generation);
+                if let Some(next) = synapse::security_kernel::check_and_advance_host_generation(
+                    known.get(host_id).copied(),
+                    *policy_generation,
+                ) {
+                    known.insert(*host_id, next);
+                }
+                if let Some(h) = host
+                    && let Some(next) = synapse::security_kernel::check_and_advance_host_generation(
+                        known.get(&h.host_id).copied(),
+                        h.policy_generation,
+                    )
+                {
+                    known.insert(h.host_id, next);
                 }
             }
             SomadEvent::CatalogEntryRemoved {
@@ -508,13 +553,13 @@ impl ConnectionInner {
                 policy_generation,
                 ..
             } => {
-                if let Some(&prev) = known.get(host_id)
-                    && *policy_generation < prev
-                {
+                let Some(next) = synapse::security_kernel::check_and_advance_host_generation(
+                    known.get(host_id).copied(),
+                    *policy_generation,
+                ) else {
                     return false;
-                }
-                let entry = known.entry(*host_id).or_insert(*policy_generation);
-                *entry = (*entry).max(*policy_generation);
+                };
+                known.insert(*host_id, next);
             }
             _ => {}
         }
@@ -629,6 +674,7 @@ impl ConnectionInner {
                 None => None,
             };
             let req_id = self.next_request_id();
+            let sent_epoch = self.client_fence_epoch.load(Ordering::Acquire);
             self.pending_subscribes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -636,6 +682,7 @@ impl ConnectionInner {
                     req_id,
                     PendingSubscribe {
                         local_key,
+                        sent_epoch,
                         tx: None,
                         abandoned: false,
                         retire_tx: None,
@@ -685,7 +732,11 @@ impl ConnectionInner {
                     .remove(&env.id)
                 {
                     let cur_epoch = self.client_fence_epoch.load(Ordering::Acquire);
-                    if sent_epoch < cur_epoch || !self.check_and_merge_epochs(&env.body) {
+                    let overflowed = self.fence_overflowed.load(Ordering::Acquire);
+                    if !synapse::security_kernel::admit_in_flight_epoch(
+                        sent_epoch, cur_epoch, overflowed,
+                    ) || !self.check_and_merge_epochs(&env.body)
+                    {
                         let _ = tx.send(Err(ClientError::RevocationFenced));
                     } else {
                         let _ = tx.send(Ok(env.body));
@@ -696,6 +747,14 @@ impl ConnectionInner {
                 self.on_subscribed(id, ack);
             }
             SomadServerFrame::Unsubscribed { id, ack } => {
+                self.revocation_wave_ids
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&ack.subscription_id);
+                self.revocation_pending_counts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&ack.subscription_id);
                 if let Some(active) = self
                     .active_subs
                     .lock()
@@ -826,9 +885,8 @@ impl ConnectionInner {
         });
     }
 
-    fn retire_unclaimed_sub(
+    fn retire_stale_wire_sub(
         &self,
-        local_key: u64,
         sub_id: SubscriptionId,
         retire_tx: Option<oneshot::Sender<Result<UnsubscribedAck, ClientError>>>,
     ) {
@@ -840,16 +898,10 @@ impl ConnectionInner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&sub_id);
-        if let Some(sub) = self
-            .saved_subs
+        self.retired_subs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&local_key)
-        {
-            *sub.current_sub_id
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        }
+            .insert(sub_id);
         let req_id = self.next_request_id();
         if let Some(tx) = retire_tx {
             self.pending_unsubscribes
@@ -863,6 +915,26 @@ impl ConnectionInner {
         });
     }
 
+    fn retire_unclaimed_sub(
+        &self,
+        local_key: u64,
+        sub_id: SubscriptionId,
+        retire_tx: Option<oneshot::Sender<Result<UnsubscribedAck, ClientError>>>,
+    ) {
+        if let Some(sub) = self
+            .saved_subs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&local_key)
+        {
+            *sub.current_sub_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+        self.retire_stale_wire_sub(sub_id, retire_tx);
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn on_subscribed(&self, req_id: RequestId, ack: SubscribedAck) {
         let pending = self
             .pending_subscribes
@@ -872,8 +944,31 @@ impl ConnectionInner {
         let Some(pending) = pending else {
             return;
         };
-        if pending.abandoned {
-            self.retire_unclaimed_sub(pending.local_key, ack.subscription_id, pending.retire_tx);
+        let cur_epoch = self.client_fence_epoch.load(Ordering::Acquire);
+        let overflowed = self.fence_overflowed.load(Ordering::Acquire);
+        if pending.abandoned
+            || !synapse::security_kernel::admit_in_flight_epoch(
+                pending.sent_epoch,
+                cur_epoch,
+                overflowed,
+            )
+        {
+            if !pending.abandoned
+                && let Some(tx) = pending.tx
+            {
+                let _ = tx.send(Err(ClientError::RevocationFenced));
+            }
+            if !synapse::security_kernel::admit_in_flight_epoch(
+                pending.sent_epoch,
+                cur_epoch,
+                overflowed,
+            ) {
+                self.revocation_wave_ids
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(ack.subscription_id);
+            }
+            self.retire_stale_wire_sub(ack.subscription_id, pending.retire_tx);
             return;
         }
         let has_saved = {
@@ -896,7 +991,17 @@ impl ConnectionInner {
             }
         };
         if !has_saved {
-            self.retire_unclaimed_sub(pending.local_key, ack.subscription_id, pending.retire_tx);
+            if !synapse::security_kernel::admit_in_flight_epoch(
+                pending.sent_epoch,
+                cur_epoch,
+                overflowed,
+            ) {
+                self.revocation_wave_ids
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(ack.subscription_id);
+            }
+            self.retire_stale_wire_sub(ack.subscription_id, pending.retire_tx);
             return;
         }
         self.active_subs
@@ -936,12 +1041,39 @@ impl ConnectionInner {
         }
     }
 
+    fn has_active_pending_subscribe(&self) -> bool {
+        let cur_epoch = self.client_fence_epoch.load(Ordering::Acquire);
+        let overflowed = self.fence_overflowed.load(Ordering::Acquire);
+        self.pending_subscribes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .any(|p| {
+                !p.abandoned
+                    && synapse::security_kernel::admit_in_flight_epoch(
+                        p.sent_epoch,
+                        cur_epoch,
+                        overflowed,
+                    )
+            })
+    }
+
+    fn is_retired_sub(&self, sub_id: SubscriptionId) -> bool {
+        self.retired_subs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&sub_id)
+    }
+
     fn on_snapshot(
         &self,
         sub_id: SubscriptionId,
         at_sequence: Option<Sequence>,
         snapshot: SomadSnapshot,
     ) {
+        if self.is_retired_sub(sub_id) {
+            return;
+        }
         if !self.merge_snapshot_epochs(&snapshot) {
             return;
         }
@@ -983,12 +1115,7 @@ impl ConnectionInner {
                     _ => None,
                 };
             }
-        } else if !self
-            .pending_subscribes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_empty()
-        {
+        } else if self.has_active_pending_subscribe() {
             self.early_frames
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -998,6 +1125,8 @@ impl ConnectionInner {
                     at_sequence,
                     snapshot,
                 });
+            return;
+        } else {
             return;
         }
         let _ = self.events_tx.send(ConnectionEvent::Snapshot {
@@ -1031,12 +1160,21 @@ impl ConnectionInner {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&old_id);
+            self.early_frames
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&old_id);
+            self.retired_subs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(old_id);
             self.send_internal_frame(SomadClientFrame::Unsubscribe {
                 id: self.next_request_id(),
                 subscription_id: old_id,
             });
         }
         let req_id = self.next_request_id();
+        let sent_epoch = self.client_fence_epoch.load(Ordering::Acquire);
         self.pending_subscribes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1044,6 +1182,7 @@ impl ConnectionInner {
                 req_id,
                 PendingSubscribe {
                     local_key: key,
+                    sent_epoch,
                     tx: None,
                     abandoned: false,
                     retire_tx: None,
@@ -1064,6 +1203,9 @@ impl ConnectionInner {
         sequence: Sequence,
         event: SomadEvent,
     ) {
+        if self.is_retired_sub(sub_id) {
+            return;
+        }
         if !self.merge_event_epochs(&event) {
             return;
         }
@@ -1113,12 +1255,7 @@ impl ConnectionInner {
                     },
                 }
             }
-        } else if !self
-            .pending_subscribes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_empty()
-        {
+        } else if self.has_active_pending_subscribe() {
             self.early_frames
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1129,6 +1266,8 @@ impl ConnectionInner {
                     sequence,
                     event,
                 });
+            return;
+        } else {
             return;
         }
         if let Some(resub) = need_resync {
@@ -1144,6 +1283,9 @@ impl ConnectionInner {
     }
 
     fn on_turn_delta(&self, delta: TurnDeltaFrame) {
+        if self.is_retired_sub(delta.subscription_id) {
+            return;
+        }
         let local_key = self
             .active_subs
             .lock()
@@ -1161,12 +1303,7 @@ impl ConnectionInner {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .on_turn_delta(&delta);
-        } else if !self
-            .pending_subscribes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_empty()
-        {
+        } else if self.has_active_pending_subscribe() {
             self.early_frames
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1174,10 +1311,13 @@ impl ConnectionInner {
                 .or_default()
                 .push(EarlySubFrame::TurnDelta(delta));
             return;
+        } else {
+            return;
         }
         let _ = self.events_tx.send(ConnectionEvent::TurnDelta(delta));
     }
 
+    #[allow(clippy::too_many_lines)]
     fn on_resync(
         &self,
         sub_id: SubscriptionId,
@@ -1186,17 +1326,104 @@ impl ConnectionInner {
     ) {
         let mut resubs = Vec::new();
         if reason == ResyncReason::VisibilityRevoked {
-            self.client_fence_epoch.fetch_add(1, Ordering::AcqRel);
+            // Coalesce per-subscription VisibilityRevoked fan-out per wave in O(N) even
+            // across consecutive reloads before acknowledgements arrive: each wave marks
+            // all currently known revocation-wave sibling IDs with one pending fan-out
+            // count. IDs retired solely by Behind/TooLarge gap resyncs are never recorded
+            // in `revocation_wave_ids`, so a later VisibilityRevoked always fences them.
+            let coalesced = {
+                let mut counts = self
+                    .revocation_pending_counts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(rem) = counts.get_mut(&sub_id) {
+                    if *rem > 1 {
+                        *rem -= 1;
+                    } else {
+                        counts.remove(&sub_id);
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+            if coalesced {
+                let _ = self.events_tx.send(ConnectionEvent::Resync {
+                    subscription_id: sub_id,
+                    reason,
+                    high_water,
+                });
+                return;
+            }
+            let cur_epoch = self.client_fence_epoch.load(Ordering::Acquire);
+            let new_epoch = if let Some(next) =
+                synapse::security_kernel::bump_revocation_fence_epoch(cur_epoch)
+            {
+                self.client_fence_epoch.store(next, Ordering::Release);
+                next
+            } else {
+                self.fence_overflowed.store(true, Ordering::Release);
+                cur_epoch
+            };
+            let overflowed = self.fence_overflowed.load(Ordering::Acquire);
+            self.early_frames
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            {
+                let mut pending = self
+                    .pending_subscribes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for p in pending.values_mut() {
+                    if !synapse::security_kernel::admit_in_flight_epoch(
+                        p.sent_epoch,
+                        new_epoch,
+                        overflowed,
+                    ) {
+                        p.abandoned = true;
+                        if let Some(tx) = p.tx.take() {
+                            let _ = tx.send(Err(ClientError::RevocationFenced));
+                        }
+                    }
+                }
+            }
             let mut saved = self
                 .saved_subs
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let keys: Vec<u64> = saved.keys().copied().collect();
+            {
+                let mut wave_ids = self
+                    .revocation_wave_ids
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for key in &keys {
+                    if let Some(sub) = saved.get(key)
+                        && let Some(old_id) = *sub
+                            .current_sub_id
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    {
+                        wave_ids.insert(old_id);
+                    }
+                }
+                let mut counts = self
+                    .revocation_pending_counts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for &sibling in wave_ids.iter() {
+                    if sibling != sub_id {
+                        *counts.entry(sibling).or_insert(0) += 1;
+                    }
+                }
+            }
             for key in keys {
-                if let Some(sub) = saved.get_mut(&key)
-                    && let Some(req) = self.start_gap_resync(key, sub)
-                {
-                    resubs.push(req);
+                if let Some(sub) = saved.get_mut(&key) {
+                    sub.resync_in_flight = false;
+                    if let Some(req) = self.start_gap_resync(key, sub) {
+                        resubs.push(req);
+                    }
                 }
             }
         } else {
@@ -1266,6 +1493,9 @@ impl HostConnection {
             pending_subscribes: Mutex::new(HashMap::new()),
             pending_unsubscribes: Mutex::new(HashMap::new()),
             active_subs: Mutex::new(HashMap::new()),
+            retired_subs: Mutex::new(std::collections::BTreeSet::new()),
+            revocation_wave_ids: Mutex::new(std::collections::BTreeSet::new()),
+            revocation_pending_counts: Mutex::new(HashMap::new()),
             early_frames: Mutex::new(HashMap::new()),
             saved_subs: Mutex::new(HashMap::new()),
             last_hello: Mutex::new(Some((hello.clone(), peer_fp))),
@@ -1274,6 +1504,7 @@ impl HostConnection {
             next_ping_nonce: AtomicU64::new(1),
             conn_epoch: AtomicU64::new(1),
             client_fence_epoch: AtomicU64::new(0),
+            fence_overflowed: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             shutdown: Notify::new(),
         });
@@ -1417,6 +1648,7 @@ impl HostConnection {
         };
 
         let (tx, rx) = oneshot::channel();
+        let sent_epoch = self.inner.client_fence_epoch.load(Ordering::Acquire);
         self.inner
             .pending_subscribes
             .lock()
@@ -1425,6 +1657,7 @@ impl HostConnection {
                 req_id,
                 PendingSubscribe {
                     local_key,
+                    sent_epoch,
                     tx: Some(tx),
                     abandoned: false,
                     retire_tx: None,

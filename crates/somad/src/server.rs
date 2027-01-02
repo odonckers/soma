@@ -8702,10 +8702,17 @@ impl SomadNode {
             let store = self.store.read().await;
             let resolved_id = store.resolve_issue_id(issue_id);
             if let Some(issue_rec) = store.state().issues.get(&resolved_id) {
+                let parse_viewer_uuid = |s: &str| -> Option<Uuid> {
+                    Uuid::parse_str(s).ok().or_else(|| {
+                        s.rsplit(':')
+                            .next()
+                            .and_then(|tail| Uuid::parse_str(tail).ok())
+                    })
+                };
                 let authz_base = crate::authz::TaintLabel::new(
                     viewer_strs
                         .iter()
-                        .filter_map(|s| Uuid::parse_str(s).ok())
+                        .filter_map(|s| parse_viewer_uuid(s))
                         .collect(),
                     match taint.integrity_tier {
                         synapse::engram::IntegrityTier::T0Operator => {
@@ -8754,13 +8761,10 @@ impl SomadNode {
                         .insert(synapse::engram::SensitiveTag::RestrictedSource);
                 }
                 if !folded.conf_audience.is_empty() {
-                    let narrowed: BTreeSet<String> =
-                        folded.conf_audience.iter().map(Uuid::to_string).collect();
-                    taint.conf_audience = taint
-                        .conf_audience
-                        .intersection(&narrowed)
-                        .cloned()
-                        .collect();
+                    let retained_uuids = &folded.conf_audience;
+                    taint.conf_audience.retain(|id| {
+                        parse_viewer_uuid(id).is_some_and(|u| retained_uuids.contains(&u))
+                    });
                 }
             }
         }
@@ -9239,7 +9243,8 @@ impl SomadNode {
         let session_or_audience_key = resume_session_id
             .clone()
             .unwrap_or_else(|| aud_hash.clone());
-        let force_no_standing_hash = resume_session_id.is_none();
+        let force_no_standing_hash =
+            synapse::security_kernel::must_reset_standing_hash_kernel(resume_session_id.is_some());
 
         let turn_id = pre_turn_id.unwrap_or_else(TurnId::new_v4);
         if cancel_token.is_cancelled() {

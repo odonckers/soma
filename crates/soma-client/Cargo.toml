@@ -20,6 +20,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 uuid = { version = "1", features = ["v7"] }
 
 [dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std", "bit-set"] }
 rcgen = "0.13"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 

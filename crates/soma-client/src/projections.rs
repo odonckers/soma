@@ -816,10 +816,13 @@ impl BotInspectorProjection {
 
     /// Applies a snapshot only when `snapshot.selection_generation >= active_selection_generation`.
     pub fn apply_snapshot(&mut self, snapshot: synapse::somad::BotInspectorSnapshotData) -> bool {
-        if snapshot.selection_generation < self.active_selection_generation {
+        let Some(next_gen) = synapse::security_kernel::admit_selection_generation(
+            self.active_selection_generation,
+            snapshot.selection_generation,
+        ) else {
             return false;
-        }
-        self.active_selection_generation = snapshot.selection_generation;
+        };
+        self.active_selection_generation = next_gen;
         if snapshot.active_run_id != self.active_run_id {
             self.active_run_id = snapshot.active_run_id;
             self.run_log = RunLogProjection::default();

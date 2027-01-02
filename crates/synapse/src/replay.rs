@@ -421,3 +421,56 @@ impl CreditWindow {
         true
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn proof_evaluate_server_resume_visibility_before_sequence_oracle() {
+        let after = if kani::any() {
+            Some(Sequence(kani::any()))
+        } else {
+            None
+        };
+        let min_retained = if kani::any() {
+            Some(Sequence(kani::any()))
+        } else {
+            None
+        };
+        let high_water = if kani::any() {
+            Some(Sequence(kani::any()))
+        } else {
+            None
+        };
+        assert_eq!(
+            evaluate_server_resume(after, min_retained, high_water, false),
+            ServerResumePlan::NotFound
+        );
+    }
+
+    #[kani::proof]
+    fn proof_credit_window_no_overflow() {
+        let initial: u32 = kani::any();
+        let grant_amt: u32 = kani::any();
+        let mut window = CreditWindow::new(initial);
+        match window.grant(grant_amt) {
+            Ok(next) => {
+                assert_eq!(next, initial + grant_amt);
+                assert_eq!(window.remaining(), next);
+            }
+            Err(CreditError::Overflow) => {
+                assert!(initial.checked_add(grant_amt).is_none());
+                assert_eq!(window.remaining(), initial);
+            }
+        }
+        let before = window.remaining();
+        if before == 0 {
+            assert!(!window.try_consume_delta());
+            assert_eq!(window.remaining(), 0);
+        } else {
+            assert!(window.try_consume_delta());
+            assert_eq!(window.remaining(), before - 1);
+        }
+    }
+}

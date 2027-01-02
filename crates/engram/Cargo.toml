@@ -34,6 +34,7 @@ unicode-segmentation = "1"
 uuid = { version = "1", features = ["v4", "v5", "v7", "serde"] }
 
 [dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std", "bit-set"] }
 rcgen = "0.13"
 
 [lints]

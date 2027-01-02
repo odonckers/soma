@@ -14,6 +14,7 @@ use std::path::Path;
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
+use synapse::engram::authz::normalize_vault_perms_for_subject;
 use synapse::engram::{
     ApprovalAttestation, DataClassification, IntegrityTier, ScopeAssertion, SensitiveTag,
     SourceRef, TaintLabel, TermStatus, VaultId, VaultKind, VaultPerm, normalize_vault_perms,
@@ -137,7 +138,11 @@ impl EffectiveScope {
                 continue;
             };
             let ro = grant.read_only || vcfg.read_only;
-            let norm = normalize_vault_perms(perms, ro);
+            let norm = normalize_vault_perms_for_subject(
+                perms,
+                ro,
+                grant.principal_id.starts_with("person:"),
+            );
             if !norm.is_empty() {
                 vault_perms.insert(*vid, norm);
             }
@@ -265,7 +270,7 @@ impl PolicyGenerationStore {
         new_floor: u64,
     ) -> Result<u64, AuthzError> {
         let current = self.min_generation(issuer);
-        let next = current.max(new_floor);
+        let next = synapse::security_kernel::advance_epoch_floor(current, new_floor);
         self.floors.insert(issuer, next);
 
         let result = (|| -> std::io::Result<()> {
@@ -381,7 +386,12 @@ pub fn intersect_vault_list_scope(
             {
                 continue;
             }
-            let norm = normalize_vault_perms(asserted_perms, vcfg.read_only);
+            let allow_admin = matches!(
+                assertion.actor.subject,
+                synapse::visibility::PrincipalSubject::Person { .. }
+            );
+            let norm =
+                normalize_vault_perms_for_subject(asserted_perms, vcfg.read_only, allow_admin);
             if !norm.is_empty() {
                 scope.vault_perms.insert(*vault_id, norm);
             }
@@ -393,6 +403,7 @@ pub fn intersect_vault_list_scope(
 /// **AEL verifier (`INV-AUTH-01`):** Verifies a `ScopeAssertion` and intersects its
 /// vault grants with local vault ceilings (`read_only`, `workspace_id`, `max_classification`,
 /// `allowed_issuers`, and `normalize_vault_perms`).
+#[allow(clippy::too_many_lines)]
 pub fn intersect_vault_scope(
     cfg: &EngramConfig,
     assertion: &ScopeAssertion,
@@ -445,17 +456,21 @@ pub fn intersect_vault_scope(
     }
 
     let floor = gen_store.min_generation(assertion.issuer_host_id);
-    if assertion.policy_generation < floor {
-        return Err(AuthzError::new(
-            ErrorCode::Unauthenticated,
-            format!(
-                "assertion policy_generation {} below floor {floor}",
-                assertion.policy_generation
-            ),
-        ));
-    }
-
-    if !gen_store.is_fresh(assertion.issuer_host_id, now_secs) {
+    if !synapse::security_kernel::admit_scoped_epoch(
+        false,
+        gen_store.is_fresh(assertion.issuer_host_id, now_secs),
+        assertion.policy_generation,
+        floor,
+    ) {
+        if assertion.policy_generation < floor {
+            return Err(AuthzError::new(
+                ErrorCode::Unauthenticated,
+                format!(
+                    "assertion policy_generation {} below floor {floor}",
+                    assertion.policy_generation
+                ),
+            ));
+        }
         return Err(AuthzError::new(
             ErrorCode::Unavailable,
             "issuer epoch freshness not established",
@@ -476,7 +491,11 @@ pub fn intersect_vault_scope(
         if vcfg.kind == VaultKind::WorkspaceDocs && assertion.workspace_id != vcfg.workspace_id {
             continue;
         }
-        let norm = normalize_vault_perms(asserted_perms, vcfg.read_only);
+        let allow_admin = matches!(
+            assertion.actor.subject,
+            synapse::visibility::PrincipalSubject::Person { .. }
+        );
+        let norm = normalize_vault_perms_for_subject(asserted_perms, vcfg.read_only, allow_admin);
         if !norm.is_empty() {
             vault_perms.insert(*vault_id, norm);
         }
@@ -742,6 +761,7 @@ where
 /// `T4UntrustedExternal` even in `mode = "personal"`), and `T4` candidate quarantine on
 /// managed Vaults (only for creates, never demoting existing active entries).
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
 pub fn evaluate_terminology_write_gate(
     cfg: &EngramConfig,
     scope: &EffectiveScope,
@@ -798,8 +818,13 @@ pub fn evaluate_terminology_write_gate(
 
     let is_t4 = scope.taint.integrity_tier == IntegrityTier::T4UntrustedExternal;
     let low_integrity = scope.taint.integrity_tier < IntegrityTier::T2Agent;
-    let widening = if scope.taint.conf_audience.is_empty() {
+    let widening = if scope.is_local_owner && scope.taint.conf_audience.is_empty() {
         false
+    } else if scope.taint.conf_audience.is_empty() {
+        match target_audience {
+            RecordAudience::VaultDefault => !scope.is_direct_person,
+            RecordAudience::Principals { ids } => !ids.is_empty(),
+        }
     } else {
         match target_audience {
             RecordAudience::VaultDefault => !scope.is_direct_person,
@@ -864,6 +889,7 @@ pub fn evaluate_terminology_write_gate(
 /// `T4` candidate quarantine, and the 4-rule top-to-bottom Shared-Vault Promotion &
 /// Declassification Gate (`docs/architecture/authorization.md` §4.4).
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
 pub fn evaluate_writeback_gate(
     cfg: &EngramConfig,
     scope: &EffectiveScope,
@@ -913,15 +939,24 @@ pub fn evaluate_writeback_gate(
     // T4 untrusted external quarantine on agent_mind; blocked from skill/trait without approval.
     let is_t4 = scope.taint.integrity_tier == IntegrityTier::T4UntrustedExternal;
     let is_skill_or_trait = target_kind == "skill" || target_kind == "trait";
-    let widening = if scope.taint.conf_audience.is_empty() {
+    let widening = if scope.is_local_owner && scope.taint.conf_audience.is_empty() {
         false
+    } else if !scope.is_direct_person && target_audience.is_empty() {
+        true
+    } else if scope.taint.conf_audience.is_empty() {
+        !target_audience.is_empty()
     } else {
         !target_audience.is_empty() && !target_audience.is_subset(&scope.taint.conf_audience)
     };
-    let outside_subject = !scope.taint.conf_audience.is_empty()
-        && subject_ids
+    let outside_subject = if scope.is_local_owner && scope.taint.conf_audience.is_empty() {
+        false
+    } else if scope.taint.conf_audience.is_empty() {
+        !subject_ids.is_empty()
+    } else {
+        subject_ids
             .iter()
-            .any(|s| !scope.taint.conf_audience.contains(s));
+            .any(|s| !scope.taint.conf_audience.contains(s))
+    };
 
     let requires_approval = vcfg.publish_gate.as_deref() == Some("pull_request_and_approval")
         || vcfg.write_policy == WritePolicy::RequireApproval

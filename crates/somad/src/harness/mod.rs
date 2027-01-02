@@ -176,11 +176,18 @@ impl HarnessSessionBinding {
         min_policy_generation: u64,
         provider_fingerprint: &str,
     ) -> bool {
-        self.adapter_kind == adapter_kind
-            && self.cwd == cwd
-            && self.policy_generation >= min_policy_generation
-            && current_audience.is_subset(&self.audience_principals)
-            && self.provider_fingerprint == provider_fingerprint
+        let audience_subset = current_audience.is_subset(&self.audience_principals);
+        let v_now_mask =
+            u16::from(!current_audience.is_empty() || self.audience_principals.is_empty());
+        synapse::security_kernel::can_resume_session_kernel(
+            self.adapter_kind == adapter_kind,
+            self.cwd == cwd,
+            self.provider_fingerprint == provider_fingerprint,
+            self.policy_generation,
+            min_policy_generation,
+            v_now_mask,
+            u16::from(audience_subset),
+        )
     }
 }
 

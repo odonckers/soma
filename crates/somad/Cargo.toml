@@ -39,5 +39,8 @@ toml = "0.8"
 uuid = { version = "1", features = ["v4", "v5", "v7", "serde"] }
 zeroize = "1"
 
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std", "bit-set"] }
+
 [lints]
 workspace = true
