@@ -1371,6 +1371,11 @@ impl TraceJournalManager {
         self.runs_dir.join(format!("{}.jsonl", run_id.as_uuid()))
     }
 
+    fn corrupt_wal_path(&self, run_id: RunId) -> PathBuf {
+        self.runs_dir
+            .join(format!("{}.corrupt.jsonl", run_id.as_uuid()))
+    }
+
     fn recover_existing_sync(&self) -> io::Result<()> {
         let entries = match fs::read_dir(&self.runs_dir) {
             Ok(e) => e,
@@ -1386,7 +1391,7 @@ impl TraceJournalManager {
             let Some(stem) = name.strip_suffix(".jsonl") else {
                 continue;
             };
-            if stem.contains(".corrupt.") {
+            if stem.contains(".corrupt") {
                 continue;
             }
             let Ok(uuid) = Uuid::parse_str(stem) else {
@@ -1445,6 +1450,7 @@ impl TraceJournalManager {
             0
         };
         let _ = fs::remove_file(self.wal_path(run_id));
+        let _ = fs::remove_file(self.corrupt_wal_path(run_id));
         if let Ok(mut tombstones) = self.tombstones.try_write() {
             tombstones.insert(
                 run_id,
@@ -2550,6 +2556,7 @@ impl TraceJournalManager {
                 let new_gen = *rgen;
                 drop(rgen);
                 let _ = fs::remove_file(self.wal_path(id));
+                let _ = fs::remove_file(self.corrupt_wal_path(id));
                 self.tombstones.write().await.insert(
                     id,
                     ExpiredTombstone {
@@ -2593,6 +2600,7 @@ impl TraceJournalManager {
                 let new_gen = *rgen;
                 drop(rgen);
                 let _ = fs::remove_file(self.wal_path(victim));
+                let _ = fs::remove_file(self.corrupt_wal_path(victim));
                 self.tombstones.write().await.insert(
                     victim,
                     ExpiredTombstone {
@@ -2627,6 +2635,7 @@ impl TraceJournalManager {
         drop(runs);
 
         let _ = fs::remove_file(self.wal_path(run_id));
+        let _ = fs::remove_file(self.corrupt_wal_path(run_id));
         self.tombstones.write().await.insert(
             run_id,
             ExpiredTombstone {
@@ -2846,7 +2855,12 @@ fn recover_single_wal(
                 if let TraceWalRecord::RunEnd { .. } = &rec {
                     saw_run_end = true;
                 }
-                state.apply_record(&rec);
+                let applied = state.apply_record(&rec);
+                if rec_seq.is_some() && applied.is_none() {
+                    saw_corrupt_interior = true;
+                    state.coverage = TraceCoverage::Partial;
+                    break;
+                }
                 pos = next_pos;
                 valid_prefix_len = pos;
             }
@@ -2859,6 +2873,15 @@ fn recover_single_wal(
     }
 
     if !saw_run_start {
+        // Move unreadable/headerless journals out of the active path so restarts do not retry
+        // them indefinitely.
+        let corrupt_path = runs_dir.join(format!("{}.corrupt.jsonl", run_id.as_uuid()));
+        if !corrupt_path.exists() {
+            let _ = fs::rename(path, &corrupt_path);
+            let _ = fs::set_permissions(&corrupt_path, fs::Permissions::from_mode(0o600));
+        } else {
+            let _ = fs::remove_file(path);
+        }
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "trace WAL missing run_start header",
@@ -2957,7 +2980,9 @@ fn recover_single_wal(
         }
     }
 
-    state.wal_size_bytes = final_wal_len;
+    let corrupt_path = runs_dir.join(format!("{}.corrupt.jsonl", run_id.as_uuid()));
+    let corrupt_len = fs::metadata(&corrupt_path).map(|m| m.len()).unwrap_or(0);
+    state.wal_size_bytes = final_wal_len.saturating_add(corrupt_len);
     Ok(state)
 }
 
