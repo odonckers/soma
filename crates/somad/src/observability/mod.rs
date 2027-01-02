@@ -2802,10 +2802,37 @@ fn recover_single_wal(
     let mut recovered_from_other_incarnation = false;
     let mut expected_seq = 1u64;
 
+    let mut valid_prefix_len = 0usize;
+    let mut pos = 0usize;
     let slice = &bytes[..valid_len];
-    for line in slice.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+    while pos < slice.len() {
+        let line_end = slice[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(slice.len(), |rel| pos + rel);
+        let next_pos = (line_end + 1).min(slice.len());
+        let line = &slice[pos..line_end];
+        if line.is_empty() {
+            pos = next_pos;
+            valid_prefix_len = pos;
+            continue;
+        }
         match serde_json::from_slice::<TraceWalRecord>(line) {
             Ok(rec) => {
+                let rec_seq = match &rec {
+                    TraceWalRecord::Start { run_seq, .. }
+                    | TraceWalRecord::Chunk { run_seq, .. }
+                    | TraceWalRecord::Finish { run_seq, .. } => Some(*run_seq),
+                    _ => None,
+                };
+                if let Some(seq) = rec_seq {
+                    if seq != expected_seq {
+                        saw_corrupt_interior = true;
+                        state.coverage = TraceCoverage::Partial;
+                        break;
+                    }
+                    expected_seq = expected_seq.saturating_add(1);
+                }
                 if let TraceWalRecord::RunStart {
                     incarnation_id: inc,
                     ..
@@ -2819,25 +2846,14 @@ fn recover_single_wal(
                 if let TraceWalRecord::RunEnd { .. } = &rec {
                     saw_run_end = true;
                 }
-                let rec_seq = match &rec {
-                    TraceWalRecord::Start { run_seq, .. }
-                    | TraceWalRecord::Chunk { run_seq, .. }
-                    | TraceWalRecord::Finish { run_seq, .. } => Some(*run_seq),
-                    _ => None,
-                };
-                if let Some(seq) = rec_seq {
-                    if seq != expected_seq {
-                        saw_corrupt_interior = true;
-                        state.coverage = TraceCoverage::Partial;
-                    } else {
-                        expected_seq = expected_seq.saturating_add(1);
-                    }
-                }
                 state.apply_record(&rec);
+                pos = next_pos;
+                valid_prefix_len = pos;
             }
             Err(_) => {
                 saw_corrupt_interior = true;
                 state.coverage = TraceCoverage::Partial;
+                break;
             }
         }
     }
@@ -2849,7 +2865,23 @@ fn recover_single_wal(
         ));
     }
 
-    if valid_len < bytes.len() {
+    if saw_corrupt_interior {
+        // Quarantine the original damaged WAL once at a deterministic path (idempotent across
+        // restarts), then truncate the active WAL to the validated contiguous prefix.
+        let corrupt_path = runs_dir.join(format!("{}.corrupt.jsonl", run_id.as_uuid()));
+        if !corrupt_path.exists() {
+            let _ = fs::copy(path, &corrupt_path);
+            let _ = fs::set_permissions(&corrupt_path, fs::Permissions::from_mode(0o600));
+        }
+        valid_len = valid_prefix_len;
+        let f = OpenOptions::new()
+            .write(true)
+            .custom_flags(libc_o_nofollow_cloexec())
+            .open(path)?;
+        f.set_len(valid_len as u64)?;
+        f.sync_all()?;
+        sync_dir(runs_dir)?;
+    } else if valid_len < bytes.len() {
         let f = OpenOptions::new()
             .write(true)
             .custom_flags(libc_o_nofollow_cloexec())
@@ -2859,20 +2891,10 @@ fn recover_single_wal(
         sync_dir(runs_dir)?;
     }
 
-    if saw_corrupt_interior {
-        let corrupt_path = runs_dir.join(format!(
-            "{}.corrupt.{}.jsonl",
-            run_id.as_uuid(),
-            now_unix_ms()
-        ));
-        let _ = fs::copy(path, &corrupt_path);
-        let _ = fs::set_permissions(&corrupt_path, fs::Permissions::from_mode(0o600));
-    }
-
     // Seal any abandoned open steps from a crashed incarnation as Interrupted with unknown end timing
     // and persist the sealed records to the WAL before exposing recovered state.
     let mut final_wal_len = valid_len as u64;
-    if recovered_from_other_incarnation && !saw_run_end {
+    if (recovered_from_other_incarnation || saw_corrupt_interior) && !saw_run_end {
         let open_steps: Vec<Uuid> = state
             .steps
             .values()
