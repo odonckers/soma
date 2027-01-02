@@ -94,6 +94,7 @@ pub struct ShowcaseApp {
     search_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     composer_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     pending_reveal: std::rc::Rc<std::cell::Cell<Option<ActiveField>>>,
+    last_viewport_size: Option<gpui::Size<gpui::Pixels>>,
 }
 
 impl ShowcaseApp {
@@ -125,6 +126,7 @@ impl ShowcaseApp {
             search_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
             composer_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
             pending_reveal: std::rc::Rc::new(std::cell::Cell::new(None)),
+            last_viewport_size: None,
         }
     }
 
@@ -279,6 +281,7 @@ impl ShowcaseApp {
         &self,
         layout: PaneLayout,
         p: ThemePalette,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let s = self.scale;
@@ -359,10 +362,19 @@ impl ShowcaseApp {
                         })),
                     )
                     .child({
+                        let trigger_focused = self
+                            .sheet_trigger_focus
+                            .as_ref()
+                            .is_some_and(|h| h.is_focused(window));
                         let mut trigger = button(
                             ButtonProps::new("showcase-open-sheet", "Open Modal Sheet")
                                 .size(ButtonSize::Compact)
-                                .variant(ButtonVariant::Primary),
+                                .variant(ButtonVariant::Primary)
+                                .state(if trigger_focused {
+                                    ControlState::Focused
+                                } else {
+                                    ControlState::Default
+                                }),
                             p,
                             s,
                         );
@@ -1215,6 +1227,13 @@ impl Render for ShowcaseApp {
         };
         self.active_field = focused;
 
+        if self.last_viewport_size != Some(viewport) {
+            self.last_viewport_size = Some(viewport);
+            if focused != ActiveField::None {
+                self.pending_reveal.set(Some(focused));
+            }
+        }
+
         if self.section.shows(GallerySection::Foundation) {
             content = content.child(self.render_foundation(p));
         }
@@ -1241,7 +1260,7 @@ impl Render for ShowcaseApp {
         }
         root = root
             .on_key_down(cx.listener(Self::handle_key_down))
-            .child(self.render_header(layout, p, cx))
+            .child(self.render_header(layout, p, window, cx))
             .child(
                 scroll_pane("showcase-scroll")
                     .debug_selector(|| "showcase-scroll".into())
@@ -1412,6 +1431,13 @@ mod tests {
                 .as_ref()
                 .is_some_and(|h| h.is_focused(window))
         }));
+        let focused_trigger_bounds = vcx
+            .debug_bounds("showcase-open-sheet-btn")
+            .expect("focused trigger bounds after Escape");
+        assert!(
+            f32::from(focused_trigger_bounds.size.height) >= 34.0,
+            "expected outer 2pt gap + 2pt focus ring on focused trigger button, got {focused_trigger_bounds:?}"
+        );
 
         // Tab twice: Search -> Composer (moves real GPUI focus off trigger button).
         for _ in 0..2 {
@@ -1671,5 +1697,46 @@ mod tests {
                 click(vcx, "showcase-scale-btn");
             }
         }
+
+        // Resizing from 1440x900 down to 500x900 at 1.5x scale while Composer is focused
+        // must re-reveal Composer inside showcase-scroll instead of hiding it below the pane.
+        vcx.simulate_resize(gpui::size(px(1440.0), px(900.0)));
+        vcx.run_until_parked();
+        while (view.read_with(vcx, |s, _| s.scale) - 1.5).abs() >= 0.01 {
+            click(vcx, "showcase-scale-btn");
+        }
+        view.update(vcx, |app, cx| {
+            app.scroll_handle.set_offset(gpui::point(px(0.0), px(0.0)));
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        click(vcx, "showcase-sec-All");
+        for _ in 0..2 {
+            vcx.simulate_event(KeyDownEvent {
+                keystroke: gpui::Keystroke {
+                    key: "tab".into(),
+                    key_char: Some("\t".into()),
+                    modifiers: gpui::Modifiers::default(),
+                },
+                is_held: false,
+            });
+            vcx.run_until_parked();
+        }
+        assert_eq!(
+            vcx.update(|win, cx| view.read(cx).focused_field(win)),
+            ActiveField::Composer
+        );
+        vcx.simulate_resize(gpui::size(px(500.0), px(900.0)));
+        vcx.run_until_parked();
+        let target = vcx
+            .debug_bounds("showcase-composer")
+            .expect("composer bounds after resize");
+        let pane = vcx
+            .debug_bounds("showcase-scroll")
+            .expect("scroll pane bounds after resize");
+        assert!(
+            target.top() >= pane.top() && target.bottom() <= pane.bottom(),
+            "composer hidden after resize: target={target:?} pane={pane:?}"
+        );
     }
 }
