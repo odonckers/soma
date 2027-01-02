@@ -257,7 +257,7 @@ pub(crate) struct ConnectionInner {
         Mutex<HashMap<RequestId, oneshot::Sender<Result<UnsubscribedAck, ClientError>>>>,
     active_subs: Mutex<HashMap<SubscriptionId, ActiveSubscription>>,
     retired_subs: Mutex<std::collections::BTreeSet<SubscriptionId>>,
-    last_revoked_high_water: Mutex<Option<Sequence>>,
+    revocation_retired_subs: Mutex<std::collections::BTreeSet<SubscriptionId>>,
     early_frames: Mutex<HashMap<SubscriptionId, Vec<EarlySubFrame>>>,
     saved_subs: Mutex<HashMap<u64, SavedSubscription>>,
     last_hello: Mutex<Option<(ServerHello, Option<CertFingerprint>)>>,
@@ -348,10 +348,10 @@ impl ConnectionInner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
-        *self
-            .last_revoked_high_water
+        self.revocation_retired_subs
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         self.early_frames
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1293,29 +1293,15 @@ impl ConnectionInner {
         let mut resubs = Vec::new();
         if reason == ResyncReason::VisibilityRevoked {
             // Coalesce per-subscription VisibilityRevoked fan-out from the same policy change:
-            // if this subscription was already retired by an earlier frame in the same wave and
-            // `high_water` has not strictly advanced, skip bumping/re-resubscribing again.
-            let same_wave = {
-                let mut last_hw = self
-                    .last_revoked_high_water
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let already_retired = self.is_retired_sub(sub_id);
-                let hw_not_advanced = match (*last_hw, high_water) {
-                    (Some(prev), Some(inc)) => inc <= prev,
-                    (Some(_), None) => true,
-                    (None, _) => false,
-                };
-                if already_retired && hw_not_advanced {
-                    true
-                } else {
-                    if let Some(inc) = high_water {
-                        *last_hw = Some(last_hw.map_or(inc, |prev| prev.max(inc)));
-                    }
-                    false
-                }
-            };
-            if same_wave {
+            // only skip when this exact subscription ID was invalidated by an earlier
+            // VisibilityRevoked wave (not by a Behind/TooLarge gap resync), independent of
+            // whether `high_water` is `Some(_)` or `None`.
+            let coalesced = self
+                .revocation_retired_subs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&sub_id);
+            if coalesced {
                 let _ = self.events_tx.send(ConnectionEvent::Resync {
                     subscription_id: sub_id,
                     reason,
@@ -1363,6 +1349,17 @@ impl ConnectionInner {
             let keys: Vec<u64> = saved.keys().copied().collect();
             for key in keys {
                 if let Some(sub) = saved.get_mut(&key) {
+                    if let Some(old_id) = *sub
+                        .current_sub_id
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        && old_id != sub_id
+                    {
+                        self.revocation_retired_subs
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert(old_id);
+                    }
                     sub.resync_in_flight = false;
                     if let Some(req) = self.start_gap_resync(key, sub) {
                         resubs.push(req);
@@ -1437,7 +1434,7 @@ impl HostConnection {
             pending_unsubscribes: Mutex::new(HashMap::new()),
             active_subs: Mutex::new(HashMap::new()),
             retired_subs: Mutex::new(std::collections::BTreeSet::new()),
-            last_revoked_high_water: Mutex::new(None),
+            revocation_retired_subs: Mutex::new(std::collections::BTreeSet::new()),
             early_frames: Mutex::new(HashMap::new()),
             saved_subs: Mutex::new(HashMap::new()),
             last_hello: Mutex::new(Some((hello.clone(), peer_fp))),

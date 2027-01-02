@@ -6,7 +6,7 @@
           "content_hash": "14634af8d08c9e80bd9386770ae02b7de09c0d6fbde768bb977dbdf1c8e13952"
         },
         "crates/soma-client/tests/proptest_revocation_fencing.rs": {
-          "content_hash": "c802287cf2e7a98dc010326aacc292e48a15f169bb6547aeb32effc68a30102a"
+          "content_hash": "03ba12a8d82f2103a5f9b2f0eb449a53285cb9e263f9dd108f21fcd8cfa58e25"
         },
         "crates/somad/tests/wire_and_store.rs": {
           "content_hash": "0d54d100a0cd51a9b9b398364122b56a891854b9ab214ae6c609db2b8750c071"
