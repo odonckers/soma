@@ -35,7 +35,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
@@ -888,6 +888,15 @@ impl RunTraceState {
                 attributes,
                 ..
             } => {
+                if self.steps.contains_key(step_id) {
+                    return None;
+                }
+                if let Some(pid) = parent_step_id
+                    && !self.steps.contains_key(pid)
+                {
+                    self.coverage = TraceCoverage::Partial;
+                    return None;
+                }
                 if let Some(sid) = source_event_id {
                     self.seen_source_event_ids.insert(sid.clone());
                 }
@@ -1420,6 +1429,7 @@ impl TraceJournalManager {
             for id in expired {
                 self.evict_run_sync(&mut guard, id);
             }
+            let _ = self.prune_orphan_quarantines(&guard);
             loop {
                 let total: u64 = guard.values().map(|s| s.wal_size_bytes).sum();
                 if total <= self.max_bytes {
@@ -1437,6 +1447,66 @@ impl TraceJournalManager {
             }
         }
         Ok(())
+    }
+
+    fn prune_orphan_quarantines(&self, runs: &BTreeMap<RunId, RunTraceState>) -> usize {
+        let Ok(entries) = fs::read_dir(&self.runs_dir) else {
+            return 0;
+        };
+        let now = SystemTime::now();
+        let cutoff = Duration::from_secs(self.retention_secs);
+        let mut orphans: Vec<(SystemTime, PathBuf, u64)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(stem) = name.strip_suffix(".jsonl") else {
+                continue;
+            };
+            if !stem.contains(".corrupt") {
+                continue;
+            }
+            let id_prefix = stem.split(".corrupt").next().unwrap_or("");
+            if let Ok(uuid) = Uuid::parse_str(id_prefix)
+                && runs.contains_key(&RunId::from_uuid(uuid))
+            {
+                // Sidecar is already accounted for in its active/completed run's wal_size_bytes.
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+                orphans.push((mtime, path, meta.len()));
+            }
+        }
+        let mut removed = 0usize;
+        let mut kept = Vec::new();
+        for (mtime, path, len) in orphans {
+            let expired = now
+                .duration_since(mtime)
+                .map(|age| age > cutoff)
+                .unwrap_or(false);
+            if expired {
+                if fs::remove_file(&path).is_ok() {
+                    removed += 1;
+                }
+            } else {
+                kept.push((mtime, path, len));
+            }
+        }
+        kept.sort_by_key(|(mtime, path, _)| (*mtime, path.clone()));
+        let active_bytes: u64 = runs.values().map(|s| s.wal_size_bytes).sum();
+        let mut orphan_bytes: u64 = kept.iter().map(|(_, _, len)| *len).sum();
+        for (_, path, len) in kept {
+            if active_bytes.saturating_add(orphan_bytes) <= self.max_bytes {
+                break;
+            }
+            if fs::remove_file(&path).is_ok() {
+                orphan_bytes = orphan_bytes.saturating_sub(len);
+                removed += 1;
+            }
+        }
+        removed
     }
 
     fn evict_run_sync(&self, runs: &mut BTreeMap<RunId, RunTraceState>, run_id: RunId) {
@@ -1652,6 +1722,54 @@ impl TraceJournalManager {
         if let Some(sid) = &source_event_id
             && state.seen_source_event_ids.contains(sid)
         {
+            return None;
+        }
+        if state.steps.contains_key(&step_id) {
+            return None;
+        }
+        if let Some(pid) = parent_step_id
+            && !state.steps.contains_key(&pid)
+        {
+            let needs_transition = state.coverage != TraceCoverage::Partial;
+            if needs_transition {
+                let cov_rec = TraceWalRecord::Coverage {
+                    schema_version: TRACE_WAL_SCHEMA_VERSION,
+                    run_id,
+                    coverage: TraceCoverage::Partial,
+                };
+                let cov_len = serde_json::to_vec(&cov_rec)
+                    .map(|b| (b.len() + 1) as u64)
+                    .unwrap_or(0);
+                let cov_headroom =
+                    live_terminal_headroom(&runs).saturating_sub(COVERAGE_RESERVE_BYTES);
+                let persisted_cov = if self
+                    .reserve_wal_space(&mut runs, cov_len.saturating_add(cov_headroom))
+                    .await
+                    && let Some(state) = runs.get_mut(&run_id)
+                    && let Ok(n) = self.append_wal_line(run_id, &cov_rec)
+                {
+                    state.wal_size_bytes = state.wal_size_bytes.saturating_add(n);
+                    true
+                } else {
+                    false
+                };
+                let summary_update = runs.get_mut(&run_id).map(|state| {
+                    state.coverage = TraceCoverage::Partial;
+                    if persisted_cov {
+                        state.summary_revision = state.summary_revision.saturating_add(1);
+                    }
+                    (state.through_run_seq, state.build_summary())
+                });
+                drop(runs);
+                if let Some((through_run_seq, summary)) = summary_update
+                    && let Some(tx) = self.channels.read().await.get(&run_id)
+                {
+                    let _ = tx.send(TraceLiveUpdate::Summary {
+                        through_run_seq,
+                        summary,
+                    });
+                }
+            }
             return None;
         }
         let run_seq = state.through_run_seq.saturating_add(1);
@@ -2654,6 +2772,10 @@ impl TraceJournalManager {
 
     /// Enforces `retention_secs` and `max_bytes`, never evicting live `Running` attempts.
     pub async fn enforce_retention(&self) -> usize {
+        let mut evicted = {
+            let runs = self.runs.read().await;
+            self.prune_orphan_quarantines(&runs)
+        };
         let now_ms = now_unix_ms();
         let cutoff_ms = now_ms.saturating_sub(self.retention_secs.saturating_mul(1000));
         let to_expire_time: Vec<RunId> = {
@@ -2666,7 +2788,6 @@ impl TraceJournalManager {
                 .map(|s| s.run_id)
                 .collect()
         };
-        let mut evicted = 0usize;
         for id in to_expire_time {
             if self.expire_run(id).await {
                 evicted += 1;
